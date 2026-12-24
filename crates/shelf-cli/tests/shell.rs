@@ -1,0 +1,149 @@
+//! The `shelf` binary as a shell sees it: pipes, exit codes and many processes at once.
+//!
+//! Every run uses a throwaway store and the pretend clipboard.
+
+#![cfg(test)]
+
+use std::collections::BTreeSet;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use serde_json::Value;
+use shelf_store::durable::write_atomic;
+
+struct Shell(tempfile::TempDir);
+
+impl Shell {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn file(&self, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.path().join(name);
+        write_atomic(&path, bytes).unwrap();
+        path
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(process): runs the binary under test and waits for it"
+    )]
+    fn start(&self, args: &[&str]) -> std::process::Child {
+        Command::new(env!("CARGO_BIN_EXE_shelf"))
+            .env_remove("SHELF_AGENT")
+            .env("SHELF_DATA_DIR", self.0.path().join("store"))
+            .arg("--fake-platform")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    }
+
+    fn pipe(&self, args: &[&str], input: &[u8]) -> Output {
+        let mut child = self.start(args);
+        // The command may finish without reading its input.
+        drop(child.stdin.take().unwrap().write_all(input));
+        child.wait_with_output().unwrap()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.pipe(args, b"")
+    }
+
+    fn ok(&self, args: &[&str], input: &[u8]) -> String {
+        let out = self.pipe(args, input);
+        assert!(out.status.success(), "{args:?}: {}", stderr(&out));
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&self.ok(args, b"")).unwrap()
+    }
+
+    fn count(&self) -> u64 {
+        self.json(&["status", "--json"])["stats"]["active_items"]
+            .as_u64()
+            .unwrap()
+    }
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn arg(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\x40\0\0\0\xf0";
+
+#[test]
+fn bytes_go_in_and_come_out_unchanged() {
+    let sh = Shell::new();
+    let id = sh.ok(&["put"], PNG);
+    assert_eq!(sh.json(&["get", &id, "--meta"])["kind"], "image");
+    assert_eq!(sh.run(&["get", &id, "--raw"]).stdout, PNG);
+
+    let odd = b"\0\xff\xfe\x01 not text \r\n";
+    let id = sh.ok(&["put", "-"], odd);
+    assert_eq!(sh.run(&["get", &id, "--raw"]).stdout, odd);
+
+    let source = sh.file("main.rs", b"fn main() {}\n");
+    let id = sh.ok(&["put", "--file", arg(&source)], b"");
+    assert_eq!(sh.json(&["get", &id, "--meta"])["title"], "main.rs");
+    assert_eq!(sh.run(&["get", &id]).stdout, b"fn main() {}\n");
+
+    let out = sh.file("taken.png", b"mine");
+    let refused = sh.run(&["get", &id, "--out", arg(&out)]);
+    assert_eq!(refused.status.code(), Some(2));
+    assert_eq!(std::fs::read(&out).unwrap(), b"mine");
+    sh.ok(&["get", &id, "--out", arg(&out), "--force"], b"");
+    assert_eq!(std::fs::read(&out).unwrap(), b"fn main() {}\n");
+}
+
+#[test]
+fn exit_codes_tell_failures_apart_and_help_does_nothing() {
+    let sh = Shell::new();
+    let code = |args: &[&str]| sh.run(args).status.code().unwrap();
+    assert_eq!(code(&["latest"]), 3);
+    assert_eq!(code(&["list"]), 3);
+    assert_eq!(code(&["put", "hello"]), 0);
+    assert_eq!(code(&["search", "hello"]), 0);
+    assert_eq!(code(&["search", "absent"]), 3);
+    assert_eq!(code(&["search", "hello", "--knd", "text"]), 2);
+    assert_eq!(code(&["search", "type:imge"]), 2);
+    assert_eq!(code(&["get", "ffffffffffff"]), 3);
+    assert_eq!(code(&["put", "--file", "/nowhere/at/all"]), 2);
+    assert_eq!(code(&["put"]), 2);
+    assert_eq!(code(&["toggle"]), 1);
+
+    for command in ["put", "delete", "capture", "watch", "sync", "mcp"] {
+        let help = sh.ok(&[command, "--help"], b"not stored");
+        assert!(help.starts_with(&format!("shelf {command}")), "{help}");
+    }
+    assert_eq!(sh.count(), 1);
+}
+
+#[test]
+fn fifty_puts_at_once_all_land_and_none_twice() {
+    let sh = Shell::new();
+    let all_at_once = |text: &dyn Fn(usize) -> String| -> BTreeSet<String> {
+        let running: Vec<_> = (0..50).map(|i| sh.start(&["put", &text(i)])).collect();
+        running
+            .into_iter()
+            .map(|child| {
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success(), "{}", stderr(&out));
+                String::from_utf8(out.stdout).unwrap()
+            })
+            .collect()
+    };
+    // The store does not exist yet, so they also race to create it.
+    assert_eq!(all_at_once(&|i| format!("clip number {i}")).len(), 50);
+    assert_eq!(sh.count(), 50);
+    assert_eq!(all_at_once(&|_| "the same clip".to_owned()).len(), 1);
+    assert_eq!(sh.count(), 51);
+}

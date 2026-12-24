@@ -70,7 +70,7 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
 
         # 1. Put a Rust snippet and copy to fake clipboard.
         put = subprocess.run(
-            [*base, "put", "--copy", "--save", "--title", "Linux QA Snippet"],
+            [*base, "put", "--copy", "--save", "--title", "Linux QA Snippet", "--json"],
             input="pub fn linux_ok() -> bool { true }\n",
             capture_output=True,
             text=True,

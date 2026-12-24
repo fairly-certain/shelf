@@ -1,27 +1,35 @@
 //! Core testable command handlers shared by the `shelf` CLI and `shelf mcp serve` stdio MCP server.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use shelf_core::{
-    AgentAction, AgentAuditEntry, AgentPolicy, Clock, ParsedQuery, PrivacyPolicy, WireErrorCode,
-    agent_source_app, classify::truncate_utf8,
+    AgentAction, AgentPolicy, Clock, ParsedQuery, PrivacyPolicy, WireErrorCode, agent_source_app,
+    classify::truncate_utf8,
 };
-use shelf_platform::{
-    ClipboardBackend, ClipboardRepresentation, MAX_REPRESENTATION_BYTES, PasteInjectorBackend,
-    SHELF_INTERNAL_UTI,
+use shelf_platform::{ClipboardBackend, ClipboardRepresentation, PasteInjectorBackend};
+use shelf_protocol::{
+    ClipItem, ContentKind, DeviceId, FileMeta, ImageMeta, ItemDetails, ItemId, RepresentationMeta,
 };
-use shelf_protocol::{ClipItem, ContentKind, DeviceId, ItemDetails, ItemId};
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreStats,
-    durable::write_atomic, ingest_clipboard_items,
+    ingest::decode_text, ingest_clipboard_items,
 };
 
+use crate::content::resolve_type;
+use crate::files;
 use crate::ipc::{ShelfNotifyEvent, notify_listener};
 
-/// Structured wire error returned by every CLI `--json` and MCP tool handler.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Digits shown for a clip. An ID starts with its creation time in milliseconds, which is exactly
+/// these twelve, so a short ID printed now stays unique unless a clip is made in the same
+/// millisecond. Fewer digits would clash with the next clip a minute later.
+const SHORT_ID_DIGITS: usize = 12;
+/// Fewest digits accepted, so a stray word or number is not taken for a clip.
+const MIN_ID_DIGITS: usize = 6;
+
+/// Why a command failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CmdError {
     pub code: WireErrorCode,
     pub message: String,
@@ -37,9 +45,23 @@ impl CmdError {
     }
 }
 
+impl CmdError {
+    /// Process exit code: 2 wrong usage, 3 nothing found, 4 not allowed, 5 no clipboard, else 1.
+    #[must_use]
+    pub const fn exit_code(&self) -> u8 {
+        match self.code {
+            WireErrorCode::InvalidArgument => 2,
+            WireErrorCode::NotFound => 3,
+            WireErrorCode::PolicyDenied => 4,
+            WireErrorCode::ClipboardUnavailable => 5,
+            WireErrorCode::BlobTooLarge | WireErrorCode::Internal => 1,
+        }
+    }
+}
+
 impl std::fmt::Display for CmdError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "[{}] {}", self.code.as_str(), self.message)
+        f.write_str(&self.message)
     }
 }
 
@@ -55,10 +77,12 @@ impl From<shelf_platform::PlatformError> for CmdError {
     }
 }
 
-/// Compact, token-safe summary of a [`ClipItem`] returned by `list`, `search`, and `latest`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Everything `--json` says about a clip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ItemSummary {
     pub id: String,
+    /// Shortest start of `id` worth typing. Accepted wherever an ID is.
+    pub short_id: String,
     pub kind: ContentKind,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
@@ -70,81 +94,76 @@ pub struct ItemSummary {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_bundle_id: Option<String>,
     pub is_saved: bool,
-    pub details: ItemDetails,
+    pub details: serde_json::Value,
     pub representations: Vec<RepSummary>,
 }
 
-/// Compact representation descriptor inside [`ItemSummary`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// One stored format of a clip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RepSummary {
     pub uti: String,
     pub mime: String,
     pub byte_size: u64,
 }
 
-impl ItemSummary {
-    /// Builds a bounded summary from a persisted [`ClipItem`].
-    #[must_use]
-    pub fn from_item(item: &ClipItem) -> Self {
-        Self {
-            id: item.id.to_string(),
-            kind: item.kind,
-            created_at_ms: item.created_at_ms,
-            updated_at_ms: item.updated_at_ms,
-            title: item.title.clone(),
-            preview_text: item.preview_text.clone(),
-            source_app: item.source_app.as_ref().map(|a| a.name.clone()),
-            source_bundle_id: item.source_app.as_ref().map(|a| a.bundle_id.clone()),
-            is_saved: item.is_saved,
-            details: item.details.clone(),
-            representations: item
-                .representations
-                .iter()
-                .map(|r| RepSummary {
-                    uti: r.uti.clone(),
-                    mime: r.mime.clone(),
-                    byte_size: r.byte_size,
-                })
-                .collect(),
-        }
-    }
-}
-
-/// Result of `shelf list` / `shelf search`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of `list` and `search`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ListResult {
-    pub total_active: u64,
     pub count: usize,
     pub items: Vec<ItemSummary>,
 }
 
-/// Result of `shelf get`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GetResult {
-    pub item: ItemSummary,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub uti: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub mime: Option<String>,
-    pub byte_size: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub text: Option<String>,
-    pub truncated: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub out_path: Option<String>,
+/// One format of a clip with its exact bytes.
+#[derive(Debug, Clone)]
+pub struct Content {
+    pub item: ClipItem,
+    pub uti: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
 }
 
-/// Result of `shelf put`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of `get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GetResult {
+    pub item: ItemSummary,
+    pub uti: String,
+    pub mime: String,
+    pub byte_size: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// `text` is only the beginning. All of it is at `path`.
+    pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+}
+
+/// What to add with [`ShelfOps::put`].
+#[derive(Debug, Default)]
+pub struct Offer {
+    pub representations: Vec<RawRepresentation>,
+    pub title: Option<String>,
+    pub save: bool,
+    pub copy: bool,
+}
+
+/// Result of `put`. `item` carries the title and source of *this* put, even when the content was
+/// already on the shelf under others.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PutResult {
     pub item: ItemSummary,
     pub deduplicated: bool,
+    /// Who the stored clip is credited to, when that is not this caller.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_source_app: Option<String>,
     pub copied_to_clipboard: bool,
+    /// Why the clipboard was not written, when it was asked for and could not be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_error: Option<String>,
     pub listener_notified: bool,
 }
 
-/// Result of `shelf copy`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of `copy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CopyResult {
     pub item_id: String,
     pub plain_only: bool,
@@ -152,14 +171,27 @@ pub struct CopyResult {
     pub change_count: i64,
 }
 
-/// Result of `shelf status`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of `status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusResult {
+    pub version: &'static str,
     pub data_dir: String,
     pub stats: StoreStats,
     pub accessibility_granted: bool,
     pub clipboard_change_count: Option<i64>,
     pub agent_policy: AgentPolicy,
+}
+
+/// One `audit` row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AuditRow {
+    pub timestamp_ms: u64,
+    pub agent_name: String,
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Runtime dependencies passed into every command handler (real macOS or fake test harness).
@@ -221,13 +253,7 @@ impl ShelfOps<'_> {
         )?;
         match outcome {
             IngestOutcome::Stored { item, .. } => {
-                drop(self.store.record_agent_audit(
-                    &self.agent_name,
-                    AgentAction::CaptureLive,
-                    Some(item.id),
-                    None,
-                    self.clock,
-                ));
+                self.record(AgentAction::CaptureLive, Some(item.id), None);
                 let _ = notify_listener(
                     &self.data_dir,
                     &ShelfNotifyEvent::ItemStored {
@@ -235,7 +261,7 @@ impl ShelfOps<'_> {
                         copied_live: false,
                     },
                 );
-                Ok(Some(ItemSummary::from_item(&item)))
+                Ok(Some(self.summary(&item)?))
             }
             IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy => Ok(None),
         }
@@ -248,30 +274,19 @@ impl ShelfOps<'_> {
         kind: Option<ContentKind>,
         live: bool,
     ) -> Result<ItemSummary, CmdError> {
-        let policy = self.store.load_agent_policy()?;
-        if !policy.allow_read {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "agent read access is disabled by policy",
-            ));
-        }
+        let policy = self.reading_policy()?;
         if live {
             let _ = self.capture_live()?;
         }
         let Some(item) = self.store.latest_item(kind, Some(&policy))? else {
-            return Err(CmdError::new(
-                WireErrorCode::NotFound,
-                "no matching clipboard items found",
-            ));
+            return Err(not_found("no matching clips"));
         };
-        drop(self.store.record_agent_audit(
-            &self.agent_name,
+        self.record(
             AgentAction::ReadLatest,
             Some(item.id),
             kind.map(ContentKind::as_str),
-            self.clock,
-        ));
-        Ok(ItemSummary::from_item(&item))
+        );
+        self.summary(&item)
     }
 
     /// Lists or searches items using [`ParsedQuery`] under [`AgentPolicy`].
@@ -283,225 +298,113 @@ impl ShelfOps<'_> {
         audit_action: AgentAction,
         raw_query_detail: Option<&str>,
     ) -> Result<ListResult, CmdError> {
-        let policy = self.store.load_agent_policy()?;
-        if !policy.allow_read {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "agent read access is disabled by policy",
-            ));
-        }
-        let capped = limit.clamp(1, 200);
-        let page = self
-            .store
-            .search_for_agent(query, &policy, capped, offset)?;
-        drop(self.store.record_agent_audit(
-            &self.agent_name,
-            audit_action,
-            None,
-            raw_query_detail,
-            self.clock,
-        ));
-        let items: Vec<ItemSummary> = page.items.iter().map(ItemSummary::from_item).collect();
+        let policy = self.reading_policy()?;
+        let page = self.store.search_for_agent(query, &policy, limit, offset)?;
+        self.record(audit_action, None, raw_query_detail);
+        let items = page
+            .items
+            .iter()
+            .map(|item| self.summary(item))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(ListResult {
-            total_active: page.total_active,
             count: items.len(),
             items,
         })
     }
 
-    /// Fetches full text or exports a binary representation to `out_path` for `target` (`"latest"`
-    /// or UUID string).
-    pub fn get(
-        &mut self,
-        target: &str,
-        uti: Option<&str>,
-        out_path: Option<&Path>,
-        meta_only: bool,
-        max_inline_override: Option<usize>,
-    ) -> Result<GetResult, CmdError> {
-        let policy = self.store.load_agent_policy()?;
-        if !policy.allow_read {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "agent read access is disabled by policy",
-            ));
-        }
+    /// Describes a clip without reading its content.
+    pub fn describe(&mut self, target: &str) -> Result<ItemSummary, CmdError> {
+        let policy = self.reading_policy()?;
         let item = self.resolve_item(target, &policy)?;
-        drop(self.store.record_agent_audit(
-            &self.agent_name,
-            AgentAction::Get,
-            Some(item.id),
-            out_path.and_then(|p| p.to_str()),
-            self.clock,
-        ));
+        self.record(AgentAction::Get, Some(item.id), Some("meta"));
+        self.summary(&item)
+    }
 
-        let summary = ItemSummary::from_item(&item);
-        if meta_only {
-            return Ok(GetResult {
-                item: summary,
-                uti: None,
-                mime: None,
-                byte_size: 0,
-                text: None,
-                truncated: false,
-                out_path: None,
-            });
-        }
-
-        let selected_rep = select_representation(&item, uti, out_path.is_some());
-        let Some(rep) = selected_rep else {
-            if let Some(requested) = uti {
-                return Err(CmdError::new(
-                    WireErrorCode::NotFound,
-                    format!("representation {requested} not found on item {}", item.id),
-                ));
-            }
-            // Fall back to `preview_text` when an item has no stored blob representations.
-            let inline_cap = max_inline_override.unwrap_or(policy.max_inline_bytes);
-            let truncated = item.preview_text.len() > inline_cap;
-            return Ok(GetResult {
-                item: summary,
-                uti: Some("public.utf8-plain-text".to_owned()),
-                mime: Some("text/plain".to_owned()),
-                byte_size: u64::try_from(item.preview_text.len()).unwrap_or(u64::MAX),
-                text: Some(truncate_utf8(&item.preview_text, inline_cap)),
-                truncated,
-                out_path: None,
-            });
+    /// Reads the exact bytes of one format of a clip: `wanted` (MIME type or UTI), or the most
+    /// useful one. Never substitutes the preview for content that is not here.
+    pub fn read(&mut self, target: &str, wanted: Option<&str>) -> Result<Content, CmdError> {
+        let policy = self.reading_policy()?;
+        let item = self.resolve_item(target, &policy)?;
+        let uti = wanted.map(resolve_type).transpose()?;
+        let Some(rep) = select_representation(&item, uti) else {
+            let has: Vec<&str> = item
+                .representations
+                .iter()
+                .map(|r| r.uti.as_str())
+                .collect();
+            return Err(not_found(format!(
+                "clip {} has no {}; it has {}",
+                item.id,
+                wanted.unwrap_or("content"),
+                if has.is_empty() {
+                    "no stored formats".to_owned()
+                } else {
+                    has.join(", ")
+                }
+            )));
         };
-
-        // Reject binary payloads BEFORE loading/decompressing from BlobStore when no `out_path`
-        // was supplied, avoiding up to 64 MiB allocations just to return `SHELF_BLOB_TOO_LARGE`.
-        if out_path.is_none() && !is_textual_mime(&rep.mime) {
-            return Err(CmdError::new(
-                WireErrorCode::BlobTooLarge,
-                format!(
-                    "binary representation ({}, {} bytes); pass --out / out_path to materialise to a file",
-                    rep.mime, rep.byte_size
-                ),
-            ));
-        }
-
-        let Some(bytes) = self.store.blobs().get_blob(rep.blob_hash)? else {
-            return Err(CmdError::new(
-                WireErrorCode::NotFound,
-                format!(
-                    "blob {} not present locally (run `shelf sync fetch {}` if synced lazily from a peer)",
-                    rep.blob_hash,
-                    rep.blob_hash.to_hex()
-                ),
-            ));
-        };
-
-        if let Some(dest) = out_path {
-            write_atomic(dest, &bytes).map_err(|e| {
-                CmdError::new(
-                    WireErrorCode::Internal,
-                    format!("failed to write {}: {e}", dest.display()),
-                )
-            })?;
-            return Ok(GetResult {
-                item: summary,
-                uti: Some(rep.uti.clone()),
-                mime: Some(rep.mime.clone()),
-                byte_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                text: None,
-                truncated: false,
-                out_path: Some(dest.to_string_lossy().into_owned()),
-            });
-        }
-
-        let decoded = shelf_store::ingest::decode_text(&rep.uti, &bytes);
-        let inline_cap = max_inline_override.unwrap_or(policy.max_inline_bytes);
-        let truncated = decoded.len() > inline_cap;
-        let text = truncate_utf8(&decoded, inline_cap);
-        Ok(GetResult {
-            item: summary,
-            uti: Some(rep.uti.clone()),
-            mime: Some(rep.mime.clone()),
-            byte_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-            text: Some(text),
-            truncated,
-            out_path: None,
+        let (uti, mime) = (rep.uti.clone(), rep.mime.clone());
+        let bytes = self.blob(&item, rep)?;
+        self.record(AgentAction::Get, Some(item.id), wanted);
+        Ok(Content {
+            item,
+            uti,
+            mime,
+            bytes,
         })
     }
 
-    /// Adds text or a file payload onto Shelf (and optionally the live OS pasteboard when
-    /// `copy_live` is `true`), tagged with agent provenance (`agent.<name>`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn put(
-        &mut self,
-        text: Option<&str>,
-        file_path: Option<&Path>,
-        copy_live: bool,
-        save: bool,
-        title: Option<String>,
-        uti_override: Option<&str>,
-    ) -> Result<PutResult, CmdError> {
+    /// Reads a clip for an agent: text inline up to the policy limit, anything else (and the whole
+    /// of longer text) as a file in Shelf's `exports/` folder.
+    pub fn get(&mut self, target: &str, wanted: Option<&str>) -> Result<GetResult, CmdError> {
+        let content = self.read(target, wanted)?;
+        let limit = self.store.load_agent_policy()?.max_inline_bytes;
+        let text = match &content.item.details {
+            // One line per copied file. A single format holds only one of them.
+            ItemDetails::File(files) if wanted.is_none() => {
+                let paths: Vec<&str> = files.entries.iter().map(|e| e.path.as_str()).collect();
+                Some(paths.join("\n"))
+            }
+            _ if is_textual(&content.mime) => Some(decode_text(&content.uti, &content.bytes)),
+            _ => None,
+        };
+        let truncated = text.as_ref().is_some_and(|t| t.len() > limit);
+        let path = if truncated || text.is_none() {
+            Some(files::export(
+                &self.data_dir,
+                content.item.id,
+                &content.uti,
+                &content.bytes,
+                self.clock.now_unix_ms(),
+            )?)
+        } else {
+            None
+        };
+        Ok(GetResult {
+            item: self.summary(&content.item)?,
+            byte_size: content.bytes.len(),
+            uti: content.uti,
+            mime: content.mime,
+            text: text.map(|t| truncate_utf8(&t, limit)),
+            truncated,
+            path,
+        })
+    }
+
+    /// Adds a clip credited to the calling agent, then puts it on the live clipboard if asked.
+    ///
+    /// The clip is stored first. If the clipboard cannot be written the result says so in
+    /// `copy_error` rather than failing, because the caller must not store it again.
+    pub fn put(&mut self, offer: Offer) -> Result<PutResult, CmdError> {
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "agent put access is disabled by policy",
+            return Err(denied("agents may not add clips (Shelf settings)"));
+        }
+        if offer.copy && !policy.allow_live_clipboard_write {
+            return Err(denied(
+                "agents may not write the clipboard (Shelf settings)",
             ));
         }
-        if copy_live && !policy.allow_live_clipboard_write {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "agent live clipboard writes are disabled by policy",
-            ));
-        }
-
-        let rep = if let Some(path) = file_path {
-            let meta = std::fs::metadata(path).map_err(|e| {
-                CmdError::new(
-                    WireErrorCode::InvalidArgument,
-                    format!("cannot inspect {}: {e}", path.display()),
-                )
-            })?;
-            if !meta.is_file() {
-                return Err(CmdError::new(
-                    WireErrorCode::InvalidArgument,
-                    format!("{} is not a regular file", path.display()),
-                ));
-            }
-            if meta.len() > u64::try_from(MAX_REPRESENTATION_BYTES).unwrap_or(u64::MAX) {
-                return Err(CmdError::new(
-                    WireErrorCode::BlobTooLarge,
-                    format!(
-                        "{} exceeds {} byte limit",
-                        path.display(),
-                        MAX_REPRESENTATION_BYTES
-                    ),
-                ));
-            }
-            let bytes = std::fs::read(path).map_err(|e| {
-                CmdError::new(
-                    WireErrorCode::InvalidArgument,
-                    format!("cannot read {}: {e}", path.display()),
-                )
-            })?;
-            let uti = uti_override
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| infer_uti_from_path(path, &bytes));
-            RawRepresentation { uti, bytes }
-        } else if let Some(s) = text {
-            if s.is_empty() {
-                return Err(CmdError::new(
-                    WireErrorCode::InvalidArgument,
-                    "input text must not be empty",
-                ));
-            }
-            RawRepresentation {
-                uti: uti_override.unwrap_or("public.utf8-plain-text").to_owned(),
-                bytes: s.as_bytes().to_vec(),
-            }
-        } else {
-            return Err(CmdError::new(
-                WireErrorCode::InvalidArgument,
-                "provide text (stdin/--text) or --file <path>",
-            ));
-        };
 
         let provenance = agent_source_app(&self.agent_name);
         let source = IngestSourceApp {
@@ -510,117 +413,123 @@ impl ShelfOps<'_> {
             accent_argb: provenance.accent_argb,
             icon_png: None,
         };
-        let pb_items = vec![vec![rep.clone()]];
+        let pasteboard_items = [offer.representations];
         let outcome = ingest_clipboard_items(
             self.store,
-            &pb_items,
+            &pasteboard_items,
             Some(&source),
             &PrivacyPolicy::default(),
             &self.device_id,
             self.clock,
             &IngestOptions {
-                title_override: title,
-                mark_saved: save,
+                title_override: offer.title.clone(),
+                mark_saved: offer.save,
                 force_local_only: false,
                 bypass_privacy_policy: true,
             },
         )?;
-
         let IngestOutcome::Stored { item, deduplicated } = outcome else {
-            return Err(CmdError::new(
-                WireErrorCode::InvalidArgument,
-                "payload could not be stored",
+            return Err(invalid(
+                "that content is marked private, so it was not stored",
             ));
         };
 
-        if copy_live {
-            let live_rep = ClipboardRepresentation {
-                uti: rep.uti,
-                bytes: rep.bytes,
-            };
-            let _ = self.clipboard.write_representations(&[live_rep], true)?;
-        }
-
-        drop(self.store.record_agent_audit(
-            &self.agent_name,
+        let copy_error = if offer.copy {
+            let live: Vec<ClipboardRepresentation> = pasteboard_items
+                .into_iter()
+                .flatten()
+                .map(|rep| ClipboardRepresentation {
+                    uti: rep.uti,
+                    bytes: rep.bytes,
+                })
+                .collect();
+            self.clipboard
+                .write_representations(&live, true)
+                .err()
+                .map(|e| e.to_string())
+        } else {
+            None
+        };
+        let copied = offer.copy && copy_error.is_none();
+        self.record(
             AgentAction::Put,
             Some(item.id),
-            Some(if copy_live { "copy=true" } else { "copy=false" }),
-            self.clock,
-        ));
-        let notified = notify_listener(
+            Some(if copied { "copy=true" } else { "copy=false" }),
+        );
+        let listener_notified = notify_listener(
             &self.data_dir,
             &ShelfNotifyEvent::ItemStored {
                 item_id: item.id,
-                copied_live: copy_live,
+                copied_live: copied,
             },
         );
 
+        let mut summary = self.summary(&item)?;
+        let first_source_app = summary
+            .source_app
+            .replace(source.name)
+            .filter(|_| summary.source_bundle_id.as_deref() != Some(source.bundle_id.as_str()));
+        summary.source_bundle_id = Some(source.bundle_id);
+        if offer.title.is_some() {
+            summary.title = offer.title;
+        }
         Ok(PutResult {
-            item: ItemSummary::from_item(&item),
+            item: summary,
             deduplicated,
-            copied_to_clipboard: copy_live,
-            listener_notified: notified,
+            first_source_app,
+            copied_to_clipboard: copied,
+            copy_error,
+            listener_notified,
         })
     }
 
-    /// Promotes an existing Shelf item (`"latest"` or UUID) onto the live OS pasteboard with
-    /// [`SHELF_INTERNAL_UTI`] so the watcher does not duplicate it.
+    /// Promotes an existing clip onto the live OS clipboard, keeping its pasteboard items apart
+    /// and marking it so the watcher does not capture it again.
     pub fn copy(&mut self, target: &str, plain_only: bool) -> Result<CopyResult, CmdError> {
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_read || !policy.allow_live_clipboard_write {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "agent clipboard copy is disabled by policy",
+            return Err(denied(
+                "agents may not write the clipboard (Shelf settings)",
             ));
         }
         let item = self.resolve_item(target, &policy)?;
 
-        let mut reps_to_write = Vec::new();
+        let mut items: Vec<Vec<ClipboardRepresentation>> = Vec::new();
         if plain_only {
-            let text_bytes = if let Some(text_rep) = item
+            let rep = item
                 .representations
                 .iter()
-                .find(|r| r.uti == "public.utf8-plain-text" || r.mime == "text/plain")
-                && let Some(bytes) = self.store.blobs().get_blob(text_rep.blob_hash)?
-            {
-                bytes
-            } else {
-                item.preview_text.as_bytes().to_vec()
-            };
-            reps_to_write.push(ClipboardRepresentation {
+                .find(|r| r.mime.starts_with("text/plain"))
+                .ok_or_else(|| not_found(format!("clip {} has no plain text", item.id)))?;
+            items.push(vec![ClipboardRepresentation {
                 uti: "public.utf8-plain-text".to_owned(),
-                bytes: text_bytes,
-            });
+                bytes: decode_text(&rep.uti, &self.blob(&item, rep)?).into_bytes(),
+            }]);
         } else {
+            let mut last_index = None;
             for rep in &item.representations {
-                if rep.uti == SHELF_INTERNAL_UTI {
-                    continue;
+                let live = ClipboardRepresentation {
+                    uti: rep.uti.clone(),
+                    bytes: self.blob(&item, rep)?,
+                };
+                match items.last_mut() {
+                    Some(group) if last_index == Some(rep.item_index) => group.push(live),
+                    _ => items.push(vec![live]),
                 }
-                if let Some(bytes) = self.store.blobs().get_blob(rep.blob_hash)? {
-                    reps_to_write.push(ClipboardRepresentation {
-                        uti: rep.uti.clone(),
-                        bytes,
-                    });
-                }
+                last_index = Some(rep.item_index);
             }
-            if reps_to_write.is_empty() {
-                reps_to_write.push(ClipboardRepresentation {
-                    uti: "public.utf8-plain-text".to_owned(),
-                    bytes: item.preview_text.as_bytes().to_vec(),
-                });
+            if items.is_empty() {
+                return Err(not_found(format!("clip {} has no content", item.id)));
             }
         }
 
-        let written = reps_to_write.len();
-        let change_count = self.clipboard.write_representations(&reps_to_write, true)?;
-        drop(self.store.record_agent_audit(
-            &self.agent_name,
+        let representations_written = items.iter().map(Vec::len).sum();
+        let change_count = self.clipboard.write_items(&items, true)?;
+        self.record(
             AgentAction::CopyToClipboard,
             Some(item.id),
             Some(if plain_only { "plain" } else { "rich" }),
-            self.clock,
-        ));
+        );
         let _ = notify_listener(
             &self.data_dir,
             &ShelfNotifyEvent::ClipboardCopied { item_id: item.id },
@@ -629,29 +538,24 @@ impl ShelfOps<'_> {
         Ok(CopyResult {
             item_id: item.id.to_string(),
             plain_only,
-            representations_written: written,
+            representations_written,
             change_count,
         })
     }
 
-    /// Toggles the Saved / Starred flag on an item.
+    /// Sets or clears the saved mark on an item.
     pub fn set_saved(&mut self, target: &str, saved: bool) -> Result<ItemSummary, CmdError> {
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "agent write access is disabled by policy",
-            ));
+            return Err(denied("agents may not change clips (Shelf settings)"));
         }
         let item = self.resolve_item(target, &policy)?;
         let _ = self.store.set_saved(item.id, saved, self.clock)?;
-        drop(self.store.record_agent_audit(
-            &self.agent_name,
+        self.record(
             AgentAction::Save,
             Some(item.id),
             Some(if saved { "saved=true" } else { "saved=false" }),
-            self.clock,
-        ));
+        );
         let _ = notify_listener(
             &self.data_dir,
             &ShelfNotifyEvent::ItemSaved {
@@ -660,27 +564,19 @@ impl ShelfOps<'_> {
             },
         );
         let updated = self.store.get_item(item.id)?.unwrap_or(item);
-        Ok(ItemSummary::from_item(&updated))
+        self.summary(&updated)
     }
 
-    /// Tombstones (soft-deletes) an item.
+    /// Erases an item, and any export of it. Returns its ID.
     pub fn delete(&mut self, target: &str) -> Result<String, CmdError> {
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "agent delete access is disabled by policy",
-            ));
+            return Err(denied("agents may not delete clips (Shelf settings)"));
         }
         let item = self.resolve_item(target, &policy)?;
-        let _ = self.store.tombstone(item.id, self.clock)?;
-        drop(self.store.record_agent_audit(
-            &self.agent_name,
-            AgentAction::Delete,
-            Some(item.id),
-            None,
-            self.clock,
-        ));
+        let _ = self.store.erase_item(item.id, self.clock)?;
+        files::sweep_exports(self.store, &self.data_dir, self.clock.now_unix_ms());
+        self.record(AgentAction::Delete, Some(item.id), None);
         let _ = notify_listener(
             &self.data_dir,
             &ShelfNotifyEvent::ItemDeleted { item_id: item.id },
@@ -691,6 +587,7 @@ impl ShelfOps<'_> {
     /// Returns store health, Accessibility status, live clipboard generation, and active policy.
     pub fn status(&self) -> Result<StatusResult, CmdError> {
         Ok(StatusResult {
+            version: env!("CARGO_PKG_VERSION"),
             data_dir: self.data_dir.to_string_lossy().into_owned(),
             stats: self.store.stats()?,
             accessibility_granted: self.injector.has_accessibility_permission(),
@@ -700,8 +597,120 @@ impl ShelfOps<'_> {
     }
 
     /// Reads recent `agent_audit` records.
-    pub fn audit(&self, limit: usize) -> Result<Vec<AgentAuditEntry>, CmdError> {
-        Ok(self.store.recent_agent_audit(limit.clamp(1, 500))?)
+    pub fn audit(&self, limit: usize) -> Result<Vec<AuditRow>, CmdError> {
+        let entries = self.store.recent_agent_audit(limit)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| AuditRow {
+                timestamp_ms: e.timestamp_ms,
+                agent_name: e.agent_name,
+                action: e.action,
+                item_id: e.item_id.map(|id| id.to_string()),
+                detail: e.detail,
+            })
+            .collect())
+    }
+
+    fn reading_policy(&self) -> Result<AgentPolicy, CmdError> {
+        let policy = self.store.load_agent_policy()?;
+        if policy.allow_read {
+            Ok(policy)
+        } else {
+            Err(denied("agents may not read clips (Shelf settings)"))
+        }
+    }
+
+    fn record(&self, action: AgentAction, item: Option<ItemId>, detail: Option<&str>) {
+        drop(
+            self.store
+                .record_agent_audit(&self.agent_name, action, item, detail, self.clock),
+        );
+    }
+
+    fn blob(&self, item: &ClipItem, rep: &RepresentationMeta) -> Result<Vec<u8>, CmdError> {
+        self.store.blobs().get_blob(rep.blob_hash)?.ok_or_else(|| {
+            not_found(format!(
+                "the {} of clip {} ({} bytes) is not on this device; `shelf sync fetch {}` asks the others for it",
+                rep.uti,
+                item.id,
+                rep.byte_size,
+                rep.blob_hash.to_hex()
+            ))
+        })
+    }
+
+    fn summary(&self, item: &ClipItem) -> Result<ItemSummary, CmdError> {
+        let mut details = serde_json::to_value(&item.details)
+            .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
+        if let ItemDetails::Image(ImageMeta {
+            thumb_hash: Some(hash),
+            ..
+        })
+        | ItemDetails::File(FileMeta {
+            thumb_hash: Some(hash),
+            ..
+        }) = &item.details
+        {
+            details["thumb_hash"] = hash.to_hex().into();
+        }
+        Ok(ItemSummary {
+            id: item.id.to_string(),
+            short_id: self.short_id(item.id)?,
+            kind: item.kind,
+            created_at_ms: item.created_at_ms,
+            updated_at_ms: item.updated_at_ms,
+            title: item.title.clone(),
+            preview_text: item.preview_text.clone(),
+            source_app: item.source_app.as_ref().map(|a| a.name.clone()),
+            source_bundle_id: item.source_app.as_ref().map(|a| a.bundle_id.clone()),
+            is_saved: item.is_saved,
+            details,
+            representations: item
+                .representations
+                .iter()
+                .map(|r| RepSummary {
+                    uti: r.uti.clone(),
+                    mime: r.mime.clone(),
+                    byte_size: r.byte_size,
+                })
+                .collect(),
+        })
+    }
+
+    /// The first [`SHORT_ID_DIGITS`] of the ID, or all of it when another clip shares them.
+    fn short_id(&self, id: ItemId) -> Result<String, CmdError> {
+        let full = id.to_string();
+        let mut short = full.replace('-', "");
+        short.truncate(SHORT_ID_DIGITS);
+        Ok(if self.store.ids_starting_with(&short, 2)?.len() > 1 {
+            full
+        } else {
+            short
+        })
+    }
+
+    fn resolve_id(&self, given: &str) -> Result<ItemId, CmdError> {
+        let digits = given.replace('-', "").to_ascii_lowercase();
+        if digits.len() < MIN_ID_DIGITS || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid(format!(
+                "{given} is not a clip ID; use one from shelf list, at least its first {MIN_ID_DIGITS} characters, or latest"
+            )));
+        }
+        if let Ok(id) = ItemId::from_str(&digits) {
+            return Ok(id);
+        }
+        let found = self.store.ids_starting_with(&digits, 5)?;
+        match found.as_slice() {
+            [] => Err(not_found(format!("no clip {given}"))),
+            [id] => Ok(*id),
+            several => {
+                let ids: Vec<String> = several.iter().map(ToString::to_string).collect();
+                Err(invalid(format!(
+                    "{given} matches more than one clip: {}",
+                    ids.join(", ")
+                )))
+            }
+        }
     }
 
     fn resolve_item(&self, target: &str, policy: &AgentPolicy) -> Result<ClipItem, CmdError> {
@@ -710,368 +719,458 @@ impl ShelfOps<'_> {
             return self
                 .store
                 .latest_item(None, Some(policy))?
-                .ok_or_else(|| CmdError::new(WireErrorCode::NotFound, "shelf is empty"));
+                .ok_or_else(|| not_found("the shelf is empty"));
         }
-        let id = ItemId::from_str(trimmed).map_err(|_| {
-            CmdError::new(
-                WireErrorCode::InvalidArgument,
-                format!("invalid item id (expected UUID or 'latest'): {trimmed}"),
-            )
-        })?;
-        let Some(item) = self.store.get_item(id)? else {
-            return Err(CmdError::new(
-                WireErrorCode::NotFound,
-                format!("item {id} not found"),
-            ));
-        };
-        if item.deleted_at_ms.is_some() {
-            return Err(CmdError::new(
-                WireErrorCode::NotFound,
-                format!("item {id} was deleted"),
-            ));
-        }
+        let id = self.resolve_id(trimmed)?;
+        let item = self
+            .store
+            .get_item(id)?
+            .filter(|item| item.deleted_at_ms.is_none())
+            .ok_or_else(|| not_found(format!("no clip {id}")))?;
         if !policy.can_read_item(
             item.is_local_only,
             item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
         ) {
-            return Err(CmdError::new(
-                WireErrorCode::PolicyDenied,
-                "item is hidden from agent access by privacy policy",
-            ));
+            return Err(denied("that clip is hidden from agents"));
         }
         Ok(item)
     }
 }
 
+fn invalid(message: impl Into<String>) -> CmdError {
+    CmdError::new(WireErrorCode::InvalidArgument, message)
+}
+
+fn not_found(message: impl Into<String>) -> CmdError {
+    CmdError::new(WireErrorCode::NotFound, message)
+}
+
+fn denied(message: impl Into<String>) -> CmdError {
+    CmdError::new(WireErrorCode::PolicyDenied, message)
+}
+
+/// Picks `wanted`, or the format a reader most likely wants: the picture for a picture, else text.
 fn select_representation<'a>(
     item: &'a ClipItem,
-    requested_uti: Option<&str>,
-    allow_binary_first: bool,
-) -> Option<&'a shelf_protocol::RepresentationMeta> {
-    if let Some(uti) = requested_uti {
-        return item.representations.iter().find(|r| r.uti == uti);
+    wanted: Option<&str>,
+) -> Option<&'a RepresentationMeta> {
+    let find = |uti: &str| item.representations.iter().find(|r| r.uti == uti);
+    if let Some(uti) = wanted {
+        return find(uti);
     }
-    if allow_binary_first && item.kind == ContentKind::Image {
-        for preferred in [
+    let pictures: &[&str] = if item.kind == ContentKind::Image {
+        &[
             "public.png",
             "public.jpeg",
             "org.webmproject.webp",
             "public.webp",
             "com.compuserve.gif",
             "public.tiff",
+            "public.heic",
             "public.svg-image",
-        ] {
-            if let Some(rep) = item.representations.iter().find(|r| r.uti == preferred) {
-                return Some(rep);
-            }
-        }
-    }
-    for preferred in [
+        ]
+    } else {
+        &[]
+    };
+    let texts = [
         "public.utf8-plain-text",
         "public.plain-text",
         "public.text",
+        "public.utf16-plain-text",
+        "public.utf16-external-plain-text",
         "public.url",
         "public.file-url",
         "public.html",
-    ] {
-        if let Some(rep) = item.representations.iter().find(|r| r.uti == preferred) {
-            return Some(rep);
-        }
-    }
-    item.representations.first()
+    ];
+    pictures
+        .iter()
+        .copied()
+        .chain(texts)
+        .find_map(find)
+        .or_else(|| item.representations.first())
 }
 
-fn is_textual_mime(mime: &str) -> bool {
+fn is_textual(mime: &str) -> bool {
     mime.starts_with("text/")
-        || mime == "application/json"
-        || mime == "image/svg+xml"
-        || mime == "application/xml"
-}
-
-fn infer_uti_from_path(path: &Path, bytes: &[u8]) -> String {
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("png") => "public.png".into(),
-        Some("jpg" | "jpeg") => "public.jpeg".into(),
-        Some("webp") => "public.webp".into(),
-        Some("gif") => "com.compuserve.gif".into(),
-        Some("tiff" | "tif") => "public.tiff".into(),
-        Some("heic" | "heif") => "public.heic".into(),
-        Some("svg") => "public.svg-image".into(),
-        Some("html" | "htm") => "public.html".into(),
-        Some("rtf") => "public.rtf".into(),
-        _ => {
-            if std::str::from_utf8(bytes).is_ok() {
-                "public.utf8-plain-text".into()
-            } else {
-                "public.data".into()
-            }
-        }
-    }
+        || matches!(
+            mime,
+            "application/json" | "image/svg+xml" | "application/xml"
+        )
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::path::Path;
+
+    use crate::content::representations;
     use shelf_core::FakeClock;
-    use shelf_platform::{ActiveAppInfo, FakePlatform};
+    use shelf_platform::{ActiveAppInfo, ClipboardSnapshot, FakePlatform, PlatformError};
     use shelf_store::StoreConfig;
 
-    #[test]
-    fn put_copy_capture_get_and_policy_boundaries_work_end_to_end() {
-        let dir = tempfile::tempdir().unwrap();
-        let clock = FakeClock::new(1_766_586_000_000);
-        let mut store = ShelfStore::open(
-            &StoreConfig::new(dir.path().to_path_buf()),
-            DeviceId::new("mac-test"),
-        )
-        .unwrap();
-        let fake = FakePlatform::new();
-
-        // 1. Agent puts code snippet AND promotes to live OS clipboard with internal marker.
-        let put_res = {
-            let mut ops = ShelfOps {
-                store: &mut store,
-                clipboard: &fake,
-                injector: &fake,
-                clock: &clock,
-                data_dir: dir.path().to_path_buf(),
-                device_id: DeviceId::new("mac-test"),
-                agent_name: "claude-code".into(),
-            };
-            ops.put(
-                Some("pub fn hello() -> i32 { 42 }"),
-                None,
-                true,
-                true,
-                None,
-                None,
-            )
-            .unwrap()
-        };
-        assert_eq!(put_res.item.kind, ContentKind::Code);
-        assert!(put_res.item.is_saved);
-        assert!(put_res.copied_to_clipboard);
-        assert_eq!(
-            put_res.item.source_bundle_id.as_deref(),
-            Some("agent.claude-code")
-        );
-
-        // 2. Live capture ignores our own internal marker write (zero loop!).
-        {
-            let mut ops = ShelfOps {
-                store: &mut store,
-                clipboard: &fake,
-                injector: &fake,
-                clock: &clock,
-                data_dir: dir.path().to_path_buf(),
-                device_id: DeviceId::new("mac-test"),
-                agent_name: "watcher".into(),
-            };
-            assert!(ops.capture_live().unwrap().is_none());
-        }
-
-        // 3. Simulated user copy from Safari is captured live cleanly.
-        clock.advance(2_000);
-        fake.simulate_user_copy(
-            vec![ClipboardRepresentation {
-                uti: "public.utf8-plain-text".into(),
-                bytes: b"https://fairlycertain.dev/docs".to_vec(),
-            }],
-            Some(ActiveAppInfo {
-                bundle_id: "com.apple.Safari".into(),
-                name: "Safari".into(),
-                pid: 99,
-                icon_png: None,
-            }),
-        );
-
-        let latest = {
-            let mut ops = ShelfOps {
-                store: &mut store,
-                clipboard: &fake,
-                injector: &fake,
-                clock: &clock,
-                data_dir: dir.path().to_path_buf(),
-                device_id: DeviceId::new("mac-test"),
-                agent_name: "codex".into(),
-            };
-            ops.latest(None, true).unwrap()
-        };
-        assert_eq!(latest.kind, ContentKind::Link);
-        assert_eq!(latest.source_app.as_deref(), Some("Safari"));
-
-        // 4. Simulated password manager copy is silently skipped.
-        clock.advance(2_000);
-        fake.simulate_user_copy(
-            vec![
-                ClipboardRepresentation {
-                    uti: "public.utf8-plain-text".into(),
-                    bytes: b"top-secret-password".to_vec(),
-                },
-                ClipboardRepresentation {
-                    uti: "org.nspasteboard.ConcealedType".into(),
-                    bytes: Vec::new(),
-                },
-            ],
-            Some(ActiveAppInfo {
-                bundle_id: "com.apple.Passwords".into(),
-                name: "Passwords".into(),
-                pid: 100,
-                icon_png: None,
-            }),
-        );
-        {
-            let mut ops = ShelfOps {
-                store: &mut store,
-                clipboard: &fake,
-                injector: &fake,
-                clock: &clock,
-                data_dir: dir.path().to_path_buf(),
-                device_id: DeviceId::new("mac-test"),
-                agent_name: "codex".into(),
-            };
-            assert!(ops.capture_live().unwrap().is_none());
-            let hits = ops
-                .search(
-                    &ParsedQuery::parse("top-secret-password"),
-                    10,
-                    0,
-                    AgentAction::Search,
-                    None,
-                )
-                .unwrap();
-            assert!(hits.items.is_empty());
-        }
-
-        // 5. Audit log recorded operations cleanly.
-        let audit = store.recent_agent_audit(20).unwrap();
-        assert!(audit.len() >= 3);
+    /// A throwaway store and pretend clipboard.
+    pub(crate) struct Bench {
+        dir: tempfile::TempDir,
+        store: ShelfStore,
+        pub(crate) fake: FakePlatform,
+        clock: FakeClock,
     }
 
-    #[test]
-    fn binary_image_requires_out_path_and_materialises_cleanly() {
-        let dir = tempfile::tempdir().unwrap();
-        let clock = FakeClock::new(1_766_586_000_000);
-        let mut store = ShelfStore::open(
-            &StoreConfig::new(dir.path().to_path_buf()),
-            DeviceId::new("mac-test"),
-        )
-        .unwrap();
-        let fake = FakePlatform::new();
+    impl Bench {
+        pub(crate) fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let config = StoreConfig::new(dir.path().to_path_buf());
+            Self {
+                store: ShelfStore::open(&config, DeviceId::new("mac-test")).unwrap(),
+                dir,
+                fake: FakePlatform::new(),
+                clock: FakeClock::new(1_766_586_000_000),
+            }
+        }
 
-        let png_path = dir.path().join("sample.png");
+        pub(crate) fn dir(&self) -> &Path {
+            self.dir.path()
+        }
+
+        pub(crate) fn ops(&mut self, agent: &str) -> ShelfOps<'_> {
+            self.clock.advance(1_000);
+            ShelfOps {
+                store: &mut self.store,
+                clipboard: &self.fake,
+                injector: &self.fake,
+                clock: &self.clock,
+                data_dir: self.dir.path().to_path_buf(),
+                device_id: DeviceId::new("mac-test"),
+                agent_name: agent.to_owned(),
+            }
+        }
+
+        /// Stores text the way a capture would.
+        fn capture(&mut self, text: &str, options: &IngestOptions) {
+            self.clock.advance(1_000);
+            let rep = RawRepresentation {
+                uti: "public.utf8-plain-text".into(),
+                bytes: text.as_bytes().to_vec(),
+            };
+            let _ = ingest_clipboard_items(
+                &mut self.store,
+                &[vec![rep]],
+                None,
+                &PrivacyPolicy::default(),
+                &DeviceId::new("mac-test"),
+                &self.clock,
+                options,
+            )
+            .unwrap();
+        }
+    }
+
+    fn offer(bytes: &[u8], title: Option<&str>) -> Offer {
+        Offer {
+            representations: representations(bytes.to_vec(), None, None).unwrap(),
+            title: title.map(str::to_owned),
+            ..Offer::default()
+        }
+    }
+
+    fn png() -> Vec<u8> {
         let mut png = vec![0u8; 24];
         png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         png[16..20].copy_from_slice(&320u32.to_be_bytes());
         png[20..24].copy_from_slice(&240u32.to_be_bytes());
-        write_atomic(&png_path, &png).unwrap();
+        png
+    }
 
-        let put_res = {
-            let mut ops = ShelfOps {
-                store: &mut store,
-                clipboard: &fake,
-                injector: &fake,
-                clock: &clock,
-                data_dir: dir.path().to_path_buf(),
-                device_id: DeviceId::new("mac-test"),
-                agent_name: "vision-agent".into(),
-            };
-            ops.put(None, Some(&png_path), false, false, None, None)
-                .unwrap()
-        };
-        assert_eq!(put_res.item.kind, ContentKind::Image);
+    /// A machine with no display server.
+    struct NoClipboard;
 
-        let out_file = dir.path().join("exported.png");
-        let mut ops = ShelfOps {
-            store: &mut store,
-            clipboard: &fake,
-            injector: &fake,
-            clock: &clock,
-            data_dir: dir.path().to_path_buf(),
-            device_id: DeviceId::new("mac-test"),
-            agent_name: "vision-agent".into(),
-        };
-        let err = ops
-            .get(&put_res.item.id, None, None, false, None)
-            .unwrap_err();
-        assert_eq!(err.code, WireErrorCode::BlobTooLarge);
-
-        let exported = ops
-            .get(&put_res.item.id, None, Some(&out_file), false, None)
-            .unwrap();
-        assert_eq!(exported.byte_size, 24);
-        assert_eq!(std::fs::read(&out_file).unwrap(), png);
-
-        // Explicit missing UTI must return SHELF_NOT_FOUND rather than falling back to preview.
-        let missing_uti = ops
-            .get(&put_res.item.id, Some("public.rtf"), None, false, None)
-            .unwrap_err();
-        assert_eq!(missing_uti.code, WireErrorCode::NotFound);
+    impl ClipboardBackend for NoClipboard {
+        fn change_count(&self) -> Result<i64, PlatformError> {
+            Err(PlatformError::Unavailable("no display".into()))
+        }
+        fn read_snapshot(&self) -> Result<ClipboardSnapshot, PlatformError> {
+            Err(PlatformError::Unavailable("no display".into()))
+        }
+        fn write_representations(
+            &self,
+            _: &[ClipboardRepresentation],
+            _: bool,
+        ) -> Result<i64, PlatformError> {
+            Err(PlatformError::Unavailable("no display".into()))
+        }
     }
 
     #[test]
-    fn agent_search_skips_newer_local_only_items_in_sql() {
-        let dir = tempfile::tempdir().unwrap();
-        let clock = FakeClock::new(1_766_586_000_000);
-        let mut store = ShelfStore::open(
-            &StoreConfig::new(dir.path().to_path_buf()),
-            DeviceId::new("mac-test"),
-        )
-        .unwrap();
-        let fake = FakePlatform::new();
+    fn a_put_without_a_clipboard_is_stored_and_says_so() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        ops.clipboard = &NoClipboard;
+        let put = ops
+            .put(Offer {
+                copy: true,
+                ..offer(b"kept", None)
+            })
+            .unwrap();
+        assert!(!put.copied_to_clipboard);
+        assert!(put.copy_error.unwrap().contains("no display"));
+        assert_eq!(ops.latest(None, false).unwrap().id, put.item.id);
+        assert_eq!(ops.copy("latest", false).unwrap_err().exit_code(), 5);
+    }
 
-        // Older readable item followed by a newer local-only item.
-        let _ = ingest_clipboard_items(
-            &mut store,
-            &[vec![RawRepresentation {
-                uti: "public.utf8-plain-text".into(),
-                bytes: b"readable older item".to_vec(),
-            }]],
-            None,
-            &PrivacyPolicy::default(),
-            &DeviceId::new("mac-test"),
-            &clock,
-            &IngestOptions::default(),
-        )
-        .unwrap();
-        clock.advance(5_000);
-        let _ = ingest_clipboard_items(
-            &mut store,
-            &[vec![RawRepresentation {
-                uti: "public.utf8-plain-text".into(),
-                bytes: b"newer private item".to_vec(),
-            }]],
-            None,
-            &PrivacyPolicy::default(),
-            &DeviceId::new("mac-test"),
-            &clock,
+    #[test]
+    fn putting_the_same_thing_again_answers_with_the_new_title_and_source() {
+        let mut bench = Bench::new();
+        let first = bench
+            .ops("codex")
+            .put(offer(b"same", Some("first")))
+            .unwrap();
+        assert!(first.first_source_app.is_none());
+        let second = bench
+            .ops("claude-code")
+            .put(offer(b"same", Some("second")))
+            .unwrap();
+        assert!(second.deduplicated);
+        assert_eq!(second.item.id, first.item.id);
+        assert_eq!(second.item.title.as_deref(), Some("second"));
+        assert_eq!(
+            second.item.source_bundle_id.as_deref(),
+            Some("agent.claude-code")
+        );
+        assert_eq!(second.first_source_app.as_deref(), Some("Agent · codex"));
+    }
+
+    #[test]
+    fn a_short_id_finds_its_clip_and_a_shared_one_is_an_error() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        // The clock stands still, so both IDs start with the same millisecond.
+        let one = ops.put(offer(b"one", None)).unwrap().item;
+        assert_eq!(one.short_id.len(), SHORT_ID_DIGITS);
+        assert_eq!(ops.describe(&one.short_id).unwrap().id, one.id);
+        let two = ops.put(offer(b"two", None)).unwrap().item;
+        assert_eq!(two.short_id, two.id);
+
+        let clash = ops.describe(&one.short_id).unwrap_err();
+        assert_eq!(clash.exit_code(), 2);
+        assert!(clash.message.contains(&one.id) && clash.message.contains(&two.id));
+        assert_eq!(ops.describe("ffffffff").unwrap_err().exit_code(), 3);
+        assert_eq!(ops.describe("hello").unwrap_err().exit_code(), 2);
+        assert_eq!(ops.describe(&one.id[..4]).unwrap_err().exit_code(), 2);
+
+        ops.delete(&two.id).unwrap();
+        assert_eq!(ops.describe(&one.short_id).unwrap().id, one.id);
+    }
+
+    #[test]
+    fn several_copied_files_go_back_as_several_items() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let id = ops.put(offer(b"three files", None)).unwrap().item.id;
+        let mut item = ops.store.get_item(id.parse().unwrap()).unwrap().unwrap();
+        // Ingest does not record `item_index` yet (the store agent is adding it), so set it here.
+        let rep = item.representations[0].clone();
+        item.representations = (0..3)
+            .map(|item_index| RepresentationMeta {
+                item_index,
+                ..rep.clone()
+            })
+            .collect();
+        item.id = ItemId::from_unix_ms(1, [1; 10]);
+        item.content_hash.0[0] ^= 1;
+        let clock = FakeClock::new(1);
+        let _ = ops
+            .store
+            .insert_item(&item, shelf_store::DedupeMode::PreserveHistory, &clock)
+            .unwrap();
+        let seen = CountItems::default();
+        ops.clipboard = &seen;
+        ops.copy(&item.id.to_string(), false).unwrap();
+        assert_eq!(seen.0.get(), 3);
+    }
+
+    #[derive(Default)]
+    struct CountItems(std::cell::Cell<usize>);
+
+    impl ClipboardBackend for CountItems {
+        fn change_count(&self) -> Result<i64, PlatformError> {
+            Ok(1)
+        }
+        fn read_snapshot(&self) -> Result<ClipboardSnapshot, PlatformError> {
+            Err(PlatformError::Unavailable("write only".into()))
+        }
+        fn write_representations(
+            &self,
+            _: &[ClipboardRepresentation],
+            _: bool,
+        ) -> Result<i64, PlatformError> {
+            self.0.set(1);
+            Ok(1)
+        }
+        fn write_items(
+            &self,
+            items: &[Vec<ClipboardRepresentation>],
+            _: bool,
+        ) -> Result<i64, PlatformError> {
+            self.0.set(items.len());
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn content_that_is_not_here_is_never_replaced_by_its_label() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let put = ops.put(offer(&png(), None)).unwrap();
+        assert_eq!(put.item.preview_text, "PNG · 320×240");
+        let id = put.item.id;
+
+        let got = ops.get(&id, None).unwrap();
+        assert_eq!(std::fs::read(got.path.unwrap()).unwrap(), png());
+        assert!(got.text.is_none());
+        assert_eq!(ops.read(&id, Some("text/html")).unwrap_err().exit_code(), 3);
+        assert_eq!(ops.copy(&id, true).unwrap_err().exit_code(), 3);
+
+        let hash = shelf_core::hash_bytes(&png());
+        std::fs::remove_file(ops.store.blobs().blob_path(hash)).unwrap();
+        for err in [
+            ops.get(&id, None).unwrap_err(),
+            ops.copy(&id, false).unwrap_err(),
+        ] {
+            assert_eq!(err.exit_code(), 3);
+            assert!(err.message.contains("not on this device"));
+        }
+        assert_eq!(bench.fake.change_count().unwrap(), 1);
+    }
+
+    #[test]
+    fn exports_go_when_the_clip_is_erased_or_a_day_has_passed() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let first = ops.put(offer(&png(), None)).unwrap().item.id;
+        let second = ops.put(offer(b"%PDF-1.7", None)).unwrap().item.id;
+        let first_file = ops.get(&first, None).unwrap().path.unwrap();
+        let second_file = ops.get(&second, None).unwrap().path.unwrap();
+        ops.delete(&first).unwrap();
+        assert!(!first_file.exists() && second_file.exists());
+
+        bench.clock.advance(23 * 3_600_000);
+        let ops = bench.ops("codex");
+        files::sweep_exports(ops.store, &ops.data_dir, ops.clock.now_unix_ms());
+        assert!(second_file.exists());
+        bench.clock.advance(2 * 3_600_000);
+        let ops = bench.ops("codex");
+        files::sweep_exports(ops.store, &ops.data_dir, ops.clock.now_unix_ms());
+        assert!(!second_file.exists());
+    }
+
+    #[test]
+    fn long_text_comes_back_short_with_the_rest_in_a_file() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let long = "é".repeat(40_000);
+        let id = ops.put(offer(long.as_bytes(), None)).unwrap().item.id;
+        let got = ops.get(&id, None).unwrap();
+        assert!(got.truncated && got.text.unwrap().len() <= 32 * 1024);
+        assert_eq!(std::fs::read(got.path.unwrap()).unwrap(), long.as_bytes());
+        assert_eq!(ops.read(&id, None).unwrap().bytes, long.as_bytes());
+    }
+
+    #[test]
+    fn capture_keeps_user_copies_and_skips_shelf_and_secrets() {
+        let mut bench = Bench::new();
+        bench
+            .ops("codex")
+            .put(Offer {
+                copy: true,
+                ..offer(b"from shelf", None)
+            })
+            .unwrap();
+        assert!(bench.ops("codex").capture_live().unwrap().is_none());
+
+        let text = |bytes: &[u8]| ClipboardRepresentation {
+            uti: "public.utf8-plain-text".into(),
+            bytes: bytes.to_vec(),
+        };
+        let app = |bundle_id: &str| {
+            Some(ActiveAppInfo {
+                bundle_id: bundle_id.into(),
+                name: "Some App".into(),
+                pid: 99,
+                icon_png: None,
+            })
+        };
+        bench.fake.simulate_user_copy(
+            vec![text(b"https://example.com/docs")],
+            app("com.apple.Safari"),
+        );
+        let latest = bench.ops("codex").latest(None, true).unwrap();
+        assert_eq!(latest.kind, ContentKind::Link);
+        assert_eq!(latest.source_app.as_deref(), Some("Some App"));
+
+        let concealed = ClipboardRepresentation {
+            uti: "org.nspasteboard.ConcealedType".into(),
+            bytes: Vec::new(),
+        };
+        bench
+            .fake
+            .simulate_user_copy(vec![text(b"hunter2"), concealed], app("com.example.vault"));
+        assert!(bench.ops("codex").capture_live().unwrap().is_none());
+    }
+
+    #[test]
+    fn local_only_clips_and_closed_policies_stay_closed() {
+        let mut bench = Bench::new();
+        bench.capture("readable older item", &IngestOptions::default());
+        bench.capture(
+            "newer private item",
             &IngestOptions {
                 force_local_only: true,
                 ..Default::default()
             },
-        )
-        .unwrap();
-
-        let mut ops = ShelfOps {
-            store: &mut store,
-            clipboard: &fake,
-            injector: &fake,
-            clock: &clock,
-            data_dir: dir.path().to_path_buf(),
-            device_id: DeviceId::new("mac-test"),
-            agent_name: "reviewer".into(),
-        };
-        let latest = ops.latest(None, false).unwrap();
-        assert_eq!(latest.preview_text, "readable older item");
+        );
+        let mut ops = bench.ops("reviewer");
+        assert_eq!(
+            ops.latest(None, false).unwrap().preview_text,
+            "readable older item"
+        );
         let list = ops
             .search(&ParsedQuery::default(), 10, 0, AgentAction::List, None)
             .unwrap();
-        assert_eq!(list.total_active, 1);
         assert_eq!(list.count, 1);
+
+        let closed = AgentPolicy {
+            allow_read: false,
+            allow_put: false,
+            allow_live_clipboard_write: false,
+            ..AgentPolicy::default()
+        };
+        ops.store.save_agent_policy(&closed).unwrap();
+        for err in [
+            ops.latest(None, false).unwrap_err(),
+            ops.read("latest", None).unwrap_err(),
+            ops.put(offer(b"x", None)).unwrap_err(),
+            ops.copy("latest", false).unwrap_err(),
+            ops.delete("latest").unwrap_err(),
+        ] {
+            assert_eq!(err.exit_code(), 4);
+        }
+    }
+
+    #[test]
+    fn audit_and_details_print_ids_and_hashes_as_text() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let image = image_with_thumb();
+        let put = ops.put(offer(&image, None)).unwrap();
+        assert_eq!(put.item.details["thumb_hash"].as_str().unwrap().len(), 64);
+        assert_eq!(ops.audit(5).unwrap()[0].item_id, Some(put.item.id));
+    }
+
+    /// A real one-pixel PNG, so a thumbnail is made.
+    fn image_with_thumb() -> Vec<u8> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
+            .unwrap()
     }
 }
