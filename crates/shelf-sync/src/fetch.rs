@@ -178,6 +178,8 @@ pub(crate) enum PartEnd {
     DeletedHere,
     /// The peer answered that it will not come.
     No(Unavailable),
+    /// Another transfer of the same piece is running.
+    Busy,
     /// The connection broke. Bytes received so far are kept.
     Lost(SyncError),
     /// The peer broke the rules, or this device could not store it. Fit to show a person.
@@ -223,7 +225,7 @@ async fn receive_part_inner(
         .with_store(move |store| Ok(store.partial_path(id, part)))
         .await?;
     let Some(mut partial) = lock_partial(path).await? else {
-        return Ok(PartEnd::Failed("It is already being fetched".to_owned()));
+        return Ok(PartEnd::Busy);
     };
     let broke_rules = |partial: Partial| async move {
         blocking(move || partial.discard()).await??;
@@ -484,6 +486,11 @@ impl Tally {
                 return Some(FetchState::Done);
             }
             PartEnd::DeletedHere => return Some(FetchState::Cancelled),
+            PartEnd::Busy => {
+                return Some(FetchState::Failed {
+                    message: "It is already being fetched".to_owned(),
+                });
+            }
             // Only the device a file was copied on can ever have it.
             PartEnd::No(Unavailable::Gone | Unavailable::Elsewhere)
                 if from_origin && matches!(part, ContentPart::File(_)) =>
