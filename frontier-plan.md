@@ -73,6 +73,7 @@ Being the only user removes market risk. It does not remove maintenance, securit
 Sync stays on throughout. Its faults are fixed in place.
 - Select by clip, not position. Hold Return until its own query answers. Undo for delete.
 - ⌘C copies the selected clip without pasting it, and right-click offers Paste, Copy, Star and Delete.
+- A clip copied from a web page says which page: site name and icon on the card, full address in the preview, and one click back to it. `site:` narrows a search. The icon comes from the site itself, once, never from a third party.
 - Never paste a preview as content. Never paste after failed focus checks. Several files in, several files out.
 - Ask for the process ID only. Newest-first search, no needless counts, load past 60. Clipboard reads off the main thread.
 - Large items sync, or say plainly that they have not: see [Large items on the other machine](#large-items-on-the-other-machine).

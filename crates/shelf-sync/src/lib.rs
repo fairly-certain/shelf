@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod budget;
 pub mod endpoint;
 pub mod engine;
 pub mod error;
@@ -32,5 +33,7 @@ pub use pairing::{PairingRequest, code_matches, pairing_code, pending_pairings, 
 pub use ticket::{PAIRING_TICKET_VERSION, PairingTicket};
 pub use wire::{EAGER_MAX_BYTES, WIRE_PROTOCOL_VERSION};
 
+#[cfg(test)]
+mod convergence;
 #[cfg(test)]
 mod tests;

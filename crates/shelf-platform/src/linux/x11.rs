@@ -5,14 +5,17 @@ use std::sync::{Mutex, PoisonError};
 
 use rune_x11::XcbConn;
 use rune_x11::randr::MonitorInfo;
-use rune_x11::xproto::{AtomEnum, ClientMessageEvent, EventMask, PropMode};
+use rune_x11::xproto::{
+    AtomEnum, ClientMessageEvent, CreateWindowAux, EventMask, GetPropertyReply, PropMode,
+    WindowClass,
+};
 
 /// Longest property read, in 32-bit units. Enough for a few thousand windows.
 const PROPERTY_LIMIT: u32 = 4096;
 
 pub(crate) struct X11 {
-    conn: XcbConn,
-    root: u32,
+    pub(super) conn: XcbConn,
+    pub(super) root: u32,
 }
 
 /// The active window's owner, as the window itself reports it.
@@ -38,7 +41,7 @@ pub(crate) fn with<T>(ask: impl Fn(&X11) -> Option<T>) -> Option<T> {
 }
 
 impl X11 {
-    fn connect() -> Option<Self> {
+    pub(super) fn connect() -> Option<Self> {
         let (conn, screen) = XcbConn::connect(None).ok()?;
         let root = conn.setup().roots.get(screen)?.root;
         Some(Self { conn, root })
@@ -53,6 +56,61 @@ impl X11 {
             .ok()?
             .atom;
         (atom != rune_x11::NONE).then_some(atom)
+    }
+
+    /// The atom called `name`, made if there is none yet.
+    pub(super) fn intern(&self, name: &[u8]) -> Option<u32> {
+        let reply = self.conn.intern_atom(false, name).ok()?.reply();
+        reply.ok().map(|reply| reply.atom)
+    }
+
+    /// What `atoms` are called, asked for all at once.
+    pub(super) fn names(&self, atoms: &[u32]) -> Vec<String> {
+        let asked: Vec<_> = atoms
+            .iter()
+            .filter_map(|&atom| self.conn.get_atom_name(atom).ok())
+            .collect();
+        asked
+            .into_iter()
+            .filter_map(|asked| asked.reply().ok())
+            .map(|reply| String::from_utf8_lossy(&reply.name).into_owned())
+            .collect()
+    }
+
+    /// An invisible window, for receiving events and answers.
+    pub(super) fn create_window(&self, events: EventMask) -> Option<u32> {
+        let window = self.conn.generate_id().ok()?;
+        let options = CreateWindowAux::new().event_mask(events);
+        let (root, kind) = (self.root, WindowClass::INPUT_ONLY);
+        self.conn
+            .create_window(0, window, root, 0, 0, 1, 1, 0, kind, 0, &options)
+            .ok()?
+            .ignore_error();
+        Some(window)
+    }
+
+    /// All of a property, taken away from `window` if `take`. `None` when it has no such property.
+    pub(super) fn property(
+        &self,
+        take: bool,
+        window: u32,
+        property: u32,
+    ) -> Option<GetPropertyReply> {
+        self.conn
+            .get_property(take, window, property, AtomEnum::ANY, 0, u32::MAX / 4)
+            .ok()?
+            .reply()
+            .ok()
+            .filter(|reply| reply.type_ != rune_x11::NONE)
+    }
+
+    /// Whether `window` belongs to the window manager, which on GNOME is Mutter.
+    pub(super) fn is_window_manager(&self, window: u32) -> bool {
+        // One client's windows share every bit outside this mask.
+        let mask = self.conn.setup().resource_id_mask;
+        self.numbers(self.root, "_NET_SUPPORTING_WM_CHECK")
+            .first()
+            .is_some_and(|&manager| manager | mask == window | mask)
     }
 
     fn numbers(&self, window: u32, property: &str) -> Vec<u32> {

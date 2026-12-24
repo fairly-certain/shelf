@@ -7,17 +7,20 @@
 
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use shelf_protocol::{ItemDetails, RepresentationMeta};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
-use crate::db::migrate_schema;
+use crate::db::{item_id_or_digest, lossy_text, migrate_schema};
+use crate::transfer::LEGACY_ORIGIN;
 
 /// Schema revision this build writes.
 pub(crate) const SCHEMA_VERSION: i64 = 6;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
+/// a large history each takes longer than [`BUSY_WAIT`], and a capture that gave up would be lost.
 const UPGRADE_WAIT: Duration = Duration::from_secs(120);
 /// `blob_refs.role` for a representation in `blobs/`.
 pub(crate) const ROLE_BLOB: i64 = 0;
@@ -25,6 +28,29 @@ pub(crate) const ROLE_BLOB: i64 = 0;
 pub(crate) const ROLE_THUMB: i64 = 1;
 /// UTI under which Chromium browsers record the page a clip was copied from.
 pub(crate) const SOURCE_URL_UTI: &str = "org.chromium.source-url";
+
+/// Starts a write that must not be lost. While the file is about to be rewritten or is being rewritten
+/// it waits for that, and otherwise no longer than any write.
+pub(crate) fn begin_capture(conn: &Connection) -> Result<Transaction<'_>, StoreError> {
+    let begin = || Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    match begin().map_err(StoreError::from) {
+        Err(StoreError::Busy) if is_rewrite_ahead(conn)? => {
+            conn.busy_timeout(UPGRADE_WAIT)?;
+            let tx = begin();
+            conn.busy_timeout(BUSY_WAIT)?;
+            Ok(tx?)
+        }
+        begun => begun,
+    }
+}
+
+fn is_rewrite_ahead(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_erase WHERE kind = 'vacuum')",
+        [],
+        |r| r.get(0),
+    )?)
+}
 
 pub(crate) fn user_version(conn: &Connection) -> Result<i64, StoreError> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
@@ -42,16 +68,15 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         if user_version(&tx)? < SCHEMA_VERSION {
             migrate_schema(&tx)?;
             apply_step_6(&tx, blobs)?;
+            blobs.clear_unfinished_by_older_versions();
         }
         tx.commit()?;
-        conn.busy_timeout(BUSY_WAIT)?;
-        return Ok(());
-    }
-    if has_unadopted_rows(conn)? {
+    } else if has_unadopted_rows(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         adopt_rows(&tx, blobs)?;
         tx.commit()?;
     }
+    conn.busy_timeout(BUSY_WAIT)?;
     Ok(())
 }
 
@@ -64,9 +89,14 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
          DROP INDEX idx_items_active_updated;
          DROP INDEX idx_items_kind_updated;
          DROP INDEX idx_items_saved_updated;
+         -- Each clip has its own clock now, so nothing looks for the latest of all.
+         DROP INDEX idx_sync_ops_hlc;
+         DROP INDEX idx_item_sync_state_hlc;
 
          ALTER TABLE items ADD COLUMN recency INTEGER;
          ALTER TABLE items ADD COLUMN source_url TEXT;
+         -- Whether the clip came from another device. Its paths then say nothing about files here.
+         ALTER TABLE items ADD COLUMN received INTEGER NOT NULL DEFAULT 0;
 
          -- Holds everything a filter looks at, so skipping clips never reads their text.
          CREATE INDEX idx_items_recency ON items
@@ -95,6 +125,10 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
          ) WITHOUT ROWID;
          CREATE INDEX idx_blob_refs_item ON blob_refs (item_seq);
 
+         -- What was said about a clip before the clip itself arrived. Its own row counts after that.
+         ALTER TABLE item_sync_state ADD COLUMN early_saved INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE item_sync_state ADD COLUMN early_used_ms INTEGER NOT NULL DEFAULT 0;
+
          -- All that is left of an erased clip.
          CREATE TABLE tombstones (
              item_id      TEXT PRIMARY KEY,
@@ -107,6 +141,8 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
              target TEXT NOT NULL,
              PRIMARY KEY (kind, target)
          ) WITHOUT ROWID;
+         -- What agents searched for used to be kept, and would outlive the clips it found.
+         UPDATE agent_audit SET detail = NULL WHERE action IN ('search', 'list');
          -- Older versions did not blank freed space, so old copies of deleted text may be in it.
          INSERT INTO pending_erase SELECT 'vacuum', '' WHERE EXISTS (SELECT 1 FROM items);",
     )?;
@@ -155,25 +191,73 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut read =
-        tx.prepare("SELECT representations_json, details_json FROM items WHERE seq = ?1")?;
-    let mut write = tx.prepare("UPDATE items SET recency = ?1, source_url = ?2 WHERE seq = ?3")?;
+        tx.prepare("SELECT representations_json, details_json, id FROM items WHERE seq = ?1")?;
+    // Older versions journalled every clip captured here, and wrote `item_sync_state` for every clip
+    // that came from elsewhere. Imported clips have neither until they are starred.
+    let mut write = tx.prepare(
+        "UPDATE items SET recency = ?1, source_url = ?2, received = NOT is_local_only
+             AND EXISTS (SELECT 1 FROM item_sync_state s WHERE s.item_id = items.id)
+             AND NOT EXISTS (SELECT 1 FROM sync_ops o
+                 WHERE o.item_id = items.id AND (o.op_kind = 'insert_item' OR origin_device = ?4))
+         WHERE seq = ?3",
+    )?;
+    let mut rename = [
+        tx.prepare("UPDATE OR IGNORE items SET id = ?1 WHERE id = ?2")?,
+        tx.prepare("UPDATE OR IGNORE item_sync_state SET item_id = ?1 WHERE item_id = ?2")?,
+        tx.prepare("UPDATE sync_ops SET item_id = ?1 WHERE item_id = ?2")?,
+    ];
     let mut last = i64::MIN;
     for (seq, updated_at_ms) in rows {
-        let (reps_json, details_json): (String, String) =
-            read.query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        // A row this build cannot read still keeps its place and its text.
-        let reps: Vec<RepresentationMeta> = serde_json::from_str(&reps_json).unwrap_or_default();
-        let details: Option<ItemDetails> = serde_json::from_str(&details_json).ok();
+        let (reps_json, details_json, id) = read.query_row(params![seq], |r| {
+            Ok((lossy_text(r, 0)?, lossy_text(r, 1)?, lossy_text(r, 2)?))
+        })?;
+        // A clip whose ID cannot be read is known by another from now on, so it can be deleted.
+        let readable_id = item_id_or_digest(&id).to_string();
+        if readable_id != id {
+            for table in &mut rename {
+                table.execute(params![readable_id, id])?;
+            }
+        }
+        let reps: Result<Vec<RepresentationMeta>, _> = serde_json::from_str(&reps_json);
+        let details: Result<ItemDetails, _> = serde_json::from_str(&details_json);
+        // A row this build cannot read keeps its place, its text and every file it names.
+        let unread = [
+            reps.is_err().then_some(&reps_json),
+            details.is_err().then_some(&details_json),
+        ];
+        for digest in unread
+            .into_iter()
+            .flatten()
+            .flat_map(|json| digests_in(json))
+        {
+            add_ref(tx, seq, digest, ROLE_BLOB)?;
+            add_ref(tx, seq, digest, ROLE_THUMB)?;
+        }
+        let (reps, details) = (reps.unwrap_or_default(), details.ok());
         let source_url = reps
             .iter()
             .find(|rep| rep.uti == SOURCE_URL_UTI)
             .and_then(|rep| blobs.get_blob(rep.blob_hash).ok().flatten())
             .and_then(|bytes| source_url_from_bytes(&bytes));
         last = free_recency(tx, updated_at_ms.max(last.saturating_add(1)))?;
-        write.execute(params![last, source_url, seq])?;
-        set_blob_refs(tx, seq, &reps, details.as_ref())?;
+        write.execute(params![last, source_url, seq, LEGACY_ORIGIN])?;
+        add_refs(tx, seq, &reps, details.as_ref())?;
     }
     Ok(())
+}
+
+/// Finds the content digests in JSON of any shape, complete or not: 64 hex digits, or the array of 32
+/// numbers that [`ContentHash`] is stored as.
+fn digests_in(json: &str) -> impl Iterator<Item = ContentHash> {
+    let hex = json
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter_map(|word| word.parse().ok());
+    let arrays = json.split('[').filter_map(|rest| {
+        let numbers = rest.split(']').next()?.split(',');
+        let bytes: Option<Vec<u8>> = numbers.map(|n| n.trim().parse().ok()).collect();
+        bytes?.try_into().ok().map(ContentHash)
+    });
+    hex.chain(arrays)
 }
 
 /// Reads the page address out of an [`SOURCE_URL_UTI`] representation.
@@ -183,40 +267,63 @@ pub(crate) fn source_url_from_bytes(bytes: &[u8]) -> Option<String> {
     (!url.is_empty()).then(|| url.to_owned())
 }
 
-/// The first unused `recency` at or after `wanted_ms`. Call inside a write transaction.
+/// The first unused `recency` at or after `wanted_ms`, or the nearest before it when there is none.
+/// Call inside a write transaction.
 pub(crate) fn free_recency(conn: &Connection, wanted_ms: i64) -> Result<i64, StoreError> {
-    let mut stmt = conn
-        .prepare_cached("SELECT recency FROM items WHERE recency >= ?1 ORDER BY recency LIMIT 1")?;
-    let mut slot = wanted_ms;
-    loop {
-        let taken: Option<i64> = stmt.query_row(params![slot], |r| r.get(0)).optional()?;
-        if taken != Some(slot) {
-            return Ok(slot);
+    let mut taken = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE recency = ?1)")?;
+    for step in [1, -1] {
+        let mut slot = Some(wanted_ms);
+        while let Some(at) = slot {
+            if !taken.query_row(params![at], |r| r.get::<_, bool>(0))? {
+                return Ok(at);
+            }
+            slot = at.checked_add(step);
         }
-        slot += 1;
     }
+    Err(rusqlite::Error::IntegralValueOutOfRange(0, wanted_ms).into())
 }
 
-/// Records which files `item_seq` needs, replacing what was recorded before. Call in the same
-/// transaction as the row change.
-pub(crate) fn set_blob_refs(
+/// Records that clip `item_seq` needs these files, and that they are its own to hand out. Call in
+/// the same transaction that adds the clip or its files.
+pub(crate) fn add_refs(
     conn: &Connection,
     item_seq: i64,
     representations: &[RepresentationMeta],
     details: Option<&ItemDetails>,
 ) -> Result<(), StoreError> {
-    conn.prepare_cached("DELETE FROM blob_refs WHERE item_seq = ?1")?
-        .execute(params![item_seq])?;
-    let mut insert = conn.prepare_cached(
-        "INSERT OR IGNORE INTO blob_refs (hash, role, item_seq) VALUES (?1, ?2, ?3)",
-    )?;
     for rep in representations {
-        insert.execute(params![rep.blob_hash.0, ROLE_BLOB, item_seq])?;
+        add_ref(conn, item_seq, rep.blob_hash, ROLE_BLOB)?;
     }
     if let Some(thumb) = details.and_then(ItemDetails::thumb_hash) {
-        insert.execute(params![thumb.0, ROLE_THUMB, item_seq])?;
+        add_ref(conn, item_seq, thumb, ROLE_THUMB)?;
     }
     Ok(())
+}
+
+pub(crate) fn add_ref(
+    conn: &Connection,
+    item_seq: i64,
+    hash: ContentHash,
+    role: i64,
+) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO blob_refs (hash, role, item_seq) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![hash.0, role, item_seq])?;
+    Ok(())
+}
+
+/// Whether this blob arrived for clip `item_seq` or was captured with it.
+pub(crate) fn has_ref(
+    conn: &Connection,
+    item_seq: i64,
+    hash: ContentHash,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash = ?1 AND role = ?2 AND item_seq = ?3)",
+        )?
+        .query_row(params![hash.0, ROLE_BLOB, item_seq], |r| r.get(0))?)
 }
 
 #[cfg(test)]
@@ -226,7 +333,7 @@ mod tests {
     use super::*;
     use crate::{ShelfStore, StoreConfig};
     use shelf_core::{FakeClock, ParsedQuery, classify_text, hash_bytes};
-    use shelf_protocol::{DeviceId, ImageFormat, ImageMeta, ItemId};
+    use shelf_protocol::{DeviceId, Hlc, ImageFormat, ImageMeta, ItemId, SyncOp, SyncOpKind};
 
     const CANARY: &str = "zebrafinch7731";
 
@@ -258,8 +365,10 @@ mod tests {
         let mut reps = vec![meta("public.utf8-plain-text", hash)];
         let mut details = cls.details;
         if i.is_multiple_of(50) {
-            let page = blobs.put_blob(format!("https://page/{i}").as_bytes());
-            reps.push(meta(SOURCE_URL_UTI, page.unwrap()));
+            let page = blobs.stage_blob(format!("https://page/{i}").as_bytes());
+            let page = page.unwrap();
+            crate::durable::write_atomic(&page.path, &page.bytes).unwrap();
+            reps.push(meta(SOURCE_URL_UTI, page.hash));
             details = ItemDetails::Image(ImageMeta {
                 width: 1,
                 height: 1,
@@ -278,8 +387,13 @@ mod tests {
             params![
                 id.to_string(),
                 i,
-                // Several clips share a time, and later rows are not always later in time.
-                (i / 3 * 7919) % 100_000,
+                // Several clips share a time, and later rows are not always later in time. A few
+                // have the last time there is.
+                if i % 1_000 == 7 {
+                    i64::MAX
+                } else {
+                    i64::try_from((i / 3 * 7919) % 100_000).unwrap()
+                },
                 details.kind().as_str(),
                 serde_json::to_string(&details).unwrap(),
                 cls.title,
@@ -307,6 +421,9 @@ mod tests {
              ALTER TABLE sync_peers DROP COLUMN last_error;
              INSERT INTO sync_peers (endpoint_id, name, addrs_json, last_pulled_seq, created_at_ms)
              VALUES ('live', 'maybe', '[]', 41, 7);
+             INSERT INTO agent_audit (timestamp_ms, agent_name, action, detail)
+             VALUES (1, 'claude', 'search', 'after:today -dull zebrafinch7731'),
+                    (2, 'claude', 'list', 'zebrafinch7731'), (3, 'claude', 'put', 'copy=true');
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -339,6 +456,13 @@ mod tests {
         .unwrap()
     }
 
+    fn schema(conn: &Connection) -> String {
+        conn.query_row("SELECT group_concat(sql) FROM sqlite_schema", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
     fn check_index(conn: &Connection) {
         conn.execute(
             "INSERT INTO items_fts(items_fts, rank) VALUES ('integrity-check', 1)",
@@ -367,6 +491,20 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].approved_at_ms, Some(7));
         assert_eq!(peers[0].last_pulled_seq, 41);
+        // The log still says who did what and when, without the words.
+        let audit = store.recent_agent_audit(10).unwrap();
+        let audit: Vec<_> = audit
+            .iter()
+            .map(|e| (e.timestamp_ms, e.action.as_str(), e.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            audit,
+            [
+                (3, "put", Some("copy=true")),
+                (2, "list", None),
+                (1, "search", None)
+            ]
+        );
         let one = |sql: &str| -> i64 { store.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(
             one("SELECT count(DISTINCT recency) FROM items"),
@@ -383,8 +521,9 @@ mod tests {
         let expected: Vec<String> = store
             .conn
             .prepare(
+                // Clips with the last time there is can only be told apart downwards from it.
                 "SELECT id FROM items WHERE deleted_at_ms IS NULL
-                 ORDER BY updated_at_ms DESC, seq DESC",
+                 ORDER BY updated_at_ms DESC, iif(updated_at_ms = 9223372036854775807, seq, -seq)",
             )
             .unwrap()
             .query_map([], |r| r.get(0))
@@ -395,20 +534,17 @@ mod tests {
         let found: Vec<String> = found.items.iter().map(|i| i.id.to_string()).collect();
         assert_eq!(found, expected);
 
-        let schema = |conn: &Connection| -> String {
-            conn.query_row("SELECT group_concat(sql) FROM sqlite_schema", [], |r| {
-                r.get(0)
-            })
-            .unwrap()
-        };
-        let (recency, first) = (one("SELECT sum(recency) FROM items"), schema(&store.conn));
+        let (recency, first) = (
+            one("SELECT sum(recency % 1000003) FROM items"),
+            schema(&store.conn),
+        );
         drop(store);
         let again = open(dir.path());
         assert_eq!(dump_v4_columns(&again.conn), before);
         assert_eq!(schema(&again.conn), first);
         let sum: i64 = again
             .conn
-            .query_row("SELECT sum(recency) FROM items", [], |r| r.get(0))
+            .query_row("SELECT sum(recency % 1000003) FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sum, recency);
     }
@@ -434,11 +570,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         build_v4(dir.path(), 800);
         let before = dump_v4_columns(&raw(dir.path()));
+        let first = schema(&raw(dir.path()));
 
         // Everything but the commit, with the changed pages already written out.
         let mut conn = raw(dir.path());
         let blobs = BlobStore::open(dir.path()).unwrap();
         let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
         apply_step_6(&tx, &blobs).unwrap();
         tx.cache_flush().unwrap();
         let crashed = tempfile::tempdir().unwrap();
@@ -455,6 +593,7 @@ mod tests {
 
         let conn = raw(crashed.path());
         assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(schema(&conn), first);
         assert_eq!(dump_v4_columns(&conn), before);
         let hits: i64 = conn
             .query_row(
@@ -470,6 +609,227 @@ mod tests {
         let store = open(crashed.path());
         assert_eq!(dump_v4_columns(&store.conn), before);
         check_index(&store.conn);
+    }
+
+    /// Rows as another version, or a damaged disk, might have left them.
+    #[test]
+    fn clips_this_build_cannot_read_are_listed_and_keep_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 40);
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let conn = raw(dir.path());
+        let keep = |body: &str| -> ContentHash {
+            let staged = blobs.stage_blob(body.as_bytes()).unwrap();
+            crate::durable::write_atomic(&staged.path, &staged.bytes).unwrap();
+            staged.hash
+        };
+        let set = |seq: i64, column: &str, value: &str| {
+            conn.execute(
+                &format!("UPDATE items SET {column} = ?1 WHERE seq = ?2"),
+                params![value, seq],
+            )
+            .unwrap();
+        };
+        let numbers = |hash: ContentHash| serde_json::to_string(&hash).unwrap();
+        let shared = [keep("one"), keep("two"), keep("three")];
+        // Another clip needs each of the files too.
+        for (i, hash) in shared.iter().enumerate() {
+            let rep = RepresentationMeta {
+                uti: "public.utf8-plain-text".into(),
+                mime: "text/plain".into(),
+                blob_hash: *hash,
+                byte_size: 3,
+                item_index: 0,
+            };
+            let reps = serde_json::to_string(&[rep]).unwrap();
+            set(20 + i as i64, "representations_json", &reps);
+        }
+        set(10, "details_json", r#"{"kind":"hologram","depth":3}"#);
+        set(
+            10,
+            "representations_json",
+            &format!(
+                r#"[{{"format":"new","blob_hash":"{}"}}]"#,
+                shared[0].to_hex()
+            ),
+        );
+        set(11, "kind", "hologram");
+        let half = format!(
+            r#"[{{"uti":"a","blob_hash":{},"byte_si"#,
+            numbers(shared[1])
+        );
+        set(11, "representations_json", &half);
+        set(
+            12,
+            "details_json",
+            &format!("{{\"thumb_hash\":{}", numbers(shared[2])),
+        );
+        set(12, "representations_json", "");
+        set(13, "content_hash", "?");
+        conn.execute(
+            "UPDATE items SET preview_text = CAST(x'6869ff' AS TEXT) WHERE seq = 13",
+            [],
+        )
+        .unwrap();
+        set(14, "id", "not an id");
+        conn.execute(
+            "INSERT INTO sync_ops (op_id, hlc_wall_ms, hlc_counter, hlc_device, item_id, op_kind,
+                 payload_json, created_at_ms)
+             VALUES ('x', 1, 1, 'mac', 'x', 'new_kind', '{', 1),
+                    ('y', 1, 1, 'mac', 'y', 'new_kind', '{\"op\":1}', 1),
+                    ('z', 1, 1, 'mac', 'not an id', 'insert_item', '{\"text\":1}', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = open(dir.path());
+        let all = store.search(&ParsedQuery::default(), 100, 0).unwrap().items;
+        assert_eq!(all.len(), 39);
+        let clock = FakeClock::new(1_766_586_000_000);
+        for seq in 10..15 {
+            let id: String = store
+                .conn
+                .query_row("SELECT id FROM items WHERE seq = ?1", [seq], |r| r.get(0))
+                .unwrap();
+            let item = all.iter().find(|item| item.id.to_string() == id).unwrap();
+            assert!(item.search_text.contains("note number"));
+            assert!(!item.preview_text.is_empty());
+            let found = store.search(&ParsedQuery::parse(&format!("{}", seq - 1)), 50, 0);
+            assert!(found.unwrap().items.contains(item));
+        }
+        // What cannot be read is not sent, and does not stop what can be. A clip read only in part is
+        // not passed off as the whole one.
+        let id_of = |store: &ShelfStore, seq: i64| -> ItemId {
+            let id: String = store
+                .conn
+                .query_row("SELECT id FROM items WHERE seq = ?1", [seq], |r| r.get(0))
+                .unwrap();
+            id.parse().unwrap()
+        };
+        for seq in [10, 11, 12, 13, 30] {
+            let id = id_of(&store, seq);
+            assert!(store.set_saved(id, true, &clock).unwrap());
+            let last = store.sync_ops_since(0, 10).unwrap().pop().unwrap().1;
+            assert_eq!(last.item_id, id);
+            let announced = matches!(last.kind, SyncOpKind::InsertItem { .. });
+            assert_eq!(announced, seq == 30, "{seq}");
+        }
+
+        let erase = |store: &mut ShelfStore, seq: i64| {
+            let report = store.erase_item(id_of(store, seq), &clock).unwrap();
+            assert_eq!((report.erased, report.unfinished), (1, None));
+        };
+        let journalled = |store: &ShelfStore| -> i64 {
+            let sql = "SELECT count(*) FROM sync_ops WHERE payload_json LIKE '%text%'";
+            store.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let before = journalled(&store);
+        erase(&mut store, 14);
+        assert_eq!(journalled(&store), before - 1);
+        for (i, hash) in shared.into_iter().enumerate() {
+            erase(&mut store, 20 + i as i64);
+            assert!(store.blobs().has_blob(hash), "{i}");
+            erase(&mut store, 10 + i as i64);
+            assert!(!store.blobs().has_blob(hash), "{i}");
+        }
+    }
+
+    /// Schema 4 kept nothing that says outright where a clip came from.
+    #[test]
+    fn an_upgraded_store_knows_which_clips_came_from_another_device() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        build_v4(dirs[0].path(), 20);
+        let conn = raw(dirs[0].path());
+        let id_of = |seq: i64| -> ItemId {
+            let sql = "SELECT id FROM items WHERE seq = ?1";
+            let id: String = conn.query_row(sql, [seq], |r| r.get(0)).unwrap();
+            id.parse().unwrap()
+        };
+        let state = |seq: i64, origin: &str, by: &str| {
+            let id = id_of(seq).to_string();
+            conn.execute(
+                "UPDATE items SET origin_device = ?1 WHERE seq = ?2",
+                params![origin, seq],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO item_sync_state VALUES (?1, 9, 0, ?2)",
+                params![id, by],
+            )
+            .unwrap();
+        };
+        let star = |seq: i64| {
+            let op = SyncOp {
+                op_id: ItemId::from_unix_ms(9, [seq as u8; 10]),
+                hlc: Hlc::new(9, 0, DeviceId::new("mac")),
+                item_id: id_of(seq),
+                kind: SyncOpKind::SetSaved { is_saved: true },
+            };
+            conn.execute(
+                "INSERT INTO sync_ops (op_id, hlc_wall_ms, hlc_counter, hlc_device, item_id,
+                     op_kind, payload_json, created_at_ms)
+                 VALUES (?1, 9, 0, 'mac', ?2, 'set_saved', ?3, 9)",
+                params![
+                    op.op_id.to_string(),
+                    op.item_id.to_string(),
+                    serde_json::to_string(&op).unwrap()
+                ],
+            )
+            .unwrap();
+        };
+        // Imported and then starred here, received, and received and then starred here.
+        state(10, LEGACY_ORIGIN, "mac");
+        star(10);
+        state(12, "linux:1", "linux:1");
+        state(13, "linux:1", "mac");
+        star(13);
+        // Received from a machine that went by the same name as this one.
+        state(14, LEGACY_ORIGIN, "mac:2");
+        let ids = [10, 12, 13, 14].map(id_of);
+        drop(conn);
+
+        let mut store = open(dirs[0].path());
+        let clock = FakeClock::new(1_766_586_000_000);
+        for id in ids {
+            store.set_saved(id, false, &clock).unwrap();
+            store.set_saved(id, true, &clock).unwrap();
+        }
+        let ops = store.sync_ops_since(0, 100).unwrap();
+        let announced: Vec<ItemId> = ops
+            .iter()
+            .filter(|(_, op)| matches!(op.kind, SyncOpKind::InsertItem { .. }))
+            .map(|(_, op)| op.item_id)
+            .collect();
+        assert_eq!(announced, [ids[0]]);
+        let config = StoreConfig::new(dirs[1].path().to_path_buf());
+        let mut other = ShelfStore::open(&config, DeviceId::new("linux")).unwrap();
+        other
+            .apply_remote_sync_ops_batch(&ops, &[], &clock)
+            .unwrap();
+        let there = other.get_item(ids[0]).unwrap();
+        assert!(there.is_some_and(|item| item.is_saved));
+    }
+
+    #[test]
+    fn files_an_old_version_left_half_written_go_with_the_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 60);
+        let shard = dir.path().join("blobs").join("ab");
+        let old = shard.join(".abcd.zst.7.0.tmp");
+        let new = shard.join(".abce.zst.7.1.tmp");
+        for path in [&old, &new] {
+            crate::durable::write_atomic(path, CANARY.as_bytes()).unwrap();
+        }
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let store = open(dir.path());
+        assert!(!old.exists());
+        // Another process may be at work on this one.
+        assert!(new.exists());
+        assert!(store.blobs().has_blob(hash_bytes(b"https://page/50")));
     }
 
     #[test]
@@ -508,9 +868,8 @@ mod tests {
         };
         assert!(readable());
         let mut store = open(dir.path());
-        store
-            .erase_hidden_older_than(1_000, &FakeClock::new(1_000))
-            .unwrap();
+        let report = store.erase_hidden_older_than(1_000, &FakeClock::new(1_000));
+        assert_eq!(report.unwrap().unfinished, None);
         assert!(!readable());
         assert_eq!(store.count_items(None).unwrap(), 299);
         check_index(&store.conn);

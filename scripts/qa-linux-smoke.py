@@ -27,7 +27,7 @@ import tempfile
 import time
 import zlib
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -138,7 +138,7 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
 
         # 4. Run 1-tick headless watch smoke test.
         watch = subprocess.run(
-            [*base, "watch", "--interval-ms", "20", "--max-ticks", "2"],
+            [*base, "watch", "--interval-ms", "25", "--max-ticks", "2"],
             capture_output=True,
             text=True,
             timeout=15,
@@ -238,6 +238,7 @@ BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Config
 KEY_ESCAPE, KEY_ENTER, KEY_C = 1, 28, 46
 SECRET = "qa-secret-never-stored"
 COPY_APP_FLAG = "--gnome-copy-app"
+X11_APP_FLAG = "--gnome-x11-app"
 
 
 def wait_until(ready: Callable[[], Any], seconds: float = 6.0) -> Any:
@@ -281,6 +282,63 @@ def run_copy_app(spec: str) -> None:
     app = Gtk.Application()
     app.connect("activate", activate)
     app.run([])
+
+
+def run_x11_app(spec: str) -> None:
+    """An X11 app that copies `text` at once, and again after `again` seconds. It hands it over as
+    slowly or selectively as `spec` says: `delay` seconds late, and with `only_gnome` to nobody but
+    GNOME itself. Anyone may have the `html`."""
+    from Xlib import X, display
+    from Xlib.protocol import event
+
+    options = json.loads(spec)
+    server = display.Display()
+    window = server.screen().root.create_window(0, 0, 1, 1, 0, server.screen().root_depth)
+    clipboard, targets = server.intern_atom("CLIPBOARD"), server.intern_atom("TARGETS")
+    offered = ["text/plain;charset=utf-8", "UTF8_STRING", *options.get("markers", [])]
+    html = server.intern_atom("text/html")
+    offered = [server.intern_atom(name) for name in offered] + [html] * ("html" in options)
+    # GNOME's own windows share every bit outside this mask with the one holding the last copy.
+    mask = server.display.info.resource_id_mask
+    gnome = server.get_selection_owner(clipboard).id | mask
+    window.set_selection_owner(clipboard, X.CurrentTime)
+    server.flush()
+    print("copied", flush=True)
+
+    waiting: list[tuple[float, Any]] = []
+    again = time.monotonic() + options.get("again", float("inf"))
+    while True:
+        if time.monotonic() >= again:
+            again = float("inf")
+            window.set_selection_owner(clipboard, X.CurrentTime)
+            server.flush()
+        while server.pending_events():
+            if (request := server.next_event()).type == X.SelectionRequest:
+                late = 0 if request.target == targets else options.get("delay", 0)
+                waiting.append((time.monotonic() + late, request))
+        for due, request in [w for w in waiting if w[0] <= time.monotonic()]:
+            waiting.remove((due, request))
+            answer = request.property
+            if request.target == targets:
+                request.requestor.change_property(answer, server.intern_atom("ATOM"), 32, offered)
+            elif request.target == html:
+                request.requestor.change_property(answer, html, 8, options["html"].encode())
+            elif options.get("only_gnome") and request.requestor.id | mask != gnome:
+                answer = X.NONE
+            else:
+                body = options["text"].encode()
+                request.requestor.change_property(answer, request.target, 8, body)
+            request.requestor.send_event(
+                event.SelectionNotify(
+                    time=request.time,
+                    requestor=request.requestor,
+                    selection=request.selection,
+                    target=request.target,
+                    property=answer,
+                )
+            )
+            server.flush()
+        time.sleep(0.002)
 
 
 class Gnome:
@@ -330,10 +388,10 @@ class Gnome:
             timeout=20,
             check=False,
         )
-        # A search or list that finds nothing says so with an exit code, and still prints its JSON.
-        if out.returncode != 0 and "nothing found" not in out.stderr:
+        # 3 is "nothing found", which is still an answer.
+        if out.returncode not in (0, 3):
             raise RuntimeError(f"shelf {args[0]}: {out.stderr.strip()}")
-        return json.loads(out.stdout) if "--json" in args else out.stdout
+        return json.loads(out.stdout) if "--json" in args else None
 
     def clips(self) -> list[dict[str, Any]]:
         return self.cli("list", "--json")["items"]
@@ -352,9 +410,40 @@ class Gnome:
             ["wl-paste", "--no-newline", *args], env=self.env, capture_output=True, timeout=20, check=False
         ).stdout
 
+    def stores(self, text: str) -> bool:
+        """Whether `text` is anywhere in Shelf's data."""
+        return any(text.encode() in f.read_bytes() for f in self.data_dir.rglob("*") if f.is_file())
+
+    @contextmanager
+    def x11_app(self, **options: Any) -> Iterator[None]:
+        """Copies in an app that answers as `options` say, then closes it."""
+        app = subprocess.Popen(
+            [sys.executable, __file__, X11_APP_FLAG, json.dumps(options)],
+            env=self.env,
+            stdout=subprocess.PIPE,
+        )
+        try:
+            if not app.stdout or app.stdout.readline() != b"copied\n":
+                raise RuntimeError("the X11 app did not copy")
+            yield
+        finally:
+            app.terminate()
+            app.wait(5)
+
     @contextmanager
     def copy_app(self, **formats: tuple[str, bytes]) -> Iterator[list[str]]:
         """Copies `formats` in a native app, yields its log, then closes it."""
+        with self.focused_app(**formats) as copy:
+            copy()
+            time.sleep(0.5)
+            events: list[str] = []
+            yield events
+            events += (self.tmp / "copy-app.log").read_text().split()
+        time.sleep(0.5)
+
+    @contextmanager
+    def focused_app(self, **formats: tuple[str, bytes]) -> Iterator[Callable[[], None]]:
+        """Opens a native app and yields a call that makes it copy `formats`, then closes it."""
         spec = []
         for name, (mime, data) in formats.items():
             (self.tmp / name).write_bytes(data)
@@ -370,17 +459,16 @@ class Gnome:
         try:
             if not wait_until(lambda: "focused" in log.read_text()):
                 raise RuntimeError(f"copy app never got focus: {log.read_text()}")
-            self.press(KEY_C)
-            if not wait_until(lambda: "copied" in log.read_text()):
-                raise RuntimeError(f"copy app did not copy: {log.read_text()}")
-            time.sleep(0.5)
-            events: list[str] = []
-            yield events
-            events += log.read_text().split()
+
+            def copy() -> None:
+                self.press(KEY_C)
+                if not wait_until(lambda: "copied" in log.read_text()):
+                    raise RuntimeError(f"copy app did not copy: {log.read_text()}")
+
+            yield copy
         finally:
             app.terminate()
             app.wait(5)
-        time.sleep(0.5)
 
     def start_shelf(self, *args: str) -> subprocess.Popen[bytes]:
         with (self.tmp / "shelf.log").open("ab") as log:
@@ -548,10 +636,78 @@ def run_gnome_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
         hint = ("x-kde-passwordManagerHint", b"secret")
         with gnome.copy_app(text=(text, SECRET.encode()), hint=hint):
             pass
-        stored = [f for f in gnome.data_dir.rglob("*") if f.is_file()]
-        checks["passwords_are_never_stored"] = len(gnome.clips()) == before and not any(
-            SECRET.encode() in f.read_bytes() for f in stored
+        checks["passwords_are_never_stored"] = len(gnome.clips()) == before and not gnome.stores(
+            SECRET
         )
+
+        # Shelf is still waiting for a slow app when a password is copied and its app closed. All
+        # that is left to read is GNOME's copy of the password, which has no marker.
+        password_app = gnome.focused_app(text=(text, b"qa-hidden-by-a-read"), hint=hint)
+        with ExitStack() as slow_app:
+            with password_app as copy_password:
+                slow_app.enter_context(gnome.x11_app(text="from a slow app", delay=1.2))
+                time.sleep(0.2)
+                copy_password()
+                time.sleep(0.1)
+            time.sleep(3)
+        checks["a_password_copied_during_a_read_is_never_stored"] = (
+            gnome.paste() == b"qa-hidden-by-a-read" and not gnome.stores("qa-hidden-by-a-read")
+        )
+
+        with gnome.x11_app(text="qa-unreadable", only_gnome=True, markers=[hint[0]]):
+            time.sleep(0.5)
+        time.sleep(1.5)
+        checks["a_password_shelf_could_not_read_is_never_stored"] = (
+            gnome.paste() == b"qa-unreadable" and not gnome.stores("qa-unreadable")
+        )
+
+        partly = {"text": "qa-partly", "only_gnome": True, "html": "<b>x</b>"}
+        with gnome.x11_app(**partly, markers=[hint[0]]):
+            time.sleep(0.5)
+        time.sleep(1.5)
+        checks["a_password_shelf_could_read_only_part_of_is_never_stored"] = (
+            gnome.paste() == b"qa-partly" and not gnome.stores("qa-partly")
+        )
+
+        # GNOME gives its answer to the first copy when the app closes during the second.
+        with gnome.x11_app(text="from another slow app", delay=1.2):
+            time.sleep(0.2)
+            with gnome.x11_app(text="qa-twice", again=0.05, markers=[hint[0]]):
+                time.sleep(0.052)
+            time.sleep(3)
+        checks["a_password_copied_twice_in_a_row_is_never_stored"] = not gnome.stores("qa-twice")
+
+        with gnome.x11_app(text="from a third slow app", delay=1.5):
+            time.sleep(0.2)
+            with gnome.x11_app(text="qa-before-a-note", markers=[hint[0]]):
+                time.sleep(0.2)
+                with gnome.x11_app(text="a note after a password"):
+                    kept = wait_until(lambda: gnome.stores("a note after a password"))
+        checks["a_copy_during_the_same_read_as_a_password_is_kept"] = kept and not gnome.stores(
+            "qa-before-a-note"
+        )
+
+        with gnome.x11_app(text="qa-asked-later", markers=[hint[0]]):
+            time.sleep(0.5)
+        time.sleep(0.5)
+        gnome.cli("latest", "--live", "--json")
+        checks["a_command_run_later_does_not_store_a_password"] = (
+            gnome.paste() == b"qa-asked-later" and not gnome.stores("qa-asked-later")
+        )
+
+        # Too large for X11 to pass in one piece.
+        before = len(gnome.clips())
+        with gnome.copy_app(picture=("image/png", noise_png(800)), hint=hint):
+            pass
+        time.sleep(1)
+        checks["a_marked_picture_is_never_stored"] = (
+            gnome.offered() == ["image/png"] and len(gnome.clips()) == before
+        )
+
+        # One format and nothing else, which is also how GNOME keeps a closed app's copy.
+        with gnome.copy_app(text=(text, b"the next ordinary copy")):
+            kept = wait_until(lambda: gnome.stores("the next ordinary copy"))
+        checks["the_copy_after_a_password_is_kept"] = kept
 
         before = len(gnome.clips())
         files = b"file:///tmp/a%20b\r\nfile:///tmp/c\r\nfile:///tmp/d\r\n"
@@ -628,6 +784,9 @@ def run_shortcut_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
 def main() -> int:
     if sys.argv[1:2] == [COPY_APP_FLAG]:
         run_copy_app(sys.argv[2])
+        return 0
+    if sys.argv[1:2] == [X11_APP_FLAG]:
+        run_x11_app(sys.argv[2])
         return 0
     parser = argparse.ArgumentParser(description="Shelf Linux headless UI + CLI/MCP smoke QA.")
     parser.add_argument("--desktop-bin", required=True, type=Path)

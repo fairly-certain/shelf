@@ -49,6 +49,18 @@ pub fn extension(uti: &str) -> &'static str {
         .map_or("bin", |(_, _, ext)| ext)
 }
 
+/// A clip's format (UTI or MIME type) as Shelf may repeat it in its own words. The app that copied
+/// chose the name, and even one without spaces can read as an instruction, so only names Shelf
+/// knows are repeated. `shelf get --meta` shows the others, as part of the clip.
+#[must_use]
+pub fn type_name(given: &str) -> &'static str {
+    TYPES
+        .iter()
+        .flat_map(|(uti, mime, _)| [*uti, *mime])
+        .find(|known| *known == given)
+        .unwrap_or("another format")
+}
+
 /// Accepts a MIME type (`image/png`) or a UTI (`public.png`) and returns the UTI.
 pub fn resolve_type(given: &str) -> Result<&str, CmdError> {
     let given = given.trim();

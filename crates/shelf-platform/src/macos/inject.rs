@@ -193,6 +193,9 @@ fn command_v_key(source: &Owned) -> Option<u16> {
     }
     // SAFETY: `data` is a `CFDataRef` holding a `UCKeyboardLayout`, alive as long as `source`.
     let layout: *const c_void = unsafe { CFDataGetBytePtr(data) }.cast();
+    if layout.is_null() {
+        return None;
+    }
     // SAFETY: Reads a low-memory global; no arguments.
     let keyboard_type = u32::from(unsafe { LMGetKbdType() });
     // The usual key first, since some layouts reach V from two keys.

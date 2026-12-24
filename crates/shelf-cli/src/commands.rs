@@ -7,8 +7,8 @@ use serde_json::Value;
 use shelf_core::{AgentAction, ParsedQuery, WireErrorCode};
 use shelf_protocol::{CodeMeta, ContentKind};
 
-use crate::args::{Args, Command};
-use crate::content::{representations, resolve_type};
+use crate::args::{Args, Command, Surface};
+use crate::content::{representations, resolve_type, type_name};
 use crate::files;
 use crate::ops::{AppStatus, AuditRow, CmdError, ItemSummary, Offer, ShelfOps, StatusResult};
 
@@ -20,9 +20,12 @@ const PREVIEW_CHARS: usize = 80;
 pub struct Reply {
     /// Everything, for `--json`.
     pub json: Value,
-    /// Short lines for stdout. Empty for a clip whose content is in `body`.
+    /// Shelf's own words, printed on stdout. Never holds anything a clip says.
     pub text: String,
-    /// Clip content, exactly as stored.
+    /// What clips say, printed after `text`: the content of one, or lines and JSON that describe
+    /// some. A list cannot part each preview from the ID beside it without making the reader match
+    /// them up again, and a slip there copies or deletes the wrong clip. Instead [`one_line`] keeps
+    /// a preview from starting a line or a column of its own.
     pub body: Option<String>,
     /// Things the caller should know that are not the answer. The CLI prints them on stderr.
     pub notes: Vec<String>,
@@ -40,19 +43,30 @@ impl Reply {
             exit_code: 0,
         })
     }
+
+    fn about_clips(result: &impl Serialize, lines: String) -> Result<Self, CmdError> {
+        let mut reply = Self::new(result, String::new())?;
+        reply.body = Some(lines);
+        Ok(reply)
+    }
 }
 
-/// Runs any command that needs only a store and a clipboard.
-pub fn run(ops: &mut ShelfOps<'_>, command: &Command, args: &Args) -> Result<Reply, CmdError> {
+/// Runs any command that needs only a store and a clipboard. `asked_by` is where it came from.
+pub fn run(
+    ops: &mut ShelfOps<'_>,
+    command: &Command,
+    args: &Args,
+    asked_by: Surface,
+) -> Result<Reply, CmdError> {
     let now = ops.clock.now_unix_ms();
     let id = args.text("id").unwrap_or("latest");
     match command.name {
         "latest" => {
             let item = ops.latest(args.kind(), args.switch("live"))?;
-            Reply::new(&item, line(&item, now))
+            Reply::about_clips(&item, line(&item, now))
         }
         "capture" => match ops.capture_live()? {
-            Some(item) => Reply::new(&item, line(&item, now)),
+            Some(item) => Reply::about_clips(&item, line(&item, now)),
             None => Err(CmdError::new(
                 WireErrorCode::NotFound,
                 "nothing captured: the clipboard is empty, marked private, or was filled by Shelf",
@@ -63,7 +77,7 @@ pub fn run(ops: &mut ShelfOps<'_>, command: &Command, args: &Args) -> Result<Rep
         "get" if args.switch("meta") => {
             let item = ops.describe(id)?;
             let mut reply = Reply::new(&item, String::new())?;
-            reply.text = format!("{}\n", reply.json);
+            reply.body = Some(format!("{}\n", reply.json));
             Ok(reply)
         }
         "get" => get(ops, args, id),
@@ -79,11 +93,17 @@ pub fn run(ops: &mut ShelfOps<'_>, command: &Command, args: &Args) -> Result<Rep
             Reply::new(&item, format!("{word} {}\n", item.id))
         }
         "delete" => {
-            let id = ops.delete(id)?;
-            Reply::new(
+            let (id, unfinished) = ops.delete(id, asked_by == Surface::Cli)?;
+            let mut reply = Reply::new(
                 &serde_json::json!({ "deleted_id": id }),
                 format!("deleted {id}\n"),
-            )
+            )?;
+            if let Some(why) = unfinished {
+                reply.notes.push(format!(
+                    "traces of it are still on this disk ({why}); Shelf removes them as soon as it can"
+                ));
+            }
+            Ok(reply)
         }
         "status" => {
             let status = ops.status()?;
@@ -132,9 +152,8 @@ fn find(
         count("limit", DEFAULT_LIMIT),
         count("offset", 0),
         action,
-        Some(words).filter(|w| !w.is_empty()),
     )?;
-    let mut reply = Reply::new(
+    let mut reply = Reply::about_clips(
         &found,
         found.items.iter().map(|item| line(item, now)).collect(),
     )?;
@@ -170,9 +189,10 @@ fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError>
             ));
         } else {
             reply.text = format!("{path}\n");
-            reply
-                .notes
-                .push(format!("{} of {}, kept there for a day", size, got.mime));
+            reply.notes.push(format!(
+                "{size} of {}, kept there for a day",
+                type_name(&got.mime)
+            ));
         }
     }
     reply.body = got.text;
@@ -224,10 +244,9 @@ pub fn put_bytes(
     })?;
     let mut reply = Reply::new(&done, format!("{}\n", done.item.id))?;
     if done.deduplicated {
-        reply.notes.push(match &done.first_source_app {
-            Some(first) => format!("already on the shelf, first from {first}; moved to the top"),
-            None => "already on the shelf; moved to the top".to_owned(),
-        });
+        reply
+            .notes
+            .push("already on the shelf; moved to the top".to_owned());
     }
     if let Some(why) = &done.copy_error {
         reply.notes.push(format!(
@@ -276,16 +295,18 @@ fn label(item: &ItemSummary) -> String {
             || "(empty)".to_owned(),
             |rep| {
                 let bytes = usize::try_from(rep.byte_size).unwrap_or(usize::MAX);
-                format!("({}, {})", rep.uti, size(bytes))
+                format!("({}, {})", one_line(&rep.uti), size(bytes))
             },
         ),
     }
 }
 
-/// Clip text comes from anywhere, so control characters are dropped as well as line breaks.
+/// Clip text comes from anywhere, so control characters are dropped as well as line breaks, and
+/// so is what would hide or reorder the rest.
 fn one_line(text: &str) -> String {
     let mut out = String::new();
-    let words = text
+    let shown: String = text.chars().filter(|c| !is_trick(*c)).collect();
+    let words = shown
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty());
     let mut room = PREVIEW_CHARS;
@@ -304,6 +325,25 @@ fn one_line(text: &str) -> String {
         room -= length;
     }
     out
+}
+
+/// Characters nobody can see that hide text or turn its direction round. The two joiners are
+/// not among them: emoji, Persian and several Indian scripts need those.
+fn is_trick(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 fn age(then: u64, now: u64) -> String {
@@ -390,6 +430,9 @@ mod tests {
     fn previews_are_one_short_line_without_control_characters() {
         assert_eq!(one_line("a\n\tb  c"), "a b c");
         assert_eq!(one_line("\u{1b}[31mred\u{7}"), "[31mred");
+        // These reorder or hide text. Joiners stay, because emoji and Persian need them.
+        assert_eq!(one_line("a\u{202e}b\u{200b}c\u{e0041} \u{feff}"), "abc");
+        assert_eq!(one_line("👩\u{200d}💻"), "👩\u{200d}💻");
         let long = one_line(&"x".repeat(500));
         assert_eq!(long.chars().count(), PREVIEW_CHARS + 1);
         assert_eq!(

@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod display;
 mod holder;
 pub mod inject;
+mod marks;
 mod mime;
 mod process;
 mod session;

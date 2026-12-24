@@ -23,6 +23,7 @@ shelf-core.workspace = true
 rune-objc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+blake3.workspace = true
 rune-dbus.workspace = true
 rune-notify.workspace = true
 rune-transfer.workspace = true

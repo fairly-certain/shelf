@@ -1,10 +1,6 @@
 //! Reusable live clipboard and agent-put ingestion pipeline shared by `shelf-cli`, headless
 //! `shelf watch`, and `shelf-desktop`.
 
-use std::io::Cursor;
-
-use image::ImageFormat as ImgCrateFormat;
-use image::imageops::FilterType;
 use shelf_core::{
     CaptureDecision, ClassificationInput, Clock, PrivacyPolicy, classify, hash_bytes,
 };
@@ -15,10 +11,7 @@ use shelf_protocol::{
 
 use crate::blobs::StagedFile;
 use crate::schema::{SOURCE_URL_UTI, source_url_from_bytes};
-use crate::{BlobStore, ShelfStore, StoreError};
-
-/// Compact square dimension for cached source-app icons (`64×64` WebP).
-const APP_ICON_EDGE_PX: u32 = 64;
+use crate::{ShelfStore, StoreError};
 
 /// Borrowed pasteboard representation slice supplied by a platform capture or agent put.
 #[derive(Debug, Clone)]
@@ -247,7 +240,7 @@ pub fn ingest_clipboard_items(
             .icon_png
             .as_deref()
             .filter(|b| !b.is_empty())
-            .and_then(|png| encode_app_icon(png, store.blobs()).ok())
+            .and_then(|png| store.blobs().stage_app_icon(png).ok())
             .map(|icon| {
                 let hash = icon.hash;
                 files.push(icon);
@@ -465,19 +458,4 @@ const fn hex_val(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
-}
-
-fn encode_app_icon(raw_icon: &[u8], blobs: &BlobStore) -> Result<StagedFile, StoreError> {
-    let decoded =
-        image::load_from_memory(raw_icon).map_err(|e| StoreError::Image(e.to_string()))?;
-    let resized = if decoded.width() > APP_ICON_EDGE_PX || decoded.height() > APP_ICON_EDGE_PX {
-        decoded.resize(APP_ICON_EDGE_PX, APP_ICON_EDGE_PX, FilterType::Triangle)
-    } else {
-        decoded
-    };
-    let mut buf = Cursor::new(Vec::new());
-    resized
-        .write_to(&mut buf, ImgCrateFormat::WebP)
-        .map_err(|e| StoreError::Image(e.to_string()))?;
-    Ok(blobs.stage_thumb(buf.into_inner()))
 }

@@ -32,8 +32,9 @@ mod mac {
     use rune_objc::runtime::{AnyObject, BOOL, Class, Imp, Sel, objc_getProtocol};
     use rune_objc::{class, msg_send, register_once, sel};
     use shelf_platform::{
-        ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot, MAX_REPRESENTATION_BYTES,
-        MacClipboard, MissingReason, MissingRepresentation, SHELF_INTERNAL_UTI,
+        ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
+        FilePreviewBackend, MAX_REPRESENTATION_BYTES, MacClipboard, MacWorkspace, MissingReason,
+        MissingRepresentation, SHELF_INTERNAL_UTI,
     };
 
     const TEXT: &str = "public.utf8-plain-text";
@@ -56,8 +57,16 @@ mod mac {
             ("flattened_files_are_split", flattened_files_are_split),
             ("stuck_app_costs_one_type", stuck_app_costs_one_type),
             ("newer_copy_ends_a_stuck_read", newer_copy_ends_a_stuck_read),
+            (
+                "endless_stuck_copies_are_given_up",
+                endless_stuck_copies_are_given_up,
+            ),
             ("cleared_then_written_is_read", cleared_then_written_is_read),
             ("declared_then_filled_is_read", declared_then_filled_is_read),
+            (
+                "each_copy_gets_its_own_time_to_fill",
+                each_copy_gets_its_own_time_to_fill,
+            ),
             (
                 "marked_copies_are_never_asked",
                 marked_copies_are_never_asked,
@@ -66,6 +75,10 @@ mod mac {
             (
                 "changing_board_is_never_mixed",
                 changing_board_is_never_mixed,
+            ),
+            (
+                "icons_are_small_and_drawn_once",
+                icons_are_small_and_drawn_once,
             ),
             ("read_cost", read_cost),
         ];
@@ -182,6 +195,16 @@ mod mac {
         );
     }
 
+    /// An app that copies again every 400 ms and never answers for any of it, for ten seconds.
+    fn endless_stuck_copies_are_given_up() {
+        let board = MacClipboard::unique().unwrap();
+        let _app = SourceApp::start(&board, "stuck-churn");
+        let started = Instant::now();
+        assert!(read_result_in_background(&board).is_err());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(6), "{took:?}");
+    }
+
     /// Clearing moves the change count and writing does not, so nothing says to look again.
     fn cleared_then_written_is_read() {
         let board = MacClipboard::unique().unwrap();
@@ -205,6 +228,27 @@ mod mac {
         let snap = read_in_background(&board);
         assert_eq!(snap.items, [vec![rep(TEXT, "only text")]]);
         assert_eq!(snap.missing, [missing(0, HTML, MissingReason::NotProvided)]);
+    }
+
+    /// The first copy uses up the time a type is given to be filled, and the second starts afresh.
+    fn each_copy_gets_its_own_time_to_fill() {
+        let board = MacClipboard::unique().unwrap();
+        declare(&board, &[TEXT]);
+        let started = Instant::now();
+        let snap = std::thread::scope(|s| {
+            let read = s.spawn(|| board.read_snapshot());
+            let mut later = [150, 400].into_iter().zip([None, Some("late")]).peekable();
+            while !read.is_finished() {
+                run_loop_for(0.001);
+                if let Some((_, text)) =
+                    later.next_if(|(at, _)| started.elapsed() > Duration::from_millis(*at))
+                {
+                    text.map_or_else(|| declare(&board, &[TEXT]), |text| set_text(&board, text));
+                }
+            }
+            read.join().unwrap().unwrap()
+        });
+        assert_eq!(snap.items, [vec![rep(TEXT, "late")]]);
     }
 
     /// The source app reports every request for data. A marked copy must cause none.
@@ -264,6 +308,45 @@ mod mac {
             }
         }
         assert!(good > 10, "only {good} complete reads of 60");
+    }
+
+    /// Several threads ask at once while this one runs its run loop, as clipboard reads do.
+    fn icons_are_small_and_drawn_once() {
+        /// A PNG's `IHDR` holds width and height as big-endian `u32` at bytes 16 and 20.
+        fn assert_small(png: Option<Vec<u8>>) {
+            let png = png.expect("no icon");
+            assert!(png.starts_with(b"\x89PNG\r\n\x1a\n") && png.len() < 32 * 1024);
+            assert_eq!(png[16..24], [0, 0, 0, 64, 0, 0, 0, 64]);
+        }
+        std::thread::scope(|s| {
+            let threads = [(); 4].map(|()| {
+                s.spawn(|| {
+                    let front = MacWorkspace.frontmost_app().expect("no app is in front");
+                    assert_small(front.icon_png);
+                    let file = MacWorkspace.inspect_file(&std::env::current_exe().unwrap());
+                    assert_small(file.thumb_png);
+                })
+            });
+            while threads.iter().any(|t| !t.is_finished()) {
+                run_loop_for(0.001);
+            }
+        });
+
+        // The person using this Mac may switch apps meanwhile, so allow a few tries.
+        let agreed = (0..5).any(|_| {
+            run_loop_for(0.001);
+            MacWorkspace.frontmost_app().map(|app| app.pid) == MacWorkspace.frontmost_pid()
+        });
+        assert!(agreed);
+        let quickest = (0..20)
+            .map(|_| {
+                let started = Instant::now();
+                assert_small(MacWorkspace.frontmost_app().and_then(|app| app.icon_png));
+                started.elapsed()
+            })
+            .min();
+        // Starting a helper takes over ten milliseconds.
+        assert!(quickest < Some(Duration::from_millis(3)), "{quickest:?}");
     }
 
     /// Prints what the helper process adds to an ordinary copy.
@@ -484,6 +567,22 @@ mod mac {
                 // Gaps from none to 28 ms, either side of how long one read takes.
                 std::thread::sleep(Duration::from_millis(n % 8 * 4));
             }
+        }
+
+        if mode == "stuck-churn" {
+            // Never runs its run loop, so nothing it promises arrives.
+            for n in 0..25 {
+                autoreleasepool(|| {
+                    let item = new_item();
+                    promise(&item, TEXT);
+                    publish(&pb, &item);
+                });
+                if n == 0 {
+                    say("ready");
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            return;
         }
 
         let item = new_item();

@@ -4,13 +4,16 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
+use std::time::Duration;
 
 use super::{
-    capture, files_containing, files_under, open, png, rename, rep, text, try_capture, write,
+    capture, erase, files_containing, files_under, open, png, rename, rep, send, text, try_capture,
+    write,
 };
-use crate::{IngestOptions, IngestSourceApp, ShelfStore};
-use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery};
-use shelf_protocol::{ClipItem, ItemId, SyncOp, SyncOpKind};
+use crate::schema::BUSY_WAIT;
+use crate::{EraseReport, IngestOptions, IngestSourceApp, ShelfStore, Unfinished};
+use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery, SystemClock};
+use shelf_protocol::{ClipItem, ItemId, SyncOpKind};
 
 const CANARY: &str = "zebrafinch-quartz-7731";
 
@@ -79,30 +82,6 @@ fn plant(store: &mut ShelfStore, clock: &FakeClock, picture: &[u8]) -> (ClipItem
     (words, image)
 }
 
-/// Sends everything after `cursor`, with its blobs and thumbnails, as the sync engine does.
-fn send(
-    from: &ShelfStore,
-    to: &mut ShelfStore,
-    cursor: &mut i64,
-    clock: &dyn Clock,
-) -> Vec<SyncOp> {
-    let ops = from.sync_ops_since(*cursor, 10_000).unwrap();
-    *cursor = ops.last().map_or(*cursor, |(seq, _)| *seq);
-    let outcome = to.apply_remote_sync_ops_batch(&ops, clock).unwrap();
-    for item in &outcome.applied_items {
-        for rep in &item.representations {
-            let bytes = from.blobs().get_blob(rep.blob_hash).unwrap().unwrap();
-            to.blobs().put_blob(&bytes).unwrap();
-        }
-        let icon = item.source_app.as_ref().and_then(|a| a.icon_hash);
-        for thumb in item.details.thumb_hash().into_iter().chain(icon) {
-            let bytes = from.blobs().get_thumb(thumb).unwrap().unwrap();
-            to.blobs().put_thumb_bytes(&bytes).unwrap();
-        }
-    }
-    ops.into_iter().map(|(_, op)| op).collect()
-}
-
 fn icon_exists(store: &ShelfStore, item: &ClipItem) -> bool {
     let icon = item.source_app.as_ref().unwrap().icon_hash.unwrap();
     store.blobs().get_thumb(icon).unwrap().is_some()
@@ -132,13 +111,12 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
     let traces = traces(&picture, &a.blobs().get_thumb(thumb).unwrap().unwrap());
 
     a.set_saved(words.id, true, &clock).unwrap();
-    for detail in [CANARY, "type:text zebraf"] {
-        a.record_agent_audit("claude", AgentAction::Search, None, Some(detail), &clock)
-            .unwrap();
-    }
+    let detail = Some(CANARY);
+    a.record_agent_audit("claude", AgentAction::Get, Some(words.id), detail, &clock)
+        .unwrap();
     let mut cursor = 0;
     send(&a, &mut b, &mut cursor, &clock);
-    // What sync keeps beside the store: a fetched file, and a download that was cut short.
+    // Copies kept beside the store: a fetched file, a download cut short, and an agent's export.
     for dir in [dir_a.path(), dir_b.path()] {
         let fetched = dir.join("files").join(words.id.to_string());
         fs::create_dir_all(&fetched).unwrap();
@@ -146,13 +124,20 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
         fs::create_dir_all(dir.join("partial")).unwrap();
         let partial = dir.join("partial").join(format!("{}.0", words.id));
         write(partial, CANARY);
-        assert!(files_containing(dir, &traces).len() >= 6);
+        fs::create_dir_all(dir.join("exports")).unwrap();
+        for name in [
+            format!("{}.txt", words.id),
+            format!("{}-0a1b2c3d.txt", words.id),
+        ] {
+            write(dir.join("exports").join(name), CANARY);
+        }
+        assert!(files_containing(dir, &traces).len() >= 8);
     }
 
     for id in [words.id, image.id] {
         assert!(a.hide_item(id, &clock).unwrap());
-        assert!(a.erase_item(id, &clock).unwrap());
-        assert!(!a.erase_item(id, &clock).unwrap());
+        erase(&mut a, id, &clock);
+        assert_eq!(a.erase_item(id, &clock).unwrap().erased, 0);
         assert_eq!(a.get_item(id).unwrap(), None);
     }
     assert_clean(dir_a.path(), &traces);
@@ -192,7 +177,7 @@ fn a_delete_that_overtakes_its_clip_keeps_it_out() {
     let mut a = open(dir_a.path(), "mac");
     let (words, _) = plant(&mut a, &clock, &png(1));
     let insert = a.sync_ops_since(0, 1).unwrap().remove(0);
-    a.erase_item(words.id, &clock).unwrap();
+    erase(&mut a, words.id, &clock);
     let delete = a.sync_ops_since(0, 10).unwrap().pop().unwrap();
     assert!(matches!(delete.1.kind, SyncOpKind::TombstoneItem { .. }));
 
@@ -206,9 +191,9 @@ fn a_delete_that_overtakes_its_clip_keeps_it_out() {
     // Both in one batch: nothing is left to fetch files for.
     let mut c = open(dir_c.path(), "phone");
     let batch = c
-        .apply_remote_sync_ops_batch(&[insert, delete], &clock)
+        .apply_remote_sync_ops_batch(&[insert, delete], &[], &clock)
         .unwrap();
-    assert!(batch.applied_items.is_empty());
+    assert!(batch.still_missing.is_empty());
     assert_clean(dir_c.path(), &[CANARY.into()]);
 }
 
@@ -227,25 +212,34 @@ fn a_file_two_clips_share_goes_with_the_last_of_them() {
     let shared = plain.representations[0].blob_hash;
     assert_eq!(rich.representations[0].blob_hash, shared);
 
-    store.erase_item(plain.id, &clock).unwrap();
+    erase(&mut store, plain.id, &clock);
     assert!(store.blobs().has_blob(shared));
-    store.erase_item(rich.id, &clock).unwrap();
+    erase(&mut store, rich.id, &clock);
     assert!(!store.blobs().has_blob(shared));
     assert_clean(dir.path(), &[CANARY.into()]);
 }
 
 #[test]
-fn hiding_can_be_undone_silently_and_is_finished_after_a_restart() {
-    let dir = tempfile::tempdir().unwrap();
+fn hiding_can_be_undone_unnoticed_and_is_finished_after_a_restart() {
+    let (dir, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let clock = FakeClock::new(1_766_586_000_000);
     let mut store = open(dir.path(), "mac");
+    let mut other = open(dir_b.path(), "linux");
     let (words, image) = plant(&mut store, &clock, &png(1));
-    let sent_before = store.latest_sync_seq().unwrap();
+    send(&store, &mut other, &mut 0, &clock);
+    let there = other.search(&ParsedQuery::default(), 10, 0).unwrap();
 
     assert!(store.hide_item(words.id, &clock).unwrap());
     assert_eq!(store.count_items(None).unwrap(), 1);
     assert!(store.restore_item(words.id).unwrap());
-    assert_eq!(store.latest_sync_seq().unwrap(), sent_before);
+    // The other device hears of the clip once more and has nothing to do.
+    let ops = store.sync_ops_since(0, 10).unwrap();
+    assert_eq!(ops.len(), 2);
+    let again = other
+        .apply_remote_sync_ops_batch(&ops, &[], &clock)
+        .unwrap();
+    assert_eq!((again.applied, again.still_missing.len()), (0, 0));
+    assert_eq!(other.search(&ParsedQuery::default(), 10, 0).unwrap(), there);
     // Undo puts the clip back where it was, not on top.
     let order: Vec<ItemId> = store
         .search(&ParsedQuery::default(), 10, 0)
@@ -260,43 +254,241 @@ fn hiding_can_be_undone_silently_and_is_finished_after_a_restart() {
     let hidden_at = clock.now_unix_ms();
     drop(store);
     let mut store = open(dir.path(), "mac");
-    assert_eq!(
-        store
-            .erase_hidden_older_than(hidden_at - 1, &clock)
-            .unwrap(),
-        0
-    );
-    assert_eq!(store.erase_hidden_older_than(hidden_at, &clock).unwrap(), 1);
+    let mut erased_until = |ms| store.erase_hidden_older_than(ms, &clock).unwrap().erased;
+    assert_eq!(erased_until(hidden_at - 1), 0);
+    assert_eq!(erased_until(hidden_at), 1);
     assert_eq!(store.get_item(words.id).unwrap(), None);
-    let last = store
-        .sync_ops_since(sent_before, 10)
-        .unwrap()
-        .pop()
-        .unwrap()
-        .1;
+    let last = store.sync_ops_since(0, 10).unwrap().pop().unwrap().1;
     assert_eq!(last.item_id, words.id);
     assert!(matches!(last.kind, SyncOpKind::TombstoneItem { .. }));
 }
 
+fn queue(store: &ShelfStore) -> Vec<(String, String)> {
+    store
+        .conn
+        .prepare("SELECT kind, target FROM pending_erase")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 #[test]
-fn an_erase_that_could_not_remove_a_file_is_finished_later() {
+fn an_erase_says_when_a_file_stays_and_removes_the_rest_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let blob = store
+        .blobs()
+        .blob_path(shelf_core::hash_bytes(CANARY.as_bytes()));
+    let outside = tempfile::tempdir().unwrap();
+    let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
+    rename(&blob, outside.path().join("aside"));
+    fs::create_dir(&blob).unwrap();
+
+    let report = store.erase_item(item.id, &clock).unwrap();
+    assert!(matches!(report.unfinished, Some(Unfinished::Failed(_))));
+    // The text is gone from the database and its log all the same.
+    assert_clean(dir.path(), &[CANARY.into()]);
+    let hash = item.representations[0].blob_hash.to_hex();
+    assert_eq!(queue(&store), [("blob".to_owned(), hash)]);
+
+    fs::remove_dir(&blob).unwrap();
+    rename(outside.path().join("aside"), &blob);
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert!(!blob.exists());
+}
+
+#[test]
+fn an_erase_says_when_someone_is_still_reading_and_finishes_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let reader = open(dir.path(), "mac");
+    // As patient as a connection opened during the upgrade. Writers must not wait for that.
+    let patience = Duration::from_secs(20);
+    store.conn.busy_timeout(patience).unwrap();
+    capture(&mut store, &[vec![text("something to read")]], None, &clock);
+    let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
+    reader.conn.execute_batch("BEGIN").unwrap();
+    assert_eq!(reader.count_items(None).unwrap(), 2);
+
+    let started = SystemClock.now_unix_ms();
+    let report = store.erase_item(item.id, &clock).unwrap();
+    assert!(SystemClock.now_unix_ms() - started < 10_000);
+    assert_eq!(report.erased, 1);
+    assert_eq!(report.unfinished, Some(Unfinished::InUse));
+    assert_eq!(store.get_item(item.id).unwrap(), None);
+    let again = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(again.unfinished, Some(Unfinished::InUse));
+
+    reader.conn.execute_batch("COMMIT").unwrap();
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert_eq!(queue(&store), []);
+    assert_clean(dir.path(), &[CANARY.into()]);
+}
+
+#[test]
+fn the_log_is_emptied_even_when_the_file_cannot_be_rewritten() {
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::new(1_766_586_000_000);
     let mut store = open(dir.path(), "mac");
     let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
-    let blob = store.blobs().blob_path(item.representations[0].blob_hash);
-    let aside = dir.path().join("aside");
-    rename(&blob, &aside);
-    fs::create_dir(&blob).unwrap();
-
-    assert!(store.erase_item(item.id, &clock).is_err());
-    assert_eq!(store.get_item(item.id).unwrap(), None);
-
-    fs::remove_dir(&blob).unwrap();
-    rename(&aside, &blob);
-    store.erase_hidden_older_than(0, &clock).unwrap();
-    assert!(!blob.exists());
+    store
+        .conn
+        .execute("INSERT INTO pending_erase VALUES ('vacuum', '')", [])
+        .unwrap();
+    // `VACUUM` attaches a database of its own, and SQLite allows ten.
+    for i in 0..10 {
+        let attach = format!("ATTACH ':memory:' AS extra{i}");
+        store.conn.execute_batch(&attach).unwrap();
+    }
+    let report = store.erase_item(item.id, &clock).unwrap();
+    assert!(matches!(report.unfinished, Some(Unfinished::Failed(_))));
     assert_clean(dir.path(), &[CANARY.into()]);
+    assert_eq!(queue(&store), [("vacuum".to_owned(), String::new())]);
+    for i in 0..10 {
+        let detach = format!("DETACH extra{i}");
+        store.conn.execute_batch(&detach).unwrap();
+    }
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+}
+
+/// The rewrite takes seconds on a large history, so a reader must not make it happen again.
+#[test]
+fn a_rewrite_that_worked_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    capture(&mut store, &[vec![text("something to read")]], None, &clock);
+    store
+        .conn
+        .execute("INSERT INTO pending_erase VALUES ('vacuum', '')", [])
+        .unwrap();
+    let reader = open(dir.path(), "mac");
+    reader.conn.execute_batch("BEGIN").unwrap();
+    assert_eq!(reader.count_items(None).unwrap(), 1);
+
+    let report = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(report.unfinished, Some(Unfinished::InUse));
+    // Only the log is left to do.
+    assert_eq!(queue(&store), [("pages".to_owned(), String::new())]);
+    reader.conn.execute_batch("COMMIT").unwrap();
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert_eq!(queue(&store), []);
+}
+
+fn too_big_to_write_at_once() -> Vec<u8> {
+    let mut noise = vec![0; 60 * 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    [CANARY.as_bytes(), &noise].concat()
+}
+
+const DOOMED_DIR: &str = "SHELF_TEST_DOOMED_DIR";
+
+/// Does nothing by itself: the next test runs it in a process of its own and kills that.
+#[test]
+fn doomed_capture() {
+    if let Ok(dir) = std::env::var(DOOMED_DIR) {
+        let mut store = open(Path::new(&dir), "mac");
+        let formats = [vec![rep("public.data", too_big_to_write_at_once())]];
+        capture(&mut store, &formats, None, &FakeClock::new(1));
+    }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "a real process to kill")]
+fn a_capture_killed_half_way_leaves_nothing_an_erase_misses() {
+    let clock = FakeClock::new(1_766_586_000_000);
+    for restarted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), "mac");
+        let mut doomed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::erase::doomed_capture"])
+            .env(DOOMED_DIR, dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let half_written = || {
+            let mut files = files_under(dir.path()).into_iter();
+            files.any(|path| fs::metadata(path).is_ok_and(|meta| meta.len() > 1_000_000))
+        };
+        while !half_written() {
+            assert!(doomed.try_wait().unwrap().is_none(), "it finished first");
+        }
+        doomed.kill().unwrap();
+        doomed.wait().unwrap();
+        assert_eq!(files_containing(dir.path(), &[CANARY.into()]).len(), 1);
+
+        if restarted {
+            // It was never a clip, so nobody can ask for it to be erased.
+            drop(open(dir.path(), "mac"));
+        } else {
+            let formats = [vec![rep("public.data", too_big_to_write_at_once())]];
+            let item = capture(&mut store, &formats, None, &clock);
+            erase(&mut store, item.id, &clock);
+        }
+        assert_clean(dir.path(), &[CANARY.into()]);
+    }
+}
+
+/// The trigger stands in for another process whose erase commits while this one is emptying the
+/// log. That process may be killed before it can clean up, so its request must stay queued.
+#[test]
+fn finishing_one_erase_does_not_forget_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER other AFTER DELETE ON pending_erase WHEN old.kind = 'files' BEGIN
+                 INSERT INTO pending_erase VALUES ('pages', 'another clip');
+             END",
+        )
+        .unwrap();
+    erase(&mut store, item.id, &clock);
+    let other = ("pages".to_owned(), "another clip".to_owned());
+    assert_eq!(queue(&store), [other]);
+}
+
+/// The rewrite after an upgrade holds the write lock for longer than a write normally waits.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test outlasts the ordinary busy timeout"
+)]
+fn nothing_fails_while_the_file_is_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let rewriting = open(dir.path(), "mac");
+    rewriting
+        .conn
+        .execute_batch("INSERT INTO pending_erase VALUES ('vacuum', ''); BEGIN IMMEDIATE")
+        .unwrap();
+    std::thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            let mut store = open(dir.path(), "mac");
+            capture(&mut store, &[vec![text("copied meanwhile")]], None, &clock);
+        });
+        std::thread::sleep(BUSY_WAIT + Duration::from_secs(1));
+        assert!(!capture.is_finished());
+        rewriting.conn.execute_batch("COMMIT").unwrap();
+    });
+    // That patience was for the rewrite. A connection opened meanwhile must not keep it.
+    let store = open(dir.path(), "mac");
+    let wait: u64 = store
+        .conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(u128::from(wait), BUSY_WAIT.as_millis());
+    assert_eq!(rewriting.count_items(None).unwrap(), 1);
 }
 
 /// Many clips of many sizes, starred and copied again so that SQLite moves them between pages.
@@ -327,7 +519,7 @@ fn no_page_keeps_an_old_copy_of_an_erased_clip() {
     }
     let mut kept: BTreeSet<Vec<u8>> = (0..300).map(|i| body(i).0.into_bytes()).collect();
     for i in (0..300).filter(|i| i % 2 == 0 || i % 5 == 0) {
-        store.erase_item(ids[i], &clock).unwrap();
+        erase(&mut store, ids[i], &clock);
         kept.remove(body(i).0.as_bytes());
     }
     // The index drops the letters a word shares with the one before, so look for the endings.
