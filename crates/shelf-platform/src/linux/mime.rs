@@ -1,6 +1,7 @@
 //! MIME types on Linux clipboards, the Apple UTIs Shelf stores them under, and `text/uri-list`.
 
 use crate::SHELF_INTERNAL_UTI;
+use crate::traits::is_concealed_uti;
 
 /// Offered beside every clip Shelf writes, so no Shelf process records it again.
 pub(crate) const SHELF_INTERNAL_MIME: &str = "application/x-shelf-internal";
@@ -37,16 +38,19 @@ const DOCUMENTS: &[(&str, &str)] = &[
     ("image/svg+xml", "public.svg-image"),
 ];
 
-/// Whether `mime` marks a password manager's copy (`x-kde-passwordManagerHint` and friends).
+/// Whether `mime` marks a password or throwaway copy: KDE's hint, which Linux password managers
+/// use, or one of the macOS markers, which cross-platform apps may offer under the same name.
 pub(crate) fn is_concealed(mime: &str) -> bool {
-    [
-        "x-kde-passwordManagerHint",
-        "application/x-nspasteboard-concealed",
-        "org.nspasteboard.ConcealedType",
-        "application/x-keepass-secret",
-    ]
-    .iter()
-    .any(|marker| mime.trim().eq_ignore_ascii_case(marker))
+    let mime = mime.trim();
+    is_concealed_uti(mime)
+        || [
+            "x-kde-passwordManagerHint",
+            "application/x-nspasteboard-concealed",
+            "application/x-nspasteboard-transient",
+            "application/x-keepass-secret",
+        ]
+        .iter()
+        .any(|marker| mime.eq_ignore_ascii_case(marker))
 }
 
 /// Whether `mime` marks a clip that Shelf itself wrote.
@@ -54,7 +58,7 @@ pub(crate) fn is_internal(mime: &str) -> bool {
     mime.eq_ignore_ascii_case(SHELF_INTERNAL_MIME) || mime == SHELF_INTERNAL_UTI
 }
 
-fn is_plain_text(mime: &str) -> bool {
+pub(crate) fn is_plain_text(mime: &str) -> bool {
     if matches!(mime, "UTF8_STRING" | "STRING" | "TEXT") {
         return true;
     }
@@ -72,12 +76,17 @@ fn is_plain_text(mime: &str) -> bool {
 
 /// Chooses which of the `offered` types to read, as `(type to ask for, UTI to store)`.
 pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)> {
+    // Rune will not ask for a type with a space in its name (`text/html; charset=utf-8`), so
+    // another spelling goes first.
     let find = |mime: &str| {
-        offered.iter().find(|o| {
-            o.split(';')
-                .next()
-                .is_some_and(|base| base.trim().eq_ignore_ascii_case(mime))
-        })
+        offered
+            .iter()
+            .filter(|o| {
+                o.split(';')
+                    .next()
+                    .is_some_and(|base| base.trim().eq_ignore_ascii_case(mime))
+            })
+            .min_by_key(|o| o.contains(' '))
     };
     let mut wanted: Vec<(String, &'static str)> = Vec::new();
     if let Some(uris) = find(MIME_URI_LIST) {
@@ -97,6 +106,24 @@ pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)>
         }
     }
     wanted
+}
+
+/// The type GNOME asks for, to keep after the app that `offered` it has closed. It keeps one: text if
+/// there is any, or else a picture.
+pub(crate) fn kept_type(offered: &[String]) -> Option<&String> {
+    let text = |name: &&String| is_plain_text(name);
+    offered
+        .iter()
+        .find(|name| *name == "UTF8_STRING")
+        .or_else(|| offered.iter().find(|name| *name == MIME_TEXT))
+        .or_else(|| offered.iter().find(text))
+        .or_else(|| {
+            let kept = ["svg+xml", "png", "webp", "jpeg", "gif", "bmp", "tiff"];
+            kept.iter().find_map(|kind| {
+                let is_kept = |name: &&String| name.strip_prefix("image/") == Some(kind);
+                offered.iter().find(is_kept)
+            })
+        })
 }
 
 /// The type Linux apps know a stored UTI by. `None` for formats that only mean something on
@@ -176,6 +203,25 @@ mod tests {
             formats_to_read(&offered(&["text/plain; charset=\"UTF-8\""])).len(),
             1
         );
+    }
+
+    #[test]
+    fn every_standard_secret_and_throwaway_marker_is_known() {
+        for marker in crate::traits::CONCEALED_UTIS.iter().copied().chain([
+            "x-kde-passwordManagerHint",
+            "application/x-nspasteboard-concealed",
+            "application/x-nspasteboard-transient",
+            "application/x-keepass-secret",
+        ]) {
+            assert!(is_concealed(marker), "{marker}");
+        }
+        assert!(!is_concealed("text/plain"));
+    }
+
+    #[test]
+    fn a_type_name_with_a_space_gives_way_to_one_without() {
+        let html = formats_to_read(&offered(&["text/html; charset=utf-8", "text/html"]));
+        assert_eq!(html, [("text/html".to_owned(), "public.html")]);
     }
 
     #[test]

@@ -5,14 +5,15 @@
 
 use std::path::Path;
 
-use rune_objc::app_kit::{NSImage, NSRunningApplication, NSWorkspace};
+use rune_objc::app_kit::{NSRunningApplication, NSWorkspace};
 use rune_objc::cf::NSString;
 use rune_objc::msg_send;
 use rune_objc::retained::{Retained, autoreleasepool};
 use rune_objc::runtime::{AnyObject, BOOL, NSUInteger, from_objc_bool};
 
 use crate::PlatformError;
-use crate::macos::icon::{app_icon_png, small_png};
+use crate::macos::icon::{IconOf, app_icon_png};
+use crate::macos::snapshot::drawn_icon;
 use crate::traits::{ActiveAppBackend, ActiveAppInfo, FilePreviewBackend, FileQuickInfo};
 
 /// Cooperative activation (`0`, non-deprecated on macOS 14+): brings forward the target app's
@@ -24,8 +25,12 @@ const NS_APPLICATION_ACTIVATE_DEFAULT: NSUInteger = 0;
 pub struct MacWorkspace;
 
 impl ActiveAppBackend for MacWorkspace {
+    /// Starts a helper process to draw the icon of an app not seen before, which takes about
+    /// 70 ms. Use [`Self::frontmost_pid`] where someone is waiting.
     fn frontmost_app(&self) -> Option<ActiveAppInfo> {
-        autoreleasepool(|| app_info(&*frontmost_running_app()?))
+        let mut app = autoreleasepool(|| app_info(&*frontmost_running_app()?))?;
+        app.icon_png = app_icon_png(app.pid, &app.bundle_id);
+        Some(app)
     }
 
     fn frontmost_pid(&self) -> Option<i32> {
@@ -61,15 +66,7 @@ impl FilePreviewBackend for MacWorkspace {
     fn inspect_file(&self, path: &Path) -> FileQuickInfo {
         let mut info = FileQuickInfo::from_metadata(path);
         if info.exists {
-            info.thumb_png = autoreleasepool(|| {
-                let ws = NSWorkspace::shared_workspace();
-                let ns_path = NSString::from_str(&info.path);
-                // SAFETY: `-[NSWorkspace iconForFile:]` returns an autoreleased `NSImage *`.
-                let raw_img: *mut NSImage =
-                    unsafe { msg_send![ws.as_objc_ptr(), iconForFile: ns_path.as_objc_ptr()] };
-                // SAFETY: Retains `raw_img` if non-null.
-                small_png(&*unsafe { Retained::retain_raw(raw_img) }?)
-            });
+            info.thumb_png = drawn_icon(IconOf::File(&info.path));
         }
         info
     }
@@ -86,7 +83,7 @@ pub(super) fn frontmost_running_app() -> Option<Retained<NSRunningApplication>> 
     unsafe { Retained::retain_raw(raw) }
 }
 
-/// Name, bundle ID and cached icon for the running app `pid`. `NSRunningApplication` is documented
+/// Name and bundle ID, without an icon, of the running app `pid`. `NSRunningApplication` is documented
 /// as thread safe, and an app's name and bundle do not change while it runs.
 pub(super) fn app_info_for_pid(pid: i32) -> Option<ActiveAppInfo> {
     autoreleasepool(|| app_info(&*NSRunningApplication::with_process_identifier(pid)?))
@@ -104,44 +101,22 @@ fn app_info(app: &NSRunningApplication) -> Option<ActiveAppInfo> {
         .map(|s| s.to_string_utf8())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| bundle_id.clone());
-    let icon_png = app_icon_png(app, &bundle_id);
     Some(ActiveAppInfo {
         bundle_id,
         name,
         pid: app.process_identifier(),
-        icon_png,
+        icon_png: None,
     })
-}
-
-/// Every running app that shows in the Dock, with its bundle ID.
-#[cfg(test)]
-pub(super) fn running_apps() -> Vec<(Retained<NSRunningApplication>, String)> {
-    use rune_objc::app_kit::NSApplicationActivationPolicy;
-    use rune_objc::foundation::NSArray;
-
-    let ws = NSWorkspace::shared_workspace();
-    // SAFETY: `-[NSWorkspace runningApplications]` returns an autoreleased `NSArray *`.
-    let raw: *mut NSArray = unsafe { msg_send![ws.as_objc_ptr(), runningApplications] };
-    // SAFETY: Retains `raw` if non-null.
-    let apps = unsafe { Retained::retain_raw(raw) }.unwrap();
-    apps.to_vec()
-        .into_iter()
-        // SAFETY: Every element of `runningApplications` is an `NSRunningApplication`.
-        .map(|app| unsafe { app.cast::<NSRunningApplication>() })
-        .filter(|app| app.activation_policy() == NSApplicationActivationPolicy::Regular)
-        .filter_map(|app| {
-            let id = app.bundle_identifier()?.to_string_utf8();
-            Some((app, id))
-        })
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Tests do not check for the helper argument in their `main`, so no helper can be started.
+    /// `tests/mac_pasteboard.rs` covers the icons themselves.
     #[test]
-    fn inspect_file_reports_modified_time_and_a_small_icon() {
+    fn icons_are_never_drawn_in_this_process() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
         let info = MacWorkspace.inspect_file(&path);
         let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -150,18 +125,12 @@ mod tests {
             .unwrap()
             .as_millis();
         assert_eq!(info.modified_at_ms.map(u128::from), Some(expected));
-        assert!(info.thumb_png.is_some_and(|png| png.len() < 32 * 1024));
+        assert_eq!(info.thumb_png, None);
+
+        let app = MacWorkspace.frontmost_app().expect("no app is in front");
+        assert_eq!(app.icon_png, None);
 
         let gone = MacWorkspace.inspect_file(Path::new("/nonexistent/shelf"));
-        assert!(!gone.exists && gone.modified_at_ms.is_none() && gone.thumb_png.is_none());
-    }
-
-    #[test]
-    fn frontmost_pid_agrees_with_frontmost_app() {
-        let pid = MacWorkspace.frontmost_pid();
-        // `frontmost_app` also needs a bundle ID, which a bare executable in front would not have.
-        if let Some(app) = MacWorkspace.frontmost_app() {
-            assert_eq!(pid, Some(app.pid));
-        }
+        assert!(!gone.exists && gone.modified_at_ms.is_none());
     }
 }

@@ -1,4 +1,4 @@
-//! Parent side of a clipboard read: starts the helper, enforces the time budget, and assembles what
+//! Parent side of the helper. For a clipboard read: starts it, enforces the time budget, and assembles what
 //! came back into a [`ClipboardSnapshot`] that accounts for every type.
 
 use std::io::BufReader;
@@ -8,10 +8,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::PlatformError;
-use crate::macos::helper::{can_serve, helper_args};
+use crate::macos::helper::{MAX_ATTEMPTS, can_serve, draw_args, read_args};
+use crate::macos::icon::IconOf;
 use crate::macos::wire::{Board, Frame, read_frame};
+use crate::macos::workspace::app_info_for_pid;
 use crate::traits::{
-    ClipboardRepresentation, ClipboardSnapshot, MissingReason, MissingRepresentation,
+    ActiveAppInfo, ClipboardRepresentation, ClipboardSnapshot, MissingReason, MissingRepresentation,
 };
 
 /// How long to wait for a source app.
@@ -37,7 +39,8 @@ const SUPERSEDED_CHECK: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 struct Partial {
     board: Board,
-    front_pid: i32,
+    /// The app in front, looked up at once because it may quit before its content has arrived.
+    source_app: Option<ActiveAppInfo>,
     /// One entry per slot, `None` until it is accounted for.
     slots: Vec<Option<Result<Vec<u8>, MissingReason>>>,
     current: Option<usize>,
@@ -59,7 +62,7 @@ impl Partial {
         });
         Self {
             board,
-            front_pid,
+            source_app: app_info_for_pid(front_pid),
             slots,
             current: None,
         }
@@ -92,8 +95,7 @@ impl Partial {
         }
     }
 
-    /// The finished snapshot and the process ID of the app that was in front.
-    fn into_snapshot(self) -> (ClipboardSnapshot, i32) {
+    fn into_snapshot(self) -> ClipboardSnapshot {
         let mut slots = self.slots.into_iter();
         let mut items = Vec::with_capacity(self.board.layout.len());
         let mut missing = Vec::new();
@@ -116,15 +118,14 @@ impl Partial {
             }
             items.push(reps);
         }
-        let snapshot = ClipboardSnapshot {
+        ClipboardSnapshot {
             change_count: self.board.change_count,
             items,
             missing,
-            source_app: None,
+            source_app: self.source_app,
             is_internal: self.board.is_internal,
             is_concealed: self.board.is_concealed,
-        };
-        (snapshot, self.front_pid)
+        }
     }
 }
 
@@ -140,7 +141,7 @@ enum RunEnd {
     Unstable,
 }
 
-/// Reads pasteboard `name`. Returns the snapshot without its source app, and that app's process ID.
+/// Reads pasteboard `name`. The source app has no icon yet.
 ///
 /// `change_count` reads the live counter, which is the one `NSPasteboard` call made here outside
 /// the helper. Rune's clipboard watcher already makes it from a background thread.
@@ -152,7 +153,7 @@ pub(super) fn read(
     name: &str,
     budget: Budget,
     change_count: &dyn Fn() -> Option<i64>,
-) -> Result<(ClipboardSnapshot, i32), PlatformError> {
+) -> Result<ClipboardSnapshot, PlatformError> {
     if !can_serve() {
         return Err(PlatformError::Unavailable(
             "this program must call shelf_platform::run_helper_if_requested() first in main".into(),
@@ -160,25 +161,28 @@ pub(super) fn read(
     }
     let mut deadline = Instant::now() + budget.total;
     let mut partial: Option<Partial> = None;
+    let mut superseded = 0;
     loop {
         let resume = partial.as_ref().and_then(|p| {
             let slot = p.first_unread()?;
             Some((p.board.change_count, slot))
         });
-        let helper = Helper::start(name, resume.unwrap_or((0, 0)))?;
+        let (count, slot) = resume.unwrap_or((0, 0));
+        let helper = Helper::start(&read_args(name, count, slot))?;
         let end = helper.run(&mut partial, budget.per_type, deadline, change_count);
         drop(helper);
 
         match (end, partial.as_mut()) {
-            (RunEnd::Unstable, _) => {
-                return Err(PlatformError::Unavailable(
-                    "the clipboard kept changing while it was read".into(),
-                ));
-            }
-            (RunEnd::Superseded, _) => {
+            (RunEnd::Superseded, _) if superseded + 1 < MAX_ATTEMPTS => {
+                superseded += 1;
                 partial = None;
                 deadline = Instant::now() + budget.total;
                 continue;
+            }
+            (RunEnd::Unstable | RunEnd::Superseded, _) => {
+                return Err(PlatformError::Unavailable(
+                    "the clipboard kept changing while it was read".into(),
+                ));
             }
             (_, None) => {
                 return Err(PlatformError::Unavailable(
@@ -210,6 +214,22 @@ pub(super) fn read(
     }
 }
 
+/// Has a helper draw `icon`. `None` if this program cannot start one, or it takes too long.
+pub(super) fn drawn_icon(icon: IconOf<'_>) -> Option<Vec<u8>> {
+    if !can_serve() {
+        return None;
+    }
+    let helper = Helper::start(&draw_args(icon)).ok()?;
+    match helper
+        .frames
+        .as_ref()?
+        .recv_timeout(Budget::DEFAULT.per_type)
+    {
+        Ok(Frame::Data(_, png)) => Some(png),
+        _ => None,
+    }
+}
+
 /// A running helper process and the thread draining its pipe. Killed and reaped on drop.
 struct Helper {
     child: Child,
@@ -222,9 +242,9 @@ impl Helper {
         clippy::disallowed_methods,
         reason = "home(process): one bounded clipboard helper, killed, reaped and joined on drop"
     )]
-    fn start(name: &str, (count, slot): (i64, usize)) -> Result<Self, PlatformError> {
+    fn start(args: &[String]) -> Result<Self, PlatformError> {
         let mut child = Command::new(std::env::current_exe()?)
-            .args(helper_args(name, count, slot))
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -325,5 +345,22 @@ impl Drop for Helper {
         if let Some(reader) = self.reader.take() {
             drop(reader.join());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::workspace::MacWorkspace;
+    use crate::traits::ActiveAppBackend;
+
+    /// An ignored app may quit while its content is on the way, and must still be ignored.
+    #[test]
+    fn the_source_app_is_looked_up_before_the_content_arrives() {
+        let front = MacWorkspace.frontmost_pid().expect("no app is in front");
+        let read = Partial::new(Board::default(), front);
+        let app = read.into_snapshot().source_app.expect("no source app");
+        assert_eq!(app.pid, front);
+        assert!(!app.bundle_id.is_empty());
     }
 }
