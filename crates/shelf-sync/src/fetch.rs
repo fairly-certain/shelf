@@ -1,7 +1,6 @@
 //! Fetching a clip's large content from the device that has it: chunked, resumable, verified, and
 //! with an answer that says why when it cannot be had.
 
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,14 +8,17 @@ use iroh::Endpoint;
 use iroh::endpoint::SendStream;
 use shelf_protocol::{FetchState, ItemId};
 use shelf_store::transfer::FOLDERS_UNSUPPORTED;
-use shelf_store::{ContentPart, ContentSource, MissingPart, Partial, SyncPeerRecord, Unavailable};
+use shelf_store::{
+    ContentPart, ContentSource, MissingPart, Partial, PartialAccess, StoreError, SyncPeerRecord,
+    Unavailable,
+};
 use tokio::time::{Instant, timeout};
 
 use crate::SyncError;
 use crate::engine::{FetchCallback, RPC_TIMEOUT, Session, SyncContext};
 use crate::wire::{
-    FETCH_CHUNK_BYTES, FETCH_FRAME_MAX_BYTES, FetchAnswer, FetchRequest, SyncFrame, read_frame,
-    write_frame,
+    FETCH_CHUNK_BYTES, FETCH_FRAME_MAX_BYTES, FetchAnswer, FetchRequest, SyncFrame,
+    UNANNOUNCED_MAX_BYTES, read_frame, write_frame,
 };
 
 /// Progress is reported at most this often.
@@ -182,7 +184,9 @@ pub(crate) enum PartEnd {
     Busy,
     /// The connection broke. Bytes received so far are kept.
     Lost(SyncError),
-    /// The peer broke the rules, or this device could not store it. Fit to show a person.
+    /// This device could not store it. Worth trying again once that is put right.
+    NotSaved(StoreError),
+    /// The peer broke the rules. Fit to show a person.
     Failed(String),
 }
 
@@ -198,17 +202,15 @@ pub(crate) async fn receive_part(
     receive_part_inner(ctx, session, id, missing, progress)
         .await
         .unwrap_or_else(|err| match err {
-            SyncError::Io(err) => PartEnd::Failed(storage_message(&err)),
-            SyncError::Store(err) => PartEnd::Failed(err.to_string()),
+            SyncError::Io(err) => PartEnd::NotSaved(err.into()),
+            SyncError::Store(err) => PartEnd::NotSaved(err),
             other => PartEnd::Lost(session.explain(other)),
         })
 }
 
-fn storage_message(err: &io::Error) -> String {
-    match err.kind() {
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-            "There is not enough free space on this machine".to_owned()
-        }
+fn storage_message(err: &StoreError) -> String {
+    match err {
+        StoreError::DiskFull => "There is not enough free space on this machine".to_owned(),
         _ => format!("Could not save it on this machine: {err}"),
     }
 }
@@ -221,11 +223,10 @@ async fn receive_part_inner(
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PartEnd, SyncError> {
     let part = missing.part;
-    let path = ctx
-        .with_store(move |store| Ok(store.partial_path(id, part)))
-        .await?;
-    let Some(mut partial) = lock_partial(path).await? else {
-        return Ok(PartEnd::Busy);
+    let mut partial = match open_partial(ctx, id, part).await? {
+        PartialAccess::Open(unread) => blocking(move || unread.read()).await??,
+        PartialAccess::Busy => return Ok(PartEnd::Busy),
+        PartialAccess::Gone => return Ok(PartEnd::DeletedHere),
     };
     let broke_rules = |partial: Partial| async move {
         blocking(move || partial.discard()).await??;
@@ -247,8 +248,17 @@ async fn receive_part_inner(
         };
         write_in_time(write_frame(&mut session.send, &SyncFrame::Fetch(request))).await?;
         let total = match next_frame(session, RPC_TIMEOUT).await? {
+            SyncFrame::FetchAnswer(FetchAnswer::Have { byte_size, .. })
+                if missing.byte_size.is_none() && byte_size > UNANNOUNCED_MAX_BYTES =>
+            {
+                return Ok(PartEnd::Failed(format!(
+                    "The file is larger than the {} GiB Shelf fetches when its size was not known",
+                    UNANNOUNCED_MAX_BYTES / (1024 * 1024 * 1024)
+                )));
+            }
             SyncFrame::FetchAnswer(FetchAnswer::Have { byte_size, offset })
                 if missing.byte_size.is_none_or(|size| size == byte_size)
+                    && offset <= byte_size
                     && (offset == resumed_from || offset == 0) =>
             {
                 if offset != resumed_from {
@@ -293,7 +303,7 @@ async fn receive_part_inner(
             ContentPart::File(_) => hash,
         };
         if partial.hash() == expected {
-            let received = blocking(move || partial.finish(part)).await??;
+            let received = blocking(move || partial.finish()).await??;
             let stored = ctx
                 .with_store(move |store| Ok(store.publish(id, &received)?))
                 .await?;
@@ -329,15 +339,21 @@ async fn refused(partial: Partial, reason: Unavailable) -> Result<PartEnd, SyncE
 }
 
 /// Opens the partial, waiting briefly for a cancelled transfer to let go of it.
-async fn lock_partial(path: std::path::PathBuf) -> Result<Option<Partial>, SyncError> {
+async fn open_partial(
+    ctx: &SyncContext,
+    id: ItemId,
+    part: ContentPart,
+) -> Result<PartialAccess, SyncError> {
     for _ in 0..20 {
-        let path = path.clone();
-        if let Some(partial) = blocking(move || Partial::open(path)).await?? {
-            return Ok(Some(partial));
+        let access = ctx
+            .with_store(move |store| Ok(store.open_partial(id, part)?))
+            .await?;
+        if !matches!(access, PartialAccess::Busy) {
+            return Ok(access);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Ok(None)
+    Ok(PartialAccess::Busy)
 }
 
 /// Reports a fetch's overall progress at a rate a person can follow.
@@ -426,7 +442,9 @@ pub(crate) async fn fetch_item(
         id,
         on_update: Arc::clone(on_update),
         done: 0,
-        total: missing.iter().filter_map(|m| m.byte_size).sum(),
+        total: missing
+            .iter()
+            .fold(0, |sum, m| sum.saturating_add(m.byte_size.unwrap_or(0))),
         reported: None,
     };
     let mut lines: Vec<Line> = peers.into_iter().map(Line::new).collect();
@@ -502,6 +520,11 @@ impl Tally {
             PartEnd::No(Unavailable::Elsewhere) => self.gone |= from_origin,
             PartEnd::No(Unavailable::Refused(message)) | PartEnd::Failed(message) => {
                 self.failure.get_or_insert(message);
+            }
+            PartEnd::NotSaved(err) => {
+                return Some(FetchState::Failed {
+                    message: storage_message(&err),
+                });
             }
             PartEnd::Lost(
                 err @ (SyncError::VersionMismatch { .. } | SyncError::NotApproved { .. }),

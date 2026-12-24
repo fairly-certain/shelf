@@ -79,11 +79,17 @@ pub fn run(ops: &mut ShelfOps<'_>, command: &Command, args: &Args) -> Result<Rep
             Reply::new(&item, format!("{word} {}\n", item.id))
         }
         "delete" => {
-            let id = ops.delete(id)?;
-            Reply::new(
+            let (id, unfinished) = ops.delete(id)?;
+            let mut reply = Reply::new(
                 &serde_json::json!({ "deleted_id": id }),
                 format!("deleted {id}\n"),
-            )
+            )?;
+            if let Some(why) = unfinished {
+                reply.notes.push(format!(
+                    "traces of it are still on this disk ({why}); Shelf removes them as soon as it can"
+                ));
+            }
+            Ok(reply)
         }
         "status" => {
             let status = ops.status()?;
@@ -132,7 +138,6 @@ fn find(
         count("limit", DEFAULT_LIMIT),
         count("offset", 0),
         action,
-        Some(words).filter(|w| !w.is_empty()),
     )?;
     let mut reply = Reply::new(
         &found,

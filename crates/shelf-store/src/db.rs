@@ -1,27 +1,30 @@
 //! SQLite WAL + external-content FTS5 store, source-app cache, settings, and append-only
 //! `sync_ops` journal (designated `home(sqlite)` for workspace lints).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use rusqlite::types::ValueRef;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
 use shelf_core::{
-    AgentAction, AgentAuditEntry, AgentPolicy, Clock, MergeOutcome, PrivacyPolicy, apply_sync_op,
+    AgentAction, AgentAuditEntry, AgentPolicy, Clock, PrivacyPolicy, TIME_ALLOWANCE_MS, hash_bytes,
 };
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
-    SourceAppMeta, SyncOp, SyncOpKind,
+    SourceAppMeta, SyncOp, SyncOpKind, TextMeta,
 };
 
 use crate::StoreError;
 use crate::blobs::{BlobStore, StagedFile};
-use crate::durable::write_all_atomic;
-use crate::erase::{erase_in_tx, is_erased, is_referenced, remember_tombstone};
-use crate::schema::{self, SCHEMA_VERSION, free_recency, set_blob_refs};
+use crate::erase::is_erased;
+use crate::landing::{self, Landing};
+use crate::remote::heard_so_far;
+use crate::schema::{self, SCHEMA_VERSION, add_refs, free_recency};
 
 /// Settings key storing serialized [`AgentPolicy`].
 const SETTING_AGENT_POLICY: &str = "agent_policy";
@@ -116,8 +119,9 @@ pub struct SyncPeerRecord {
     /// When a person approved this pairing (Unix ms). `None` is a request still waiting for one,
     /// and nothing flows in either direction until then.
     pub approved_at_ms: Option<u64>,
-    /// Why the last contact failed when a person has to do something about it (update Shelf, or
-    /// approve this device on the other machine). Cleared by the next good contact.
+    /// What a person should know about the last contact: why it failed when they have to do something
+    /// about it (update Shelf, approve this device on the other machine, free some space), or that
+    /// something was left behind. Cleared by the next contact with nothing to say.
     pub last_error: Option<String>,
 }
 
@@ -153,13 +157,13 @@ pub enum RemoteApplyOutcome {
 }
 
 /// Outcome of applying a batch of remote [`SyncOp`]s inside a single SQLite transaction.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RemoteBatchOutcome {
     pub applied: u32,
     pub ignored: u32,
     pub max_seq: i64,
-    /// Items inserted or updated and still present once the whole batch was applied.
-    pub applied_items: Vec<ClipItem>,
+    /// Content of the clips the batch added, or named again, that has not arrived for them yet.
+    pub still_missing: Vec<(ItemId, RepresentationMeta)>,
 }
 
 /// Aggregate storage diagnostics.
@@ -180,8 +184,7 @@ pub struct ShelfStore {
     pub(crate) conn: Connection,
     pub(crate) blobs: BlobStore,
     pub(crate) db_path: PathBuf,
-    pub(crate) hlc: Hlc,
-    pub(crate) op_counter: u64,
+    pub(crate) device_id: DeviceId,
 }
 
 impl ShelfStore {
@@ -208,14 +211,17 @@ impl ShelfStore {
             });
         }
         schema::upgrade(&mut conn, &blobs)?;
+        if blobs.has_unfinished()
+            && let Ok(_lock) = conn.transaction()
+        {
+            drop(blobs.clear_unfinished());
+        }
 
-        let latest_hlc = load_latest_hlc(&conn, &device_id)?;
         Ok(Self {
             conn,
             blobs,
             db_path,
-            hlc: latest_hlc,
-            op_counter: 0,
+            device_id,
         })
     }
 
@@ -231,9 +237,18 @@ impl ShelfStore {
         &self.db_path
     }
 
-    /// Upserts a source application record (`apps` table).
-    pub fn upsert_app(&self, app: &SourceAppMeta, updated_at_ms: u64) -> Result<(), StoreError> {
-        upsert_app_in_conn(&self.conn, app, updated_at_ms)
+    /// Upserts a source application record (`apps` table) together with its icon.
+    pub fn upsert_app(
+        &self,
+        app: &SourceAppMeta,
+        icon: &[StagedFile],
+        updated_at_ms: u64,
+    ) -> Result<(), StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut landing = Landing::plan(&tx, icon)?;
+        upsert_app_in_conn(&tx, app, updated_at_ms)?;
+        landing.write(&tx, &self.blobs)?;
+        landing::commit(tx, landing)
     }
 
     /// Inserts or deduplicates a single clipboard item and appends a `sync_ops` journal entry when
@@ -247,84 +262,58 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<(ItemId, bool), StoreError> {
         let tx = self.conn.transaction()?;
-        let res = insert_item_in_tx(&tx, &mut self.hlc, &mut self.op_counter, item, mode, clock)?;
+        let res = insert_item_in_tx(&tx, &self.device_id, item, mode, clock)?;
         tx.commit()?;
         Ok(res)
     }
 
-    /// Stores one capture: its files, then its row, under one lock and with one flush.
-    ///
-    /// The files reach the drive before the row is committed, so a crash can leave a file without a
-    /// row but never a row without its file. Holding the lock throughout keeps an erase in another
-    /// process from removing a file between the two.
+    /// Stores one capture, its row and its files, under one lock and with one flush.
     pub(crate) fn insert_capture(
         &mut self,
         item: &ClipItem,
         files: &[StagedFile],
         clock: &dyn Clock,
     ) -> Result<(ItemId, bool), StoreError> {
-        let tx = self.conn.transaction()?;
-        let mut missing: Vec<(&Path, &[u8])> = Vec::new();
-        for file in files {
-            // Only a file that a committed row relies on is known to have reached the drive.
-            let settled = file.path.exists() && is_referenced(&tx, file.hash, file.role)?;
-            if !settled && missing.iter().all(|(path, _)| *path != file.path) {
-                missing.push((&file.path, &file.bytes));
+        let tx = schema::begin_capture(&self.conn)?;
+        let mut landing = Landing::plan(&tx, files)?;
+        let (id, deduplicated) =
+            insert_item_in_tx(&tx, &self.device_id, item, DedupeMode::BumpExisting, clock)?;
+        if deduplicated {
+            // The clip may have come from another device without its content. Now that is here.
+            if let Some(seq) = item_seq(&tx, &id.to_string())? {
+                add_refs(&tx, seq, &item.representations, Some(&item.details))?;
+            }
+            if item.is_saved {
+                set_saved_in_tx(&tx, &self.device_id, id, true, clock)?;
             }
         }
-        let written_before: Vec<bool> = missing.iter().map(|(path, _)| path.exists()).collect();
-        let result = (|| -> Result<(ItemId, bool), StoreError> {
-            if !missing.is_empty() {
-                write_all_atomic(&missing)?;
-            }
-            let (id, deduplicated) = insert_item_in_tx(
-                &tx,
-                &mut self.hlc,
-                &mut self.op_counter,
-                item,
-                DedupeMode::BumpExisting,
-                clock,
-            )?;
-            if deduplicated && item.is_saved {
-                set_saved_in_tx(&tx, &mut self.hlc, &mut self.op_counter, id, true, clock)?;
-            }
-            Ok((id, deduplicated))
-        })();
-        // Take the files back while the lock still keeps every other process from relying on them.
-        // Dropping the transaction then undoes the rest.
-        let result = result.and_then(|stored| {
-            tx.execute_batch("COMMIT")?;
-            Ok(stored)
-        });
-        if result.is_err() {
-            for ((path, _), existed) in missing.iter().zip(written_before) {
-                if !existed {
-                    drop(std::fs::remove_file(path));
-                }
-            }
-        }
-        result
+        landing.write(&tx, &self.blobs)?;
+        landing::commit(tx, landing)?;
+        Ok((id, deduplicated))
     }
 
-    /// Inserts a batch of items inside one SQLite transaction (fast path for Paste migration and
-    /// initial sync catch-up).
+    /// Inserts a batch of items inside one SQLite transaction (fast path for Paste migration), and
+    /// those of `files` that they need. A clip erased earlier stays away, and so do its files.
     ///
     /// Returns `(inserted_count, deduplicated_count)`.
     pub fn insert_batch(
         &mut self,
         items: &[ClipItem],
+        files: &[StagedFile],
         mode: DedupeMode,
         clock: &dyn Clock,
         record_sync_ops: bool,
     ) -> Result<(u64, u64), StoreError> {
         let tx = self.conn.transaction()?;
+        let mut landing = Landing::plan(&tx, files)?;
         let mut inserted = 0u64;
         let mut deduped = 0u64;
         for item in items {
             let (_, was_deduped) = if record_sync_ops {
-                insert_item_in_tx(&tx, &mut self.hlc, &mut self.op_counter, item, mode, clock)?
+                insert_item_in_tx(&tx, &self.device_id, item, mode, clock)?
             } else {
-                insert_item_no_op_in_tx(&tx, item, mode)?
+                let (id, placed) = insert_item_no_op_in_tx(&tx, item, mode, clock.now_unix_ms())?;
+                (id, placed != Placed::New)
             };
             if was_deduped {
                 deduped += 1;
@@ -332,7 +321,8 @@ impl ShelfStore {
                 inserted += 1;
             }
         }
-        tx.commit()?;
+        landing.write(&tx, &self.blobs)?;
+        landing::commit(tx, landing)?;
         Ok((inserted, deduped))
     }
 
@@ -362,11 +352,11 @@ impl ShelfStore {
             params![from, to, i64::try_from(limit).unwrap_or(i64::MAX)],
             |r| r.get::<_, String>(0),
         )?;
-        let mut ids = Vec::new();
-        for id in rows {
-            ids.push(ItemId::from_str(&id?)?);
-        }
-        Ok(ids)
+        let ids = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| ItemId::from_str(id).ok())
+            .collect())
     }
 
     /// Loads [`PrivacyPolicy`] merging default password-manager ignores with any user-configured
@@ -397,6 +387,9 @@ impl ShelfStore {
     }
 
     /// Appends an entry to the `agent_audit` log for visibility into local agent pasteboard access.
+    ///
+    /// `detail` must not repeat what was searched for or found. The log outlives the clips, and
+    /// words typed to find a clip are often the clip.
     pub fn record_agent_audit(
         &self,
         agent_name: &str,
@@ -457,14 +450,7 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<bool, StoreError> {
         let tx = self.conn.transaction()?;
-        let changed = set_saved_in_tx(
-            &tx,
-            &mut self.hlc,
-            &mut self.op_counter,
-            id,
-            is_saved,
-            clock,
-        )?;
+        let changed = set_saved_in_tx(&tx, &self.device_id, id, is_saved, clock)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -492,7 +478,9 @@ impl ShelfStore {
              FROM sync_ops
              WHERE seq > ?1
                AND (?2 IS NULL OR hlc_device != ?2)
-               AND coalesce(json_extract(payload_json, '$.kind.item.is_local_only'), 0) = 0
+               AND CASE WHEN json_valid(payload_json)
+                   THEN coalesce(json_extract(payload_json, '$.kind.item.is_local_only'), 0) = 0
+                   ELSE 0 END
              ORDER BY seq ASC
              LIMIT ?3",
         )?;
@@ -507,7 +495,10 @@ impl ShelfStore {
         let mut out = Vec::new();
         for row in rows {
             let (seq, json) = row?;
-            let op: SyncOp = serde_json::from_str(&json)?;
+            // One operation that another version wrote must not hold up all the others for good.
+            let Ok(op) = serde_json::from_str::<SyncOp>(&json) else {
+                continue;
+            };
             if matches!(&op.kind, SyncOpKind::InsertItem { item } if item.is_local_only) {
                 continue;
             }
@@ -538,67 +529,6 @@ impl ShelfStore {
             Some((Some(since), false)) => ShareState::Hidden {
                 since_ms: u64::try_from(since).unwrap_or(0),
             },
-        })
-    }
-
-    /// Reconciles a single remote [`SyncOp`] into local SQLite state using deterministic HLC
-    /// ordering without appending a duplicate `sync_ops` row (preventing peer echo loops).
-    pub fn apply_remote_sync_op(
-        &mut self,
-        op: &SyncOp,
-        clock: &dyn Clock,
-    ) -> Result<RemoteApplyOutcome, StoreError> {
-        let now = clock.now_unix_ms();
-        let tx = self.conn.transaction()?;
-        let outcome = apply_remote_sync_op_in_tx(&tx, op, now)?;
-        tx.commit()?;
-        self.hlc = self.hlc.merge(now, &op.hlc);
-        // The ops are applied. Files that could not go yet stay queued for the timer to retry.
-        drop(self.finish_erasing());
-        Ok(match outcome {
-            RemoteChange::Ignored => RemoteApplyOutcome::Ignored,
-            RemoteChange::Stored(_) | RemoteChange::Erased => RemoteApplyOutcome::Applied,
-        })
-    }
-
-    /// Reconciles a batch of remote `(seq, SyncOp)` pairs inside ONE SQLite transaction without
-    /// echoing duplicate `sync_ops` rows.
-    pub fn apply_remote_sync_ops_batch(
-        &mut self,
-        ops: &[(i64, SyncOp)],
-        clock: &dyn Clock,
-    ) -> Result<RemoteBatchOutcome, StoreError> {
-        let now = clock.now_unix_ms();
-        let tx = self.conn.transaction()?;
-        let mut applied = 0u32;
-        let mut ignored = 0u32;
-        let mut max_seq = 0i64;
-        let mut applied_items = Vec::new();
-        for (seq, op) in ops {
-            max_seq = max_seq.max(*seq);
-            match apply_remote_sync_op_in_tx(&tx, op, now)? {
-                RemoteChange::Stored(item) => {
-                    applied += 1;
-                    applied_items.push(*item);
-                }
-                RemoteChange::Erased => {
-                    applied += 1;
-                    applied_items.retain(|item: &ClipItem| item.id != op.item_id);
-                }
-                RemoteChange::Ignored => ignored += 1,
-            }
-        }
-        tx.commit()?;
-        for (_, op) in ops {
-            self.hlc = self.hlc.merge(now, &op.hlc);
-        }
-        // The ops are applied. Files that could not go yet stay queued for the timer to retry.
-        drop(self.finish_erasing());
-        Ok(RemoteBatchOutcome {
-            applied,
-            ignored,
-            max_seq,
-            applied_items,
         })
     }
 
@@ -815,37 +745,38 @@ impl ShelfStore {
         Ok(())
     }
 
-    /// Updates an item's structured details, title, and preview text (used by background thumbnail
-    /// generation and repair passes).
+    /// Updates an item's structured details, title, and preview text together with the thumbnail
+    /// they name (used by the repair pass). Returns `false` when the item is gone.
     pub fn update_item_metadata(
         &mut self,
         id: ItemId,
         details: &ItemDetails,
         title: Option<&str>,
         preview_text: &str,
+        thumb: &[StagedFile],
     ) -> Result<bool, StoreError> {
-        let id_str = id.to_string();
         let tx = self.conn.transaction()?;
-        let Some(item) = read_item(&tx, &id_str)? else {
+        let mut landing = Landing::plan(&tx, thumb)?;
+        let Some(seq) = item_seq(&tx, &id.to_string())? else {
             return Ok(false);
         };
         tx.execute(
-            "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3 WHERE id = ?4",
-            params![serde_json::to_string(details)?, title, preview_text, id_str],
+            "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3 WHERE seq = ?4",
+            params![serde_json::to_string(details)?, title, preview_text, seq],
         )?;
-        let seq = item_seq(&tx, &id_str)?;
-        set_blob_refs(&tx, seq, &item.representations, Some(details))?;
-        tx.commit()?;
+        add_refs(&tx, seq, &[], Some(details))?;
+        landing.write(&tx, &self.blobs)?;
+        landing::commit(tx, landing)?;
         Ok(true)
     }
 
     /// Returns all active image items whose `thumb_hash` is currently unset.
     pub fn list_images_missing_thumbs(&self) -> Result<Vec<ClipItem>, StoreError> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-             WHERE i.deleted_at_ms IS NULL
+            "{} WHERE i.deleted_at_ms IS NULL
                AND i.kind = 'image'
-               AND i.details_json LIKE '%\"thumb_hash\":null%'"
+               AND i.details_json LIKE '%\"thumb_hash\":null%'",
+            select_items()
         ))?;
         let rows = stmt.query_map([], row_to_clip_item)?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1109,115 +1040,6 @@ fn audit_peer(
     Ok(())
 }
 
-/// What a remote op did to the local store.
-enum RemoteChange {
-    Stored(Box<ClipItem>),
-    Erased,
-    Ignored,
-}
-
-fn apply_remote_sync_op_in_tx(
-    tx: &Transaction<'_>,
-    op: &SyncOp,
-    now_ms: u64,
-) -> Result<RemoteChange, StoreError> {
-    let id_str = op.item_id.to_string();
-    let existing = read_item(tx, &id_str)?;
-    if existing.as_ref().is_some_and(|item| item.is_local_only) || is_erased(tx, &id_str)? {
-        return Ok(RemoteChange::Ignored);
-    }
-    let existing_hlc: Option<Hlc> = tx
-        .query_row(
-            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device
-             FROM item_sync_state WHERE item_id = ?1",
-            params![id_str],
-            |r| {
-                Ok(Hlc::new(
-                    u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    u16::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                    DeviceId::new(r.get::<_, String>(2)?),
-                ))
-            },
-        )
-        .optional()?;
-
-    let change = match apply_sync_op(existing.as_ref(), existing_hlc.as_ref(), op) {
-        MergeOutcome::Ignored => return Ok(RemoteChange::Ignored),
-        MergeOutcome::Erased => {
-            if erase_in_tx(tx, op.item_id, now_ms)?.is_some() {
-                RemoteChange::Erased
-            } else {
-                // The delete overtook the clip. Remember it, so the clip is refused when it comes.
-                remember_tombstone(tx, &id_str, now_ms)?;
-                RemoteChange::Ignored
-            }
-        }
-        MergeOutcome::Updated(next) => {
-            if existing.is_some() {
-                update_item_row(tx, &next)?;
-            } else {
-                insert_item_row(tx, &next)?;
-            }
-            RemoteChange::Stored(next)
-        }
-    };
-    if existing_hlc.is_none_or(|current| op.hlc > current) {
-        record_item_hlc(tx, &id_str, &op.hlc)?;
-    }
-    Ok(change)
-}
-
-fn record_item_hlc(conn: &Connection, id: &str, hlc: &Hlc) -> Result<(), StoreError> {
-    conn.prepare_cached(
-        "INSERT INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(item_id) DO UPDATE SET
-             last_hlc_wall = excluded.last_hlc_wall,
-             last_hlc_counter = excluded.last_hlc_counter,
-             last_hlc_device = excluded.last_hlc_device",
-    )?
-    .execute(params![
-        id,
-        to_i64(hlc.wall_ms),
-        i64::from(hlc.counter),
-        hlc.device_id.as_str(),
-    ])?;
-    Ok(())
-}
-
-fn load_latest_hlc(conn: &Connection, device_id: &DeviceId) -> Result<Hlc, StoreError> {
-    let op_row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT hlc_wall_ms, hlc_counter FROM sync_ops
-             ORDER BY hlc_wall_ms DESC, hlc_counter DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let state_row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT last_hlc_wall, last_hlc_counter FROM item_sync_state
-             ORDER BY last_hlc_wall DESC, last_hlc_counter DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let best = match (op_row, state_row) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    match best {
-        Some((wall, counter)) => Ok(Hlc::new(
-            u64::try_from(wall).unwrap_or(0),
-            u16::try_from(counter).unwrap_or(0),
-            device_id.clone(),
-        )),
-        None => Ok(Hlc::new(0, 0, device_id.clone())),
-    }
-}
-
 fn upsert_app_in_conn(
     conn: &Connection,
     app: &SourceAppMeta,
@@ -1246,39 +1068,88 @@ fn upsert_app_in_conn(
 
 fn insert_item_in_tx(
     tx: &Transaction<'_>,
-    hlc: &mut Hlc,
-    op_counter: &mut u64,
+    device: &DeviceId,
     item: &ClipItem,
     mode: DedupeMode,
     clock: &dyn Clock,
 ) -> Result<(ItemId, bool), StoreError> {
-    let (stored_id, was_deduped) = insert_item_no_op_in_tx(tx, item, mode)?;
-    if !item.is_local_only && !was_deduped {
-        append_sync_op(
-            tx,
-            hlc,
-            op_counter,
-            clock.now_unix_ms(),
-            stored_id,
-            &SyncOpKind::InsertItem {
-                item: Box::new(item.clone()),
-            },
-        )?;
+    let now_ms = clock.now_unix_ms();
+    let (stored_id, placed) = insert_item_no_op_in_tx(tx, item, mode, now_ms)?;
+    let op = match placed {
+        Placed::Known => None,
+        _ if item.is_local_only => None,
+        Placed::New => announcement(tx, stored_id)?,
+        Placed::Bumped { at_ms } => {
+            // Only the latest use counts, so the journal need not remember the others.
+            tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind = 'used'")?
+                .execute(params![stored_id.to_string()])?;
+            Some(announcement(tx, stored_id)?.unwrap_or(SyncOpKind::Used { at_ms }))
+        }
+    };
+    if let Some(op) = op {
+        append_sync_op(tx, device, now_ms, stored_id, op)?;
     }
-    Ok((stored_id, was_deduped))
+    Ok((stored_id, placed != Placed::New))
+}
+
+/// The whole clip, for a clip of this device that others have not been told of: a new one, or an
+/// imported one used or starred for the first time.
+///
+/// A clip from another device is never announced here. What is in the journal counts as captured on
+/// this machine, and its files may be read. Neither is one this build can read only in part, because
+/// the others would take what is left for all there is.
+fn announcement(tx: &Transaction<'_>, id: ItemId) -> Result<Option<SyncOpKind>, StoreError> {
+    let id = id.to_string();
+    let untold: Option<bool> = tx
+        .prepare_cached(
+            "SELECT NOT received AND NOT EXISTS (
+                 SELECT 1 FROM sync_ops WHERE item_id = ?1 AND op_kind = 'insert_item')
+             FROM items WHERE id = ?1",
+        )?
+        .query_row(params![id], |r| r.get(0))
+        .optional()?;
+    if untold != Some(true) {
+        return Ok(None);
+    }
+    let read = tx
+        .prepare_cached(&format!("{} WHERE i.id = ?1", select_items()))?
+        .query_row(params![id], read_row)?;
+    Ok(match read {
+        (item, true) => Some(SyncOpKind::InsertItem {
+            item: Box::new(item),
+        }),
+        (_, false) => None,
+    })
+}
+
+/// Where an inserted item ended up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    New,
+    /// The same content was already here and moved to the top, as used at this time.
+    Bumped {
+        at_ms: u64,
+    },
+    /// Already here, or erased before. Nothing changed.
+    Known,
 }
 
 fn insert_item_no_op_in_tx(
     tx: &Transaction<'_>,
     item: &ClipItem,
     mode: DedupeMode,
-) -> Result<(ItemId, bool), StoreError> {
+    now_ms: u64,
+) -> Result<(ItemId, Placed), StoreError> {
+    let mut item = Cow::Borrowed(item);
     if mode == DedupeMode::BumpExisting {
-        let existing: Option<(i64, String, i64)> = tx
+        let at_ms = next_use(tx, &item.origin_device, now_ms)?;
+        item.to_mut().updated_at_ms = at_ms;
+        let existing: Option<(i64, String, String)> = tx
             .prepare_cached(
-                "SELECT seq, id, updated_at_ms FROM items
+                // The same path on another machine is another file.
+                "SELECT seq, id, representations_json FROM items
                  WHERE content_hash = ?1 AND kind = ?2 AND is_local_only = ?3
-                   AND deleted_at_ms IS NULL
+                   AND deleted_at_ms IS NULL AND NOT (received AND kind = 'file')
                  ORDER BY updated_at_ms DESC LIMIT 1",
             )?
             .query_row(
@@ -1290,18 +1161,19 @@ fn insert_item_no_op_in_tx(
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some((seq, id, last_used)) = existing {
+        // Another device can claim any digest for a clip, so look at what it is made of too.
+        if let Some((seq, id, reps)) = existing
+            && serde_json::from_str::<Vec<RepresentationMeta>>(&reps).is_ok_and(|reps| {
+                reps.iter()
+                    .map(|rep| rep.blob_hash)
+                    .eq(item.representations.iter().map(|rep| rep.blob_hash))
+            })
+        {
             if let Some(app) = &item.source_app {
-                upsert_app_in_conn(tx, app, item.updated_at_ms)?;
+                upsert_app_in_conn(tx, app, now_ms)?;
             }
-            let used = to_i64(item.updated_at_ms);
-            if used > last_used {
-                tx.prepare_cached(
-                    "UPDATE items SET updated_at_ms = ?1, recency = ?2 WHERE seq = ?3",
-                )?
-                .execute(params![used, free_recency(tx, used)?, seq])?;
-            }
-            return Ok((ItemId::from_str(&id)?, true));
+            set_used(tx, seq, to_i64(at_ms))?;
+            return Ok((ItemId::from_str(&id)?, Placed::Bumped { at_ms }));
         }
     }
 
@@ -1310,14 +1182,69 @@ fn insert_item_no_op_in_tx(
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)")?
         .query_row(params![id], |r| r.get(0))?;
     if known || is_erased(tx, &id)? {
-        return Ok((item.id, true));
+        return Ok((item.id, Placed::Known));
     }
-    insert_item_row(tx, item)?;
-    Ok((item.id, false))
+    if let Some(heard) = heard_so_far(tx, &id)? {
+        let item = item.to_mut();
+        item.is_saved = heard.star_or(item.is_saved);
+        item.updated_at_ms = item.updated_at_ms.max(heard.used_ms);
+    }
+    let seq = insert_item_row(tx, &item, false)?;
+    add_refs(tx, seq, &item.representations, Some(&item.details))?;
+    Ok((item.id, Placed::New))
 }
 
-/// Adds a row with its place in the order of use, its index entry and its file references.
-fn insert_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<(), StoreError> {
+/// The time to record for a clip used now: after every other use, whatever the clocks said, so that
+/// what was just copied is on top here and on every device that hears of both. When that has to be
+/// later than now, each device keeps to milliseconds of its own, so that two never pick the same.
+///
+/// A clock that was ahead and has been put right leaves a few clips with times to come. They are
+/// given the present instead, here and in what other devices have yet to hear. When most of the
+/// history is in the future it is this clock that is wrong now, and times that were right stay.
+fn next_use(tx: &Transaction<'_>, device: &DeviceId, now_ms: u64) -> Result<u64, StoreError> {
+    let latest = || -> Result<i64, StoreError> {
+        Ok(tx
+            .prepare_cached("SELECT coalesce(max(recency), 0) FROM items")?
+            .query_row([], |r| r.get(0))?)
+    };
+    let limit = to_i64(now_ms.saturating_add(TIME_ALLOWANCE_MS));
+    if latest()? > limit {
+        let ahead: Vec<(i64, String)> = tx
+            .prepare("SELECT seq, id FROM items WHERE recency > ?1 ORDER BY recency DESC")?
+            .query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let all: usize = tx.query_row("SELECT count(*) FROM items", [], |r| r.get(0))?;
+        if ahead.len() <= 10 || ahead.len() * 2 < all {
+            for (back, (seq, id)) in (1..).zip(ahead) {
+                let at_ms = to_i64(now_ms) - back;
+                set_used(tx, seq, at_ms)?;
+                tx.execute(
+                    "UPDATE sync_ops SET payload_json = json_replace(payload_json,
+                         '$.kind.at_ms', ?1, '$.kind.item.updated_at_ms', ?1)
+                     WHERE item_id = ?2 AND op_kind IN ('insert_item', 'used')
+                         AND json_valid(payload_json)",
+                    params![at_ms, id],
+                )?;
+            }
+        }
+    }
+    let latest = u64::try_from(latest()?).unwrap_or(0);
+    if now_ms > latest {
+        return Ok(now_ms);
+    }
+    let own = u64::from(hash_bytes(device.as_str().as_bytes()).0[0]);
+    let next = latest.saturating_add(1);
+    Ok(next.saturating_add((own + 256 - next % 256) % 256))
+}
+
+/// Adds a row with its place in the order of use and its index entry, and returns its `seq`. Which
+/// files it needs is recorded separately, once they are known to be here. `received` says that the
+/// clip came from another device, and is never taken from anything that device said.
+pub(crate) fn insert_item_row(
+    tx: &Transaction<'_>,
+    item: &ClipItem,
+    received: bool,
+) -> Result<i64, StoreError> {
     if let Some(app) = &item.source_app {
         upsert_app_in_conn(tx, app, item.updated_at_ms)?;
     }
@@ -1326,8 +1253,10 @@ fn insert_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<(), StoreErr
         "INSERT INTO items (
              id, created_at_ms, updated_at_ms, origin_device, kind, details_json, title,
              preview_text, search_text, content_hash, source_bundle_id, source_name,
-             representations_json, is_saved, is_local_only, deleted_at_ms, source_url, recency
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             representations_json, is_saved, is_local_only, deleted_at_ms, source_url, recency,
+             received
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+             ?19)",
     )?
     .execute(params![
         item.id.to_string(),
@@ -1348,58 +1277,24 @@ fn insert_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<(), StoreErr
         item.deleted_at_ms.map(to_i64),
         item.source_url,
         free_recency(tx, used)?,
+        received,
     ])?;
-    let seq = tx.last_insert_rowid();
-    set_blob_refs(tx, seq, &item.representations, Some(&item.details))
+    Ok(tx.last_insert_rowid())
 }
 
-/// Rewrites an existing row from `item`, keeping its place unless it was used more recently.
-fn update_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<(), StoreError> {
-    if let Some(app) = &item.source_app {
-        upsert_app_in_conn(tx, app, item.updated_at_ms)?;
-    }
-    let id = item.id.to_string();
-    let (seq, last_used): (i64, i64) = tx.query_row(
-        "SELECT seq, updated_at_ms FROM items WHERE id = ?1",
-        params![id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let used = to_i64(item.updated_at_ms);
-    if used != last_used {
-        tx.execute(
-            "UPDATE items SET updated_at_ms = ?1, recency = ?2 WHERE seq = ?3",
-            params![used, free_recency(tx, used)?, seq],
-        )?;
-    }
-    tx.execute(
-        "UPDATE items SET
-             kind = ?1, details_json = ?2, title = ?3, preview_text = ?4, search_text = ?5,
-             content_hash = ?6, source_bundle_id = ?7, source_name = ?8,
-             representations_json = ?9, is_saved = ?10, deleted_at_ms = ?11, source_url = ?12
-         WHERE seq = ?13",
-        params![
-            item.kind.as_str(),
-            serde_json::to_string(&item.details)?,
-            item.title,
-            item.preview_text,
-            item.search_text,
-            item.content_hash.to_hex(),
-            item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
-            item.source_app.as_ref().map_or("", |a| a.name.as_str()),
-            serde_json::to_string(&item.representations)?,
-            item.is_saved,
-            item.deleted_at_ms.map(to_i64),
-            item.source_url,
-            seq,
-        ],
-    )?;
-    set_blob_refs(tx, seq, &item.representations, Some(&item.details))
+/// Moves a clip to where a use at `used_ms` puts it. It cannot have been made after that.
+pub(crate) fn set_used(tx: &Transaction<'_>, seq: i64, used_ms: i64) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "UPDATE items SET updated_at_ms = ?1, created_at_ms = min(created_at_ms, ?1), recency = ?2
+         WHERE seq = ?3",
+    )?
+    .execute(params![used_ms, free_recency(tx, used_ms)?, seq])?;
+    Ok(())
 }
 
 fn set_saved_in_tx(
     tx: &Transaction<'_>,
-    hlc: &mut Hlc,
-    op_counter: &mut u64,
+    device: &DeviceId,
     id: ItemId,
     is_saved: bool,
     clock: &dyn Clock,
@@ -1413,103 +1308,108 @@ fn set_saved_in_tx(
         )
         .optional()?;
     if is_local_only == Some(false) {
-        append_sync_op(
-            tx,
-            hlc,
-            op_counter,
-            clock.now_unix_ms(),
-            id,
-            &SyncOpKind::SetSaved { is_saved },
-        )?;
+        let op = announcement(tx, id)?.unwrap_or(SyncOpKind::SetSaved { is_saved });
+        append_sync_op(tx, device, clock.now_unix_ms(), id, op)?;
     }
     Ok(is_local_only.is_some())
 }
 
-fn read_item(conn: &Connection, id: &str) -> Result<Option<ClipItem>, StoreError> {
-    conn.prepare_cached(&format!(
-        "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-         WHERE i.id = ?1"
-    ))?
-    .query_row(params![id], row_to_clip_item)
-    .optional()
-    .map_err(StoreError::from)
+pub(crate) fn read_item(conn: &Connection, id: &str) -> Result<Option<ClipItem>, StoreError> {
+    conn.prepare_cached(&format!("{} WHERE i.id = ?1", select_items()))?
+        .query_row(params![id], row_to_clip_item)
+        .optional()
+        .map_err(StoreError::from)
 }
 
-fn item_seq(conn: &Connection, id: &str) -> Result<i64, StoreError> {
-    Ok(
-        conn.query_row("SELECT seq FROM items WHERE id = ?1", params![id], |r| {
-            r.get(0)
-        })?,
-    )
+pub(crate) fn item_seq(conn: &Connection, id: &str) -> Result<Option<i64>, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT seq FROM items WHERE id = ?1")?
+        .query_row(params![id], |r| r.get(0))
+        .optional()?)
 }
 
-fn os_random_10_bytes(counter: u64) -> [u8; 10] {
+fn os_random_10_bytes() -> [u8; 10] {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
 
-    let mut h1 = RandomState::new().build_hasher();
-    h1.write_u64(counter);
-    let a = h1.finish().to_be_bytes();
-    let mut h2 = RandomState::new().build_hasher();
-    h2.write_u32(std::process::id());
-    h2.write_u64(counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let b = h2.finish().to_be_bytes();
-    let mut out = [0u8; 10];
-    out[..8].copy_from_slice(&a);
-    out[8..10].copy_from_slice(&b[..2]);
+    // Every `RandomState` has keys of its own, so hashing nothing gives a new number each time.
+    let mut out = [0; 10];
+    for part in out.chunks_mut(8) {
+        let random = RandomState::new().build_hasher().finish().to_be_bytes();
+        part.copy_from_slice(&random[..part.len()]);
+    }
     out
 }
 
+/// Writes one operation to the journal.
+///
+/// Only the star needs a logical clock, and each clip has its own: an edit counts for more than
+/// every edit of that clip known here, and otherwise carries this machine's time. A time that was
+/// wrong once stays with the clips that were starred or captured then.
 pub(crate) fn append_sync_op(
     tx: &Transaction<'_>,
-    hlc: &mut Hlc,
-    op_counter: &mut u64,
+    device: &DeviceId,
     now_ms: u64,
     item_id: ItemId,
-    kind: &SyncOpKind,
+    kind: SyncOpKind,
 ) -> Result<(), StoreError> {
-    // Re-synchronise with the highest persisted HLC inside the write transaction so concurrent
-    // local processes (CLI + desktop) remain strictly monotonic without colliding.
-    let db_hlc = load_latest_hlc(tx, &hlc.device_id)?;
-    let merged = hlc.merge(now_ms, &db_hlc);
-    let next_hlc = merged.tick(now_ms);
-    *op_counter = op_counter.wrapping_add(1);
-    let op_id = ItemId::from_unix_ms(next_hlc.wall_ms, os_random_10_bytes(*op_counter));
+    let id = item_id.to_string();
+    let (op_kind, decides_star) = match &kind {
+        SyncOpKind::InsertItem { .. } => ("insert_item", true),
+        SyncOpKind::TombstoneItem { .. } => ("tombstone_item", false),
+        SyncOpKind::SetSaved { .. } => ("set_saved", true),
+        SyncOpKind::Used { .. } => ("used", false),
+    };
+    let mut hlc = Hlc::new(now_ms, 0, device.clone());
+    if decides_star {
+        let known: Option<(u64, u16)> = tx
+            .prepare_cached(
+                "SELECT last_hlc_wall, last_hlc_counter FROM item_sync_state WHERE item_id = ?1",
+            )?
+            .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((wall_ms, counter)) = known {
+            hlc = Hlc::new(wall_ms, counter, device.clone()).tick(now_ms);
+        }
+        tx.prepare_cached(
+            "INSERT INTO item_sync_state
+                 (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(item_id) DO UPDATE SET
+                 last_hlc_wall = excluded.last_hlc_wall,
+                 last_hlc_counter = excluded.last_hlc_counter,
+                 last_hlc_device = excluded.last_hlc_device",
+        )?
+        .execute(params![
+            id,
+            to_i64(hlc.wall_ms),
+            hlc.counter,
+            device.as_str()
+        ])?;
+    }
 
     let op = SyncOp {
-        op_id,
-        hlc: next_hlc.clone(),
+        op_id: ItemId::from_unix_ms(now_ms, os_random_10_bytes()),
+        hlc,
         item_id,
-        kind: kind.clone(),
+        kind,
     };
-    let op_kind = match kind {
-        SyncOpKind::InsertItem { .. } => "insert_item",
-        SyncOpKind::TombstoneItem { .. } => "tombstone_item",
-        SyncOpKind::SetSaved { .. } => "set_saved",
-        SyncOpKind::SetTitle { .. } => "set_title",
-    };
-    let payload_json = serde_json::to_string(&op)?;
-
     tx.execute(
         "INSERT INTO sync_ops (
              op_id, hlc_wall_ms, hlc_counter, hlc_device,
              item_id, op_kind, payload_json, created_at_ms
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
-            op_id.to_string(),
-            to_i64(next_hlc.wall_ms),
-            i64::from(next_hlc.counter),
-            next_hlc.device_id.as_str(),
-            item_id.to_string(),
+            op.op_id.to_string(),
+            to_i64(op.hlc.wall_ms),
+            op.hlc.counter,
+            device.as_str(),
+            id,
             op_kind,
-            payload_json,
+            serde_json::to_string(&op)?,
             to_i64(now_ms),
         ],
     )?;
-
-    record_item_hlc(tx, &item_id.to_string(), &next_hlc)?;
-
-    *hlc = next_hlc;
     Ok(())
 }
 
@@ -1519,69 +1419,122 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.created_at_ms, i.updated_at_ms, i
     i.source_bundle_id, a.name, a.accent_argb, a.icon_hash, i.representations_json, i.is_saved,
     i.is_local_only, i.deleted_at_ms, i.source_url";
 
+/// The start of a statement that reads whole clips with [`row_to_clip_item`].
+fn select_items() -> String {
+    format!(
+        "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id"
+    )
+}
+
+/// Reads a clip. A row that another version wrote, or that was damaged, is still a clip: whatever
+/// cannot be read is left out, and what is left is shown as plain text.
 pub(crate) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
-    let id_str: String = row.get(0)?;
-    let created_at_ms: i64 = row.get(1)?;
-    let updated_at_ms: i64 = row.get(2)?;
-    let origin_device: String = row.get(3)?;
-    let kind_str: String = row.get(4)?;
-    let details_json: String = row.get(5)?;
-    let title: Option<String> = row.get(6)?;
-    let preview_text: String = row.get(7)?;
-    let search_text: String = row.get(8)?;
-    let content_hash_str: String = row.get(9)?;
-    let source_bundle_id: Option<String> = row.get(10)?;
-    let app_name: Option<String> = row.get(11)?;
-    let app_accent: Option<i64> = row.get(12)?;
-    let app_icon_hash: Option<String> = row.get(13)?;
-    let reps_json: String = row.get(14)?;
-    let is_saved: i64 = row.get(15)?;
-    let is_local_only: i64 = row.get(16)?;
-    let deleted_at_ms: Option<i64> = row.get(17)?;
-    let source_url: Option<String> = row.get(18)?;
+    Ok(read_row(row)?.0)
+}
 
-    let id = ItemId::from_str(&id_str).map_err(sql_conv_err)?;
-    let kind = ContentKind::from_str(&kind_str).map_err(sql_conv_err)?;
-    let details: ItemDetails = serde_json::from_str(&details_json).map_err(sql_conv_err)?;
-    let content_hash = ContentHash::from_str(&content_hash_str).map_err(sql_conv_err)?;
-    let representations: Vec<RepresentationMeta> =
-        serde_json::from_str(&reps_json).map_err(sql_conv_err)?;
-
-    let source_app = match source_bundle_id {
-        Some(bundle_id) => {
-            let icon_hash = app_icon_hash
-                .as_deref()
-                .map(ContentHash::from_str)
-                .transpose()
-                .map_err(sql_conv_err)?;
-            Some(SourceAppMeta {
-                name: app_name.unwrap_or_else(|| bundle_id.clone()),
-                bundle_id,
-                accent_argb: app_accent.and_then(|v| u32::try_from(v).ok()),
-                icon_hash,
-            })
-        }
-        None => None,
+/// [`row_to_clip_item`], and whether all of the clip could be read.
+fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ClipItem, bool)> {
+    let time = |i| -> rusqlite::Result<u64> {
+        Ok(u64::try_from(row.get_ref(i)?.as_i64().unwrap_or(0)).unwrap_or(0))
     };
+    let optional = |i| -> rusqlite::Result<Option<String>> {
+        Ok(match row.get_ref(i)? {
+            ValueRef::Null => None,
+            _ => Some(lossy_text(row, i)?),
+        })
+    };
+    let id = lossy_text(row, 0)?;
+    let content_hash = lossy_text(row, 9)?;
+    let search_text = lossy_text(row, 8)?;
+    let details: Option<ItemDetails> = serde_json::from_str(&lossy_text(row, 5)?).ok();
+    let kind = ContentKind::from_str(&lossy_text(row, 4)?).ok();
+    let hash = ContentHash::from_str(&content_hash).ok();
+    let representations_json = lossy_text(row, 14)?;
+    let representations: Option<Vec<RepresentationMeta>> =
+        serde_json::from_str(&representations_json).ok();
+    let whole = kind.is_some() && details.is_some() && hash.is_some() && representations.is_some();
+    let (kind, details) = match (kind, details) {
+        (Some(kind), Some(details)) => (kind, details),
+        (None, Some(details)) => (details.kind(), details),
+        (_, None) => (
+            ContentKind::Text,
+            ItemDetails::Text(plain_meta(&search_text)),
+        ),
+    };
+    let representations = representations.unwrap_or_else(|| {
+        let each: Vec<serde_json::Value> =
+            serde_json::from_str(&representations_json).unwrap_or_default();
+        each.into_iter()
+            .filter_map(|rep| serde_json::from_value(rep).ok())
+            .collect()
+    });
+    let app_name = optional(11)?;
 
-    Ok(ClipItem {
-        id,
-        created_at_ms: u64::try_from(created_at_ms).unwrap_or(0),
-        updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
-        origin_device: DeviceId::new(origin_device),
+    let item = ClipItem {
+        // Digests stand in for an ID or hash that cannot be read, so that two such clips differ.
+        id: item_id_or_digest(&id),
+        created_at_ms: time(1)?,
+        updated_at_ms: time(2)?,
+        origin_device: DeviceId::new(lossy_text(row, 3)?),
         kind,
         details,
-        title,
-        preview_text,
+        title: optional(6)?,
+        preview_text: lossy_text(row, 7)?,
         search_text,
-        content_hash,
-        source_app,
-        source_url,
+        content_hash: hash.unwrap_or_else(|| hash_bytes(content_hash.as_bytes())),
+        source_app: optional(10)?.map(|bundle_id| SourceAppMeta {
+            name: app_name.unwrap_or_else(|| bundle_id.clone()),
+            bundle_id,
+            accent_argb: row
+                .get_ref(12)
+                .ok()
+                .and_then(|v| u32::try_from(v.as_i64().ok()?).ok()),
+            icon_hash: optional(13)
+                .ok()
+                .flatten()
+                .and_then(|hash| ContentHash::from_str(&hash).ok()),
+        }),
+        source_url: optional(18)?,
         representations,
-        is_saved: is_saved != 0,
-        is_local_only: is_local_only != 0,
-        deleted_at_ms: deleted_at_ms.and_then(|v| u64::try_from(v).ok()),
+        is_saved: time(15)? != 0,
+        is_local_only: time(16)? != 0,
+        deleted_at_ms: match row.get_ref(17)? {
+            ValueRef::Null => None,
+            _ => Some(time(17)?),
+        },
+    };
+    Ok((item, whole))
+}
+
+/// The ID in `text`, or one made from it when it is not an ID.
+pub(crate) fn item_id_or_digest(text: &str) -> ItemId {
+    text.parse().unwrap_or_else(|_| {
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash_bytes(text.as_bytes()).0[..16]);
+        ItemId(bytes)
     })
+}
+
+/// Reads any column as text, whatever is in it.
+pub(crate) fn lossy_text(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<String> {
+    Ok(match row.get_ref(column)? {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        ValueRef::Integer(number) => number.to_string(),
+        ValueRef::Real(number) => number.to_string(),
+        ValueRef::Null => String::new(),
+    })
+}
+
+fn plain_meta(text: &str) -> TextMeta {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    TextMeta {
+        char_count: count(text.chars().count()),
+        word_count: count(text.split_whitespace().count()),
+        line_count: count(text.lines().count()),
+        token_hint: None,
+    }
 }
 
 fn row_to_sync_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncPeerRecord> {
@@ -1624,7 +1577,7 @@ pub(crate) fn to_i64(v: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shelf_core::{ClassificationInput, FakeClock, ParsedQuery, classify, hash_bytes};
+    use shelf_core::{ClassificationInput, FakeClock, ParsedQuery, classify};
 
     fn make_text_item(
         seq: u64,
@@ -1708,7 +1661,7 @@ mod tests {
         store
             .insert_item(&secret, DedupeMode::BumpExisting, &clock)
             .unwrap();
-        assert_eq!(store.sync_ops_since(0, 50).unwrap().len(), 1);
+        assert_eq!(store.sync_ops_since(0, 50).unwrap().len(), 2);
 
         // Toggle Saved and search with inline filters.
         clock.advance(1_000);
@@ -1726,14 +1679,12 @@ mod tests {
 
         let ops = store.sync_ops_since(0, 50).unwrap();
         assert!(matches!(ops[0].1.kind, SyncOpKind::InsertItem { .. }));
-        assert!(matches!(
-            ops[1].1.kind,
-            SyncOpKind::SetSaved { is_saved: true }
-        ));
+        assert_eq!(ops[1].1.kind, SyncOpKind::Used { at_ms: t2 });
+        assert_eq!(ops[2].1.kind, SyncOpKind::SetSaved { is_saved: true });
 
         // Erasing takes the item's own ops out of the journal and leaves only the deletion.
         clock.advance(1_000);
-        assert!(store.erase_item(id1, &clock).unwrap());
+        assert_eq!(store.erase_item(id1, &clock).unwrap().erased, 1);
         let after_delete = store.search(&ParsedQuery::parse("fairly"), 20, 0).unwrap();
         assert!(after_delete.items.is_empty());
         let ops = store.sync_ops_since(0, 50).unwrap();
@@ -1841,7 +1792,7 @@ mod tests {
 
         // Tombstone propagates cleanly.
         clock.advance(1_000);
-        assert!(store_a.erase_item(id, &clock).unwrap());
+        assert_eq!(store_a.erase_item(id, &clock).unwrap().erased, 1);
         let tomb_ops = store_a
             .sync_ops_for_peer_since(ops_from_a[0].0, None, 100)
             .unwrap();

@@ -16,9 +16,11 @@ use shelf_store::{
 };
 use tokio::sync::Notify;
 
+use crate::budget::Limits;
 use crate::endpoint::{EndpointOptions, bind_sovereign_endpoint};
 use crate::wire::{
-    FETCH_CHUNK_BYTES, FetchAnswer, MAX_FRAME_BYTES, SyncFrame, read_frame, write_frame,
+    EAGER_TEXT_MAX_BYTES, FETCH_CHUNK_BYTES, FetchAnswer, FetchRequest, MAX_FRAME_BYTES, SyncFrame,
+    read_frame, write_frame,
 };
 use crate::*;
 
@@ -292,6 +294,79 @@ async fn a_40_mib_picture_waits_to_be_asked_for_then_arrives_byte_identical() {
     assert_eq!(linux.partial_bytes(), 0);
 }
 
+/// With small ceilings, so that a small test can meet them.
+#[tokio::test]
+async fn a_flood_comes_in_parts_and_never_more_than_was_agreed() {
+    let (mac, mut linux) = paired().await;
+    let limits = Limits {
+        clip_bytes: 3 * MIB as u64,
+        clip_parts: 10,
+        batch_bytes: 6 * MIB as u64,
+        pass_bytes: 14 * MIB as u64,
+    };
+    linux.node.shutdown().await;
+    let config = SyncNodeConfig::loopback(linux.dir.path().into(), linux.device.clone(), "linux");
+    linux.node = SyncNode::start_with(config, limits).await.unwrap();
+
+    let plain = "a long log line\n".repeat(2 * MIB / 16);
+    let html = "<b>bold</b> ".repeat(2 * MIB / 12 + 1);
+    let formats = [
+        ("public.utf8-plain-text", plain.as_bytes()),
+        ("public.html", html.as_bytes()),
+    ];
+    let greedy = mac.capture(&formats, None);
+    let pictures: Vec<ItemId> = (0..20)
+        .map(|seed| mac.capture(&[("com.example.data", &noise(MIB - 100, seed))], None))
+        .collect();
+
+    let note = || {
+        linux.store().list_sync_peers(false).unwrap()[0]
+            .last_error
+            .clone()
+    };
+    let here = |id: ItemId| {
+        let store = linux.store();
+        let item = store.get_item(id).unwrap();
+        item.is_some_and(|item| store.item_presence(&item) == ItemPresence::Here)
+    };
+    linux.sync().await;
+    let arrived = pictures.iter().filter(|id| here(**id)).count();
+    assert!((8..=16).contains(&arrived), "{arrived} in the first pass");
+    assert!(note().unwrap().contains("in parts"), "{:?}", note());
+    linux.sync().await;
+    linux.sync().await;
+    assert!(pictures.iter().all(|id| here(*id)));
+    assert_eq!(note(), None);
+
+    // Half of this one is more than a clip gets by itself. It is still there for the asking.
+    assert!(!here(greedy));
+    assert_eq!(linux.fetch(greedy).await, FetchState::Done);
+    assert!(here(greedy));
+
+    // The other direction: what is pushed is counted too, and an honest peer just comes back.
+    let more: Vec<ItemId> = (100..120)
+        .map(|seed| mac.capture(&[("com.example.data", &noise(MIB - 100, seed))], None))
+        .collect();
+    let mut refused = 0;
+    while let Err(err) = mac.node.sync_now(None).await {
+        refused += 1;
+        assert!(refused < 5, "{err}");
+    }
+    assert!(refused > 0);
+    assert!(more.iter().all(|id| here(*id)));
+}
+
+#[test]
+fn ordinary_limits_leave_room_for_what_one_copy_can_hold() {
+    let limits = Limits::ORDINARY;
+    assert!(limits.clip_bytes >= 2 * EAGER_TEXT_MAX_BYTES);
+    let frame = MAX_FRAME_BYTES as u64;
+    assert!(
+        limits.pass_bytes >= limits.batch_bytes + frame,
+        "passes get further"
+    );
+}
+
 #[tokio::test]
 async fn text_of_any_size_and_everything_up_to_1_mib_crosses_by_itself() {
     let (mac, linux) = paired().await;
@@ -329,6 +404,34 @@ async fn text_of_any_size_and_everything_up_to_1_mib_crosses_by_itself() {
         0,
         "received clips are not echoed"
     );
+}
+
+/// The text is too long to come with the clip, and this machine cannot save it at first.
+#[tokio::test]
+async fn text_that_could_not_be_saved_is_asked_for_again() {
+    let (mac, linux) = paired().await;
+    let id = mac.copy_text(&"a long log line\n".repeat(2 * MIB / 16));
+    let partial = linux.dir.path().join("partial");
+    write_file(&partial, b"in the way");
+    let failed = linux.node.sync_now(None).await.unwrap_err();
+    assert!(matches!(failed, SyncError::Store(_)), "{failed:?}");
+    let note = |m: &Machine| {
+        m.store().list_sync_peers(false).unwrap()[0]
+            .last_error
+            .clone()
+    };
+    assert!(
+        note(&linux).is_some(),
+        "a person can see that something is wrong"
+    );
+
+    fs::remove_file(&partial).unwrap();
+    linux.sync().await;
+    assert_eq!(
+        linux.store().item_presence(&linux.item(id)),
+        ItemPresence::Here
+    );
+    assert_eq!(note(&linux), None);
 }
 
 #[tokio::test]
@@ -377,6 +480,45 @@ impl Machine {
             .path()
             .join(format!("files/{id}/{index}"))
             .join(name)
+    }
+}
+
+/// Someone who starts to connect and never finishes must not keep a place for long.
+#[tokio::test]
+async fn a_half_open_connection_gives_its_place_back() {
+    let linux = Machine::start("linux").await;
+    let stranger = tempfile::tempdir().unwrap();
+    let key = load_or_create_secret_key(stranger.path()).unwrap();
+    let dialler = bind_sovereign_endpoint(EndpointOptions::loopback(key))
+        .await
+        .unwrap();
+    // Passes on what is said to linux and swallows every answer.
+    let one_way = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap());
+    let outward = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let to = ("127.0.0.1", linux.node.bound_port());
+    let door = one_way.local_addr().unwrap();
+    let relay = async {
+        let mut packet = vec![0; 2048];
+        loop {
+            let (len, _) = one_way.recv_from(&mut packet).await.unwrap();
+            outward.send_to(&packet[..len], to).await.unwrap();
+        }
+    };
+    let addr = ticket::endpoint_addr_from_parts(linux.node.endpoint_id(), &[door], None).unwrap();
+    let taken = async {
+        while linux.node.inbound_connections() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = dialler.connect(addr, ALPN_SHELF_SYNC) => panic!("got through"),
+        () = relay => {}
+        () = taken => {}
+    }
+    let started = tokio::time::Instant::now();
+    while linux.node.inbound_connections() > 0 {
+        assert!(started.elapsed() < Duration::from_secs(8), "still held");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 
@@ -430,7 +572,13 @@ async fn deleting_or_editing_at_the_source_mid_way_stops_the_transfer() {
     let (watch, _, at) = watcher(0.2);
     let (state, ()) = tokio::join!(linux.node.fetch_item(deleted, &watch), async {
         at.notified().await;
-        assert!(mac.store().erase_item(deleted, &SystemClock).unwrap());
+        assert_eq!(
+            mac.store()
+                .erase_item(deleted, &SystemClock)
+                .unwrap()
+                .erased,
+            1
+        );
     });
     assert_eq!(state, FetchState::Gone);
     assert_eq!(linux.partial_bytes(), 0, "neither can ever be completed");
@@ -534,15 +682,15 @@ async fn a_peer_cannot_choose_which_file_is_read() {
     for machine in [&mac, &linux] {
         machine
             .store()
-            .apply_remote_sync_ops_batch(&ops, &SystemClock)
+            .apply_remote_sync_ops_batch(&ops, &[], &SystemClock)
             .unwrap();
     }
 
     assert_eq!(linux.fetch(invented.id).await, FetchState::Gone);
-    let _ = linux.fetch(real).await;
-    for entry in linux.store().local_file_paths(&linux.item(real)) {
-        assert_ne!(fs::read(entry).unwrap(), b"key stuff");
-    }
+    assert_eq!(linux.fetch(real).await, FetchState::Done);
+    let paths = linux.store().local_file_paths(&linux.item(real));
+    assert_eq!(paths.len(), 1);
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"harmless!");
 }
 
 #[tokio::test]
@@ -562,7 +710,7 @@ async fn gone_from_one_device_is_not_gone_while_another_is_away() {
     linux.sync().await;
     // The phone holds the clip too, but away. The mac deleted it, and answers.
     phone.node.shutdown().await;
-    assert!(mac.store().erase_item(id, &SystemClock).unwrap());
+    assert_eq!(mac.store().erase_item(id, &SystemClock).unwrap().erased, 1);
     assert_eq!(linux.fetch(id).await, FetchState::Offline);
 
     linux
@@ -578,7 +726,13 @@ async fn gone_from_one_device_is_not_gone_while_another_is_away() {
 async fn deletes_cross_and_deleted_content_does_not() {
     let (mac, linux) = paired().await;
     let never_sent = mac.copy_text("deleted before linux ever synced");
-    assert!(mac.store().erase_item(never_sent, &SystemClock).unwrap());
+    assert_eq!(
+        mac.store()
+            .erase_item(never_sent, &SystemClock)
+            .unwrap()
+            .erased,
+        1
+    );
     let undone = mac.copy_text("deleted, then undone");
     let both = mac.copy_text("deleted after both have it");
     assert!(mac.store().hide_item(undone, &SystemClock).unwrap());
@@ -595,10 +749,14 @@ async fn deletes_cross_and_deleted_content_does_not() {
     assert!(linux.store().get_item(both).unwrap().is_some());
 
     // Deleted on the machine that received it: the one that made it hears about it.
-    assert!(linux.store().erase_item(both, &SystemClock).unwrap());
+    assert_eq!(
+        linux.store().erase_item(both, &SystemClock).unwrap().erased,
+        1
+    );
     linux.sync().await;
-    let there = mac.store().get_item(both).unwrap();
-    assert!(there.is_none_or(|item| item.deleted_at_ms.is_some()));
+    assert_eq!(mac.store().get_item(both).unwrap(), None);
+    let text = hash_bytes(b"deleted after both have it");
+    assert!(!mac.store().blobs().has_blob(text));
 
     // A device paired later learns nothing of what was deleted.
     let phone = Machine::start("phone").await;
@@ -619,7 +777,7 @@ async fn deleting_a_clip_removes_the_file_that_was_fetched_for_it() {
     assert_eq!(linux.fetch(id).await, FetchState::Done);
     let copy = linux.fetched(id, 0, "report.pdf");
     assert!(copy.exists());
-    assert!(mac.store().erase_item(id, &SystemClock).unwrap());
+    assert_eq!(mac.store().erase_item(id, &SystemClock).unwrap().erased, 1);
     linux.sync().await;
     assert!(!copy.exists());
     assert!(path.exists(), "never the original");
@@ -633,6 +791,7 @@ enum Lie {
     MoreThanItSaid,
     HugeChunk,
     EndsEarly,
+    LessThanBefore,
 }
 
 #[tokio::test]
@@ -641,18 +800,7 @@ async fn a_peer_that_lies_leaves_nothing_behind() {
     let bytes = noise(2 * MIB, 8);
     let id = mac.capture(&[("com.example.data", &bytes)], None);
     linux.sync().await;
-    mac.node.shutdown().await;
-
-    // Same key as the real peer, so only what it says is wrong.
-    let key = load_or_create_secret_key(mac.dir.path()).unwrap();
-    let liar = bind_sovereign_endpoint(EndpointOptions::loopback(key))
-        .await
-        .unwrap();
-    let address = liar.bound_sockets()[0];
-    let ticket = PairingTicket::new(liar.id(), "mac", vec![address], None).unwrap();
-    let own = linux.node.endpoint_id();
-    request_pairing(&linux.store(), own, &ticket, None, "cli", &SystemClock).unwrap();
-    assert!(linux.store().list_pending_peers().unwrap().is_empty());
+    let liar = impersonate(&mac, &linux).await;
 
     let hash = linux.item(id).representations[0].blob_hash;
     for lie in [
@@ -669,6 +817,77 @@ async fn a_peer_that_lies_leaves_nothing_behind() {
     }
 }
 
+/// Sizes come from the other machine too, so none of them may be trusted in a sum.
+#[tokio::test]
+async fn sizes_that_make_no_sense_are_turned_down() {
+    use shelf_protocol::{Hlc, SyncOp, SyncOpKind};
+    use shelf_store::{ContentPart, PartialAccess};
+    let (mac, linux) = paired().await;
+    // Not there when it was copied, so its size is not known.
+    let unsized_file = mac.copy_file(&mac.dir.path().join("vanished"));
+    let two = [mac.dir.path().join("a"), mac.dir.path().join("b")];
+    let huge = mac.copy_file(&two[0]);
+    linux.sync().await;
+
+    let mut item = linux.item(huge);
+    let ItemDetails::File(meta) = &mut item.details else {
+        panic!("not a file");
+    };
+    meta.entries[0].byte_size = Some(u64::MAX);
+    meta.entries.push(meta.entries[0].clone());
+    let now = SystemClock.now_unix_ms();
+    item.id = ItemId::from_unix_ms(now, [3; 10]);
+    let huge = item.id;
+    let op = SyncOp {
+        op_id: ItemId::from_unix_ms(now, [4; 10]),
+        hlc: Hlc::new(now, 0, mac.device.clone()),
+        item_id: huge,
+        kind: SyncOpKind::InsertItem {
+            item: Box::new(item),
+        },
+    };
+    linux
+        .store()
+        .apply_remote_sync_op(&op, &SystemClock)
+        .unwrap();
+    assert_eq!(linux.fetch(huge).await, FetchState::Gone);
+
+    let liar = impersonate(&mac, &linux).await;
+    let hash = hash_bytes(b"");
+    let (state, ()) = tokio::join!(linux.fetch(unsized_file), tell(&liar, Lie::WrongSize, hash));
+    assert!(failed_with(&state, "larger than"), "{state:?}");
+
+    // Less than what an earlier attempt already received.
+    let store = linux.store();
+    let part = ContentPart::File(0);
+    let PartialAccess::Open(partial) = store.open_partial(unsized_file, part).unwrap() else {
+        panic!("not opened");
+    };
+    let mut partial = partial.read().unwrap();
+    partial.append(&noise(3 * MIB, 1)).unwrap();
+    drop(partial);
+    let (state, ()) = tokio::join!(
+        linux.fetch(unsized_file),
+        tell(&liar, Lie::LessThanBefore, hash)
+    );
+    assert!(failed_with(&state, "not this clip"), "{state:?}");
+    assert_eq!(linux.partial_bytes(), 0);
+}
+
+/// Stops `real` and answers for it with the same key, so only what is said is wrong.
+async fn impersonate(real: &Machine, to: &Machine) -> iroh::Endpoint {
+    real.node.shutdown().await;
+    let key = load_or_create_secret_key(real.dir.path()).unwrap();
+    let liar = bind_sovereign_endpoint(EndpointOptions::loopback(key))
+        .await
+        .unwrap();
+    let ticket = PairingTicket::new(liar.id(), "mac", vec![liar.bound_sockets()[0]], None).unwrap();
+    let own = to.node.endpoint_id();
+    request_pairing(&to.store(), own, &ticket, None, "cli", &SystemClock).unwrap();
+    assert!(to.store().list_pending_peers().unwrap().is_empty());
+    liar
+}
+
 async fn tell(liar: &iroh::Endpoint, lie: Lie, hash: ContentHash) {
     let conn = liar.accept().await.unwrap().await.unwrap();
     let (mut send, mut recv) = conn.accept_bi().await.unwrap();
@@ -679,21 +898,26 @@ async fn tell(liar: &iroh::Endpoint, lie: Lie, hash: ContentHash) {
         latest_seq: 0,
     };
     write_frame(&mut send, &hello).await.unwrap();
-    read_frame(&mut recv, MAX_FRAME_BYTES).await.unwrap();
+    let asked = read_frame(&mut recv, MAX_FRAME_BYTES).await.unwrap();
+    let Some(SyncFrame::Fetch(FetchRequest { offset, .. })) = asked else {
+        panic!("{asked:?}");
+    };
+    let offset = if matches!(lie, Lie::LessThanBefore) {
+        offset
+    } else {
+        0
+    };
     let real = 2 * MIB as u64;
     let byte_size = if matches!(lie, Lie::WrongSize) {
         1 << 50
     } else {
         real
     };
-    let have = SyncFrame::FetchAnswer(FetchAnswer::Have {
-        byte_size,
-        offset: 0,
-    });
+    let have = SyncFrame::FetchAnswer(FetchAnswer::Have { byte_size, offset });
     write_frame(&mut send, &have).await.unwrap();
     let chunk = vec![7; FETCH_CHUNK_BYTES];
     let (chunks, len) = match lie {
-        Lie::WrongSize => (0, 0),
+        Lie::WrongSize | Lie::LessThanBefore => (0, 0),
         Lie::WrongContent => (8, FETCH_CHUNK_BYTES),
         Lie::MoreThanItSaid => (9, FETCH_CHUNK_BYTES),
         Lie::HugeChunk => (1, u32::MAX as usize),
@@ -714,14 +938,7 @@ async fn a_peer_on_another_version_is_told_so_at_once() {
     let (mac, linux) = paired().await;
     let id = mac.capture(&[("com.example.data", &noise(2 * MIB, 9))], None);
     linux.sync().await;
-    mac.node.shutdown().await;
-    let key = load_or_create_secret_key(mac.dir.path()).unwrap();
-    let old = bind_sovereign_endpoint(EndpointOptions::loopback(key))
-        .await
-        .unwrap();
-    let ticket = PairingTicket::new(old.id(), "mac", vec![old.bound_sockets()[0]], None).unwrap();
-    let own = linux.node.endpoint_id();
-    request_pairing(&linux.store(), own, &ticket, None, "cli", &SystemClock).unwrap();
+    let old = impersonate(&mac, &linux).await;
 
     // Version 1 answers with an error frame and closes at once, which may overtake the frame.
     let answer = async {

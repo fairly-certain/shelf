@@ -11,7 +11,7 @@ use shelf_store::{ContentPart, Unavailable};
 use crate::SyncError;
 
 /// Sync wire protocol version.
-pub const WIRE_PROTOCOL_VERSION: u16 = 2;
+pub const WIRE_PROTOCOL_VERSION: u16 = 3;
 /// Hard ceiling on a single postcard frame (16 MiB) checked before allocation.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Content up to this size (1 MiB) crosses by itself. Larger content is announced as metadata and a
@@ -19,6 +19,9 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const EAGER_MAX_BYTES: u64 = 1024 * 1024;
 /// Largest text pulled without being asked for: the most a capture can hold.
 pub const EAGER_TEXT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest file fetched when its size was not known at the time of copying. Otherwise the size shown
+/// with the clip is the only one accepted.
+pub const UNANNOUNCED_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Outbound batch budget (4 MiB), so a burst never nears [`MAX_FRAME_BYTES`]. Content that does not
 /// fit is left for the receiver to fetch in chunks.
 pub const MAX_BATCH_PAYLOAD_BYTES: usize = 4 * 1024 * 1024;

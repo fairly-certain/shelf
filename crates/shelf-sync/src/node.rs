@@ -9,15 +9,17 @@ use std::time::{Duration, UNIX_EPOCH};
 use iroh::{Endpoint, EndpointId};
 use shelf_core::{Clock, SystemClock};
 use shelf_protocol::{DeviceId, FetchState, ItemId};
-use shelf_store::{ShelfStore, StoreConfig, SyncPeerRecord};
+use shelf_store::{ShelfStore, StoreConfig, StoreError, SyncPeerRecord};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 use crate::SyncError;
+use crate::budget::Limits;
 use crate::endpoint::{EndpointOptions, RelayPolicy, bind_sovereign_endpoint};
 use crate::engine::{
-    FetchCallback, MutationCallback, PeerSyncReport, SyncContext, handle_incoming_connection,
-    sync_with_peer,
+    CONNECT_TIMEOUT, FetchCallback, MutationCallback, PeerSyncReport, SyncContext,
+    handle_incoming_connection, sync_with_peer,
 };
 use crate::fetch;
 use crate::identity::{
@@ -116,6 +118,13 @@ impl SyncNode {
     /// binds the sovereign Iroh endpoint, and spawns bounded accept and optional periodic
     /// reconciliation tasks.
     pub async fn start(config: SyncNodeConfig) -> Result<Self, SyncError> {
+        Self::start_with(config, Limits::ORDINARY).await
+    }
+
+    pub(crate) async fn start_with(
+        config: SyncNodeConfig,
+        limits: Limits,
+    ) -> Result<Self, SyncError> {
         let secret_key = load_or_create_secret_key(&config.data_dir)?;
         let store = ShelfStore::open(
             &StoreConfig::new(config.data_dir.clone()),
@@ -153,6 +162,7 @@ impl SyncNode {
             store: Arc::new(Mutex::new(store)),
             device_id: config.device_id,
             on_remote_mutation: config.on_remote_mutation,
+            limits,
         };
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -179,7 +189,8 @@ impl SyncNode {
                         tokio::spawn(async move {
                             let _permit = permit;
                             // Never call `into_0rtt()` — enforce full 1-RTT PQ TLS 1.3 handshake.
-                            if let Ok(conn) = inc.await {
+                            // One that is never finished must not keep a place either.
+                            if let Ok(Ok(conn)) = timeout(CONNECT_TIMEOUT, inc).await {
                                 drop(handle_incoming_connection(conn, ctx_conn).await);
                             }
                         });
@@ -371,7 +382,8 @@ impl SyncNode {
     }
 }
 
-/// Runs one sync pass and records failures a person has to act on, so the status can show them.
+/// Runs one sync pass and records what a person has to act on or may wonder about, so the status can
+/// show it.
 async fn sync_and_note(
     endpoint: &Endpoint,
     peer: &SyncPeerRecord,
@@ -379,10 +391,13 @@ async fn sync_and_note(
 ) -> Result<PeerSyncReport, SyncError> {
     let result = sync_with_peer(endpoint, peer, ctx).await;
     let note = match &result {
-        Ok(_) => None,
-        Err(err @ (SyncError::VersionMismatch { .. } | SyncError::NotApproved { .. })) => {
-            Some(err.to_string())
-        }
+        Ok(report) => report.note.clone(),
+        Err(
+            err @ (SyncError::VersionMismatch { .. }
+            | SyncError::NotApproved { .. }
+            | SyncError::Store(StoreError::DiskFull | StoreError::Io(_))
+            | SyncError::Io(_)),
+        ) => Some(err.to_string()),
         // Being offline is normal and says nothing new.
         Err(_) => return result,
     };

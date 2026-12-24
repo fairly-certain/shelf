@@ -2,7 +2,7 @@
 //! version negotiation, single-transaction HLC batch reconciliation, bounded eager content, and
 //! non-blocking SQLite I/O. Content that does not fit in a batch moves through [`crate::fetch`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,14 +10,17 @@ use std::time::Duration;
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use serde::{Deserialize, Serialize};
-use shelf_core::{Clock, SystemClock, hash_bytes};
+use shelf_core::{Clock, SystemClock};
 use shelf_protocol::{
     ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, RepresentationMeta, SyncOp,
     SyncOpKind,
 };
-use shelf_store::{ContentPart, MissingPart, ShareState, ShelfStore, SyncPeerRecord};
+use shelf_store::{
+    ContentPart, MissingPart, ShareState, ShelfStore, StagedFile, StoreError, SyncPeerRecord,
+};
 
 use crate::SyncError;
+use crate::budget::{Budget, Limits, Take};
 use crate::endpoint::{
     ALPN_SHELF_SYNC, APP_ERR_PROTOCOL, APP_ERR_UNAUTHORIZED, APP_ERR_ZERO_RTT_REJECTED,
 };
@@ -28,11 +31,11 @@ use crate::wire::{
     MAX_OPS_PER_BATCH, SyncFrame, WIRE_PROTOCOL_VERSION, read_frame, write_frame,
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long either side waits for the other's next frame or bytes.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a clip deleted here holds back its unsent operations while the delete can be undone.
-const UNDO_HOLD_MS: u64 = 60_000;
+pub(crate) const UNDO_HOLD_MS: u64 = 60_000;
 
 /// Optional callback invoked when remote sync ops mutate local SQLite state (e.g. ping `shelf.sock`).
 pub type MutationCallback = Arc<dyn Fn() + Send + Sync>;
@@ -49,6 +52,7 @@ pub struct SyncContext {
     pub store: Arc<Mutex<ShelfStore>>,
     pub device_id: DeviceId,
     pub on_remote_mutation: Option<MutationCallback>,
+    pub(crate) limits: Limits,
 }
 
 impl std::fmt::Debug for SyncContext {
@@ -95,6 +99,9 @@ pub struct PeerSyncReport {
     pub pushed_ops: u32,
     pub inline_blobs_received: u32,
     pub inline_thumbs_received: u32,
+    /// Something a person may want to know about a pass that otherwise went well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn is_peer_authorized(store: &ShelfStore, remote_id: &str) -> Result<bool, SyncError> {
@@ -126,13 +133,14 @@ pub async fn handle_incoming_connection(
         return Err(err);
     }
 
+    let mut pushed_bytes = 0;
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         if recv.is_0rtt() {
             conn.close(APP_ERR_ZERO_RTT_REJECTED, b"0-rtt rejected");
             return Err(SyncError::Wire("rejected 0-rtt stream".into()));
         }
         // Checked again for every frame, so revoking a peer ends sessions that are already open.
-        match handle_bidi_stream(&remote_id, &mut send, &mut recv, &ctx).await {
+        match handle_bidi_stream(&remote_id, &mut send, &mut recv, &ctx, &mut pushed_bytes).await {
             Ok(()) => {
                 drop(send.finish());
             }
@@ -159,6 +167,7 @@ async fn handle_bidi_stream(
     send: &mut SendStream,
     recv: &mut RecvStream,
     ctx: &SyncContext,
+    pushed_bytes: &mut u64,
 ) -> Result<(), SyncError> {
     let mut negotiated_device: Option<DeviceId> = None;
 
@@ -209,7 +218,8 @@ async fn handle_bidi_stream(
                     next_seq,
                 } = ctx
                     .with_store(move |store| {
-                        collect_outgoing_batch(store, after_seq, exclude.as_deref(), cap)
+                        let now = SystemClock.now_unix_ms();
+                        collect_outgoing_batch(store, after_seq, exclude.as_deref(), cap, now)
                     })
                     .await?;
                 write_frame(
@@ -237,6 +247,13 @@ async fn handle_bidi_stream(
                         "PushOps batch length {} exceeds cap {}",
                         ops_json.len(),
                         MAX_OPS_PER_BATCH
+                    )));
+                }
+                *pushed_bytes += payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
+                if *pushed_bytes > ctx.limits.pass_bytes {
+                    return Err(SyncError::Wire(format!(
+                        "more than {} MiB pushed over one connection",
+                        ctx.limits.pass_bytes / (1024 * 1024)
                     )));
                 }
                 let ops = decode_ops_json(&ops_json)?;
@@ -312,12 +329,21 @@ async fn exchange_ops(
         pushed_ops: 0,
         inline_blobs_received: 0,
         inline_thumbs_received: 0,
+        note: None,
     };
 
     // 2. Pull missed remote ops since `last_pulled_seq`
     let distinct_device_ids = remote_device_id != ctx.device_id;
     let mut pulled_cursor = peer.last_pulled_seq;
-    loop {
+    let mut budget = Budget::new(ctx.limits);
+    let in_parts = || {
+        let mib = ctx.limits.pass_bytes / (1024 * 1024);
+        let name = &peer.name;
+        Some(format!(
+            "{name} has more than {mib} MiB waiting, so it is coming in parts"
+        ))
+    };
+    'pull: loop {
         write_frame(
             &mut session.send,
             &SyncFrame::PullOps {
@@ -353,6 +379,7 @@ async fn exchange_ops(
             return Err(SyncError::Wire("peer returned a stuck OpsBatch".into()));
         }
 
+        budget.start_batch(payload_bytes(&ops_json, &inline_blobs, &inline_thumbs));
         let ops = decode_ops_json(&ops_json)?;
         let batch = ctx
             .with_store(move |store| {
@@ -368,8 +395,23 @@ async fn exchange_ops(
         // Text too long for the batch is fetched before the cursor moves, so an interruption
         // replays the batch rather than leaving a clip without its text.
         for (item_id, missing) in batch.eager {
+            match budget.take(item_id, missing.byte_size.unwrap_or(0)) {
+                Take::Now => {}
+                Take::WhenAsked => {
+                    report.note = Some(format!(
+                        "{} sent more text than Shelf fetches by itself. Open the clip to get it",
+                        peer.name
+                    ));
+                    continue;
+                }
+                Take::NextPass => {
+                    report.note = in_parts();
+                    break 'pull;
+                }
+            }
             match receive_part(ctx, session, item_id, &missing, &mut |_, _| {}).await {
                 PartEnd::Lost(err) => return Err(err),
+                PartEnd::NotSaved(err) => return Err(err.into()),
                 // The other transfer may still fail, so do not move past this batch yet.
                 PartEnd::Busy => {
                     return Err(SyncError::Wire("content is already on its way".into()));
@@ -390,10 +432,15 @@ async fn exchange_ops(
         if !has_more {
             break;
         }
+        if budget.is_spent() {
+            report.note = in_parts();
+            break;
+        }
     }
 
     // 3. Push new local ops since `last_pushed_seq`
     let mut pushed_cursor = peer.last_pushed_seq;
+    let mut pushed_bytes = 0;
     loop {
         let exclude = distinct_device_ids.then(|| remote_device_id.as_str().to_owned());
         let cursor_snap = pushed_cursor;
@@ -410,15 +457,22 @@ async fn exchange_ops(
                     cursor_snap,
                     exclude.as_deref(),
                     MAX_OPS_PER_BATCH as usize,
+                    SystemClock.now_unix_ms(),
                 )
             })
             .await?;
         if !ops.is_empty() {
+            let ops_json = encode_ops_json(&ops)?;
+            pushed_bytes += payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
+            // The other side would refuse it. The next pass goes on from here.
+            if pushed_bytes > ctx.limits.pass_bytes {
+                break;
+            }
             report.pushed_ops += u32::try_from(ops.len()).unwrap_or(0);
             write_frame(
                 &mut session.send,
                 &SyncFrame::PushOps {
-                    ops_json: encode_ops_json(&ops)?,
+                    ops_json,
                     inline_blobs,
                     inline_thumbs,
                 },
@@ -575,13 +629,19 @@ async fn expect_frame(recv: &mut RecvStream) -> Result<SyncFrame, SyncError> {
         .ok_or_else(|| SyncError::Wire("peer closed stream before responding".into()))
 }
 
-struct OutgoingBatch {
-    ops: Vec<(i64, SyncOp)>,
-    inline_blobs: Vec<InlineBlob>,
-    inline_thumbs: Vec<InlineBlob>,
+pub(crate) struct OutgoingBatch {
+    pub(crate) ops: Vec<(i64, SyncOp)>,
+    pub(crate) inline_blobs: Vec<InlineBlob>,
+    pub(crate) inline_thumbs: Vec<InlineBlob>,
     has_more: bool,
     /// Every operation up to here was sent or deliberately withheld.
-    next_seq: i64,
+    pub(crate) next_seq: i64,
+}
+
+fn payload_bytes(ops: &[(i64, Vec<u8>)], blobs: &[InlineBlob], thumbs: &[InlineBlob]) -> u64 {
+    let ops = ops.iter().map(|(_, json)| json.len() as u64);
+    let content = blobs.iter().chain(thumbs).map(|b| b.bytes.len() as u64);
+    ops.chain(content).sum()
 }
 
 fn encode_ops_json(ops: &[(i64, SyncOp)]) -> Result<Vec<(i64, Vec<u8>)>, SyncError> {
@@ -621,11 +681,12 @@ fn thumb_hashes(item: &ClipItem) -> impl Iterator<Item = ContentHash> {
     [thumb, icon].into_iter().flatten()
 }
 
-fn collect_outgoing_batch(
+pub(crate) fn collect_outgoing_batch(
     store: &ShelfStore,
     after_seq: i64,
     exclude_device: Option<&str>,
     limit: usize,
+    now_ms: u64,
 ) -> Result<OutgoingBatch, SyncError> {
     let candidates = store.sync_ops_for_peer_since(after_seq, exclude_device, limit + 1)?;
     let mut batch = OutgoingBatch {
@@ -645,7 +706,7 @@ fn collect_outgoing_batch(
             match store.share_state(op.item_id)? {
                 ShareState::Active => {}
                 ShareState::Hidden { since_ms }
-                    if SystemClock.now_unix_ms().saturating_sub(since_ms) < UNDO_HOLD_MS =>
+                    if now_ms.saturating_sub(since_ms) < UNDO_HOLD_MS =>
                 {
                     batch.has_more = false;
                     break;
@@ -683,6 +744,11 @@ fn collect_outgoing_batch(
             for rep in item.representations.iter().filter(|rep| {
                 rep.byte_size <= EAGER_MAX_BYTES && !seen_blobs.contains(&rep.blob_hash)
             }) {
+                // The clip names this content. Whether it may pass it on is for the store to say.
+                let part = ContentPart::Blob(rep.blob_hash);
+                if store.grant(op.item_id, part)?.is_err() {
+                    continue;
+                }
                 let size = usize::try_from(rep.byte_size).unwrap_or(usize::MAX);
                 match budget.checked_sub(size.saturating_add(40)) {
                     Some(left) => {
@@ -718,7 +784,7 @@ fn collect_outgoing_batch(
     Ok(batch)
 }
 
-struct ReceivedBatch {
+pub(crate) struct ReceivedBatch {
     applied: u32,
     ignored: u32,
     max_seq: i64,
@@ -726,74 +792,56 @@ struct ReceivedBatch {
     eager: Vec<(ItemId, MissingPart)>,
 }
 
-fn verify_inline(supplied: &[InlineBlob]) -> Result<HashMap<ContentHash, &[u8]>, SyncError> {
+/// Checks inline content against the digests it was sent under, and readies it for the store.
+fn stage_inline(
+    supplied: &[InlineBlob],
+    stage: impl Fn(&[u8]) -> Result<StagedFile, StoreError>,
+) -> Result<Vec<StagedFile>, SyncError> {
     supplied
         .iter()
         .map(|blob| {
             if blob.bytes.len() as u64 > EAGER_MAX_BYTES {
-                Err(SyncError::Wire("inline content is too large".into()))
-            } else if hash_bytes(&blob.bytes) != blob.hash {
+                return Err(SyncError::Wire("inline content is too large".into()));
+            }
+            let staged = stage(&blob.bytes)?;
+            if staged.hash() == blob.hash {
+                Ok(staged)
+            } else {
                 Err(SyncError::Integrity {
                     expected: blob.hash.to_hex(),
                 })
-            } else {
-                Ok((blob.hash, blob.bytes.as_slice()))
             }
         })
         .collect()
 }
 
-fn apply_received_batch(
+pub(crate) fn apply_received_batch(
     store: &mut ShelfStore,
     ops: &[(i64, SyncOp)],
     inline_blobs: &[InlineBlob],
     inline_thumbs: &[InlineBlob],
     clock: &dyn Clock,
 ) -> Result<ReceivedBatch, SyncError> {
-    let blobs = verify_inline(inline_blobs)?;
-    let thumbs = verify_inline(inline_thumbs)?;
-    let outcome = store.apply_remote_sync_ops_batch(ops, clock)?;
-
-    // Keep only content a live clip refers to. This looks at every insert, not just the ones that
-    // changed something, so replaying a batch repairs a clip whose content never made it to disk.
-    let mut eager = Vec::new();
-    for (_, op) in ops {
-        if !matches!(op.kind, SyncOpKind::InsertItem { .. }) {
-            continue;
-        }
-        let Some(item) = store.get_item(op.item_id)? else {
-            continue;
-        };
-        if item.is_local_only || item.deleted_at_ms.is_some() {
-            continue;
-        }
-        for hash in thumb_hashes(&item) {
-            if let Some(bytes) = thumbs.get(&hash) {
-                store.blobs().put_thumb_bytes(bytes)?;
-            }
-        }
-        for rep in &item.representations {
-            if store.blobs().has_blob(rep.blob_hash) {
-                continue;
-            }
-            if let Some(bytes) = blobs.get(&rep.blob_hash) {
-                store.blobs().put_blob(bytes)?;
-            } else if crosses_by_itself(rep) {
-                eager.push((
-                    item.id,
-                    MissingPart {
-                        part: ContentPart::Blob(rep.blob_hash),
-                        byte_size: Some(rep.byte_size),
-                    },
-                ));
-            }
-        }
-    }
-
+    let mut arrived = stage_inline(inline_blobs, |raw| store.blobs().stage_blob(raw))?;
+    arrived.extend(stage_inline(inline_thumbs, |webp| {
+        Ok(store.blobs().stage_thumb(webp.to_vec()))
+    })?);
+    let outcome = store.apply_remote_sync_ops_batch(ops, &arrived, clock)?;
     Ok(ReceivedBatch {
         applied: outcome.applied,
         ignored: outcome.ignored,
         max_seq: outcome.max_seq,
-        eager,
+        eager: outcome
+            .still_missing
+            .into_iter()
+            .filter(|(_, rep)| crosses_by_itself(rep))
+            .map(|(id, rep)| {
+                let missing = MissingPart {
+                    part: ContentPart::Blob(rep.blob_hash),
+                    byte_size: Some(rep.byte_size),
+                };
+                (id, missing)
+            })
+            .collect(),
     })
 }

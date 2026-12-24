@@ -14,7 +14,7 @@ use shelf_protocol::{
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreStats,
-    ingest::decode_text, ingest_clipboard_items,
+    Unfinished, ingest::decode_text, ingest_clipboard_items,
 };
 
 use crate::content::resolve_type;
@@ -300,11 +300,11 @@ impl ShelfOps<'_> {
         limit: usize,
         offset: usize,
         audit_action: AgentAction,
-        raw_query_detail: Option<&str>,
     ) -> Result<ListResult, CmdError> {
         let policy = self.reading_policy()?;
         let page = self.store.search_for_agent(query, &policy, limit, offset)?;
-        self.record(audit_action, None, raw_query_detail);
+        let found = format!("{} results", page.items.len());
+        self.record(audit_action, None, Some(&found));
         let items = page
             .items
             .iter()
@@ -374,13 +374,17 @@ impl ShelfOps<'_> {
         };
         let truncated = text.as_ref().is_some_and(|t| t.len() > limit);
         let path = if truncated || text.is_none() {
-            Some(files::export(
-                &self.data_dir,
-                content.item.id,
-                &content.uti,
-                &content.bytes,
-                self.clock.now_unix_ms(),
-            )?)
+            let id = content.item.id;
+            let exported = self.store.while_kept(id, || {
+                files::export(
+                    &self.data_dir,
+                    id,
+                    &content.uti,
+                    &content.bytes,
+                    self.clock.now_unix_ms(),
+                )
+            })?;
+            Some(exported.ok_or_else(|| not_found(format!("clip {id} was just deleted")))??)
         } else {
             None
         };
@@ -574,21 +578,22 @@ impl ShelfOps<'_> {
         self.summary(&updated)
     }
 
-    /// Erases an item, and any export of it. Returns its ID.
-    pub fn delete(&mut self, target: &str) -> Result<String, CmdError> {
+    /// Erases an item, and any export of it. Returns its ID, and why traces of it are still on disk
+    /// if some are.
+    pub fn delete(&mut self, target: &str) -> Result<(String, Option<Unfinished>), CmdError> {
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
             return Err(denied("agents may not delete clips (Shelf settings)"));
         }
         let item = self.resolve_item(target, &policy)?;
-        let _ = self.store.erase_item(item.id, self.clock)?;
+        let report = self.store.erase_item(item.id, self.clock)?;
         files::sweep_exports(self.store, &self.data_dir, self.clock.now_unix_ms());
         self.record(AgentAction::Delete, Some(item.id), None);
         let _ = notify_listener(
             &self.data_dir,
             &ShelfNotifyEvent::ItemDeleted { item_id: item.id },
         );
-        Ok(item.id.to_string())
+        Ok((item.id.to_string(), report.unfinished))
     }
 
     /// Returns store health, Accessibility status, live clipboard generation, and active policy.
@@ -1141,7 +1146,7 @@ pub(crate) mod tests {
             "readable older item"
         );
         let list = ops
-            .search(&ParsedQuery::default(), 10, 0, AgentAction::List, None)
+            .search(&ParsedQuery::default(), 10, 0, AgentAction::List)
             .unwrap();
         assert_eq!(list.count, 1);
 
@@ -1171,6 +1176,13 @@ pub(crate) mod tests {
         let put = ops.put(offer(&image, None)).unwrap();
         assert_eq!(put.item.details["thumb_hash"].as_str().unwrap().len(), 64);
         assert_eq!(ops.audit(5).unwrap()[0].item_id, Some(put.item.id));
+
+        // The log says that someone searched and how it went, never what for.
+        let query = ParsedQuery::parse("zebrafinch -dull");
+        ops.search(&query, 5, 0, AgentAction::Search).unwrap();
+        let row = &ops.audit(5).unwrap()[0];
+        assert_eq!(row.action, "search");
+        assert_eq!(row.detail.as_deref(), Some("0 results"));
     }
 
     /// A real one-pixel PNG, so a thumbnail is made.

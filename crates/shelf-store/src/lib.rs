@@ -7,6 +7,8 @@ pub mod db;
 pub mod durable;
 mod erase;
 pub mod ingest;
+mod landing;
+mod remote;
 mod schema;
 mod search;
 #[cfg(test)]
@@ -15,17 +17,19 @@ pub mod transfer;
 
 use thiserror::Error;
 
-pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX};
+pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX, StagedFile};
 pub use db::{
     DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig,
     StoreStats, SyncPeerRecord, default_data_dir,
 };
+pub use erase::{EraseReport, Unfinished};
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };
 pub use search::{SearchCursor, SearchPage};
 pub use transfer::{
-    ContentPart, ContentSource, Grant, MissingPart, Partial, Received, Unavailable,
+    ContentPart, ContentSource, Grant, MissingPart, Partial, PartialAccess, Received, Unavailable,
+    UnreadPartial,
 };
 
 /// Errors produced by local SQLite, blob, or thumbnail operations.

@@ -1,0 +1,229 @@
+//! Applying what other devices say happened to clips.
+//!
+//! Naming a file gives a peer nothing. A received clip is recorded as needing a file, and may pass
+//! it on, only once that file's bytes arrived for that clip or the same content was captured here.
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use shelf_core::{Clock, Marks};
+use shelf_protocol::{ClipItem, DeviceId, Hlc, RepresentationMeta, SyncOp, SyncOpKind};
+
+use crate::blobs::StagedFile;
+use crate::db::{
+    RemoteApplyOutcome, RemoteBatchOutcome, ShelfStore, insert_item_row, item_seq, read_item,
+    set_used, to_i64,
+};
+use crate::erase::{erase_in_tx, is_erased, remember_tombstone};
+use crate::landing::{self, Landing};
+use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_ref, has_ref};
+use crate::transfer::LEGACY_ORIGIN;
+use crate::{BlobStore, StoreError};
+
+impl ShelfStore {
+    /// [`Self::apply_remote_sync_ops_batch`] for one operation that brought no content.
+    pub fn apply_remote_sync_op(
+        &mut self,
+        op: &SyncOp,
+        clock: &dyn Clock,
+    ) -> Result<RemoteApplyOutcome, StoreError> {
+        let outcome = self.apply_remote_sync_ops_batch(&[(0, op.clone())], &[], clock)?;
+        Ok(if outcome.applied > 0 {
+            RemoteApplyOutcome::Applied
+        } else {
+            RemoteApplyOutcome::Ignored
+        })
+    }
+
+    /// Reconciles a batch of remote `(seq, SyncOp)` pairs, and stores the content in `arrived` that
+    /// the clips they add refer to, in one transaction. Nothing is echoed into this device's own
+    /// journal.
+    ///
+    /// Content is matched against every clip the batch names, not only the ones it changes, so
+    /// replaying a batch repairs a clip whose content never made it to disk.
+    pub fn apply_remote_sync_ops_batch(
+        &mut self,
+        ops: &[(i64, SyncOp)],
+        arrived: &[StagedFile],
+        clock: &dyn Clock,
+    ) -> Result<RemoteBatchOutcome, StoreError> {
+        let now = clock.now_unix_ms();
+        let mut outcome = RemoteBatchOutcome::default();
+        let tx = self.conn.transaction()?;
+        let mut landing = Landing::plan(&tx, arrived)?;
+        for (seq, op) in ops {
+            outcome.max_seq = outcome.max_seq.max(*seq);
+            if apply_in_tx(&tx, &self.device_id, op, now)? {
+                outcome.applied += 1;
+            } else {
+                outcome.ignored += 1;
+            }
+        }
+        for (_, op) in ops {
+            if let SyncOpKind::InsertItem { item } = &op.kind
+                && item.id == op.item_id
+            {
+                let missing = receive_content(&tx, &self.blobs, item, arrived)?;
+                outcome
+                    .still_missing
+                    .extend(missing.into_iter().map(|rep| (op.item_id, rep)));
+            }
+        }
+        landing.write(&tx, &self.blobs)?;
+        landing::commit(tx, landing)?;
+        // The ops are applied. What could not go yet stays queued, and every sync comes by here.
+        drop(self.finish_erasing());
+        Ok(outcome)
+    }
+}
+
+/// Applies one operation. Returns whether anything shown here changed.
+fn apply_in_tx(
+    tx: &Transaction<'_>,
+    own_device: &DeviceId,
+    op: &SyncOp,
+    now_ms: u64,
+) -> Result<bool, StoreError> {
+    let id = op.item_id.to_string();
+    let row: Option<(i64, bool, bool, u64)> = tx
+        .prepare_cached(
+            "SELECT seq, is_local_only, is_saved, max(updated_at_ms, 0) FROM items WHERE id = ?1",
+        )?
+        .query_row(params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    if row.is_some_and(|(_, is_local_only, ..)| is_local_only) || is_erased(tx, &id)? {
+        return Ok(false);
+    }
+    match &op.kind {
+        SyncOpKind::TombstoneItem { .. } => {
+            let erased = erase_in_tx(tx, op.item_id, now_ms)?.is_some();
+            if !erased {
+                // The delete overtook the clip. Remember it, so the clip is refused when it comes.
+                remember_tombstone(tx, &id, now_ms)?;
+            }
+            return Ok(erased);
+        }
+        // What was captured here is already here.
+        SyncOpKind::InsertItem { item }
+            if item.is_local_only
+                || item.id != op.item_id
+                || item.origin_device == *own_device
+                || (item.origin_device.as_str() == LEGACY_ORIGIN
+                    && op.hlc.device_id == *own_device) =>
+        {
+            return Ok(false);
+        }
+        _ => {}
+    }
+
+    let mut marks = heard_so_far(tx, &id)?.unwrap_or_default();
+    if let Some((_, _, is_saved, used_ms)) = row {
+        marks.is_saved = is_saved;
+        marks.used_ms = used_ms;
+    }
+    let was_used_ms = marks.used_ms;
+    let changed = marks.apply(op, now_ms);
+    if changed {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter,
+                 last_hlc_device, early_saved, early_used_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
+            id,
+            to_i64(marks.saved_at.wall_ms),
+            marks.saved_at.counter,
+            marks.saved_at.device_id.as_str(),
+            marks.is_saved,
+            to_i64(marks.used_ms),
+        ])?;
+    }
+    match (row, &op.kind) {
+        (Some((seq, ..)), _) => {
+            if changed {
+                tx.prepare_cached("UPDATE items SET is_saved = ?1 WHERE seq = ?2")?
+                    .execute(params![marks.is_saved, seq])?;
+            }
+            if marks.used_ms != was_used_ms {
+                set_used(tx, seq, to_i64(marks.used_ms))?;
+            }
+            Ok(changed)
+        }
+        (None, SyncOpKind::InsertItem { item }) => {
+            let mut item = ClipItem::clone(item);
+            item.kind = item.details.kind();
+            item.is_saved = marks.is_saved;
+            item.updated_at_ms = marks.used_ms;
+            item.created_at_ms = item.created_at_ms.min(marks.used_ms);
+            item.deleted_at_ms = None;
+            // Every machine used to go by the same name, so say which one this was.
+            if item.origin_device.as_str() == LEGACY_ORIGIN {
+                item.origin_device = op.hlc.device_id.clone();
+            }
+            // The icon is not here until its bytes are.
+            if let Some(app) = &mut item.source_app {
+                app.icon_hash = None;
+            }
+            insert_item_row(tx, &item, true)?;
+            Ok(true)
+        }
+        // Kept until the clip itself arrives.
+        (None, _) => Ok(false),
+    }
+}
+
+/// What was said about a clip so far. The clip's own row counts for more once there is one, except
+/// for which edit decided the star.
+pub(crate) fn heard_so_far(conn: &Connection, id: &str) -> Result<Option<Marks>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device, early_saved, early_used_ms
+             FROM item_sync_state WHERE item_id = ?1",
+        )?
+        .query_row(params![id], |r| {
+            Ok(Marks {
+                saved_at: Hlc::new(r.get(0)?, r.get(1)?, DeviceId::new(r.get::<_, String>(2)?)),
+                is_saved: r.get(3)?,
+                used_ms: r.get(4)?,
+            })
+        })
+        .optional()?)
+}
+
+/// Records which files of a received clip are among `arrived`, and returns the ones it still lacks.
+fn receive_content(
+    tx: &Transaction<'_>,
+    blobs: &BlobStore,
+    sent: &ClipItem,
+    arrived: &[StagedFile],
+) -> Result<Vec<RepresentationMeta>, StoreError> {
+    let id = sent.id.to_string();
+    let Some(item) = read_item(tx, &id)?.filter(|item| !item.is_local_only) else {
+        return Ok(Vec::new());
+    };
+    let Some(seq) = item_seq(tx, &id)? else {
+        return Ok(Vec::new());
+    };
+    let has_arrived = |hash, role| arrived.iter().any(|f| f.hash == hash && f.role == role);
+    if let Some(thumb) = item.details.thumb_hash()
+        && has_arrived(thumb, ROLE_THUMB)
+    {
+        add_ref(tx, seq, thumb, ROLE_THUMB)?;
+    }
+    if let Some(app) = &sent.source_app
+        && let Some(icon) = app.icon_hash
+        && has_arrived(icon, ROLE_THUMB)
+    {
+        tx.prepare_cached("UPDATE apps SET icon_hash = ?1 WHERE bundle_id = ?2")?
+            .execute(params![icon.to_hex(), app.bundle_id])?;
+    }
+    let mut missing = Vec::new();
+    for rep in item.representations {
+        if has_arrived(rep.blob_hash, ROLE_BLOB) {
+            add_ref(tx, seq, rep.blob_hash, ROLE_BLOB)?;
+        } else if !has_ref(tx, seq, rep.blob_hash)? || !blobs.has_blob(rep.blob_hash) {
+            missing.push(rep);
+        }
+    }
+    Ok(missing)
+}

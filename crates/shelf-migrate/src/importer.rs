@@ -2,19 +2,14 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use image::ImageFormat as ImgCrateFormat;
-use image::imageops::FilterType;
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use shelf_core::{ClassificationInput, Clock, classify, hash_bytes};
-use shelf_protocol::{
-    ClipItem, ContentHash, DeviceId, ItemDetails, ItemId, RepresentationMeta, SourceAppMeta,
-};
-use shelf_store::{BlobStore, DedupeMode, ShelfStore, StoreConfig};
+use shelf_protocol::{ClipItem, DeviceId, ItemDetails, ItemId, RepresentationMeta, SourceAppMeta};
+use shelf_store::{BlobStore, DedupeMode, ShelfStore, StagedFile, StoreConfig};
 
 use crate::MigrateError;
 use crate::decode::{
@@ -29,8 +24,8 @@ use crate::uti::{
 const APPLE_EPOCH_OFFSET_SECS: f64 = 978_307_200.0;
 /// Batch size for SQLite commits during migration.
 const BATCH_SIZE: usize = 1_000;
-/// Compact square dimension for imported app icons (`64×64` WebP).
-const APP_ICON_EDGE_PX: u32 = 64;
+/// Content held in memory before a batch is written, whatever its length.
+const BATCH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Configuration for running a Paste.app migration or dry-run audit.
 #[derive(Debug, Clone)]
@@ -103,12 +98,7 @@ pub fn migrate_paste_backup(
     };
 
     // 1. Load & import all source apps (`ZAPPLICATIONENTITY`) with compact WebP icons.
-    let apps_by_pk = load_source_apps(
-        &src_conn,
-        dest_store.as_ref().map(ShelfStore::blobs),
-        clock.now_unix_ms(),
-        dest_store.as_ref(),
-    )?;
+    let apps_by_pk = load_source_apps(&src_conn, dest_store.as_ref(), clock.now_unix_ms())?;
     report.apps_imported = u64::try_from(apps_by_pk.len()).unwrap_or(0);
 
     // 2. Import Paste preferences plist into Shelf settings if present.
@@ -129,6 +119,7 @@ pub fn migrate_paste_backup(
     )?;
 
     let mut batch: Vec<ClipItem> = Vec::with_capacity(BATCH_SIZE);
+    let mut files: Vec<StagedFile> = Vec::new();
     let mut pending_thumbs: Vec<(usize, Vec<u8>)> = Vec::new();
     let mut rows = stmt.query([])?;
 
@@ -186,7 +177,7 @@ pub fn migrate_paste_backup(
         let item_id = deterministic_item_id(&z_ident, created_at_ms, z_pk);
         let source_app = z_app_pk.and_then(|pk| apps_by_pk.get(&pk)).cloned();
 
-        let (item, thumb_image_bytes, rep_count) = build_clip_item(
+        let (item, thumb_image_bytes) = build_clip_item(
             item_id,
             created_at_ms,
             updated_at_ms,
@@ -196,14 +187,14 @@ pub fn migrate_paste_backup(
             source_app,
             &pb_items,
             preview.as_ref(),
-            dest_store.as_ref().map(ShelfStore::blobs),
+            dest_store.as_ref().map(|store| (store.blobs(), &mut files)),
         )?;
 
         *report
             .by_kind
             .entry(item.kind.as_str().to_owned())
             .or_insert(0) += 1;
-        report.representations_stored += rep_count;
+        report.representations_stored += item.representations.len() as u64;
 
         let idx = batch.len();
         batch.push(item);
@@ -213,9 +204,11 @@ pub fn migrate_paste_backup(
             pending_thumbs.push((idx, img_bytes));
         }
 
-        if batch.len() >= BATCH_SIZE {
+        let held: usize = files.iter().map(StagedFile::stored_len).sum();
+        if batch.len() >= BATCH_SIZE || held >= BATCH_BYTES {
             flush_batch(
                 &mut batch,
+                &mut files,
                 &mut pending_thumbs,
                 dest_store.as_mut(),
                 clock,
@@ -227,6 +220,7 @@ pub fn migrate_paste_backup(
     if !batch.is_empty() {
         flush_batch(
             &mut batch,
+            &mut files,
             &mut pending_thumbs,
             dest_store.as_mut(),
             clock,
@@ -272,7 +266,7 @@ pub fn repair_missing_image_thumbs(
             skipped += 1;
             continue;
         };
-        let Ok((thumb_hash, orig_w, orig_h)) = store.blobs().generate_image_thumb(&raw) else {
+        let Ok((thumb, orig_w, orig_h)) = store.blobs().stage_image_thumb(&raw) else {
             skipped += 1;
             continue;
         };
@@ -282,10 +276,12 @@ pub fn repair_missing_image_thumbs(
             meta.width = orig_w;
             meta.height = orig_h;
             meta.byte_size = rep.byte_size;
-            meta.thumb_hash = Some(thumb_hash);
+            meta.thumb_hash = Some(thumb.hash());
             let label = format!("{} · {}×{}", meta.format.label(), meta.width, meta.height);
-            store.update_item_metadata(item.id, &ItemDetails::Image(meta), Some(&label), &label)?;
-            repaired += 1;
+            let details = ItemDetails::Image(meta);
+            if store.update_item_metadata(item.id, &details, Some(&label), &label, &[thumb])? {
+                repaired += 1;
+            }
         }
     }
     store.trim_memory()?;
@@ -294,6 +290,7 @@ pub fn repair_missing_image_thumbs(
 
 fn flush_batch(
     batch: &mut Vec<ClipItem>,
+    files: &mut Vec<StagedFile>,
     pending_thumbs: &mut Vec<(usize, Vec<u8>)>,
     dest_store: Option<&mut ShelfStore>,
     clock: &dyn Clock,
@@ -305,10 +302,11 @@ fn flush_batch(
             let results = generate_thumbs_parallel(blobs, pending_thumbs);
             for (idx, res) in results {
                 match res {
-                    Ok((thumb_hash, orig_w, orig_h)) => {
+                    Ok((thumb, orig_w, orig_h)) => {
                         report.thumbnails_generated += 1;
                         if let ItemDetails::Image(meta) = &mut batch[idx].details {
-                            meta.thumb_hash = Some(thumb_hash);
+                            meta.thumb_hash = Some(thumb.hash());
+                            files.push(thumb);
                             if meta.width == 0 {
                                 meta.width = orig_w;
                             }
@@ -334,7 +332,7 @@ fn flush_batch(
             }
         }
         let (inserted, deduped) =
-            store.insert_batch(batch, DedupeMode::PreserveHistory, clock, false)?;
+            store.insert_batch(batch, files, DedupeMode::PreserveHistory, clock, false)?;
         report.imported_items += inserted;
         report.deduplicated_items += deduped;
     } else {
@@ -342,13 +340,14 @@ fn flush_batch(
     }
 
     batch.clear();
+    files.clear();
     pending_thumbs.clear();
     Ok(())
 }
 
 type ThumbOutcome = (
     usize,
-    Result<(ContentHash, u32, u32), shelf_store::StoreError>,
+    Result<(StagedFile, u32, u32), shelf_store::StoreError>,
 );
 
 fn generate_thumbs_parallel(blobs: &BlobStore, jobs: &[(usize, Vec<u8>)]) -> Vec<ThumbOutcome> {
@@ -360,7 +359,7 @@ fn generate_thumbs_parallel(blobs: &BlobStore, jobs: &[(usize, Vec<u8>)]) -> Vec
     if workers <= 1 || jobs.len() < 4 {
         return jobs
             .iter()
-            .map(|(idx, bytes)| (*idx, blobs.generate_image_thumb(bytes)))
+            .map(|(idx, bytes)| (*idx, blobs.stage_image_thumb(bytes)))
             .collect();
     }
 
@@ -372,7 +371,7 @@ fn generate_thumbs_parallel(blobs: &BlobStore, jobs: &[(usize, Vec<u8>)]) -> Vec
             handles.push(scope.spawn(move || {
                 chunk
                     .iter()
-                    .map(|(idx, bytes)| (*idx, blobs.generate_image_thumb(bytes)))
+                    .map(|(idx, bytes)| (*idx, blobs.stage_image_thumb(bytes)))
                     .collect::<Vec<_>>()
             }));
         }
@@ -396,8 +395,8 @@ fn build_clip_item(
     source_app: Option<SourceAppMeta>,
     pb_items: &[DecodedPasteboardItem],
     preview: Option<&DecodedPreview>,
-    blobs: Option<&BlobStore>,
-) -> Result<(ClipItem, Option<Vec<u8>>, u64), MigrateError> {
+    mut content: Option<(&BlobStore, &mut Vec<StagedFile>)>,
+) -> Result<(ClipItem, Option<Vec<u8>>), MigrateError> {
     let mut plain_text: Option<String> = None;
     let mut explicit_url: Option<String> = None;
     let mut source_url: Option<String> = None;
@@ -462,8 +461,11 @@ fn build_clip_item(
                 image_priority = prio;
             }
 
-            let blob_hash = if let Some(store) = blobs {
-                store.put_blob(bytes)?
+            let blob_hash = if let Some((blobs, files)) = &mut content {
+                let staged = blobs.stage_blob(bytes)?;
+                let hash = staged.hash();
+                files.push(staged);
+                hash
             } else {
                 hash_bytes(bytes)
             };
@@ -547,7 +549,6 @@ fn build_clip_item(
         hash_bytes(cls.search_text.as_bytes())
     };
 
-    let rep_count = u64::try_from(representations.len()).unwrap_or(0);
     let thumb_payload = if cls.kind == shelf_protocol::ContentKind::Image {
         image_bytes
     } else {
@@ -573,14 +574,13 @@ fn build_clip_item(
         deleted_at_ms: None,
     };
 
-    Ok((item, thumb_payload, rep_count))
+    Ok((item, thumb_payload))
 }
 
 fn load_source_apps(
     src_conn: &Connection,
-    blobs: Option<&BlobStore>,
-    now_ms: u64,
     dest_store: Option<&ShelfStore>,
+    now_ms: u64,
 ) -> Result<HashMap<i64, SourceAppMeta>, MigrateError> {
     let mut stmt = src_conn.prepare(
         "SELECT Z_PK, ZBUNDLEIDENTIFIER, ZNAME, ZRAWCOLOR, ZRAWICON FROM ZAPPLICATIONENTITY",
@@ -594,10 +594,8 @@ fn load_source_apps(
         let raw_color: Option<i64> = row.get(3)?;
         let raw_icon: Option<Vec<u8>> = row.get(4)?;
 
-        let icon_hash = match (raw_icon.as_deref(), blobs) {
-            (Some(png_bytes), Some(blob_store)) if !png_bytes.is_empty() => {
-                encode_compact_app_icon(png_bytes, blob_store).ok()
-            }
+        let icon = match (raw_icon.as_deref(), dest_store) {
+            (Some(png), Some(store)) if !png.is_empty() => store.blobs().stage_app_icon(png).ok(),
             _ => None,
         };
 
@@ -605,32 +603,14 @@ fn load_source_apps(
             bundle_id,
             name,
             accent_argb: raw_color.and_then(|c| u32::try_from(c).ok()),
-            icon_hash,
+            icon_hash: icon.as_ref().map(StagedFile::hash),
         };
         if let Some(store) = dest_store {
-            store.upsert_app(&meta, now_ms)?;
+            store.upsert_app(&meta, icon.as_slice(), now_ms)?;
         }
         out.insert(pk, meta);
     }
     Ok(out)
-}
-
-fn encode_compact_app_icon(
-    raw_icon: &[u8],
-    blobs: &BlobStore,
-) -> Result<ContentHash, shelf_store::StoreError> {
-    let decoded = image::load_from_memory(raw_icon)
-        .map_err(|e| shelf_store::StoreError::Image(e.to_string()))?;
-    let resized = if decoded.width() > APP_ICON_EDGE_PX || decoded.height() > APP_ICON_EDGE_PX {
-        decoded.resize(APP_ICON_EDGE_PX, APP_ICON_EDGE_PX, FilterType::Triangle)
-    } else {
-        decoded
-    };
-    let mut buf = Cursor::new(Vec::new());
-    resized
-        .write_to(&mut buf, ImgCrateFormat::WebP)
-        .map_err(|e| shelf_store::StoreError::Image(e.to_string()))?;
-    blobs.put_thumb_bytes(&buf.into_inner())
 }
 
 fn import_paste_preferences(plist_path: &Path, store: &ShelfStore) -> Result<bool, MigrateError> {
@@ -710,10 +690,10 @@ mod tests {
     use super::*;
     use flate2::Compression;
     use flate2::write::DeflateEncoder;
-    use image::{ImageBuffer, Rgba};
+    use image::{ImageBuffer, ImageFormat as ImgCrateFormat, Rgba};
     use shelf_core::{FakeClock, ParsedQuery};
     use shelf_protocol::ContentKind;
-    use std::io::Write;
+    use std::io::{Cursor, Write};
 
     #[expect(
         clippy::disallowed_methods,
@@ -838,7 +818,7 @@ mod tests {
         assert_eq!(report2.imported_items, 0);
         assert_eq!(report2.deduplicated_items, 2);
 
-        let store = ShelfStore::open(
+        let mut store = ShelfStore::open(
             &StoreConfig::new(dst.path().to_path_buf()),
             DeviceId::new("mac-test"),
         )
@@ -858,6 +838,18 @@ mod tests {
             panic!("expected image details");
         };
         assert_eq!((meta.width, meta.height), (640, 480));
-        assert!(meta.thumb_hash.is_some());
+        let thumb = store.blobs().get_thumb(meta.thumb_hash.unwrap());
+        assert!(thumb.unwrap().is_some());
+
+        // An imported clip that was erased does not come back with the next import, and neither do
+        // its files.
+        let id = imgs.items[0].id;
+        assert_eq!(store.erase_item(id, &clock).unwrap().erased, 1);
+        let left = |name: &str| dir_size_bytes(&dst.path().join(name));
+        let kept = (left("blobs"), left("thumbs"));
+        let report3 = migrate_paste_backup(&cfg, &clock).unwrap();
+        assert_eq!(report3.imported_items, 0);
+        assert_eq!(store.get_item(id).unwrap(), None);
+        assert_eq!((left("blobs"), left("thumbs")), kept);
     }
 }

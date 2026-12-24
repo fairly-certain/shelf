@@ -1,0 +1,456 @@
+//! What another device can and cannot do to this one by what it says about clips.
+
+use std::path::Path;
+
+use super::{
+    capture, erase, files_containing, files_under, open, png, rep, text, try_capture, write,
+};
+use crate::transfer::LEGACY_ORIGIN;
+use crate::{
+    ContentPart, DedupeMode, Grant, IngestOptions, Partial, PartialAccess, ShelfStore, StagedFile,
+    StoreError, Unavailable,
+};
+use shelf_core::{FakeClock, ParsedQuery};
+use shelf_protocol::{
+    ClipItem, ContentHash, DeviceId, Hlc, ItemId, ItemPresence, SyncOp, SyncOpKind,
+};
+
+const CANARY: &str = "zebrafinch-quartz-7731";
+
+/// `item` as another device would announce it under an ID of its choosing.
+fn announce(item: &ClipItem, id: u8, clock: &FakeClock) -> (i64, SyncOp) {
+    let ms = clock.advance(1_000);
+    let mut item = item.clone();
+    item.id = ItemId::from_unix_ms(ms, [id; 10]);
+    item.origin_device = DeviceId::new("other");
+    let op = SyncOp {
+        op_id: ItemId::from_unix_ms(ms, [id; 10]),
+        hlc: Hlc::new(ms, 0, item.origin_device.clone()),
+        item_id: item.id,
+        kind: SyncOpKind::InsertItem {
+            item: Box::new(item),
+        },
+    };
+    (1, op)
+}
+
+fn receive(store: &mut ShelfStore, op: &(i64, SyncOp), content: &[StagedFile], clock: &FakeClock) {
+    store
+        .apply_remote_sync_ops_batch(std::slice::from_ref(op), content, clock)
+        .unwrap();
+}
+
+fn granted(store: &ShelfStore, id: ItemId, hash: ContentHash) -> bool {
+    match store.grant(id, ContentPart::Blob(hash)).unwrap() {
+        Ok(Grant::Blob { .. }) => true,
+        Err(Unavailable::Elsewhere) => false,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn open_partial(store: &ShelfStore, id: ItemId, part: ContentPart) -> Partial {
+    match store.open_partial(id, part).unwrap() {
+        PartialAccess::Open(unread) => unread.read().unwrap(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn copy_file(store: &mut ShelfStore, path: &Path, clock: &FakeClock) -> ClipItem {
+    let url = format!("file://{}", path.display());
+    capture(store, &[vec![rep("public.file-url", url)]], None, clock)
+}
+
+fn assert_clean(dir: &Path) {
+    let left = files_containing(dir, &[CANARY.into()]);
+    assert!(left.is_empty(), "still readable in {left:?}");
+}
+
+#[test]
+fn naming_content_gives_a_peer_no_hold_on_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let formats = [vec![text(CANARY), rep("public.png", png(3))]];
+    let own = capture(&mut store, &formats, None, &clock);
+    let hash = own.representations[0].blob_hash;
+
+    let mut named = own.clone();
+    named.search_text = "harmless".into();
+    named.preview_text = "harmless".into();
+    let named = announce(&named, 0xAA, &clock);
+    receive(&mut store, &named, &[], &clock);
+    assert!(!granted(&store, named.1.item_id, hash));
+
+    erase(&mut store, own.id, &clock);
+    assert!(!store.blobs().has_blob(hash));
+    assert_clean(dir.path());
+    assert_eq!(files_under(&dir.path().join("thumbs")), [] as [&Path; 0]);
+
+    // Once the bytes have come for that clip, they are the clip's to keep and to pass on.
+    let content = [store.blobs().stage_blob(CANARY.as_bytes()).unwrap()];
+    receive(&mut store, &named, &content, &clock);
+    assert!(granted(&store, named.1.item_id, hash));
+    erase(&mut store, named.1.item_id, &clock);
+    assert!(!store.blobs().has_blob(hash));
+}
+
+#[test]
+fn copying_what_a_received_clip_holds_makes_its_content_ours() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut other = open(elsewhere.path(), "other");
+    let mut store = open(dir.path(), "mac");
+    let body = [vec![text("words")]];
+    let theirs = capture(&mut other, &body, None, &clock);
+    let hash = theirs.representations[0].blob_hash;
+
+    let honest = announce(&theirs, 1, &clock);
+    receive(&mut store, &honest, &[], &clock);
+    clock.advance(1_000);
+    assert_eq!(
+        capture(&mut store, &body, None, &clock).id,
+        honest.1.item_id
+    );
+    assert!(granted(&store, honest.1.item_id, hash));
+
+    // A clip that claims the digest of these words but holds something else does not swallow them.
+    let mut lying = capture(&mut other, &[vec![text("swapped")]], None, &clock);
+    let real = [vec![text("the words I copied")]];
+    lying.content_hash = capture(&mut other, &real, None, &clock).content_hash;
+    let lying = announce(&lying, 2, &clock);
+    receive(&mut store, &lying, &[], &clock);
+    clock.advance(1_000);
+    let mine = capture(&mut store, &real, None, &clock);
+    assert_ne!(mine.id, lying.1.item_id);
+    assert_eq!(mine.preview_text, "the words I copied");
+}
+
+#[test]
+fn content_and_clip_arrive_together_or_not_at_all() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut other = open(dirs[0].path(), "mac");
+    let mut store = open(dirs[1].path(), "linux");
+    let formats = [vec![text(CANARY), rep("public.png", png(1))]];
+    let item = capture(&mut other, &formats, None, &clock);
+    let ops = other.sync_ops_since(0, 10).unwrap();
+    let content: Vec<StagedFile> = item
+        .representations
+        .iter()
+        .map(|rep| other.blobs().get_blob(rep.blob_hash).unwrap().unwrap())
+        .map(|bytes| store.blobs().stage_blob(&bytes).unwrap())
+        .collect();
+
+    // One of the two files cannot be written.
+    let blocked = store.blobs().blob_path(item.representations[1].blob_hash);
+    write(blocked.parent().unwrap(), "in the way");
+    let failed = store.apply_remote_sync_ops_batch(&ops, &content, &clock);
+    assert!(matches!(failed, Err(StoreError::Io(_))), "{failed:?}");
+    assert_eq!(store.get_item(item.id).unwrap(), None);
+    assert_clean(dirs[1].path());
+
+    std::fs::remove_file(blocked.parent().unwrap()).unwrap();
+    let done = store.apply_remote_sync_ops_batch(&ops, &content, &clock);
+    assert_eq!(done.unwrap().still_missing, []);
+
+    // Erased meanwhile, and the same batch comes again: nothing is written back.
+    erase(&mut store, item.id, &clock);
+    let again = store.apply_remote_sync_ops_batch(&ops, &content, &clock);
+    assert_eq!(again.unwrap().still_missing, []);
+    assert_eq!(files_under(&dirs[1].path().join("blobs")), [] as [&Path; 0]);
+}
+
+/// An erase at any moment of a transfer leaves nothing, and nothing is written after it.
+#[test]
+fn a_transfer_that_loses_its_clip_leaves_nothing() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut other = open(dirs[0].path(), "mac");
+    let mut store = open(dirs[1].path(), "linux");
+    for stage in 0..4 {
+        clock.advance(1_000);
+        let body = format!("{CANARY} {stage}");
+        let item = capture(&mut other, &[vec![text(&body)]], None, &clock);
+        let last = other.sync_ops_since(0, 100).unwrap().pop().unwrap();
+        receive(&mut store, &last, &[], &clock);
+        let part = ContentPart::Blob(item.representations[0].blob_hash);
+        let erase_at = |store: &mut ShelfStore, at| {
+            if stage == at {
+                erase(store, item.id, &clock);
+            }
+        };
+
+        erase_at(&mut store, 0);
+        if stage == 0 {
+            let access = store.open_partial(item.id, part).unwrap();
+            assert!(matches!(access, PartialAccess::Gone));
+            assert_clean(dirs[1].path());
+            continue;
+        }
+        let mut partial = open_partial(&store, item.id, part);
+        partial.append(body.as_bytes()).unwrap();
+        erase_at(&mut store, 1);
+        let received = partial.finish().unwrap();
+        if stage == 1 {
+            assert_clean(dirs[1].path());
+        }
+        erase_at(&mut store, 2);
+        assert_eq!(store.publish(item.id, &received).unwrap(), stage == 3);
+        erase_at(&mut store, 3);
+        assert_clean(dirs[1].path());
+        assert_eq!(
+            files_under(&dirs[1].path().join("partial")),
+            [] as [&Path; 0]
+        );
+    }
+}
+
+#[test]
+fn a_copy_for_an_agent_is_made_only_while_the_clip_is_live() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
+    assert_eq!(store.while_kept(item.id, || 7).unwrap(), Some(7));
+    store.hide_item(item.id, &clock).unwrap();
+    assert_eq!(store.while_kept(item.id, || 7).unwrap(), None);
+    erase(&mut store, item.id, &clock);
+    assert_eq!(store.while_kept(item.id, || 7).unwrap(), None);
+    // The lock was given back.
+    capture(&mut store, &[vec![text("next")]], None, &clock);
+}
+
+/// Paths in a file clip lead to files on the machine it was copied on, and to nothing on any other.
+#[test]
+fn a_peer_cannot_pass_a_path_off_as_a_file_copied_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let private = dir.path().join("private");
+    write(&private, "key stuff");
+    let real = copy_file(&mut store, &private, &clock);
+    assert_eq!(store.local_file_paths(&real), [private.as_path()]);
+
+    for (id, origin, teller) in [
+        (1, "mac", "other"),
+        (2, LEGACY_ORIGIN, "other"),
+        (3, "other", "other"),
+        (4, LEGACY_ORIGIN, LEGACY_ORIGIN),
+        (5, LEGACY_ORIGIN, "mac"),
+        (6, "other", "mac"),
+    ] {
+        let mut op = announce(&real, id, &clock);
+        op.1.hlc.device_id = DeviceId::new(teller);
+        if let SyncOpKind::InsertItem { item } = &mut op.1.kind {
+            item.origin_device = DeviceId::new(origin);
+        }
+        receive(&mut store, &op, &[], &clock);
+        let item = store.get_item(op.1.item_id).unwrap();
+        assert_eq!(item.is_some(), !matches!(id, 1 | 5), "{id}");
+        let paths = item.map(|item| store.local_file_paths(&item));
+        assert!(paths.unwrap_or_default().is_empty(), "{id}");
+    }
+
+    // Copied again here, it is this machine's file, whatever the others claimed about it.
+    erase(&mut store, real.id, &clock);
+    let again = copy_file(&mut store, &private, &clock);
+    assert_eq!(store.local_file_paths(&again), [private]);
+}
+
+/// The peer picks readings that leave as little behind as possible, and content the person is sure to
+/// copy. Nothing the person does with the clip may turn it into one captured here.
+#[test]
+fn using_a_received_clip_does_not_make_it_a_capture_of_ours() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut evil = open(elsewhere.path(), "other");
+    let mut store = open(dir.path(), "mac");
+    let key = dir.path().canonicalize().unwrap().join("id_ed25519");
+    write(&key, "PRIVATE KEY");
+    let source = copy_file(&mut store, &key, &clock);
+    erase(&mut store, source.id, &clock);
+    let options = IngestOptions {
+        force_local_only: true,
+        ..Default::default()
+    };
+    let secret = [vec![text(CANARY)]];
+    try_capture(&mut store, &secret, None, &clock, &options).unwrap();
+
+    let words = [vec![text("git status")]];
+    let honest = capture(&mut evil, &words, None, &clock);
+    let disguised = ClipItem {
+        details: source.details,
+        ..honest.clone()
+    };
+    let mut named = capture(&mut evil, &secret, None, &clock);
+    named.preview_text = "holiday".into();
+    let ids = [(1, honest), (2, disguised), (3, named)].map(|(id, mut item)| {
+        item.updated_at_ms = 0;
+        let mut op = announce(&item, id, &clock);
+        op.1.hlc = Hlc::new(0, 0, DeviceId::new(""));
+        receive(&mut store, &op, &[], &clock);
+        op.1.item_id
+    });
+
+    clock.advance(60_000);
+    let used = capture(&mut store, &words, None, &clock);
+    assert_eq!(used.id, ids[0]);
+    for id in ids {
+        store.set_saved(id, true, &clock).unwrap();
+        let file = store.grant(id, ContentPart::File(0)).unwrap();
+        assert_eq!(file, Err(Unavailable::Elsewhere));
+        let item = store.get_item(id).unwrap().unwrap();
+        assert_eq!(store.local_file_paths(&item), [] as [&Path; 0]);
+    }
+    assert!(!granted(
+        &store,
+        ids[2],
+        shelf_core::hash_bytes(CANARY.as_bytes())
+    ));
+    for (_, op) in store.sync_ops_since(0, 100).unwrap() {
+        let announced = matches!(op.kind, SyncOpKind::InsertItem { .. });
+        assert!(!announced, "{op:?}");
+    }
+}
+
+/// A clip whose content never came says so, also while another clip happens to have the same content.
+#[test]
+fn deleting_my_copy_changes_nothing_about_the_other_machines_clip() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut other = open(dirs[0].path(), "linux");
+    let mut store = open(dirs[1].path(), "mac");
+    let picture = png(3);
+    let formats = [vec![rep("public.png", &picture)]];
+    let mine = capture(&mut store, &formats, None, &clock);
+    clock.advance(5_000);
+    let theirs = capture(&mut other, &formats, None, &clock);
+    // Stands for a picture too large to cross by itself.
+    let ops = other.sync_ops_since(0, 10).unwrap();
+    store
+        .apply_remote_sync_ops_batch(&ops, &[], &clock)
+        .unwrap();
+
+    let presence = |store: &ShelfStore| {
+        let item = store.get_item(theirs.id).unwrap().unwrap();
+        store.item_presence(&item)
+    };
+    let missing_bytes = picture.len() as u64;
+    assert_eq!(presence(&store), ItemPresence::Remote { missing_bytes });
+    erase(&mut store, mine.id, &clock);
+    assert_eq!(presence(&store), ItemPresence::Remote { missing_bytes });
+
+    // Fetched for that clip, it is that clip's to keep.
+    let mine = capture(&mut store, &formats, None, &clock);
+    assert_eq!(mine.id, theirs.id);
+    assert_eq!(presence(&store), ItemPresence::Here);
+}
+
+/// Undo must not cost a clip the text that was on its way, because sync does not come back for it.
+#[test]
+fn a_clip_hidden_while_its_content_arrives_still_gets_it() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut other = open(dirs[0].path(), "linux");
+    let mut store = open(dirs[1].path(), "mac");
+    let item = capture(&mut other, &[vec![text(CANARY)]], None, &clock);
+    let op = other.sync_ops_since(0, 10).unwrap().remove(0);
+    receive(&mut store, &op, &[], &clock);
+    store.hide_item(item.id, &clock).unwrap();
+
+    let part = ContentPart::Blob(item.representations[0].blob_hash);
+    let mut partial = open_partial(&store, item.id, part);
+    partial.append(CANARY.as_bytes()).unwrap();
+    let received = partial.finish().unwrap();
+    assert!(store.publish(item.id, &received).unwrap());
+    assert!(store.restore_item(item.id).unwrap());
+    assert_eq!(store.item_presence(&item), ItemPresence::Here);
+    store.hide_item(item.id, &clock).unwrap();
+    erase(&mut store, item.id, &clock);
+    assert_clean(dirs[1].path());
+}
+
+#[test]
+fn a_star_heard_before_the_clip_is_imported_is_kept() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut paste = open(dirs[0].path(), "paste");
+    let item = capture(&mut paste, &[vec![text("favourite")]], None, &clock);
+    let import = |store: &mut ShelfStore| {
+        let one = std::slice::from_ref(&item);
+        store
+            .insert_batch(one, &[], DedupeMode::PreserveHistory, &clock, false)
+            .unwrap();
+    };
+    let mut a = open(dirs[1].path(), "mac");
+    let mut b = open(dirs[2].path(), "linux");
+    import(&mut a);
+    for star in [true, false, true] {
+        clock.advance(1_000);
+        a.set_saved(item.id, star, &clock).unwrap();
+    }
+    clock.advance(1_000);
+    capture(&mut a, &[vec![text("favourite")]], None, &clock);
+    let ops = a.sync_ops_since(0, 9).unwrap();
+    b.apply_remote_sync_ops_batch(&ops[2..], &[], &clock)
+        .unwrap();
+    import(&mut b);
+    assert_eq!(a.get_item(item.id).unwrap(), b.get_item(item.id).unwrap());
+    b.apply_remote_sync_ops_batch(&ops, &[], &clock).unwrap();
+    assert_eq!(a.get_item(item.id).unwrap(), b.get_item(item.id).unwrap());
+    assert!(b.get_item(item.id).unwrap().unwrap().is_saved);
+}
+
+#[test]
+fn a_peer_cannot_keep_a_clip_on_top() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let mut pinned = capture(&mut store, &[vec![text("mine")]], None, &clock);
+    pinned.updated_at_ms = u64::MAX;
+    pinned.created_at_ms = u64::MAX;
+    for id in 1..=3 {
+        receive(&mut store, &announce(&pinned, id, &clock), &[], &clock);
+    }
+    assert_eq!(store.count_items(None).unwrap(), 4);
+
+    let two_minutes = clock.advance(120_000);
+    let next = capture(&mut store, &[vec![text("copied later")]], None, &clock);
+    let shown = store.search(&ParsedQuery::default(), 10, 0).unwrap().items;
+    assert_eq!(shown[0].id, next.id);
+    assert!(shown.iter().all(|item| item.created_at_ms <= two_minutes));
+}
+
+#[test]
+fn an_imported_clip_reaches_other_devices_once_it_is_used_or_starred() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut paste = open(dirs[0].path(), "paste");
+    let bodies = ["left alone", "copied again", "starred"].map(|body| [vec![text(body)]]);
+    let old = bodies.each_ref().map(|body| {
+        clock.advance(1_000);
+        capture(&mut paste, body, None, &clock)
+    });
+    let mut store = open(dirs[1].path(), "mac");
+    store
+        .insert_batch(&old, &[], DedupeMode::PreserveHistory, &clock, false)
+        .unwrap();
+    assert_eq!(store.latest_sync_seq().unwrap(), 0);
+
+    clock.advance(1_000);
+    assert_eq!(capture(&mut store, &bodies[1], None, &clock).id, old[1].id);
+    assert!(store.set_saved(old[2].id, true, &clock).unwrap());
+    assert!(store.set_saved(old[1].id, true, &clock).unwrap());
+    let mut other = open(dirs[2].path(), "linux");
+    let ops = store.sync_ops_since(0, 10).unwrap();
+    assert_eq!(ops.len(), 3);
+    other
+        .apply_remote_sync_ops_batch(&ops, &[], &clock)
+        .unwrap();
+    let there = other.search(&ParsedQuery::default(), 10, 0).unwrap().items;
+    let here = store.search(&ParsedQuery::default(), 2, 0).unwrap().items;
+    assert_eq!(there, here);
+    assert!(there.iter().all(|item| item.is_saved));
+}

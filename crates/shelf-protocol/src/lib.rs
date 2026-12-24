@@ -147,42 +147,19 @@ impl Hlc {
         }
     }
 
-    /// Advances the local clock for a new local event at `now_ms`.
+    /// The reading for an event at `now_ms` that comes after this one. When the counter is full it
+    /// moves to the next millisecond: two events must never get the same reading, or one of them is
+    /// ignored elsewhere.
     #[must_use]
     pub fn tick(&self, now_ms: u64) -> Self {
-        if now_ms > self.wall_ms {
-            Self {
-                wall_ms: now_ms,
-                counter: 0,
-                device_id: self.device_id.clone(),
-            }
+        let (wall_ms, counter) = if now_ms > self.wall_ms {
+            (now_ms, 0)
+        } else if let Some(next) = self.counter.checked_add(1) {
+            (self.wall_ms, next)
         } else {
-            Self {
-                wall_ms: self.wall_ms,
-                counter: self.counter.saturating_add(1),
-                device_id: self.device_id.clone(),
-            }
-        }
-    }
-
-    /// Merges a received remote HLC with the local clock at `now_ms`.
-    #[must_use]
-    pub fn merge(&self, now_ms: u64, remote: &Self) -> Self {
-        let max_wall = now_ms.max(self.wall_ms).max(remote.wall_ms);
-        let counter = if max_wall == self.wall_ms && max_wall == remote.wall_ms {
-            self.counter.max(remote.counter).saturating_add(1)
-        } else if max_wall == self.wall_ms {
-            self.counter.saturating_add(1)
-        } else if max_wall == remote.wall_ms {
-            remote.counter.saturating_add(1)
-        } else {
-            0
+            (self.wall_ms.saturating_add(1), 0)
         };
-        Self {
-            wall_ms: max_wall,
-            counter,
-            device_id: self.device_id.clone(),
-        }
+        Self::new(wall_ms, counter, self.device_id.clone())
     }
 }
 
@@ -730,10 +707,19 @@ pub struct SyncOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SyncOpKind {
-    InsertItem { item: Box<ClipItem> },
-    TombstoneItem { deleted_at_ms: u64 },
-    SetSaved { is_saved: bool },
-    SetTitle { title: Option<String> },
+    InsertItem {
+        item: Box<ClipItem>,
+    },
+    TombstoneItem {
+        deleted_at_ms: u64,
+    },
+    SetSaved {
+        is_saved: bool,
+    },
+    /// The same content was copied again, which moves the clip to the top.
+    Used {
+        at_ms: u64,
+    },
 }
 
 #[cfg(test)]
@@ -765,20 +751,13 @@ mod tests {
     }
 
     #[test]
-    fn hlc_advances_monotonically_on_tick_and_merge() {
-        let a = DeviceId::new("dev-a");
-        let b = DeviceId::new("dev-b");
-        let c1 = Hlc::new(1000, 0, a);
-        let c2 = c1.tick(999);
-        assert_eq!(c2.wall_ms, 1000);
-        assert_eq!(c2.counter, 1);
-
-        let remote = Hlc::new(1000, 5, b);
-        let merged = c2.merge(1000, &remote);
-        assert_eq!(merged.wall_ms, 1000);
-        assert_eq!(merged.counter, 6);
-        assert!(merged > remote);
-        assert!(merged > c2);
+    fn an_hlc_never_repeats_or_goes_back() {
+        for counter in [0, 5, u16::MAX] {
+            let clock = Hlc::new(1000, counter, DeviceId::new("dev-a"));
+            for now_ms in [0, 999, 1000, 1001] {
+                assert!(clock.tick(now_ms) > clock, "{clock:?} at {now_ms}");
+            }
+        }
     }
 
     #[test]

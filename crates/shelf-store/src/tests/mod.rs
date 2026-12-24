@@ -1,18 +1,20 @@
 //! Shared helpers: everything goes in through real capture.
 
 mod capture;
+mod clock;
 mod erase;
+mod receive;
 mod search;
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
-    StoreError, ingest_clipboard_items,
+    EraseReport, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore,
+    StoreConfig, StoreError, ingest_clipboard_items,
 };
 use shelf_core::{Clock, PrivacyPolicy};
-use shelf_protocol::{ClipItem, DeviceId};
+use shelf_protocol::{ClipItem, DeviceId, ItemId, SyncOp, SyncOpKind};
 
 pub(crate) fn open(dir: &Path, device: &str) -> ShelfStore {
     ShelfStore::open(&StoreConfig::new(dir.to_path_buf()), DeviceId::new(device)).unwrap()
@@ -52,7 +54,7 @@ pub(crate) fn try_capture(
         items,
         app,
         &PrivacyPolicy::default(),
-        &DeviceId::new("mac"),
+        &store.device_id.clone(),
         clock,
         options,
     )
@@ -68,6 +70,43 @@ pub(crate) fn capture(
         IngestOutcome::Stored { item, .. } => *item,
         other => panic!("not stored: {other:?}"),
     }
+}
+
+/// Erases a clip and expects nothing to be left over.
+pub(crate) fn erase(store: &mut ShelfStore, id: ItemId, clock: &dyn Clock) {
+    let done = EraseReport {
+        erased: 1,
+        unfinished: None,
+    };
+    assert_eq!(store.erase_item(id, clock).unwrap(), done);
+}
+
+/// Sends everything after `cursor`, with its blobs and thumbnails, as the sync engine does.
+pub(crate) fn send(
+    from: &ShelfStore,
+    to: &mut ShelfStore,
+    cursor: &mut i64,
+    clock: &dyn Clock,
+) -> Vec<SyncOp> {
+    let ops = from.sync_ops_since(*cursor, 10_000).unwrap();
+    *cursor = ops.last().map_or(*cursor, |(seq, _)| *seq);
+    let mut content = Vec::new();
+    for (_, op) in &ops {
+        if let SyncOpKind::InsertItem { item } = &op.kind {
+            for rep in &item.representations {
+                let bytes = from.blobs().get_blob(rep.blob_hash).unwrap().unwrap();
+                content.push(to.blobs().stage_blob(&bytes).unwrap());
+            }
+            let icon = item.source_app.as_ref().and_then(|a| a.icon_hash);
+            for thumb in item.details.thumb_hash().into_iter().chain(icon) {
+                let bytes = from.blobs().get_thumb(thumb).unwrap().unwrap();
+                content.push(to.blobs().stage_thumb(bytes));
+            }
+        }
+    }
+    to.apply_remote_sync_ops_batch(&ops, &content, clock)
+        .unwrap();
+    ops.into_iter().map(|(_, op)| op).collect()
 }
 
 pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
