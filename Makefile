@@ -1,6 +1,6 @@
 # Shelf — Native clipboard shelf & cross-device pasteboard engine (Fairly Certain).
 
-.PHONY: run build check fmt fmt-fix clippy test pins path-deps hooks snap install install-dev open clean
+.PHONY: run build check fmt fmt-fix clippy test pins path-deps hooks snap migrate install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -9,7 +9,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for pure
 # local development goals. Stock Rust, release/install, hooks, open, clean, and mixed invocations
 # stay isolated from Ohm env vars.
-OHM_DEV_GOALS := run build check fmt fmt-fix clippy test pins path-deps snap
+OHM_DEV_GOALS := run build check fmt fmt-fix clippy test pins path-deps snap migrate
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -69,6 +69,12 @@ hooks:
 
 snap:
 	$(CARGO) run -p shelf-desktop -- --snap "$(SNAP_OUT)" --scene "$(SCENE)" --theme "$(THEME)"
+
+PASTE_BACKUP ?= $(HOME)/Backups/paste-setapp-2026-12-24
+SHELF_DATA ?= $(HOME)/Library/Application Support/dev.fairlycertain.shelf
+
+migrate:
+	$(CARGO) run -p shelf-migrate -- --source "$(PASTE_BACKUP)" --dest "$(SHELF_DATA)" --report "$(SHELF_DATA)/paste-migration-report.json"
 
 install:
 ifeq ($(UNAME_S),Linux)

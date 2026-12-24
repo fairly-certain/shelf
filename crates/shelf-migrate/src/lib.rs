@@ -1,28 +1,34 @@
 //! Read-only lossless migrator from Setapp `Paste.app` Core Data backups (`db.sqlite` +
-//! `.db_SUPPORT/_EXTERNAL_DATA` + preferences plist) into `shelf-store` (Phase 2).
+//! `.db_SUPPORT/_EXTERNAL_DATA` + preferences plist) into `shelf-store`.
 
-use serde::{Deserialize, Serialize};
+pub mod decode;
+pub mod importer;
+pub mod uti;
 
-/// Summary emitted after migrating or dry-running a Paste.app backup directory.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MigrationReport {
-    /// Total items inspected in `ZITEMENTITY`.
-    pub source_items: u64,
-    /// Items written into `shelf-store`.
-    pub imported_items: u64,
-    /// Duplicate items collapsed via content hash.
-    pub deduplicated_items: u64,
-    /// Payload decode errors (must be zero for a lossless migration).
-    pub decode_errors: u64,
-}
+use std::path::PathBuf;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+use thiserror::Error;
 
-    #[test]
-    fn default_migration_report_starts_clean() {
-        let report = MigrationReport::default();
-        assert_eq!(report.decode_errors, 0);
-    }
+pub use importer::{
+    MigrateConfig, MigrationReport, migrate_paste_backup, repair_missing_image_thumbs,
+};
+
+/// Errors produced while inspecting or migrating a Paste.app backup.
+#[derive(Debug, Error)]
+pub enum MigrateError {
+    /// Expected Paste `db.sqlite` was not found in the source directory.
+    #[error("Paste database not found at {}", .0.display())]
+    MissingSource(PathBuf),
+    /// Source SQLite read error.
+    #[error("source sqlite error: {0}")]
+    SourceSqlite(#[from] rusqlite::Error),
+    /// Destination Shelf store error.
+    #[error("destination store error: {0}")]
+    Store(#[from] shelf_store::StoreError),
+    /// Payload or plist decode failure.
+    #[error("decode error: {0}")]
+    Decode(String),
+    /// Filesystem I/O error.
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
