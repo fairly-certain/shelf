@@ -18,10 +18,6 @@ use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_ref, has_ref};
 use crate::transfer::LEGACY_ORIGIN;
 use crate::{BlobStore, StoreError};
 
-/// How far ahead another device's logical clock may run. It never decides where a clip is shown, only
-/// which of two edits is later, so this only has to keep nonsense out.
-const MAX_CLOCK_LEAD_MS: u64 = 24 * 60 * 60 * 1_000;
-
 impl ShelfStore {
     /// [`Self::apply_remote_sync_ops_batch`] for one operation that brought no content.
     pub fn apply_remote_sync_op(
@@ -50,18 +46,12 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<RemoteBatchOutcome, StoreError> {
         let now = clock.now_unix_ms();
-        for (_, op) in ops {
-            let by_ms = op.hlc.wall_ms.saturating_sub(now);
-            if by_ms > MAX_CLOCK_LEAD_MS {
-                return Err(StoreError::ClockAhead { by_ms });
-            }
-        }
         let mut outcome = RemoteBatchOutcome::default();
         let tx = self.conn.transaction()?;
         let mut landing = Landing::plan(&tx, arrived)?;
         for (seq, op) in ops {
             outcome.max_seq = outcome.max_seq.max(*seq);
-            if apply_in_tx(&tx, &self.hlc.device_id, op, now)? {
+            if apply_in_tx(&tx, &self.device_id, op, now)? {
                 outcome.applied += 1;
             } else {
                 outcome.ignored += 1;
@@ -79,9 +69,6 @@ impl ShelfStore {
         }
         landing.write(&tx)?;
         landing::commit(tx, landing)?;
-        for (_, op) in ops {
-            self.hlc = self.hlc.merge(now, &op.hlc);
-        }
         // The ops are applied. What could not go yet stays queued, and every sync comes by here.
         drop(self.finish_erasing());
         Ok(outcome)

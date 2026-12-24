@@ -20,6 +20,6 @@ Clips flow once both machines have approved. `shelf sync unpair <endpoint_id>` e
 - Deleting a clip deletes it on both machines, along with any file fetched for it.
 - Starring a clip and copying the same thing again cross too, so both machines show the same clips in the same order.
 - There is a ceiling on what arrives without being asked for: 128 MiB of text for one clip, and 1 GiB in one go. Text over the first waits until you open the clip. Anything over the second comes in the next pass, a few seconds later.
-- Both clocks have to be roughly right. If the other machine's is more than a day ahead, sync stops and says so.
+- A wrong clock never stops sync, and never brings back a deleted clip. While the clocks are less than ten minutes apart, both machines show the same order. Beyond that, a clip from the machine that runs ahead is placed at the moment it arrives, so a few clips may sit in a different order.
 
 Both machines need the same version of Shelf. If they differ, sync stops and `shelf sync status` says which machine to look at.

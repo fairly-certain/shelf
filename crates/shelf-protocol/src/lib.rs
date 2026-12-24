@@ -147,36 +147,17 @@ impl Hlc {
         }
     }
 
-    /// Advances the local clock for a new local event at `now_ms`.
+    /// The reading for an event at `now_ms` that comes after this one. When the counter is full it
+    /// moves to the next millisecond: two events must never get the same reading, or one of them is
+    /// ignored elsewhere.
     #[must_use]
     pub fn tick(&self, now_ms: u64) -> Self {
-        if now_ms > self.wall_ms {
-            Self::new(now_ms, 0, self.device_id.clone())
+        let (wall_ms, counter) = if now_ms > self.wall_ms {
+            (now_ms, 0)
+        } else if let Some(next) = self.counter.checked_add(1) {
+            (self.wall_ms, next)
         } else {
-            self.after(self.counter)
-        }
-    }
-
-    /// Merges a received remote HLC with the local clock at `now_ms`.
-    #[must_use]
-    pub fn merge(&self, now_ms: u64, remote: &Self) -> Self {
-        let latest = self.wall_ms.max(remote.wall_ms);
-        if now_ms > latest {
-            return Self::new(now_ms, 0, self.device_id.clone());
-        }
-        let used = [self, remote]
-            .into_iter()
-            .filter(|clock| clock.wall_ms == latest)
-            .map(|clock| clock.counter);
-        Self::new(latest, 0, self.device_id.clone()).after(used.max().unwrap_or(0))
-    }
-
-    /// The next reading in the same millisecond, or in the one after it when the counter is full:
-    /// two events must never get the same reading, or one of them is ignored elsewhere.
-    fn after(&self, counter: u16) -> Self {
-        let (wall_ms, counter) = match counter.checked_add(1) {
-            Some(next) => (self.wall_ms, next),
-            None => (self.wall_ms.saturating_add(1), 0),
+            (self.wall_ms.saturating_add(1), 0)
         };
         Self::new(wall_ms, counter, self.device_id.clone())
     }
@@ -770,24 +751,13 @@ mod tests {
     }
 
     #[test]
-    fn hlc_advances_monotonically_on_tick_and_merge() {
-        let a = DeviceId::new("dev-a");
-        let b = DeviceId::new("dev-b");
-        let c1 = Hlc::new(1000, 0, a);
-        let c2 = c1.tick(999);
-        assert_eq!(c2.wall_ms, 1000);
-        assert_eq!(c2.counter, 1);
-
-        let remote = Hlc::new(1000, 5, b);
-        let merged = c2.merge(1000, &remote);
-        assert_eq!(merged.wall_ms, 1000);
-        assert_eq!(merged.counter, 6);
-        assert!(merged > remote);
-        assert!(merged > c2);
-
-        let full = Hlc::new(1000, u16::MAX, DeviceId::new("dev-b"));
-        assert!(full.tick(1000) > full);
-        assert!(merged.merge(1000, &full) > full);
+    fn an_hlc_never_repeats_or_goes_back() {
+        for counter in [0, 5, u16::MAX] {
+            let clock = Hlc::new(1000, counter, DeviceId::new("dev-a"));
+            for now_ms in [0, 999, 1000, 1001] {
+                assert!(clock.tick(now_ms) > clock, "{clock:?} at {now_ms}");
+            }
+        }
     }
 
     #[test]

@@ -73,6 +73,9 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
          DROP INDEX idx_items_active_updated;
          DROP INDEX idx_items_kind_updated;
          DROP INDEX idx_items_saved_updated;
+         -- Each clip has its own clock now, so nothing looks for the latest of all.
+         DROP INDEX idx_sync_ops_hlc;
+         DROP INDEX idx_item_sync_state_hlc;
 
          ALTER TABLE items ADD COLUMN recency INTEGER;
          ALTER TABLE items ADD COLUMN source_url TEXT;

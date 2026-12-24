@@ -1,6 +1,7 @@
 //! Shared helpers: everything goes in through real capture.
 
 mod capture;
+mod clock;
 mod erase;
 mod receive;
 mod search;
@@ -53,7 +54,7 @@ pub(crate) fn try_capture(
         items,
         app,
         &PrivacyPolicy::default(),
-        &DeviceId::new("mac"),
+        &store.device_id.clone(),
         clock,
         options,
     )

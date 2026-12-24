@@ -10,6 +10,10 @@ use shelf_protocol::{DeviceId, Hlc, SyncOp, SyncOpKind};
 /// that are kept right differ by, and too little to keep a clip on top.
 pub const TIME_ALLOWANCE_MS: u64 = 2 * 60 * 1_000;
 
+/// The last time an edit may carry, some 9,000 years off. Every device ignores the star in an edit
+/// said to be later, so a nonsense clock cannot leave a clip that nobody can star any more.
+const LAST_WALL_MS: u64 = 1 << 48;
+
 /// The parts of a clip that devices can change after it exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Marks {
@@ -46,6 +50,7 @@ impl Marks {
         let mut changed = false;
         if let Some(is_saved) = is_saved
             && op.hlc > self.saved_at
+            && op.hlc.wall_ms <= LAST_WALL_MS
         {
             self.is_saved = is_saved;
             self.saved_at = op.hlc.clone();

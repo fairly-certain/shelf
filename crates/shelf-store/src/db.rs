@@ -180,8 +180,7 @@ pub struct ShelfStore {
     pub(crate) conn: Connection,
     pub(crate) blobs: BlobStore,
     pub(crate) db_path: PathBuf,
-    pub(crate) hlc: Hlc,
-    pub(crate) op_counter: u64,
+    pub(crate) device_id: DeviceId,
 }
 
 impl ShelfStore {
@@ -209,13 +208,11 @@ impl ShelfStore {
         }
         schema::upgrade(&mut conn, &blobs)?;
 
-        let latest_hlc = load_latest_hlc(&conn, &device_id)?;
         Ok(Self {
             conn,
             blobs,
             db_path,
-            hlc: latest_hlc,
-            op_counter: 0,
+            device_id,
         })
     }
 
@@ -256,7 +253,7 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<(ItemId, bool), StoreError> {
         let tx = self.conn.transaction()?;
-        let res = insert_item_in_tx(&tx, &mut self.hlc, &mut self.op_counter, item, mode, clock)?;
+        let res = insert_item_in_tx(&tx, &self.device_id, item, mode, clock)?;
         tx.commit()?;
         Ok(res)
     }
@@ -270,21 +267,15 @@ impl ShelfStore {
     ) -> Result<(ItemId, bool), StoreError> {
         let tx = self.conn.transaction()?;
         let mut landing = Landing::plan(&tx, files)?;
-        let (id, deduplicated) = insert_item_in_tx(
-            &tx,
-            &mut self.hlc,
-            &mut self.op_counter,
-            item,
-            DedupeMode::BumpExisting,
-            clock,
-        )?;
+        let (id, deduplicated) =
+            insert_item_in_tx(&tx, &self.device_id, item, DedupeMode::BumpExisting, clock)?;
         if deduplicated {
             // The clip may have come from another device without its content. Now that is here.
             if let Some(seq) = item_seq(&tx, &id.to_string())? {
                 add_refs(&tx, seq, &item.representations, Some(&item.details))?;
             }
             if item.is_saved {
-                set_saved_in_tx(&tx, &mut self.hlc, &mut self.op_counter, id, true, clock)?;
+                set_saved_in_tx(&tx, &self.device_id, id, true, clock)?;
             }
         }
         landing.write(&tx)?;
@@ -310,7 +301,7 @@ impl ShelfStore {
         let mut deduped = 0u64;
         for item in items {
             let (_, was_deduped) = if record_sync_ops {
-                insert_item_in_tx(&tx, &mut self.hlc, &mut self.op_counter, item, mode, clock)?
+                insert_item_in_tx(&tx, &self.device_id, item, mode, clock)?
             } else {
                 let (id, placed) = insert_item_no_op_in_tx(&tx, item, mode)?;
                 (id, placed != Placed::New)
@@ -450,14 +441,7 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<bool, StoreError> {
         let tx = self.conn.transaction()?;
-        let changed = set_saved_in_tx(
-            &tx,
-            &mut self.hlc,
-            &mut self.op_counter,
-            id,
-            is_saved,
-            clock,
-        )?;
+        let changed = set_saved_in_tx(&tx, &self.device_id, id, is_saved, clock)?;
         tx.commit()?;
         Ok(changed)
     }
@@ -1047,39 +1031,6 @@ fn audit_peer(
     Ok(())
 }
 
-fn load_latest_hlc(conn: &Connection, device_id: &DeviceId) -> Result<Hlc, StoreError> {
-    let op_row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT hlc_wall_ms, hlc_counter FROM sync_ops
-             ORDER BY hlc_wall_ms DESC, hlc_counter DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let state_row: Option<(i64, i64)> = conn
-        .query_row(
-            "SELECT last_hlc_wall, last_hlc_counter FROM item_sync_state
-             ORDER BY last_hlc_wall DESC, last_hlc_counter DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
-    let best = match (op_row, state_row) {
-        (Some(a), Some(b)) => Some(a.max(b)),
-        (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b),
-        (None, None) => None,
-    };
-    match best {
-        Some((wall, counter)) => Ok(Hlc::new(
-            u64::try_from(wall).unwrap_or(0),
-            u16::try_from(counter).unwrap_or(0),
-            device_id.clone(),
-        )),
-        None => Ok(Hlc::new(0, 0, device_id.clone())),
-    }
-}
-
 fn upsert_app_in_conn(
     conn: &Connection,
     app: &SourceAppMeta,
@@ -1108,8 +1059,7 @@ fn upsert_app_in_conn(
 
 fn insert_item_in_tx(
     tx: &Transaction<'_>,
-    hlc: &mut Hlc,
-    op_counter: &mut u64,
+    device: &DeviceId,
     item: &ClipItem,
     mode: DedupeMode,
     clock: &dyn Clock,
@@ -1130,7 +1080,7 @@ fn insert_item_in_tx(
         Placed::Known => None,
     };
     if let Some(op) = op {
-        append_sync_op(tx, hlc, op_counter, clock.now_unix_ms(), stored_id, &op)?;
+        append_sync_op(tx, device, clock.now_unix_ms(), stored_id, op)?;
     }
     Ok((stored_id, placed != Placed::New))
 }
@@ -1265,8 +1215,7 @@ pub(crate) fn set_used(tx: &Transaction<'_>, seq: i64, used_ms: i64) -> Result<(
 
 fn set_saved_in_tx(
     tx: &Transaction<'_>,
-    hlc: &mut Hlc,
-    op_counter: &mut u64,
+    device: &DeviceId,
     id: ItemId,
     is_saved: bool,
     clock: &dyn Clock,
@@ -1281,7 +1230,7 @@ fn set_saved_in_tx(
         .optional()?;
     if is_local_only == Some(false) {
         let op = clip_or_change(tx, id, SyncOpKind::SetSaved { is_saved })?;
-        append_sync_op(tx, hlc, op_counter, clock.now_unix_ms(), id, &op)?;
+        append_sync_op(tx, device, clock.now_unix_ms(), id, op)?;
     }
     Ok(is_local_only.is_some())
 }
@@ -1303,75 +1252,49 @@ pub(crate) fn item_seq(conn: &Connection, id: &str) -> Result<Option<i64>, Store
         .optional()?)
 }
 
-fn os_random_10_bytes(counter: u64) -> [u8; 10] {
+fn os_random_10_bytes() -> [u8; 10] {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
 
-    let mut h1 = RandomState::new().build_hasher();
-    h1.write_u64(counter);
-    let a = h1.finish().to_be_bytes();
-    let mut h2 = RandomState::new().build_hasher();
-    h2.write_u32(std::process::id());
-    h2.write_u64(counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-    let b = h2.finish().to_be_bytes();
-    let mut out = [0u8; 10];
-    out[..8].copy_from_slice(&a);
-    out[8..10].copy_from_slice(&b[..2]);
+    // Every `RandomState` has keys of its own, so hashing nothing gives a new number each time.
+    let mut out = [0; 10];
+    for part in out.chunks_mut(8) {
+        let random = RandomState::new().build_hasher().finish().to_be_bytes();
+        part.copy_from_slice(&random[..part.len()]);
+    }
     out
 }
 
+/// Writes one operation to the journal.
+///
+/// Only the star needs a logical clock, and each clip has its own: an edit counts for more than
+/// every edit of that clip known here, and otherwise carries this machine's time. A time that was
+/// wrong once stays with the clips that were starred or captured then.
 pub(crate) fn append_sync_op(
     tx: &Transaction<'_>,
-    hlc: &mut Hlc,
-    op_counter: &mut u64,
+    device: &DeviceId,
     now_ms: u64,
     item_id: ItemId,
-    kind: &SyncOpKind,
+    kind: SyncOpKind,
 ) -> Result<(), StoreError> {
-    // Re-synchronise with the highest persisted HLC inside the write transaction so concurrent
-    // local processes (CLI + desktop) remain strictly monotonic without colliding.
-    let db_hlc = load_latest_hlc(tx, &hlc.device_id)?;
-    let merged = hlc.merge(now_ms, &db_hlc);
-    let next_hlc = merged.tick(now_ms);
-    *op_counter = op_counter.wrapping_add(1);
-    let op_id = ItemId::from_unix_ms(next_hlc.wall_ms, os_random_10_bytes(*op_counter));
-
-    let op = SyncOp {
-        op_id,
-        hlc: next_hlc.clone(),
-        item_id,
-        kind: kind.clone(),
+    let id = item_id.to_string();
+    let (op_kind, decides_star) = match &kind {
+        SyncOpKind::InsertItem { .. } => ("insert_item", true),
+        SyncOpKind::TombstoneItem { .. } => ("tombstone_item", false),
+        SyncOpKind::SetSaved { .. } => ("set_saved", true),
+        SyncOpKind::Used { .. } => ("used", false),
     };
-    let op_kind = match kind {
-        SyncOpKind::InsertItem { .. } => "insert_item",
-        SyncOpKind::TombstoneItem { .. } => "tombstone_item",
-        SyncOpKind::SetSaved { .. } => "set_saved",
-        SyncOpKind::Used { .. } => "used",
-    };
-    let payload_json = serde_json::to_string(&op)?;
-
-    tx.execute(
-        "INSERT INTO sync_ops (
-             op_id, hlc_wall_ms, hlc_counter, hlc_device,
-             item_id, op_kind, payload_json, created_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            op_id.to_string(),
-            to_i64(next_hlc.wall_ms),
-            i64::from(next_hlc.counter),
-            next_hlc.device_id.as_str(),
-            item_id.to_string(),
-            op_kind,
-            payload_json,
-            to_i64(now_ms),
-        ],
-    )?;
-
-    // The clip's own clock belongs to its star.
-    if matches!(
-        kind,
-        SyncOpKind::InsertItem { .. } | SyncOpKind::SetSaved { .. }
-    ) {
+    let mut hlc = Hlc::new(now_ms, 0, device.clone());
+    if decides_star {
+        let known: Option<(u64, u16)> = tx
+            .prepare_cached(
+                "SELECT last_hlc_wall, last_hlc_counter FROM item_sync_state WHERE item_id = ?1",
+            )?
+            .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some((wall_ms, counter)) = known {
+            hlc = Hlc::new(wall_ms, counter, device.clone()).tick(now_ms);
+        }
         tx.prepare_cached(
             "INSERT INTO item_sync_state
                  (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
@@ -1382,14 +1305,35 @@ pub(crate) fn append_sync_op(
                  last_hlc_device = excluded.last_hlc_device",
         )?
         .execute(params![
-            item_id.to_string(),
-            to_i64(next_hlc.wall_ms),
-            i64::from(next_hlc.counter),
-            next_hlc.device_id.as_str(),
+            id,
+            to_i64(hlc.wall_ms),
+            hlc.counter,
+            device.as_str()
         ])?;
     }
 
-    *hlc = next_hlc;
+    let op = SyncOp {
+        op_id: ItemId::from_unix_ms(now_ms, os_random_10_bytes()),
+        hlc,
+        item_id,
+        kind,
+    };
+    tx.execute(
+        "INSERT INTO sync_ops (
+             op_id, hlc_wall_ms, hlc_counter, hlc_device,
+             item_id, op_kind, payload_json, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            op.op_id.to_string(),
+            to_i64(op.hlc.wall_ms),
+            op.hlc.counter,
+            device.as_str(),
+            id,
+            op_kind,
+            serde_json::to_string(&op)?,
+            to_i64(now_ms),
+        ],
+    )?;
     Ok(())
 }
 

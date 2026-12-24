@@ -147,7 +147,7 @@ impl ShelfStore {
     }
 
     fn was_copied_here(&self, item: &ClipItem) -> bool {
-        item.origin_device == self.hlc.device_id
+        item.origin_device == self.device_id
             || item.origin_device.as_str() == LEGACY_ORIGIN
             || matches!(self.captured_here(item.id), Ok(Some(_)))
     }

@@ -51,16 +51,6 @@ pub enum StoreError {
         /// Newest schema revision this build understands.
         known: i64,
     },
-    /// A paired device's clock is so far ahead that its changes would outrank ours for days.
-    /// Nothing was changed, and the same changes are welcome once the clocks agree.
-    #[error(
-        "the other machine's clock is {} hours ahead of this one. Set both to the right time and sync carries on",
-        .by_ms / 3_600_000
-    )]
-    ClockAhead {
-        /// How far ahead it is.
-        by_ms: u64,
-    },
     /// Filesystem I/O failure.
     #[error("store I/O error: {0}")]
     Io(#[source] std::io::Error),

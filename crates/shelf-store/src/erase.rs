@@ -101,14 +101,8 @@ impl ShelfStore {
                 };
                 erased += 1;
                 if !row.is_local_only && !row.others_were_told {
-                    append_sync_op(
-                        &tx,
-                        &mut self.hlc,
-                        &mut self.op_counter,
-                        now,
-                        *id,
-                        &SyncOpKind::TombstoneItem { deleted_at_ms: now },
-                    )?;
+                    let op = SyncOpKind::TombstoneItem { deleted_at_ms: now };
+                    append_sync_op(&tx, &self.device_id, now, *id, op)?;
                 }
             }
             tx.commit()?;

@@ -396,7 +396,6 @@ async fn sync_and_note(
             err @ (SyncError::VersionMismatch { .. }
             | SyncError::NotApproved { .. }
             | SyncError::Store(StoreError::DiskFull | StoreError::Io(_))
-            | SyncError::Store(StoreError::ClockAhead { .. })
             | SyncError::Io(_)),
         ) => Some(err.to_string()),
         // Being offline is normal and says nothing new.

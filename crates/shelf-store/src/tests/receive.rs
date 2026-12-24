@@ -247,8 +247,7 @@ fn a_peer_cannot_keep_a_clip_on_top() {
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::new(1_766_586_000_000);
     let mut store = open(dir.path(), "mac");
-    let mine = capture(&mut store, &[vec![text("mine")]], None, &clock);
-    let mut pinned = mine.clone();
+    let mut pinned = capture(&mut store, &[vec![text("mine")]], None, &clock);
     pinned.updated_at_ms = u64::MAX;
     pinned.created_at_ms = u64::MAX;
     for id in 1..=3 {
@@ -261,13 +260,6 @@ fn a_peer_cannot_keep_a_clip_on_top() {
     let shown = store.search(&ParsedQuery::default(), 10, 0).unwrap().items;
     assert_eq!(shown[0].id, next.id);
     assert!(shown.iter().all(|item| item.created_at_ms <= two_minutes));
-
-    // A logical clock far in the future would win every argument, so it is not taken over.
-    let mut op = announce(&mine, 4, &clock);
-    op.1.hlc.wall_ms = u64::MAX;
-    let refused = store.apply_remote_sync_ops_batch(&[op], &[], &clock);
-    assert!(matches!(refused, Err(StoreError::ClockAhead { .. })));
-    assert_eq!(store.count_items(None).unwrap(), 5);
 }
 
 #[test]
