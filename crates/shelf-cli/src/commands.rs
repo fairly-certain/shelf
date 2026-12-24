@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde::Serialize;
 use serde_json::Value;
+use shelf_core::page::site_filter;
 use shelf_core::{AgentAction, ParsedQuery, WireErrorCode};
 use shelf_protocol::{CodeMeta, ContentKind};
 
@@ -138,6 +139,8 @@ fn find(
     }
     query.kind = args.kind().or(query.kind);
     query.app = args.text("app").map(str::to_lowercase).or(query.app);
+    let site = args.text("site").map(site_filter);
+    query.site = site.filter(|site| !site.is_empty()).or(query.site);
     query.saved_only |= args.switch("saved");
     if action == AgentAction::Search && query == ParsedQuery::default() {
         return Err(CmdError::new(

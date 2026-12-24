@@ -12,6 +12,8 @@ shelf latest --live              # capture the clipboard now, show the newest cl
 shelf list --kind image          # ID, age, kind (* = saved), app, preview
 shelf search invoice -draft --app safari
 shelf search error after:tuesday # also before:, today, yesterday, 2026-12-24
+shelf list --site github.com     # copied from that website
+shelf get ID --meta              # JSON, with the page it was copied from as source_url
 shelf get ID                     # text; pictures and long text print a file path
 shelf get ID --raw > shot.png    # exact bytes
 make 2>&1 | shelf put --agent NAME --title "build log"   # prints the ID

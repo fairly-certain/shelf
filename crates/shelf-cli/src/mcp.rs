@@ -304,6 +304,7 @@ fn tool_result(done: Result<Reply, CmdError>) -> Value {
 mod tests {
     use super::*;
     use crate::ops::tests::Bench;
+    use shelf_core::{AgentAction, ParsedQuery};
     use std::io::Cursor;
 
     fn talk(ops: &mut ShelfOps<'_>, messages: &[Value]) -> Vec<Value> {
@@ -565,6 +566,70 @@ mod tests {
         let blocks = listed[0]["result"]["content"].as_array().unwrap();
         assert_eq!(blocks.len(), 1);
         assert_eq!(text(&listed[0]).lines().count(), 2);
+    }
+
+    /// An address can hold a password or a token, so an agent gets one only by asking about its clip.
+    #[test]
+    fn a_page_is_found_by_its_site_and_given_whole_only_when_asked_for() {
+        const PAGE: &str = "https://www.github.com/login?token=hunter2";
+        let mut bench = Bench::new();
+        let rep = |uti: &str, text: &str| shelf_platform::ClipboardRepresentation {
+            uti: uti.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        for (text, page) in [("mine", PAGE), ("other", "https://netflix.com/")] {
+            let formats = [
+                rep("public.utf8-plain-text", text),
+                rep("org.chromium.source-url", page),
+            ];
+            bench.fake.simulate_user_copy(formats.to_vec(), None);
+            bench.ops(DEFAULT_AGENT).latest(None, true).unwrap();
+        }
+        let mut ops = bench.ops(DEFAULT_AGENT);
+        let answers = talk(
+            &mut ops,
+            &[
+                call("shelf_list", &json!({"site": "github.com"})),
+                call(
+                    "shelf_search",
+                    &json!({"query": "site:https://github.com/x mine"}),
+                ),
+                call("shelf_list", &json!({"site": "example.com"})),
+                call("shelf_list", &json!({})),
+                call("shelf_latest", &json!({})),
+            ],
+        );
+        for found in &answers[..2] {
+            assert!(text(found).contains("mine") && !text(found).contains("other"));
+        }
+        assert_eq!(text(&answers[2]), "nothing found");
+        assert!(
+            !answers
+                .iter()
+                .any(|answer| answer.to_string().contains("hunter2"))
+        );
+
+        let id = ops
+            .search(&ParsedQuery::parse("mine"), 5, 0, AgentAction::List)
+            .unwrap();
+        let listed = serde_json::to_value(&id).unwrap();
+        assert_eq!(listed["items"][0]["site"], "github.com");
+        assert!(!listed.to_string().contains("hunter2"));
+        let id = &id.items[0].id;
+        let read = talk(&mut ops, &[call("shelf_get", &json!({"id": id}))]);
+        assert_eq!(text(&read[0]), "mine");
+        let asked = talk(
+            &mut ops,
+            &[call("shelf_get", &json!({"id": id, "meta": true}))],
+        );
+        let about: Value = serde_json::from_str(text(&asked[0])).unwrap();
+        assert_eq!(about["source_url"], PAGE);
+        assert_eq!(
+            serde_json::to_value(ops.get(id, None).unwrap()).unwrap()["item"]["source_url"],
+            PAGE
+        );
+        let audit = serde_json::to_string(&ops.audit(50).unwrap()).unwrap();
+        assert!(!audit.contains("hunter2") && !audit.contains("github"));
     }
 
     #[test]

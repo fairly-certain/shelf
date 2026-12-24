@@ -20,6 +20,19 @@ pub struct SearchPage {
     pub next: Option<SearchCursor>,
 }
 
+/// A moment as it reads in this machine's time zone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WallTime {
+    pub year: u32,
+    /// From 1.
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    /// Counts days, so that two of these can be compared. A multiple of seven is a Saturday.
+    pub day_number: u32,
+}
+
 enum Start {
     Offset(usize),
     After(SearchCursor),
@@ -45,6 +58,28 @@ impl ShelfStore {
                 utc_offset_at: &offset,
             },
         ))
+    }
+
+    /// What a clock and a calendar here said at `unix_ms`.
+    pub fn local_time(&self, unix_ms: u64) -> Result<WallTime, StoreError> {
+        let text: String = self
+            .conn
+            .prepare_cached(
+                "SELECT strftime('%Y %m %d %H %M ', ?1, 'unixepoch', 'localtime')
+                     || CAST(julianday(?1, 'unixepoch', 'localtime', 'start of day') - 1721059.5
+                         AS INTEGER)",
+            )?
+            .query_row(params![to_i64(unix_ms / 1_000)], |r| r.get(0))?;
+        let mut parts = text.split(' ').map(|part| part.parse().unwrap_or(0));
+        let mut next = || parts.next().unwrap_or(0);
+        Ok(WallTime {
+            year: next(),
+            month: next(),
+            day: next(),
+            hour: next(),
+            minute: next(),
+            day_number: next(),
+        })
     }
 
     /// Finds up to `limit` clips, most recently used first, skipping the first `offset`.

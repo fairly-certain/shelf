@@ -135,6 +135,12 @@ const APP: Param = param(
     Surface::Both,
     "only from apps whose name contains this",
 );
+const SITE: Param = param(
+    "site",
+    Accepts::Text,
+    Surface::Both,
+    "only copied from this website, such as github.com",
+);
 const SAVED: Param = param("saved", Accepts::Switch, Surface::Both, "only saved clips");
 const LIMIT: Param = param(
     "limit",
@@ -190,24 +196,25 @@ pub const COMMANDS: &[Command] = &[
         tool: reads(
             "Recent clips, newest first. One line each: ID, age, kind (* = saved), app, preview.",
         ),
-        params: &[KIND, APP, SAVED, LIMIT, OFFSET],
+        params: &[KIND, APP, SITE, SAVED, LIMIT, OFFSET],
     },
     Command {
         name: "search",
         words: Words::Joined("query"),
         about: "Find clips by word",
         tool: reads(
-            "Find clips by word. Same lines as shelf_list. In query, -word excludes, \"a phrase\" is exact, and after:tuesday or before:2026-12-01 bound the time.",
+            "Find clips by word. Same lines as shelf_list. In query, -word excludes, \"a phrase\" is exact, after:tuesday or before:2026-12-01 bound the time, and site:github.com keeps to one website.",
         ),
         params: &[
             param(
                 "query",
                 Accepts::Text,
                 Surface::Both,
-                "words; -word excludes, \"a phrase\" is exact, after: and before: take a date",
+                "words; -word excludes, \"a phrase\" is exact, after: and before: take a date, site: a website",
             ),
             KIND,
             APP,
+            SITE,
             SAVED,
             LIMIT,
             OFFSET,
@@ -227,7 +234,7 @@ pub const COMMANDS: &[Command] = &[
                 "meta",
                 Accepts::Switch,
                 Surface::Both,
-                "describe the clip as JSON instead of reading it",
+                "describe the clip as JSON, with the page it came from, instead of reading it",
             ),
             param(
                 "raw",

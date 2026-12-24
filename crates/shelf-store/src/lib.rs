@@ -19,6 +19,7 @@ pub mod transfer;
 
 use thiserror::Error;
 
+pub use address::SOURCE_URL_UTI;
 pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX, StagedFile};
 pub use db::{
     DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig,
@@ -28,7 +29,7 @@ pub use erase::{EraseReport, Unfinished};
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };
-pub use search::{SearchCursor, SearchPage};
+pub use search::{SearchCursor, SearchPage, WallTime};
 pub use site_icons::{MAX_SITE_ICON_BYTES, SiteIcon, clean_icon};
 pub use transfer::{
     ContentPart, ContentSource, Grant, MissingPart, Partial, PartialAccess, Received, Unavailable,

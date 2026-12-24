@@ -332,6 +332,16 @@ impl ShelfStore {
         read_item(&self.conn, &id.to_string())
     }
 
+    /// Whether a clip was copied on another device.
+    pub fn is_received(&self, id: ItemId) -> Result<bool, StoreError> {
+        let received = self
+            .conn
+            .prepare_cached("SELECT received FROM items WHERE id = ?1")?
+            .query_row(params![id.to_string()], |r| r.get(0))
+            .optional()?;
+        Ok(received.unwrap_or(false))
+    }
+
     /// Like [`Self::ids_starting_with`], but also finds hidden and erased items. Use it to act on a
     /// start of an ID that someone was given earlier: after the item they meant is gone, the same
     /// start must not come to mean another one.

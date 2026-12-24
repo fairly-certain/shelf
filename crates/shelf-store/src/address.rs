@@ -14,7 +14,7 @@ use shelf_core::Page;
 use shelf_core::page::MAX_ADDRESS_BYTES;
 
 /// UTI under which Chromium browsers record the page a clip was copied from.
-pub(crate) const SOURCE_URL_UTI: &str = "org.chromium.source-url";
+pub const SOURCE_URL_UTI: &str = "org.chromium.source-url";
 const WEB_ARCHIVE_UTI: &str = "com.apple.webarchive";
 
 /// Finds the address among a clip's formats, using `read` for the content of those that may have it.

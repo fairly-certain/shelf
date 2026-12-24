@@ -5,16 +5,16 @@ use std::str::FromStr;
 
 use serde::Serialize;
 use shelf_core::{
-    AgentAction, AgentPolicy, Clock, ParsedQuery, PrivacyPolicy, WireErrorCode, agent_source_app,
-    classify::truncate_utf8,
+    AgentAction, AgentPolicy, Clock, Page, ParsedQuery, PrivacyPolicy, WireErrorCode,
+    agent_source_app, classify::truncate_utf8,
 };
 use shelf_platform::{ClipboardBackend, ClipboardRepresentation, PasteInjectorBackend};
 use shelf_protocol::{
     ClipItem, ContentKind, DeviceId, FileMeta, ImageMeta, ItemDetails, ItemId, RepresentationMeta,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreError,
-    StoreStats, Unfinished, ingest::decode_text, ingest_clipboard_items,
+    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SOURCE_URL_UTI, ShelfStore,
+    StoreError, StoreStats, Unfinished, ingest::decode_text, ingest_clipboard_items,
 };
 
 use crate::content::{resolve_type, type_name};
@@ -95,6 +95,13 @@ pub struct ItemSummary {
     pub source_app: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_bundle_id: Option<String>,
+    /// The site it was copied from, such as `github.com`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// The page it was copied from. Only when one clip was asked about by itself, because an address
+    /// can hold a password or a token.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
     pub is_saved: bool,
     pub details: serde_json::Value,
     pub representations: Vec<RepSummary>,
@@ -326,7 +333,7 @@ impl ShelfOps<'_> {
         let policy = self.reading_policy()?;
         let item = self.resolve_item(target, &policy)?;
         self.record(AgentAction::Get, Some(item.id), Some("meta"));
-        self.summary(&item)
+        self.full_summary(&item)
     }
 
     /// Reads the exact bytes of one format of a clip: `wanted` (MIME type or UTI), or the most
@@ -389,7 +396,7 @@ impl ShelfOps<'_> {
             None
         };
         Ok(GetResult {
-            item: self.summary(&content.item)?,
+            item: self.full_summary(&content.item)?,
             byte_size: content.bytes.len(),
             uti: content.uti,
             mime: content.mime,
@@ -678,6 +685,14 @@ impl ShelfOps<'_> {
         })
     }
 
+    /// [`Self::summary`] and the page's address, for the one clip that was asked about.
+    fn full_summary(&self, item: &ClipItem) -> Result<ItemSummary, CmdError> {
+        Ok(ItemSummary {
+            source_url: item.source_url.clone(),
+            ..self.summary(item)?
+        })
+    }
+
     fn summary(&self, item: &ClipItem) -> Result<ItemSummary, CmdError> {
         let mut details = serde_json::to_value(&item.details)
             .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
@@ -702,6 +717,12 @@ impl ShelfOps<'_> {
             preview_text: item.preview_text.clone(),
             source_app: item.source_app.as_ref().map(|a| a.name.clone()),
             source_bundle_id: item.source_app.as_ref().map(|a| a.bundle_id.clone()),
+            site: item
+                .source_url
+                .as_deref()
+                .and_then(Page::parse)
+                .map(|page| page.site().to_owned()),
+            source_url: None,
             is_saved: item.is_saved,
             details,
             representations: item
@@ -861,7 +882,11 @@ fn select_representation<'a>(
         .copied()
         .chain(texts)
         .find_map(find)
-        .or_else(|| item.representations.first())
+        .or_else(|| {
+            // Where it was copied from is not what was copied.
+            let mut formats = item.representations.iter();
+            formats.find(|rep| rep.uti != SOURCE_URL_UTI)
+        })
 }
 
 fn is_textual(mime: &str) -> bool {
