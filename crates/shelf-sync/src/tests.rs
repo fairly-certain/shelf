@@ -539,10 +539,10 @@ async fn a_peer_cannot_choose_which_file_is_read() {
     }
 
     assert_eq!(linux.fetch(invented.id).await, FetchState::Gone);
-    let _ = linux.fetch(real).await;
-    for entry in linux.store().local_file_paths(&linux.item(real)) {
-        assert_ne!(fs::read(entry).unwrap(), b"key stuff");
-    }
+    assert_eq!(linux.fetch(real).await, FetchState::Done);
+    let paths = linux.store().local_file_paths(&linux.item(real));
+    assert_eq!(paths.len(), 1);
+    assert_eq!(fs::read(&paths[0]).unwrap(), b"harmless!");
 }
 
 #[tokio::test]
@@ -597,8 +597,9 @@ async fn deletes_cross_and_deleted_content_does_not() {
     // Deleted on the machine that received it: the one that made it hears about it.
     assert!(linux.store().erase_item(both, &SystemClock).unwrap());
     linux.sync().await;
-    let there = mac.store().get_item(both).unwrap();
-    assert!(there.is_none_or(|item| item.deleted_at_ms.is_some()));
+    assert_eq!(mac.store().get_item(both).unwrap(), None);
+    let text = hash_bytes(b"deleted after both have it");
+    assert!(!mac.store().blobs().has_blob(text));
 
     // A device paired later learns nothing of what was deleted.
     let phone = Machine::start("phone").await;

@@ -339,6 +339,13 @@ mod tests {
         .unwrap()
     }
 
+    fn schema(conn: &Connection) -> String {
+        conn.query_row("SELECT group_concat(sql) FROM sqlite_schema", [], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    }
+
     fn check_index(conn: &Connection) {
         conn.execute(
             "INSERT INTO items_fts(items_fts, rank) VALUES ('integrity-check', 1)",
@@ -395,12 +402,6 @@ mod tests {
         let found: Vec<String> = found.items.iter().map(|i| i.id.to_string()).collect();
         assert_eq!(found, expected);
 
-        let schema = |conn: &Connection| -> String {
-            conn.query_row("SELECT group_concat(sql) FROM sqlite_schema", [], |r| {
-                r.get(0)
-            })
-            .unwrap()
-        };
         let (recency, first) = (one("SELECT sum(recency) FROM items"), schema(&store.conn));
         drop(store);
         let again = open(dir.path());
@@ -434,11 +435,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         build_v4(dir.path(), 800);
         let before = dump_v4_columns(&raw(dir.path()));
+        let first = schema(&raw(dir.path()));
 
         // Everything but the commit, with the changed pages already written out.
         let mut conn = raw(dir.path());
         let blobs = BlobStore::open(dir.path()).unwrap();
         let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
         apply_step_6(&tx, &blobs).unwrap();
         tx.cache_flush().unwrap();
         let crashed = tempfile::tempdir().unwrap();
@@ -455,6 +458,7 @@ mod tests {
 
         let conn = raw(crashed.path());
         assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(schema(&conn), first);
         assert_eq!(dump_v4_columns(&conn), before);
         let hits: i64 = conn
             .query_row(
