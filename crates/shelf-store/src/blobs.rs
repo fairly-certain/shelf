@@ -5,8 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
-use image::ImageFormat as ImgCrateFormat;
 use image::imageops::FilterType;
+use image::{ImageFormat as ImgCrateFormat, ImageReader, Limits};
 use shelf_core::hash_bytes;
 use shelf_protocol::ContentHash;
 
@@ -137,9 +137,20 @@ impl BlobStore {
         })
     }
 
-    /// Names WebP bytes by their hash without touching the disk.
+    /// Names a thumbnail or icon another device made by its hash, without touching the disk.
+    /// Returns `None` for anything but a picture such as Shelf makes itself.
     #[must_use]
-    pub fn stage_thumb(&self, webp: Vec<u8>) -> StagedFile {
+    pub fn stage_thumb(&self, webp: Vec<u8>) -> Option<StagedFile> {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_THUMB_EDGE_PX);
+        limits.max_image_height = Some(MAX_THUMB_EDGE_PX);
+        let mut reader = ImageReader::with_format(Cursor::new(&webp), ImgCrateFormat::WebP);
+        reader.limits(limits);
+        reader.decode().ok()?;
+        Some(self.name_thumb(webp))
+    }
+
+    fn name_thumb(&self, webp: Vec<u8>) -> StagedFile {
         let hash = hash_bytes(&webp);
         StagedFile {
             hash,
@@ -197,6 +208,15 @@ impl BlobStore {
         self.blob_path(hash).exists()
     }
 
+    /// Whether the file is on disk in the folder for its role.
+    pub(crate) fn has(&self, hash: ContentHash, role: i64) -> bool {
+        if role == ROLE_BLOB {
+            self.has_blob(hash)
+        } else {
+            self.thumb_path(hash).exists()
+        }
+    }
+
     /// Decodes a raster image (PNG, JPEG, WebP, GIF, TIFF, BMP) and re-encodes it as WebP with its
     /// longest edge at most [`MAX_THUMB_EDGE_PX`], without touching the disk.
     ///
@@ -230,7 +250,7 @@ impl BlobStore {
         resized
             .write_to(&mut buf, ImgCrateFormat::WebP)
             .map_err(|e| StoreError::Image(e.to_string()))?;
-        Ok((self.stage_thumb(buf.into_inner()), width, height))
+        Ok((self.name_thumb(buf.into_inner()), width, height))
     }
 
     /// Reads raw WebP thumbnail bytes from `thumbs/` if present.

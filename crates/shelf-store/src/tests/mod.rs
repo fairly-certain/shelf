@@ -31,6 +31,15 @@ pub(crate) fn text(body: &str) -> RawRepresentation {
     rep("public.utf8-plain-text", body)
 }
 
+pub(crate) fn browser() -> IngestSourceApp {
+    IngestSourceApp {
+        bundle_id: "com.google.Chrome".into(),
+        name: "Chrome".into(),
+        accent_argb: None,
+        icon_png: Some(png(99)),
+    }
+}
+
 /// A small PNG whose pixels depend on `seed`.
 pub(crate) fn png(seed: u32) -> Vec<u8> {
     let img = image::ImageBuffer::from_fn(40, 30, |x, y| {
@@ -72,6 +81,22 @@ pub(crate) fn capture(
     }
 }
 
+/// Copies text the way a password manager's text is kept: on this device only.
+pub(crate) fn capture_local_only(
+    store: &mut ShelfStore,
+    body: &str,
+    clock: &dyn Clock,
+) -> ClipItem {
+    let options = IngestOptions {
+        force_local_only: true,
+        ..Default::default()
+    };
+    match try_capture(store, &[vec![text(body)]], None, clock, &options).unwrap() {
+        IngestOutcome::Stored { item, .. } => *item,
+        other => panic!("not stored: {other:?}"),
+    }
+}
+
 /// Erases a clip and expects nothing to be left over.
 pub(crate) fn erase(store: &mut ShelfStore, id: ItemId, clock: &dyn Clock) {
     let done = EraseReport {
@@ -100,7 +125,7 @@ pub(crate) fn send(
             let icon = item.source_app.as_ref().and_then(|a| a.icon_hash);
             for thumb in item.details.thumb_hash().into_iter().chain(icon) {
                 let bytes = from.blobs().get_thumb(thumb).unwrap().unwrap();
-                content.push(to.blobs().stage_thumb(bytes));
+                content.extend(to.blobs().stage_thumb(bytes));
             }
         }
     }

@@ -13,11 +13,13 @@ use crate::StoreError;
 use crate::blobs::{BlobStore, StagedFile};
 use crate::durable::write_all_atomic;
 use crate::erase::is_referenced;
+use shelf_protocol::ContentHash;
 
 /// Files on their way to disk in one transaction. Dropped before [`commit`], it takes back what it
 /// wrote. Declare it after the transaction, so that this happens while the lock is still held.
 #[derive(Debug, Default)]
 pub(crate) struct Landing<'a> {
+    files: &'a [StagedFile],
     wanted: Vec<&'a StagedFile>,
     written: Vec<PathBuf>,
 }
@@ -35,9 +37,17 @@ impl<'a> Landing<'a> {
             }
         }
         Ok(Self {
+            files,
             wanted,
             written: Vec::new(),
         })
+    }
+
+    /// Whether this file came with this transaction, already stored or not.
+    pub(crate) fn brings(&self, hash: ContentHash, role: i64) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.hash == hash && file.role == role)
     }
 
     /// Writes the planned files that a clip or an app now refers to, with one flush for all of them.

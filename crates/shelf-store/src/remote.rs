@@ -14,7 +14,7 @@ use crate::db::{
 };
 use crate::erase::{erase_in_tx, is_erased, remember_tombstone};
 use crate::landing::{self, Landing};
-use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_ref, has_ref};
+use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_refs, has_ref};
 use crate::transfer::LEGACY_ORIGIN;
 use crate::{BlobStore, StoreError};
 
@@ -61,7 +61,7 @@ impl ShelfStore {
             if let SyncOpKind::InsertItem { item } = &op.kind
                 && item.id == op.item_id
             {
-                let missing = receive_content(&tx, &self.blobs, item, arrived)?;
+                let missing = receive_content(&tx, &self.blobs, item, &landing)?;
                 outcome
                     .still_missing
                     .extend(missing.into_iter().map(|rep| (op.item_id, rep)));
@@ -190,12 +190,12 @@ pub(crate) fn heard_so_far(conn: &Connection, id: &str) -> Result<Option<Marks>,
         .optional()?)
 }
 
-/// Records which files of a received clip are among `arrived`, and returns the ones it still lacks.
+/// Records which files of a received clip came with it, and returns the ones it still lacks.
 fn receive_content(
     tx: &Transaction<'_>,
     blobs: &BlobStore,
     sent: &ClipItem,
-    arrived: &[StagedFile],
+    landing: &Landing<'_>,
 ) -> Result<Vec<RepresentationMeta>, StoreError> {
     let id = sent.id.to_string();
     let Some(item) = read_item(tx, &id)?.filter(|item| !item.is_local_only) else {
@@ -204,24 +204,23 @@ fn receive_content(
     let Some(seq) = item_seq(tx, &id)? else {
         return Ok(Vec::new());
     };
-    let has_arrived = |hash, role| arrived.iter().any(|f| f.hash == hash && f.role == role);
-    if let Some(thumb) = item.details.thumb_hash()
-        && has_arrived(thumb, ROLE_THUMB)
-    {
-        add_ref(tx, seq, thumb, ROLE_THUMB)?;
-    }
+    let has_arrived = |hash, role| landing.brings(hash, role);
+    let details = Some(&item.details);
+    add_refs(tx, seq, &item.representations, details, has_arrived)?;
     if let Some(app) = &sent.source_app
         && let Some(icon) = app.icon_hash
         && has_arrived(icon, ROLE_THUMB)
     {
-        tx.prepare_cached("UPDATE apps SET icon_hash = ?1 WHERE bundle_id = ?2")?
-            .execute(params![icon.to_hex(), app.bundle_id])?;
+        tx.prepare_cached(
+            "UPDATE apps SET icon_hash = ?1 WHERE bundle_id = ?2 AND icon_hash IS NULL",
+        )?
+        .execute(params![icon.to_hex(), app.bundle_id])?;
     }
     let mut missing = Vec::new();
     for rep in item.representations {
-        if has_arrived(rep.blob_hash, ROLE_BLOB) {
-            add_ref(tx, seq, rep.blob_hash, ROLE_BLOB)?;
-        } else if !has_ref(tx, seq, rep.blob_hash)? || !blobs.has_blob(rep.blob_hash) {
+        if !has_arrived(rep.blob_hash, ROLE_BLOB)
+            && !(has_ref(tx, seq, rep.blob_hash)? && blobs.has_blob(rep.blob_hash))
+        {
             missing.push(rep);
         }
     }

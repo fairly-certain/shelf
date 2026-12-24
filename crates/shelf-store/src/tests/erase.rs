@@ -7,11 +7,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use super::{
-    capture, erase, files_containing, files_under, open, png, rename, rep, send, text, try_capture,
-    write,
+    browser, capture, erase, files_containing, files_under, open, png, rename, rep, send, text,
+    try_capture, write,
 };
 use crate::schema::BUSY_WAIT;
-use crate::{EraseReport, IngestOptions, IngestSourceApp, ShelfStore, Unfinished};
+use crate::{EraseReport, IngestOptions, ShelfStore, Unfinished};
 use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery, SystemClock};
 use shelf_protocol::{ClipItem, ItemId, SyncOpKind};
 
@@ -27,15 +27,6 @@ fn traces(picture: &[u8], thumb: &[u8]) -> Vec<Vec<u8>> {
         picture.to_vec(),
         thumb.to_vec(),
     ]
-}
-
-fn browser() -> IngestSourceApp {
-    IngestSourceApp {
-        bundle_id: "com.google.Chrome".into(),
-        name: "Chrome".into(),
-        accent_argb: None,
-        icon_png: Some(png(99)),
-    }
 }
 
 /// Other clips around the planted ones, so index and table pages are shared.
@@ -380,6 +371,44 @@ fn a_rewrite_that_worked_is_not_repeated() {
     reader.conn.execute_batch("COMMIT").unwrap();
     let done = store.erase_hidden_older_than(0, &clock).unwrap();
     assert_eq!(done, EraseReport::default());
+    assert_eq!(queue(&store), []);
+}
+
+/// The app and the CLI often start together, and both find the rewrite waiting.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "both processes must have read the queue before either may write"
+)]
+fn only_one_of_two_processes_rewrites_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    capture(&mut store, &[vec![text("something to keep")]], None, &clock);
+    // Every rewrite raises this number by one.
+    let rewrites = |store: &ShelfStore| -> i64 {
+        let sql = "PRAGMA schema_version";
+        store.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let before = rewrites(&store);
+    store
+        .conn
+        .execute_batch("INSERT INTO pending_erase VALUES ('vacuum', ''); BEGIN IMMEDIATE")
+        .unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let mut process = open(dir.path(), "mac");
+                process.erase_hidden_older_than(0, &clock).unwrap().erased
+            });
+        }
+        std::thread::sleep(Duration::from_secs(1));
+        store.conn.execute_batch("COMMIT").unwrap();
+    });
+    assert_eq!(rewrites(&store), before + 1);
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert_eq!(rewrites(&store), before + 1);
     assert_eq!(queue(&store), []);
 }
 

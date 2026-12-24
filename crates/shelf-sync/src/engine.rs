@@ -780,25 +780,28 @@ pub(crate) struct ReceivedBatch {
     eager: Vec<(ItemId, MissingPart)>,
 }
 
-/// Checks inline content against the digests it was sent under, and readies it for the store.
+/// Checks inline content against the digests it was sent under, and readies it for the store. What
+/// `stage` will not have is left out: a clip without its thumbnail is better than no clip.
 fn stage_inline(
     supplied: &[InlineBlob],
-    stage: impl Fn(&[u8]) -> Result<StagedFile, StoreError>,
+    stage: impl Fn(&[u8]) -> Result<Option<StagedFile>, StoreError>,
 ) -> Result<Vec<StagedFile>, SyncError> {
     supplied
         .iter()
-        .map(|blob| {
+        .filter_map(|blob| {
             if blob.bytes.len() as u64 > EAGER_MAX_BYTES {
-                return Err(SyncError::Wire("inline content is too large".into()));
+                return Some(Err(SyncError::Wire("inline content is too large".into())));
             }
-            let staged = stage(&blob.bytes)?;
-            if staged.hash() == blob.hash {
-                Ok(staged)
-            } else {
-                Err(SyncError::Integrity {
-                    expected: blob.hash.to_hex(),
-                })
-            }
+            let staged = stage(&blob.bytes).map_err(SyncError::from).transpose()?;
+            Some(staged.and_then(|staged| {
+                if staged.hash() == blob.hash {
+                    Ok(staged)
+                } else {
+                    Err(SyncError::Integrity {
+                        expected: blob.hash.to_hex(),
+                    })
+                }
+            }))
         })
         .collect()
 }
@@ -810,7 +813,7 @@ pub(crate) fn apply_received_batch(
     inline_thumbs: &[InlineBlob],
     clock: &dyn Clock,
 ) -> Result<ReceivedBatch, SyncError> {
-    let mut arrived = stage_inline(inline_blobs, |raw| store.blobs().stage_blob(raw))?;
+    let mut arrived = stage_inline(inline_blobs, |raw| store.blobs().stage_blob(raw).map(Some))?;
     arrived.extend(stage_inline(inline_thumbs, |webp| {
         Ok(store.blobs().stage_thumb(webp.to_vec()))
     })?);

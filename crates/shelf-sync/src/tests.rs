@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use shelf_core::{Clock, PrivacyPolicy, SystemClock, agent_source_app, hash_bytes};
 use shelf_protocol::{
-    ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence,
+    ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence, SyncOpKind,
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
@@ -18,9 +18,10 @@ use tokio::sync::Notify;
 
 use crate::budget::Limits;
 use crate::endpoint::{EndpointOptions, bind_sovereign_endpoint};
+use crate::engine::{apply_received_batch, collect_outgoing_batch};
 use crate::wire::{
-    EAGER_TEXT_MAX_BYTES, FETCH_CHUNK_BYTES, FetchAnswer, FetchRequest, MAX_FRAME_BYTES, SyncFrame,
-    read_frame, write_frame,
+    EAGER_TEXT_MAX_BYTES, FETCH_CHUNK_BYTES, FetchAnswer, FetchRequest, InlineBlob,
+    MAX_FRAME_BYTES, SyncFrame, read_frame, write_frame,
 };
 use crate::*;
 
@@ -720,6 +721,81 @@ async fn gone_from_one_device_is_not_gone_while_another_is_away() {
     assert_eq!(linux.fetch(id).await, FetchState::Gone);
     mac.node.shutdown().await;
     assert_eq!(linux.fetch(id).await, FetchState::Offline);
+}
+
+/// Content captured here and lost here is not on a device that is away: it is here or nowhere.
+#[tokio::test]
+async fn what_this_device_lost_comes_back_from_another_or_is_gone() {
+    let (mac, linux) = paired().await;
+    let ids = [8, 9].map(|n| {
+        let bytes = noise(2 * MIB, n);
+        (mac.capture(&[("com.example.data", &bytes)], None), bytes)
+    });
+    linux.sync().await;
+    assert_eq!(linux.fetch(ids[0].0).await, FetchState::Done);
+    for (id, bytes) in &ids {
+        let path = mac.store().blobs().blob_path(hash_bytes(bytes));
+        fs::remove_file(path).unwrap();
+        let item = mac.item(*id);
+        let missing_bytes = bytes.len() as u64;
+        let presence = mac.store().item_presence(&item);
+        assert_eq!(presence, ItemPresence::Remote { missing_bytes });
+    }
+    assert_eq!(mac.fetch(ids[0].0).await, FetchState::Done);
+    assert_eq!(mac.fetch(ids[1].0).await, FetchState::Gone);
+}
+
+#[test]
+fn a_picture_that_is_not_one_is_left_out_and_its_clip_still_comes() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [mut mac, mut linux] = [("mac", &dirs[0]), ("linux", &dirs[1])].map(|(name, dir)| {
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        ShelfStore::open(&config, DeviceId::new(name)).unwrap()
+    });
+    let mut icon = Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+        .write_to(&mut icon, image::ImageFormat::Png)
+        .unwrap();
+    let app = IngestSourceApp {
+        bundle_id: "org.app".into(),
+        name: "App".into(),
+        accent_argb: None,
+        icon_png: Some(icon.into_inner()),
+    };
+    let copied = [vec![RawRepresentation {
+        uti: "public.utf8-plain-text".into(),
+        bytes: b"words".to_vec(),
+    }]];
+    ingest_clipboard_items(
+        &mut mac,
+        &copied,
+        Some(&app),
+        &PrivacyPolicy::default(),
+        &DeviceId::new("mac"),
+        &SystemClock,
+        &IngestOptions::default(),
+    )
+    .unwrap();
+
+    let mut batch = collect_outgoing_batch(&mac, 0, None, 10).unwrap();
+    let junk = noise(MIB, 1);
+    let hash = hash_bytes(&junk);
+    if let SyncOpKind::InsertItem { item } = &mut batch.ops[0].1.kind {
+        item.source_app.as_mut().unwrap().icon_hash = Some(hash);
+    }
+    batch.inline_thumbs = vec![InlineBlob { hash, bytes: junk }];
+    apply_received_batch(
+        &mut linux,
+        &batch.ops,
+        &batch.inline_blobs,
+        &batch.inline_thumbs,
+        &SystemClock,
+    )
+    .unwrap();
+    let item = linux.get_item(batch.ops[0].1.item_id).unwrap().unwrap();
+    assert_eq!(linux.item_presence(&item), ItemPresence::Here);
+    assert_eq!(item.source_app.unwrap().icon_hash, None);
+    assert_eq!(linux.blobs().get_thumb(hash).unwrap(), None);
 }
 
 #[tokio::test]

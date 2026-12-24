@@ -153,7 +153,8 @@ impl ShelfStore {
     }
 
     /// Whether the clip was captured or imported on this device, so that its paths lead to files here.
-    fn was_copied_here(&self, item: &ClipItem) -> bool {
+    #[must_use]
+    pub fn was_copied_here(&self, item: &ClipItem) -> bool {
         self.conn
             .prepare_cached("SELECT NOT received FROM items WHERE id = ?1")
             .and_then(|mut stmt| stmt.query_row(params![item.id.to_string()], |r| r.get(0)))

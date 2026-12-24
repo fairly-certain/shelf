@@ -19,7 +19,7 @@ use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
 use crate::StoreError;
 use crate::blobs::BlobStore;
 use crate::db::{ShelfStore, append_sync_op, to_i64};
-use crate::schema::{ROLE_BLOB, ROLE_THUMB};
+use crate::schema::{ROLE_BLOB, ROLE_THUMB, is_rewrite_ahead};
 
 /// How long emptying the write-ahead log waits for other connections to finish reading.
 const READERS_WAIT: Duration = Duration::from_secs(1);
@@ -159,16 +159,10 @@ impl ShelfStore {
         // The one-time rewrite of the whole file after an upgrade. The log is emptied whether or
         // not this works.
         if queue.iter().any(|(kind, _)| kind == "vacuum") {
-            match self.conn.execute_batch("VACUUM") {
+            match self.rewrite_file() {
                 // Only the log is left to empty.
-                Ok(()) => {
-                    self.conn.execute(
-                        "UPDATE OR REPLACE pending_erase SET kind = 'pages' WHERE kind = 'vacuum'",
-                        [],
-                    )?;
-                    queue.push(("pages".to_owned(), String::new()));
-                }
-                Err(err) => stuck = Some(StoreError::from(err).into()),
+                Ok(()) => queue.push(("pages".to_owned(), String::new())),
+                Err(err) => stuck = Some(err.into()),
             }
         }
         // The write-ahead log still holds the pages as they were before the erase.
@@ -183,6 +177,26 @@ impl ShelfStore {
             }
         }
         Ok(stuck)
+    }
+
+    /// Rewrites the file unless another process has done so since the queue was read. SQLite would
+    /// let several wait their turn to do it again, each holding up every copy for seconds, so this
+    /// takes a lock of its own on Shelf's folder. It goes with the process, however that ends.
+    fn rewrite_file(&self) -> Result<(), StoreError> {
+        let folder = fs::File::open(self.db_path.parent().unwrap_or_else(|| Path::new(".")))?;
+        match folder.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(StoreError::Busy),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        if is_rewrite_ahead(&self.conn)? {
+            self.conn.execute_batch("VACUUM")?;
+            self.conn.execute(
+                "UPDATE OR REPLACE pending_erase SET kind = 'pages' WHERE kind = 'vacuum'",
+                [],
+            )?;
+        }
+        Ok(())
     }
 
     /// Returns `false` when another connection was still reading. SQLite holds every writer up while
