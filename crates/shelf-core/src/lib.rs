@@ -1,12 +1,17 @@
 //! Pure domain engine for Shelf: deterministic content classification, search query parsing,
 //! privacy filtering, clock abstraction, and CRDT/HLC sync op-log merge rules.
 
+pub mod agent;
 pub mod classify;
 pub mod clock;
 pub mod merge;
 pub mod privacy;
 pub mod query;
 
+pub use agent::{
+    AGENT_ACCENT_ARGB, AgentAction, AgentAuditEntry, AgentPolicy, DEFAULT_AGENT_MAX_INLINE_BYTES,
+    WireErrorCode, agent_source_app,
+};
 pub use classify::{ClassificationInput, ClassificationResult, classify, hash_bytes};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use merge::{MergeOutcome, apply_sync_op};

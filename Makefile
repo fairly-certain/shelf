@@ -1,6 +1,6 @@
 # Shelf — Native clipboard shelf & cross-device pasteboard engine (Fairly Certain).
 
-.PHONY: run build check fmt fmt-fix clippy test pins path-deps hooks snap migrate install install-dev open clean
+.PHONY: run build check fmt fmt-fix clippy test pins path-deps hooks snap migrate install-cli install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -75,6 +75,12 @@ SHELF_DATA ?= $(HOME)/Library/Application Support/dev.fairlycertain.shelf
 
 migrate:
 	$(CARGO) run -p shelf-migrate -- --source "$(PASTE_BACKUP)" --dest "$(SHELF_DATA)" --report "$(SHELF_DATA)/paste-migration-report.json"
+
+install-cli:
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-cli
+	mkdir -p "$(HOME)/.local/bin"
+	cp target/release/shelf "$(HOME)/.local/bin/shelf"
+	chmod 755 "$(HOME)/.local/bin/shelf"
 
 install:
 ifeq ($(UNAME_S),Linux)

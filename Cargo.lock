@@ -1365,10 +1365,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "shelf-cli"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "shelf-core",
+ "shelf-platform",
+ "shelf-protocol",
+ "shelf-store",
+ "tempfile",
+]
+
+[[package]]
 name = "shelf-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "serde",
  "shelf-protocol",
 ]
 

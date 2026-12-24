@@ -4,9 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
-use shelf_core::{Clock, ParsedQuery};
+use shelf_core::{AgentAction, AgentAuditEntry, AgentPolicy, Clock, ParsedQuery, PrivacyPolicy};
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
     SourceAppMeta, SyncOp, SyncOpKind,
@@ -16,7 +16,42 @@ use crate::StoreError;
 use crate::blobs::BlobStore;
 
 /// Current SQLite schema revision.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+/// Settings key storing serialized [`AgentPolicy`].
+const SETTING_AGENT_POLICY: &str = "agent_policy";
+
+/// Resolves Shelf's canonical local data directory (`SHELF_DATA_DIR` env override, else
+/// `~/Library/Application Support/dev.fairlycertain.shelf` on macOS or `$XDG_DATA_HOME/shelf` on
+/// Linux/Unix).
+#[must_use]
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(override_dir) = std::env::var("SHELF_DATA_DIR")
+        && !override_dir.trim().is_empty()
+    {
+        return PathBuf::from(override_dir);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("dev.fairlycertain.shelf");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("shelf");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("shelf");
+    }
+    std::env::temp_dir().join("shelf")
+}
 
 /// Configuration for opening a local Shelf store directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -253,6 +288,227 @@ impl ShelfStore {
         })
     }
 
+    /// Executes a search scoped by [`AgentPolicy`] directly inside SQLite (`is_local_only = 0`
+    /// and blocked-bundle exclusion applied before `LIMIT`/`OFFSET` and on `total_active`).
+    pub fn search_for_agent(
+        &self,
+        query: &ParsedQuery,
+        policy: &AgentPolicy,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchPage, StoreError> {
+        if !policy.allow_read {
+            return Ok(SearchPage {
+                items: Vec::new(),
+                total_active: 0,
+            });
+        }
+        let blocked: Vec<String> = policy
+            .blocked_bundles
+            .iter()
+            .map(|b| b.to_ascii_lowercase())
+            .collect();
+        let fts_expr = query.to_fts5_match();
+        let kind_str = query.kind.map(ContentKind::as_str);
+        let app_like = query.app.as_ref().map(|a| format!("%{a}%"));
+        let saved_flag: i64 = i64::from(query.saved_only);
+        let limit_i64 = i64::try_from(limit).unwrap_or(100);
+        let offset_i64 = i64::try_from(offset).unwrap_or(0);
+
+        let mut blocked_clause = String::new();
+        if !blocked.is_empty() {
+            let placeholders = vec!["?"; blocked.len()].join(", ");
+            blocked_clause = format!(
+                " AND (i.source_bundle_id IS NULL OR lower(i.source_bundle_id) NOT IN ({placeholders}))"
+            );
+        }
+
+        let items = if let Some(fts) = fts_expr {
+            let sql = format!(
+                "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
+                        i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
+                        i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
+                        i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
+                 FROM items_fts f
+                 JOIN items i ON i.seq = f.rowid
+                 LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
+                 WHERE items_fts MATCH ?
+                   AND i.deleted_at_ms IS NULL
+                   AND i.is_local_only = 0
+                   AND (? IS NULL OR i.kind = ?)
+                   AND (? = 0 OR i.is_saved = 1)
+                   AND (? IS NULL OR lower(i.source_name) LIKE ? OR lower(coalesce(i.source_bundle_id, '')) LIKE ?)
+                   {blocked_clause}
+                 ORDER BY i.updated_at_ms DESC, i.seq DESC
+                 LIMIT ? OFFSET ?"
+            );
+            let mut values: Vec<SqlValue> = Vec::with_capacity(9 + blocked.len());
+            values.push(SqlValue::Text(fts));
+            values.push(opt_text(kind_str));
+            values.push(opt_text(kind_str));
+            values.push(SqlValue::Integer(saved_flag));
+            values.push(opt_text(app_like.as_deref()));
+            values.push(opt_text(app_like.as_deref()));
+            values.push(opt_text(app_like.as_deref()));
+            for b in &blocked {
+                values.push(SqlValue::Text(b.clone()));
+            }
+            values.push(SqlValue::Integer(limit_i64));
+            values.push(SqlValue::Integer(offset_i64));
+
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(values.iter()), row_to_clip_item)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        } else {
+            let sql = format!(
+                "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
+                        i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
+                        i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
+                        i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
+                 FROM items i
+                 LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
+                 WHERE i.deleted_at_ms IS NULL
+                   AND i.is_local_only = 0
+                   AND (? IS NULL OR i.kind = ?)
+                   AND (? = 0 OR i.is_saved = 1)
+                   AND (? IS NULL OR lower(i.source_name) LIKE ? OR lower(coalesce(i.source_bundle_id, '')) LIKE ?)
+                   {blocked_clause}
+                 ORDER BY i.updated_at_ms DESC, i.seq DESC
+                 LIMIT ? OFFSET ?"
+            );
+            let mut values: Vec<SqlValue> = Vec::with_capacity(8 + blocked.len());
+            values.push(opt_text(kind_str));
+            values.push(opt_text(kind_str));
+            values.push(SqlValue::Integer(saved_flag));
+            values.push(opt_text(app_like.as_deref()));
+            values.push(opt_text(app_like.as_deref()));
+            values.push(opt_text(app_like.as_deref()));
+            for b in &blocked {
+                values.push(SqlValue::Text(b.clone()));
+            }
+            values.push(SqlValue::Integer(limit_i64));
+            values.push(SqlValue::Integer(offset_i64));
+
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(values.iter()), row_to_clip_item)?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let count_sql = format!(
+            "SELECT count(*) FROM items i WHERE i.deleted_at_ms IS NULL AND i.is_local_only = 0{blocked_clause}"
+        );
+        let blocked_vals: Vec<SqlValue> = blocked.into_iter().map(SqlValue::Text).collect();
+        let total_active: i64 = self.conn.query_row(
+            &count_sql,
+            rusqlite::params_from_iter(blocked_vals.iter()),
+            |r| r.get(0),
+        )?;
+
+        Ok(SearchPage {
+            items,
+            total_active: u64::try_from(total_active).unwrap_or(0),
+        })
+    }
+
+    /// Loads [`PrivacyPolicy`] merging default password-manager ignores with any user-configured
+    /// `ignored_bundles` stored in `settings` (including preferences migrated from Paste).
+    pub fn load_privacy_policy(&self) -> Result<PrivacyPolicy, StoreError> {
+        let mut policy = PrivacyPolicy::default();
+        if let Some(extra) = self.get_setting::<Vec<String>>("ignored_bundles")? {
+            for bundle in extra {
+                if !bundle.trim().is_empty() {
+                    policy.ignore_bundle(bundle);
+                }
+            }
+        }
+        Ok(policy)
+    }
+
+    /// Returns the newest non-deleted item matching optional `kind` (optionally hiding local-only
+    /// items for agent callers).
+    pub fn latest_item(
+        &self,
+        kind: Option<ContentKind>,
+        policy: Option<&AgentPolicy>,
+    ) -> Result<Option<ClipItem>, StoreError> {
+        let q = ParsedQuery {
+            kind,
+            ..Default::default()
+        };
+        let page = match policy {
+            Some(p) => self.search_for_agent(&q, p, 1, 0)?,
+            None => self.search(&q, 1, 0)?,
+        };
+        Ok(page.items.into_iter().next())
+    }
+
+    /// Loads [`AgentPolicy`] from `settings`, falling back to [`AgentPolicy::default`] (all three
+    /// local agent capabilities enabled by default).
+    pub fn load_agent_policy(&self) -> Result<AgentPolicy, StoreError> {
+        Ok(self
+            .get_setting::<AgentPolicy>(SETTING_AGENT_POLICY)?
+            .unwrap_or_default())
+    }
+
+    /// Persists [`AgentPolicy`] into `settings`.
+    pub fn save_agent_policy(&self, policy: &AgentPolicy) -> Result<(), StoreError> {
+        self.set_setting(SETTING_AGENT_POLICY, policy)
+    }
+
+    /// Appends an entry to the `agent_audit` log for visibility into local agent pasteboard access.
+    pub fn record_agent_audit(
+        &self,
+        agent_name: &str,
+        action: AgentAction,
+        item_id: Option<ItemId>,
+        detail: Option<&str>,
+        clock: &dyn Clock,
+    ) -> Result<(), StoreError> {
+        let id_str = item_id.map(|id| id.to_string());
+        self.conn.execute(
+            "INSERT INTO agent_audit (timestamp_ms, agent_name, action, item_id, detail)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                to_i64(clock.now_unix_ms()),
+                agent_name,
+                action.as_str(),
+                id_str,
+                detail,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Reads the newest `limit` entries from `agent_audit`.
+    pub fn recent_agent_audit(&self, limit: usize) -> Result<Vec<AgentAuditEntry>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, timestamp_ms, agent_name, action, item_id, detail
+             FROM agent_audit
+             ORDER BY seq DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(50)], |r| {
+            let item_str: Option<String> = r.get(4)?;
+            let item_id = item_str
+                .as_deref()
+                .map(ItemId::from_str)
+                .transpose()
+                .map_err(sql_conv_err)?;
+            Ok(AgentAuditEntry {
+                seq: r.get(0)?,
+                timestamp_ms: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                agent_name: r.get(2)?,
+                action: r.get(3)?,
+                item_id,
+                detail: r.get(5)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Toggles the Saved / Starred flag (`⌘S`) and records a `SetSaved` sync op.
     pub fn set_saved(
         &mut self,
@@ -465,97 +721,113 @@ fn apply_pragmas(conn: &Connection, cache_kib: u32, mmap_bytes: u64) -> Result<(
 
 fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if current >= SCHEMA_VERSION {
-        return Ok(());
+    if current < 1 {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS apps (
+                 bundle_id     TEXT PRIMARY KEY,
+                 name          TEXT NOT NULL,
+                 accent_argb   INTEGER,
+                 icon_hash     TEXT,
+                 updated_at_ms INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS items (
+                 seq                  INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id                   TEXT NOT NULL UNIQUE,
+                 created_at_ms        INTEGER NOT NULL,
+                 updated_at_ms        INTEGER NOT NULL,
+                 origin_device        TEXT NOT NULL,
+                 kind                 TEXT NOT NULL,
+                 details_json         TEXT NOT NULL,
+                 title                TEXT,
+                 preview_text         TEXT NOT NULL,
+                 search_text          TEXT NOT NULL,
+                 content_hash         TEXT NOT NULL,
+                 source_bundle_id     TEXT REFERENCES apps(bundle_id),
+                 source_name          TEXT NOT NULL DEFAULT '',
+                 representations_json TEXT NOT NULL,
+                 is_saved             INTEGER NOT NULL DEFAULT 0,
+                 is_local_only        INTEGER NOT NULL DEFAULT 0,
+                 deleted_at_ms        INTEGER
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_items_active_updated
+                 ON items (deleted_at_ms, updated_at_ms DESC, seq DESC);
+             CREATE INDEX IF NOT EXISTS idx_items_kind_updated
+                 ON items (deleted_at_ms, kind, updated_at_ms DESC, seq DESC);
+             CREATE INDEX IF NOT EXISTS idx_items_saved_updated
+                 ON items (deleted_at_ms, is_saved, updated_at_ms DESC, seq DESC);
+             CREATE INDEX IF NOT EXISTS idx_items_content_hash
+                 ON items (content_hash, kind, deleted_at_ms);
+
+             CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+                 title,
+                 preview_text,
+                 search_text,
+                 source_name,
+                 content='items',
+                 content_rowid='seq',
+                 tokenize='unicode61 remove_diacritics 2'
+             );
+
+             CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+                 INSERT INTO items_fts(rowid, title, preview_text, search_text, source_name)
+                 VALUES (new.seq, coalesce(new.title, ''), new.preview_text, new.search_text, new.source_name);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+                 INSERT INTO items_fts(items_fts, rowid, title, preview_text, search_text, source_name)
+                 VALUES ('delete', old.seq, coalesce(old.title, ''), old.preview_text, old.search_text, old.source_name);
+             END;
+
+             CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF title, preview_text, search_text, source_name ON items BEGIN
+                 INSERT INTO items_fts(items_fts, rowid, title, preview_text, search_text, source_name)
+                 VALUES ('delete', old.seq, coalesce(old.title, ''), old.preview_text, old.search_text, old.source_name);
+                 INSERT INTO items_fts(rowid, title, preview_text, search_text, source_name)
+                 VALUES (new.seq, coalesce(new.title, ''), new.preview_text, new.search_text, new.source_name);
+             END;
+
+             CREATE TABLE IF NOT EXISTS sync_ops (
+                 seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+                 op_id         TEXT NOT NULL UNIQUE,
+                 hlc_wall_ms   INTEGER NOT NULL,
+                 hlc_counter   INTEGER NOT NULL,
+                 hlc_device    TEXT NOT NULL,
+                 item_id       TEXT NOT NULL,
+                 op_kind       TEXT NOT NULL,
+                 payload_json  TEXT NOT NULL,
+                 created_at_ms INTEGER NOT NULL
+             );
+
+             CREATE INDEX IF NOT EXISTS idx_sync_ops_item ON sync_ops (item_id);
+
+             CREATE TABLE IF NOT EXISTS settings (
+                 key        TEXT PRIMARY KEY,
+                 value_json TEXT NOT NULL
+             );
+
+             PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
     }
-    conn.execute_batch(
-        "BEGIN IMMEDIATE;
-         CREATE TABLE IF NOT EXISTS apps (
-             bundle_id     TEXT PRIMARY KEY,
-             name          TEXT NOT NULL,
-             accent_argb   INTEGER,
-             icon_hash     TEXT,
-             updated_at_ms INTEGER NOT NULL
-         );
 
-         CREATE TABLE IF NOT EXISTS items (
-             seq                  INTEGER PRIMARY KEY AUTOINCREMENT,
-             id                   TEXT NOT NULL UNIQUE,
-             created_at_ms        INTEGER NOT NULL,
-             updated_at_ms        INTEGER NOT NULL,
-             origin_device        TEXT NOT NULL,
-             kind                 TEXT NOT NULL,
-             details_json         TEXT NOT NULL,
-             title                TEXT,
-             preview_text         TEXT NOT NULL,
-             search_text          TEXT NOT NULL,
-             content_hash         TEXT NOT NULL,
-             source_bundle_id     TEXT REFERENCES apps(bundle_id),
-             source_name          TEXT NOT NULL DEFAULT '',
-             representations_json TEXT NOT NULL,
-             is_saved             INTEGER NOT NULL DEFAULT 0,
-             is_local_only        INTEGER NOT NULL DEFAULT 0,
-             deleted_at_ms        INTEGER
-         );
-
-         CREATE INDEX IF NOT EXISTS idx_items_active_updated
-             ON items (deleted_at_ms, updated_at_ms DESC, seq DESC);
-         CREATE INDEX IF NOT EXISTS idx_items_kind_updated
-             ON items (deleted_at_ms, kind, updated_at_ms DESC, seq DESC);
-         CREATE INDEX IF NOT EXISTS idx_items_saved_updated
-             ON items (deleted_at_ms, is_saved, updated_at_ms DESC, seq DESC);
-         CREATE INDEX IF NOT EXISTS idx_items_content_hash
-             ON items (content_hash, kind, deleted_at_ms);
-
-         CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
-             title,
-             preview_text,
-             search_text,
-             source_name,
-             content='items',
-             content_rowid='seq',
-             tokenize='unicode61 remove_diacritics 2'
-         );
-
-         CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
-             INSERT INTO items_fts(rowid, title, preview_text, search_text, source_name)
-             VALUES (new.seq, coalesce(new.title, ''), new.preview_text, new.search_text, new.source_name);
-         END;
-
-         CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
-             INSERT INTO items_fts(items_fts, rowid, title, preview_text, search_text, source_name)
-             VALUES ('delete', old.seq, coalesce(old.title, ''), old.preview_text, old.search_text, old.source_name);
-         END;
-
-         CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE OF title, preview_text, search_text, source_name ON items BEGIN
-             INSERT INTO items_fts(items_fts, rowid, title, preview_text, search_text, source_name)
-             VALUES ('delete', old.seq, coalesce(old.title, ''), old.preview_text, old.search_text, old.source_name);
-             INSERT INTO items_fts(rowid, title, preview_text, search_text, source_name)
-             VALUES (new.seq, coalesce(new.title, ''), new.preview_text, new.search_text, new.source_name);
-         END;
-
-         CREATE TABLE IF NOT EXISTS sync_ops (
-             seq           INTEGER PRIMARY KEY AUTOINCREMENT,
-             op_id         TEXT NOT NULL UNIQUE,
-             hlc_wall_ms   INTEGER NOT NULL,
-             hlc_counter   INTEGER NOT NULL,
-             hlc_device    TEXT NOT NULL,
-             item_id       TEXT NOT NULL,
-             op_kind       TEXT NOT NULL,
-             payload_json  TEXT NOT NULL,
-             created_at_ms INTEGER NOT NULL
-         );
-
-         CREATE INDEX IF NOT EXISTS idx_sync_ops_item ON sync_ops (item_id);
-
-         CREATE TABLE IF NOT EXISTS settings (
-             key        TEXT PRIMARY KEY,
-             value_json TEXT NOT NULL
-         );
-
-         PRAGMA user_version = 1;
-         COMMIT;",
-    )?;
+    if current < SCHEMA_VERSION {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS agent_audit (
+                 seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+                 timestamp_ms INTEGER NOT NULL,
+                 agent_name   TEXT NOT NULL,
+                 action       TEXT NOT NULL,
+                 item_id      TEXT,
+                 detail       TEXT
+             );
+             CREATE INDEX IF NOT EXISTS idx_agent_audit_ts ON agent_audit (timestamp_ms DESC);
+             PRAGMA user_version = 2;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -643,9 +915,9 @@ fn insert_item_no_op_in_tx(
         let existing_id: Option<String> = tx
             .query_row(
                 "SELECT id FROM items
-                 WHERE content_hash = ?1 AND kind = ?2 AND deleted_at_ms IS NULL
+                 WHERE content_hash = ?1 AND kind = ?2 AND is_local_only = ?3 AND deleted_at_ms IS NULL
                  ORDER BY updated_at_ms DESC LIMIT 1",
-                params![hash_hex, kind_str],
+                params![hash_hex, kind_str, i64::from(item.is_local_only)],
                 |r| r.get(0),
             )
             .optional()?;
@@ -809,6 +1081,13 @@ fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
 
 fn sql_conv_err<E: std::error::Error + Send + Sync + 'static>(err: E) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+}
+
+fn opt_text(val: Option<&str>) -> SqlValue {
+    match val {
+        Some(s) => SqlValue::Text(s.to_owned()),
+        None => SqlValue::Null,
+    }
 }
 
 fn to_i64(v: u64) -> i64 {

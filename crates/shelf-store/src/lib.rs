@@ -5,11 +5,15 @@
 pub mod blobs;
 pub mod db;
 pub mod durable;
+pub mod ingest;
 
 use thiserror::Error;
 
 pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX};
-pub use db::{DedupeMode, SearchPage, ShelfStore, StoreConfig, StoreStats};
+pub use db::{DedupeMode, SearchPage, ShelfStore, StoreConfig, StoreStats, default_data_dir};
+pub use ingest::{
+    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
+};
 
 /// Errors produced by local SQLite, blob, or thumbnail operations.
 #[derive(Debug, Error)]

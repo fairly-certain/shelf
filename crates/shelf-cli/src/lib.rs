@@ -1,0 +1,7 @@
+//! Agent-first CLI, headless clipboard watcher, local `0600` Unix-socket IPC, and stdio MCP server
+//! for Shelf.
+
+pub mod ipc;
+pub mod mcp;
+pub mod ops;
+pub mod watch;

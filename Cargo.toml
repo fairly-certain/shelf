@@ -11,6 +11,7 @@ members = [
     "crates/shelf-core",
     "crates/shelf-store",
     "crates/shelf-platform",
+    "crates/shelf-cli",
     "crates/shelf-migrate",
     "crates/shelf-desktop",
 ]
@@ -42,6 +43,7 @@ codegen-units = 16
 shelf-protocol = { path = "crates/shelf-protocol" }
 shelf-core = { path = "crates/shelf-core" }
 shelf-store = { path = "crates/shelf-store" }
+shelf-platform = { path = "crates/shelf-platform" }
 
 # Exact Rune rev shared with `somewhere-desktop` and `plugged-in-desktop` so Ohm's shared build
 # cache (`~/.cache/ohm-build-dir`) reuses compiled Rune artefacts directly.
