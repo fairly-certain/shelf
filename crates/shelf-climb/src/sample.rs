@@ -238,10 +238,13 @@ fn capture(place: &Place) -> Result<Round, Failure> {
             &word,
         )?;
     }
-    for _ in 0..3 {
+    let shot = picture(&mut dice, 3_456, 2_234);
+    for _ in 0..6 {
+        // Readers stop at the end marker, so a few bytes after it make this a new picture without
+        // spending most of the round packing one.
         let format = RawRepresentation {
             uti: "public.png".to_owned(),
-            bytes: picture(&mut dice, 3_456, 2_234),
+            bytes: [shot.as_slice(), marker(&mut dice).as_bytes()].concat(),
         };
         timed(&mut round, "screenshot", vec![format], "type:image")?;
     }
