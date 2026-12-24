@@ -245,7 +245,11 @@ fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
 
     let tint = header_tint(item.accent_argb, item.is_agent, dark);
     let badge_slot = if idx < 9 {
-        Some(format!("⌘{}", idx + 1))
+        if cfg!(target_os = "macos") {
+            Some(format!("⌘{}", idx + 1))
+        } else {
+            Some(format!("^{}", idx + 1))
+        }
     } else {
         None
     };
@@ -523,8 +527,10 @@ fn render_card_body(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> 
 fn footer_hints(s: &ShelfState, p: Palette) -> El {
     let left_status = if let Some(ref toast) = s.status_toast {
         toast.as_str()
-    } else {
+    } else if cfg!(target_os = "macos") {
         "↩ Paste  ·  ⇧↩ Plain  ·  Space Preview  ·  ⌘S Save  ·  ⌘⌫ Delete  ·  ⌘1–9 Quick Paste  ·  Esc Close"
+    } else {
+        "↩ Paste  ·  ⇧↩ Plain  ·  Space Preview  ·  Ctrl+S Save  ·  Ctrl+⌫ Delete  ·  Ctrl+1–9 Quick Paste  ·  Esc Close"
     };
     row()
         .key("footer")
@@ -669,10 +675,16 @@ fn settings_overlay(s: &ShelfState, p: Palette) -> El {
     };
     let ax_line = format!(
         "{} · {}",
-        if s.accessibility_granted {
-            "Accessibility: Granted (direct ⌘V)"
+        if cfg!(target_os = "macos") {
+            if s.accessibility_granted {
+                "Accessibility: Granted (direct ⌘V)"
+            } else {
+                "Accessibility: Copy-only fallback"
+            }
+        } else if s.accessibility_granted {
+            "Auto-paste: Active (Ctrl+V injector ready)"
         } else {
-            "Accessibility: Copy-only fallback"
+            "Auto-paste: Copy-only fallback (install wtype or xdotool)"
         },
         if s.ipc_listening {
             "IPC: Active"
@@ -716,7 +728,16 @@ fn settings_overlay(s: &ShelfState, p: Palette) -> El {
                                 .py(3.0)
                                 .radius(6.0)
                                 .fill(p.chip_bg_active)
-                                .child(sans("Hotkey: ⌘ ⇧ B", 11.0, 600.0, p.accent)),
+                                .child(sans(
+                                    if cfg!(target_os = "macos") {
+                                        "Hotkey: ⌘ ⇧ B"
+                                    } else {
+                                        "Hotkey: Ctrl+Shift+B"
+                                    },
+                                    11.0,
+                                    600.0,
+                                    p.accent,
+                                )),
                         ),
                 )
                 .child(sans(stats_line, 12.0, 400.0, p.text_secondary))

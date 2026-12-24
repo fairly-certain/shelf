@@ -16,7 +16,9 @@ mod worker;
 
 use std::time::Duration;
 
-use rune::{App, AppSpec, GpuBudget, KeyboardDispatch, PointerDispatch, WindowOptions};
+use rune::{
+    App, AppSpec, GpuBudget, KeyboardDispatch, PointerDispatch, WindowBackdrop, WindowOptions,
+};
 use shelf_protocol::DeviceId;
 use shelf_store::default_data_dir;
 
@@ -60,7 +62,15 @@ fn main() {
             .width
             .max(900.0)
     };
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    let initial_width = {
+        use shelf_platform::DisplayGeometryBackend;
+        shelf_platform::LinuxDisplayGeometry
+            .active_shelf_bounds(SHELF_HEIGHT)
+            .width
+            .max(900.0)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let initial_width = DEFAULT_WIDTH;
 
     spec.size = (initial_width, SHELF_HEIGHT);
@@ -75,10 +85,21 @@ fn main() {
                 .accepts_first_mouse(true)
         });
 
+    let shortcut_accel = if cfg!(target_os = "macos") {
+        "cmd+shift+b"
+    } else {
+        "ctrl+shift+b"
+    };
+
     let app = App::new(spec)
         .accessory()
         .keep_running()
         .window_options(opts)
+        .window_backdrop(if cfg!(target_os = "linux") {
+            WindowBackdrop::Blur
+        } else {
+            WindowBackdrop::None
+        })
         .keyboard_dispatch(KeyboardDispatch::Immediate)
         .pointer_dispatch(PointerDispatch::Immediate)
         // Strict 16 MiB GPU image ceiling (12 MiB resident + 4 MiB volatile) for low RSS.
@@ -87,9 +108,14 @@ fn main() {
             volatile: 4 * 1024 * 1024,
         }))
         .rest_after(Duration::from_secs(5))
-        .global_shortcut("cmd+shift+b", |s: &mut ShelfState, tx| {
-            s.toggle_shelf(tx);
-        })
+        .global_shortcut_named(
+            shortcut_accel,
+            "toggle-shelf",
+            "Toggle Shelf clipboard history",
+            |s: &mut ShelfState, tx| {
+                s.toggle_shelf(tx);
+            },
+        )
         .on_clipboard_change(|s: &mut ShelfState, _tx| {
             s.capture_clipboard_on_main_thread();
         })

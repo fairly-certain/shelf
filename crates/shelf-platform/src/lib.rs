@@ -3,6 +3,8 @@
 //! backend and target-gated native OS adapters (`macos`, future `linux`).
 
 pub mod fake;
+#[cfg(target_os = "linux")]
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod traits;
@@ -10,6 +12,10 @@ pub mod traits;
 use thiserror::Error;
 
 pub use fake::FakePlatform;
+#[cfg(target_os = "linux")]
+pub use linux::{
+    LinuxClipboard, LinuxDisplayGeometry, LinuxPasteInjector, LinuxPlatform, LinuxWorkspace,
+};
 #[cfg(target_os = "macos")]
 pub use macos::{MacClipboard, MacDisplayGeometry, MacPasteInjector, MacPlatform, MacWorkspace};
 pub use traits::{

@@ -34,7 +34,15 @@ fn open_native_backends() -> (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBa
     )
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn open_native_backends() -> (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBackend>) {
+    (
+        Box::new(shelf_platform::LinuxClipboard::new()),
+        Box::new(shelf_platform::LinuxPasteInjector),
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn open_native_backends() -> (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBackend>) {
     let fake = FakePlatform::new();
     (Box::new(fake.clone()), Box::new(fake))

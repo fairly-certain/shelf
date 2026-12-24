@@ -702,7 +702,21 @@ impl ShelfState {
                 },
             );
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
+        {
+            use shelf_platform::DisplayGeometryBackend;
+            let bounds = shelf_platform::LinuxDisplayGeometry.active_shelf_bounds(SHELF_HEIGHT);
+            handle.place(
+                DisplayTarget::Primary,
+                OverlayPlacement::Rect {
+                    x: bounds.x,
+                    y: bounds.y,
+                    width: bounds.width.max(900.0),
+                    height: SHELF_HEIGHT,
+                },
+            );
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (handle, DisplayTarget::Primary, SHELF_HEIGHT);
             let _ = OverlayPlacement::FullScreen;
@@ -726,13 +740,25 @@ pub(crate) const fn command_slot_index(ch: char) -> Option<usize> {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_clipboard() -> &'static shelf_platform::LinuxClipboard {
+    static CLIP: std::sync::OnceLock<shelf_platform::LinuxClipboard> = std::sync::OnceLock::new();
+    CLIP.get_or_init(shelf_platform::LinuxClipboard::new)
+}
+
 #[cfg(target_os = "macos")]
 fn read_live_clipboard_on_main_thread() -> Option<shelf_platform::ClipboardSnapshot> {
     use shelf_platform::ClipboardBackend;
     shelf_platform::MacClipboard::general().read_snapshot().ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn read_live_clipboard_on_main_thread() -> Option<shelf_platform::ClipboardSnapshot> {
+    use shelf_platform::ClipboardBackend;
+    linux_clipboard().read_snapshot().ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn read_live_clipboard_on_main_thread() -> Option<shelf_platform::ClipboardSnapshot> {
     None
 }
@@ -747,7 +773,17 @@ fn frontmost_pid_on_main_thread() -> Option<i32> {
         .map(|app| app.pid)
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn frontmost_pid_on_main_thread() -> Option<i32> {
+    use shelf_platform::ActiveAppBackend;
+    let me = i32::try_from(std::process::id()).unwrap_or(-1);
+    shelf_platform::LinuxWorkspace
+        .frontmost_app()
+        .filter(|app| app.pid > 0 && app.pid != me)
+        .map(|app| app.pid)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn frontmost_pid_on_main_thread() -> Option<i32> {
     None
 }
@@ -770,7 +806,24 @@ fn write_pasteboard_and_activate_on_main_thread(
     true
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn write_pasteboard_and_activate_on_main_thread(
+    reps: &[shelf_platform::ClipboardRepresentation],
+    target_pid: Option<i32>,
+) -> bool {
+    use shelf_platform::{ActiveAppBackend, ClipboardBackend};
+    if linux_clipboard().write_representations(reps, true).is_err() {
+        return false;
+    }
+    if let Some(pid) = target_pid
+        && frontmost_pid_on_main_thread() != Some(pid)
+    {
+        drop(shelf_platform::LinuxWorkspace.activate_pid(pid));
+    }
+    true
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn write_pasteboard_and_activate_on_main_thread(
     _reps: &[shelf_platform::ClipboardRepresentation],
     _target_pid: Option<i32>,
@@ -784,7 +837,15 @@ fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> 
     shelf_platform::MacPasteInjector.send_paste_shortcut().ok()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> {
+    use shelf_platform::PasteInjectorBackend;
+    shelf_platform::LinuxPasteInjector
+        .send_paste_shortcut()
+        .ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> {
     None
 }

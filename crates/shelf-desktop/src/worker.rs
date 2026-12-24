@@ -214,7 +214,12 @@ fn check_accessibility() -> bool {
     shelf_platform::MacPasteInjector.has_accessibility_permission()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+fn check_accessibility() -> bool {
+    shelf_platform::LinuxPasteInjector.has_accessibility_permission()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn check_accessibility() -> bool {
     false
 }
