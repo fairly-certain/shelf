@@ -9,19 +9,22 @@ use rune::{
     OverlayPlacement, TextEdit, Tx, Waker,
 };
 use shelf_core::{AgentPolicy, Clock, SystemClock};
-use shelf_platform::{FakePlatform, PasteOutcome};
+use shelf_platform::{ClipboardBackend, FakePlatform, PasteOutcome};
 use shelf_protocol::{ContentHash, ContentKind, FetchState, ItemId};
 
 use shelf_store::SearchCursor;
 use shelf_sync::PairingRequest;
 
 use crate::away::{Away, Whereabouts};
+use crate::capture::Capture;
 use crate::desktop::Desktop;
 use crate::list::{PAGE, ResultList, Slot};
 use crate::model::{CodeSpans, FilterTab, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS};
 use crate::pictures::Pictures;
 use crate::theme::{NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
+#[cfg(debug_assertions)]
+use crate::turns::Turns;
 use crate::worker::{
     PasteAnswer, Peer, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
 };
@@ -128,10 +131,15 @@ pub(crate) struct ShelfState {
     pub(crate) sync_active: bool,
     pub(crate) notice: Option<Notice>,
     pub(crate) worker: Option<ShelfWorker>,
+    capture: Option<Capture>,
     pub(crate) app_handle: Option<AppHandle<Self>>,
     pub(crate) desktop: Desktop,
     pub(crate) clock: Arc<dyn Clock>,
     notice_number: u64,
+    /// Said at the next open, where showing a bar now would take the keyboard.
+    unsaid: Option<Notice>,
+    #[cfg(debug_assertions)]
+    pub(crate) turns: Turns,
     readings: Readings,
     /// The person has moved the selection since the current search began.
     chose: bool,
@@ -197,10 +205,14 @@ impl ShelfState {
             sync_active: false,
             notice: None,
             worker: None,
+            capture: None,
             app_handle: None,
             desktop: Desktop::fake(&FakePlatform::new()),
             clock: Arc::new(SystemClock),
             notice_number: 0,
+            unsaid: None,
+            #[cfg(debug_assertions)]
+            turns: Turns::default(),
             readings: Readings::default(),
             chose: false,
             waiting_paste: None,
@@ -231,11 +243,28 @@ impl ShelfState {
         } else {
             Panel::Hidden
         };
-        s.desktop = Desktop::native();
+        let (desktop, clipboard) = Desktop::native();
+        s.desktop = desktop;
+        s.start_capture(clipboard, &worker);
         s.worker = Some(worker);
         s.app_handle = Some(app_handle);
         s.start_search();
         s
+    }
+
+    /// Reads the clipboard on a thread of its own and hands each copy to `worker`.
+    pub(crate) fn start_capture(
+        &mut self,
+        clipboard: Box<dyn ClipboardBackend>,
+        worker: &ShelfWorker,
+    ) {
+        let send = worker.sender();
+        match Capture::spawn(clipboard, move |snap| {
+            send(WorkerCommand::IngestSnapshot(snap));
+        }) {
+            Ok(capture) => self.capture = Some(capture),
+            Err(err) => self.say(Notice::Fatal(format!("Shelf cannot see copies: {err}"))),
+        }
     }
 
     /// Wires Rune's [`Waker`] into both [`ImageCache`] and [`ShelfWorker`].
@@ -253,22 +282,16 @@ impl ShelfState {
         self.panel == Panel::Open
     }
 
-    /// Called by Rune's `App::on_clipboard_change` strictly on the main thread.
-    pub(crate) fn capture_clipboard_on_main_thread(&mut self) {
-        // On Linux, never spawn a clipboard helper while Shelf itself is visible and focused:
-        // on compositors without data-control, `wl-paste` creates a temporary popup that steals
-        // focus from Shelf and bounces `on_focus(false)` back to us.
-        #[cfg(target_os = "linux")]
-        if self.is_open() {
-            return;
-        }
-        if let Some(snap) = self.desktop.read_clipboard() {
-            self.send(WorkerCommand::IngestSnapshot(snap));
+    /// Something was copied. Reading it can take seconds, so another thread does that.
+    pub(crate) fn on_clipboard_change(&mut self) {
+        if let Some(ref capture) = self.capture {
+            capture.look();
         }
     }
 
     /// Takes in everything the worker has answered since the last turn.
     pub(crate) fn poll(&mut self, _t: f64, tx: &mut Tx) -> bool {
+        self.now_doing("taking in answers");
         if self.is_open() {
             self.search_if_edited(tx);
         }
@@ -319,6 +342,10 @@ impl ShelfState {
             WorkerEvent::StoreMutated => {
                 self.refresh();
                 false
+            }
+            WorkerEvent::NotKept(why) => {
+                self.tell(Notice::NotKept(why), tx);
+                true
             }
             WorkerEvent::ToggleRequested { activation_token } => {
                 self.toggle_shelf_with_token(activation_token, tx);
@@ -921,6 +948,17 @@ impl ShelfState {
         self.notice = Some(notice);
     }
 
+    /// Says something nobody asked about. If the shelf is closed, a small bar says it.
+    fn tell(&mut self, notice: Notice, tx: &mut Tx) {
+        if self.is_open() {
+            self.say(notice);
+        } else if cfg!(target_os = "macos") {
+            self.show_notice_bar(notice, tx);
+        } else {
+            self.unsaid = Some(notice);
+        }
+    }
+
     pub(crate) fn dismiss_notice(&mut self) {
         if matches!(self.notice, Some(Notice::Fatal(_))) {
             return;
@@ -960,6 +998,7 @@ impl ShelfState {
     // Opening and closing.
 
     pub(crate) fn toggle_shelf(&mut self, tx: &mut Tx) {
+        self.now_doing("opening or closing");
         self.toggle_shelf_with_token(None, tx);
     }
 
@@ -1000,6 +1039,7 @@ impl ShelfState {
     /// post-show grace window has elapsed, preventing GNOME/Wayland shortcut release or initial
     /// map configures from immediately dismissing the shelf.
     pub(crate) fn handle_focus_change(&mut self, focused: bool, tx: &mut Tx) {
+        self.now_doing("a change of focus");
         let now_ms = self.clock.now_unix_ms();
         self.handle_focus_change_at(focused, now_ms, tx);
     }
@@ -1061,6 +1101,9 @@ impl ShelfState {
             self.start_timer(Timer::NoticeDone(self.notice_number), left);
         } else if !matches!(self.notice, Some(Notice::Fatal(_))) {
             self.notice = None;
+            if let Some(notice) = self.unsaid.take() {
+                self.say(notice);
+            }
         }
 
         self.place_panel();
@@ -1193,6 +1236,7 @@ impl ShelfState {
 
     /// Handles window-level keyboard shortcuts before they hit the search text field.
     pub(crate) fn handle_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        self.now_doing("a key");
         if ev.key == Key::Escape {
             self.step_back(tx);
             return true;
@@ -1274,6 +1318,24 @@ impl ShelfState {
     }
 
     // Plumbing.
+
+    /// Names this turn of the main thread, for the debug build's slow-turn report.
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "debug builds only"
+        )
+    )]
+    fn now_doing(&mut self, what: &'static str) {
+        #[cfg(debug_assertions)]
+        {
+            self.turns.doing = what;
+        }
+        #[cfg(not(debug_assertions))]
+        let _ = what;
+    }
 
     fn send(&self, cmd: WorkerCommand) {
         if let Some(ref worker) = self.worker {

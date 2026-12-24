@@ -3621,6 +3621,7 @@ dependencies = [
 name = "shelf-desktop"
 version = "0.1.0"
 dependencies = [
+ "image",
  "rune",
  "rune-highlights",
  "rune-theme-opencode",

@@ -14,16 +14,19 @@ use std::time::Duration;
 
 use rune::Waker;
 use rune_highlights::Highlighter;
-use shelf_cli::ipc::{IpcListener, ShelfNotifyEvent};
+use shelf_cli::files::sweep_exports;
+use shelf_cli::ipc::{IpcListener, IpcThread, ShelfNotifyEvent};
 use shelf_core::{AgentPolicy, Clock, ParsedQuery};
-use shelf_platform::{ClipboardRepresentation, ClipboardSnapshot, PasteInjectorBackend};
+use shelf_platform::{
+    ClipboardRepresentation, ClipboardSnapshot, MissingReason, PasteInjectorBackend,
+};
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence,
     RepresentationMeta,
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor, ShelfStore,
-    StoreConfig, ingest_clipboard_items,
+    StoreConfig, StoreError, ingest_clipboard_items,
 };
 
 use shelf_sync::{PairingRequest, pending_pairings};
@@ -33,12 +36,10 @@ use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_co
 use crate::notice::UNDO_WINDOW_MS;
 use crate::sync_bridge::SyncBridge;
 
-/// How often `shelf.sock` is checked.
-const SOCKET_POLL_MS: u64 = 30;
 /// How often the database is checked for outside changes when `shelf watch` owns the socket.
 const WATCH_STORE_MS: u64 = 1_000;
-/// Quiet time before SQLite is asked to give memory back.
-const IDLE_TRIM_MS: u64 = 60_000;
+/// Quiet time before old files are swept and SQLite is asked to give memory back.
+const HOUSEKEEP_MS: u64 = 60_000;
 /// Grace after the undo window, so a last-moment ⌘Z always wins.
 const ERASE_GRACE_MS: u64 = 1_000;
 /// Who the audit log says decided a pairing.
@@ -135,6 +136,8 @@ pub(crate) enum WorkerCommand {
     RefreshStatus,
     /// Release SQLite scratch pages (`PRAGMA shrink_memory` + passive WAL checkpoint).
     TrimMemory,
+    /// Another program wrote to `shelf.sock`.
+    FromSocket(ShelfNotifyEvent),
     /// Gracefully exit the worker loop.
     Shutdown,
 }
@@ -145,6 +148,24 @@ pub(crate) struct Peer {
     pub(crate) name: String,
     /// What a person has to do before sharing works again.
     pub(crate) trouble: Option<String>,
+}
+
+/// Why a copy is missing from the history, or part of it is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum NotKept {
+    TooLarge,
+    /// The app it was copied from did not hand it over in time.
+    TooSlow {
+        app: Option<String>,
+    },
+    Denied,
+    /// The app offered it and then gave nothing.
+    Nothing {
+        app: Option<String>,
+    },
+    DiskFull,
+    Busy,
+    Other(String),
 }
 
 /// A clip's content, or why there is none. A preview or label is never offered as content.
@@ -179,6 +200,8 @@ pub(crate) enum WorkerEvent {
     },
     /// Clips changed for a reason other than a command from the UI.
     StoreMutated,
+    /// Something was copied that Shelf could not keep, or not all of it.
+    NotKept(NotKept),
 
     /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`),
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
@@ -250,6 +273,7 @@ impl ShelfWorker {
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let waker_bg = Arc::clone(&waker);
+        let inbox = cmd_tx.clone();
 
         let handle = std::thread::Builder::new()
             .name("shelf-worker".into())
@@ -258,7 +282,7 @@ impl ShelfWorker {
                     tx: ev_tx,
                     waker: waker_bg,
                 };
-                if let Some(mut worker) = Worker::open(data_dir, device_id, clock, outbox) {
+                if let Some(mut worker) = Worker::open(data_dir, device_id, clock, outbox, inbox) {
                     worker.run(&cmd_rx);
                 }
             })?;
@@ -283,6 +307,12 @@ impl ShelfWorker {
     /// Sends a command to the background worker (non-blocking).
     pub(crate) fn send(&self, cmd: WorkerCommand) {
         drop(self.tx.send(cmd));
+    }
+
+    /// A way for the capture thread to hand over what was copied.
+    pub(crate) fn sender(&self) -> impl Fn(WorkerCommand) + Send + 'static {
+        let tx = self.tx.clone();
+        move |cmd| drop(tx.send(cmd))
     }
 
     /// Drains all ready worker events without blocking the UI thread.
@@ -353,15 +383,15 @@ struct Worker {
     device_id: DeviceId,
     clock: Arc<dyn Clock>,
     out: Outbox,
-    ipc: Option<IpcListener>,
+    /// Hands socket events to the inbox. `None` when `shelf watch` owns the socket.
+    socket: Option<IpcThread>,
     sync: Option<SyncBridge>,
     highlighter: Highlighter,
     timers: Vec<(u64, Timer)>,
     /// When each hidden clip stops being recoverable.
     erase_at: Vec<u64>,
-    next_socket_check: u64,
     next_store_check: u64,
-    trim_at: Option<u64>,
+    housekeep_at: Option<u64>,
     last_counts: Option<(u64, u64)>,
 }
 
@@ -371,6 +401,7 @@ impl Worker {
         device_id: DeviceId,
         clock: Arc<dyn Clock>,
         out: Outbox,
+        inbox: Sender<WorkerCommand>,
     ) -> Option<Self> {
         let store = match ShelfStore::open(&StoreConfig::new(data_dir.clone()), device_id.clone()) {
             Ok(store) => store,
@@ -381,8 +412,9 @@ impl Worker {
                 return None;
             }
         };
-        let ipc = match IpcListener::bind(&data_dir) {
-            Ok(listener) => Some(listener),
+        let to_inbox = move |event| drop(inbox.send(WorkerCommand::FromSocket(event)));
+        let socket = match IpcListener::bind(&data_dir).and_then(|l| l.spawn(to_inbox)) {
+            Ok(thread) => Some(thread),
             Err(err) => {
                 eprintln!(
                     "shelf-desktop: IPC socket already owned ({err}); falling back to DB watch"
@@ -397,14 +429,13 @@ impl Worker {
             device_id,
             clock,
             out,
-            ipc,
+            socket,
             sync: None,
             highlighter: Highlighter::new(),
             timers: Vec::new(),
             erase_at: Vec::new(),
-            next_socket_check: 0,
             next_store_check: 0,
-            trim_at: None,
+            housekeep_at: None,
         };
         // Clips deleted just before the app last quit can no longer be brought back.
         worker.erase_hidden(worker.clock.now_unix_ms());
@@ -417,9 +448,7 @@ impl Worker {
         let mut waiting: VecDeque<WorkerCommand> = VecDeque::new();
         loop {
             if waiting.is_empty() {
-                let now = self.clock.now_unix_ms();
-                let wait = Duration::from_millis(self.next_deadline().saturating_sub(now));
-                match inbox.recv_timeout(wait) {
+                match self.wait(inbox) {
                     Ok(cmd) => waiting.push_back(cmd),
                     Err(RecvTimeoutError::Timeout) => {}
                     Err(RecvTimeoutError::Disconnected) => break,
@@ -430,7 +459,7 @@ impl Worker {
                 if matches!(cmd, WorkerCommand::Shutdown) {
                     break;
                 }
-                self.trim_at = Some(self.clock.now_unix_ms().saturating_add(IDLE_TRIM_MS));
+                self.housekeep_at = Some(self.clock.now_unix_ms().saturating_add(HOUSEKEEP_MS));
                 if !is_overtaken(&cmd, &waiting) {
                     self.handle(cmd);
                 }
@@ -443,18 +472,24 @@ impl Worker {
         drop(self.store.trim_memory());
     }
 
-    fn next_deadline(&self) -> u64 {
-        let watch = if self.ipc.is_some() {
-            self.next_socket_check
-        } else {
-            self.next_store_check
+    /// Sleeps until a command arrives or something is due. With nothing due, that is for good.
+    fn wait(&self, inbox: &Receiver<WorkerCommand>) -> Result<WorkerCommand, RecvTimeoutError> {
+        let Some(at) = self.next_deadline() else {
+            return inbox.recv().map_err(|_| RecvTimeoutError::Disconnected);
         };
+        let now = self.clock.now_unix_ms();
+        inbox.recv_timeout(Duration::from_millis(at.saturating_sub(now)))
+    }
+
+    fn next_deadline(&self) -> Option<u64> {
+        let watch = self.socket.is_none().then_some(self.next_store_check);
         self.timers
             .iter()
             .map(|(at, _)| *at)
             .chain(self.erase_at.iter().copied())
-            .chain(self.trim_at)
-            .fold(watch, u64::min)
+            .chain(self.housekeep_at)
+            .chain(watch)
+            .min()
     }
 
     fn do_what_is_due(&mut self) {
@@ -477,22 +512,14 @@ impl Worker {
             self.erase_hidden(now.saturating_sub(UNDO_WINDOW_MS + ERASE_GRACE_MS));
         }
 
-        if self.trim_at.is_some_and(|at| at <= now) {
-            self.trim_at = None;
+        if self.housekeep_at.is_some_and(|at| at <= now) {
+            self.housekeep_at = None;
+            self.erase_hidden(now.saturating_sub(UNDO_WINDOW_MS + ERASE_GRACE_MS));
+            sweep_exports(&self.store, &self.data_dir, now);
             drop(self.store.trim_memory());
         }
 
-        if self.ipc.is_some() {
-            if self.next_socket_check <= now {
-                self.next_socket_check = now + SOCKET_POLL_MS;
-                let events = self
-                    .ipc
-                    .as_ref()
-                    .map(IpcListener::drain_events)
-                    .unwrap_or_default();
-                self.on_socket_events(events);
-            }
-        } else if self.next_store_check <= now {
+        if self.socket.is_none() && self.next_store_check <= now {
             self.next_store_check = now + WATCH_STORE_MS;
             let seen = counts(&self.store);
             if seen.is_some() && seen != self.last_counts {
@@ -502,25 +529,20 @@ impl Worker {
         }
     }
 
-    fn on_socket_events(&mut self, events: Vec<ShelfNotifyEvent>) {
-        let mut mutated = false;
-        for ev in events {
-            match ev {
-                ShelfNotifyEvent::ToggleShelf { activation_token } => {
-                    self.out
-                        .send(WorkerEvent::ToggleRequested { activation_token });
-                }
-                ShelfNotifyEvent::SyncUpdated => {
-                    self.reconcile_sync();
-                    self.emit_status();
-                    mutated = true;
-                }
-                _ => mutated = true,
+    fn on_socket_event(&mut self, ev: ShelfNotifyEvent) {
+        match ev {
+            ShelfNotifyEvent::ToggleShelf { activation_token } => {
+                self.out
+                    .send(WorkerEvent::ToggleRequested { activation_token });
+                return;
             }
+            ShelfNotifyEvent::SyncUpdated => {
+                self.reconcile_sync();
+                self.emit_status();
+            }
+            _ => {}
         }
-        if mutated {
-            self.out.send(WorkerEvent::StoreMutated);
-        }
+        self.out.send(WorkerEvent::StoreMutated);
     }
 
     fn handle(&mut self, cmd: WorkerCommand) {
@@ -622,6 +644,7 @@ impl Worker {
                 self.emit_status();
             }
             WorkerCommand::TrimMemory => drop(self.store.trim_memory()),
+            WorkerCommand::FromSocket(event) => self.on_socket_event(event),
             WorkerCommand::Shutdown => {}
         }
     }
@@ -667,7 +690,10 @@ impl Worker {
             .erase_hidden_older_than(cutoff_ms, self.clock.as_ref())
         {
             Ok(0) => {}
-            Ok(_) => self.sync_soon(),
+            Ok(_) => {
+                self.sync_soon();
+                sweep_exports(&self.store, &self.data_dir, self.clock.now_unix_ms());
+            }
             Err(err) => eprintln!("shelf-desktop: could not finish erasing ({err})"),
         }
     }
@@ -709,10 +735,18 @@ impl Worker {
     }
 
     fn ingest(&mut self, snap: ClipboardSnapshot) {
-        if snap.is_internal || snap.items.is_empty() {
+        if snap.is_internal || snap.is_concealed {
             return;
         }
-        let raw_items: Vec<Vec<RawRepresentation>> = snap
+        let app = snap.source_app.as_ref().map(|a| a.name.clone());
+        // Formats that are normally empty are not worth a word. These three lose something.
+        let lost = snap.missing.iter().find_map(|m| match m.reason {
+            MissingReason::TooLarge { .. } => Some(NotKept::TooLarge),
+            MissingReason::TimedOut => Some(NotKept::TooSlow { app: app.clone() }),
+            MissingReason::Denied => Some(NotKept::Denied),
+            MissingReason::NotProvided => None,
+        });
+        let mut items: Vec<Vec<RawRepresentation>> = snap
             .items
             .into_iter()
             .map(|item| {
@@ -724,6 +758,15 @@ impl Worker {
                     .collect()
             })
             .collect();
+        // The store records an offered format without bytes as unreadable.
+        for missing in snap.missing {
+            if let Some(item) = items.get_mut(missing.item_index) {
+                item.push(RawRepresentation {
+                    uti: missing.uti,
+                    bytes: Vec::new(),
+                });
+            }
+        }
         let source_app = snap.source_app.map(|a| IngestSourceApp {
             bundle_id: a.bundle_id,
             name: a.name,
@@ -731,17 +774,29 @@ impl Worker {
             icon_png: a.icon_png,
         });
         let privacy = self.store.load_privacy_policy().unwrap_or_default();
-        if let Ok(IngestOutcome::Stored { .. }) = ingest_clipboard_items(
+        let outcome = ingest_clipboard_items(
             &mut self.store,
-            &raw_items,
+            &items,
             source_app.as_ref(),
             &privacy,
             &self.device_id,
             self.clock.as_ref(),
             &IngestOptions::default(),
-        ) {
-            self.sync_soon();
-            self.out.send(WorkerEvent::StoreMutated);
+        );
+        let trouble = match outcome {
+            Ok(IngestOutcome::Stored { .. }) => {
+                self.sync_soon();
+                self.out.send(WorkerEvent::StoreMutated);
+                lost
+            }
+            Ok(IngestOutcome::Unreadable { .. }) => Some(lost.unwrap_or(NotKept::Nothing { app })),
+            Ok(IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy) => None,
+            Err(StoreError::DiskFull) => Some(NotKept::DiskFull),
+            Err(StoreError::Busy) => Some(NotKept::Busy),
+            Err(err) => Some(NotKept::Other(err.to_string())),
+        };
+        if let Some(trouble) = trouble {
+            self.out.send(WorkerEvent::NotKept(trouble));
         }
     }
 
@@ -977,4 +1032,48 @@ fn counts(store: &ShelfStore) -> Option<(u64, u64)> {
         .stats()
         .ok()
         .map(|s| (s.active_items, s.tombstoned_items))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shelf_core::FakeClock;
+
+    #[test]
+    fn with_nothing_to_do_the_worker_sleeps_for_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_000_000));
+        let (tx, _events) = mpsc::channel();
+        let (inbox, commands) = mpsc::channel();
+        let out = Outbox {
+            tx,
+            waker: Arc::default(),
+        };
+        let mut worker = Worker::open(
+            dir.path().into(),
+            DeviceId::new("local:test"),
+            clock.clone(),
+            out,
+            inbox,
+        )
+        .unwrap();
+        assert_eq!(worker.next_deadline(), None);
+
+        worker.handle(WorkerCommand::StartTimer {
+            timer: Timer::PasteCheck,
+            after_ms: 20,
+        });
+        assert_eq!(worker.next_deadline(), Some(1_000_020));
+        clock.advance(20);
+        worker.do_what_is_due();
+        assert_eq!(worker.next_deadline(), None);
+
+        // The socket wakes it without being polled.
+        let event = ShelfNotifyEvent::ToggleShelf {
+            activation_token: None,
+        };
+        assert!(shelf_cli::ipc::notify_listener(dir.path(), &event));
+        let woken = commands.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(woken, WorkerCommand::FromSocket(_)), "{woken:?}");
+    }
 }

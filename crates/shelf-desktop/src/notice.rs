@@ -1,5 +1,7 @@
 //! The one line Shelf uses to say something: what just happened, and the way out of it.
 
+use crate::worker::NotKept;
+
 #[cfg(target_os = "macos")]
 const PASTE_KEYS: &str = "⌘V";
 #[cfg(not(target_os = "macos"))]
@@ -30,6 +32,8 @@ pub(crate) enum Notice {
     /// swallowed them.
     SecureInput,
     ClipboardRefused,
+    /// A copy, or part of one, did not make it into the history.
+    NotKept(NotKept),
     /// The clip was erased between choosing it and pasting it.
     ClipIsGone,
     /// Its bytes are not on this device.
@@ -61,6 +65,7 @@ impl Notice {
             Self::NothingToPaste => {
                 "Not pasted. This clip’s content is not on this computer.".to_owned()
             }
+            Self::NotKept(why) => not_kept(why),
             Self::Landed => "It is here now. Press Return to paste.".to_owned(),
             Self::CannotFetch => {
                 format!("This clip can no longer be fetched. {DELETE_KEYS} removes it.")
@@ -85,5 +90,28 @@ impl Notice {
             Self::Fatal(_) => None,
             _ => Some(NOTICE_MS),
         }
+    }
+}
+
+fn not_kept(why: &NotKept) -> String {
+    let from = |app: &Option<String>| app.clone().unwrap_or_else(|| "The app".to_owned());
+    match why {
+        NotKept::TooLarge => "Not all of that copy was kept. It is too large.".to_owned(),
+        NotKept::TooSlow { app } => {
+            format!(
+                "Not all of that copy was kept. {} took too long.",
+                from(app)
+            )
+        }
+        NotKept::Denied => "That copy was not kept. The system did not allow it.".to_owned(),
+        NotKept::Nothing { app } => {
+            format!(
+                "That copy was not kept. {} gave nothing to keep.",
+                from(app)
+            )
+        }
+        NotKept::DiskFull => "That copy was not kept. The disk is full.".to_owned(),
+        NotKept::Busy => "That copy was not kept. The history was busy.".to_owned(),
+        NotKept::Other(err) => format!("That copy was not kept. {err}"),
     }
 }

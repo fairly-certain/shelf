@@ -2,7 +2,7 @@
 //! headless runs and tests use [`FakePlatform`] and never touch the real clipboard or keyboard.
 
 use shelf_platform::{
-    ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot, FakePlatform,
+    ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, FakePlatform,
     PasteInjectorBackend, PasteOutcome,
 };
 
@@ -22,29 +22,34 @@ impl std::fmt::Debug for Desktop {
 }
 
 impl Desktop {
+    /// The real desktop, and a second handle to its clipboard for reading on another thread.
     #[cfg(target_os = "macos")]
-    pub(crate) fn native() -> Self {
-        Self {
+    pub(crate) fn native() -> (Self, Box<dyn ClipboardBackend>) {
+        let desktop = Self {
             clipboard: Box::new(shelf_platform::MacClipboard::general()),
             apps: Box::new(shelf_platform::MacWorkspace),
             keys: Box::new(shelf_platform::MacPasteInjector),
             knows_front_app: true,
-        }
+        };
+        (desktop, Box::new(shelf_platform::MacClipboard::general()))
     }
 
     #[cfg(target_os = "linux")]
-    pub(crate) fn native() -> Self {
-        Self {
-            clipboard: Box::new(shelf_platform::LinuxClipboard::new()),
+    pub(crate) fn native() -> (Self, Box<dyn ClipboardBackend>) {
+        let clipboard = shelf_platform::LinuxClipboard::new();
+        let desktop = Self {
+            clipboard: Box::new(clipboard.clone()),
             apps: Box::new(shelf_platform::LinuxWorkspace),
             keys: Box::new(shelf_platform::LinuxPasteInjector),
             knows_front_app: false,
-        }
+        };
+        (desktop, Box::new(clipboard))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    pub(crate) fn native() -> Self {
-        Self::fake(&FakePlatform::new())
+    pub(crate) fn native() -> (Self, Box<dyn ClipboardBackend>) {
+        let platform = FakePlatform::new();
+        (Self::fake(&platform), Box::new(platform))
     }
 
     pub(crate) fn fake(platform: &FakePlatform) -> Self {
@@ -54,11 +59,6 @@ impl Desktop {
             keys: Box::new(platform.clone()),
             knows_front_app: true,
         }
-    }
-
-    /// Reads what was just copied. The one capture call site on the main thread.
-    pub(crate) fn read_clipboard(&self) -> Option<ClipboardSnapshot> {
-        self.clipboard.read_snapshot().ok()
     }
 
     /// Replaces the clipboard, keeping each pasteboard item separate.

@@ -114,12 +114,13 @@ impl Elsewhere {
     fn start(self) -> Rig {
         let desk = FakePlatform::new();
         let (worker, fake, clock) = (self.worker(), desk.clone(), self.clock.clone());
-        let rt = crate::app(crate::spec())
+        let rt = crate::turns::report_slow_ones(crate::app(crate::spec()))
             .init(move || {
                 let mut state = ShelfState::headless_base();
                 state.panel = Panel::Hidden;
                 state.desktop = Desktop::fake(&fake);
                 state.clock = clock;
+                state.start_capture(Box::new(fake), &worker);
                 state.worker = Some(worker);
                 state.start_search();
                 state
@@ -217,7 +218,6 @@ impl Rig {
     fn announce_change(&self) {
         let ev = shelf_cli::ipc::ShelfNotifyEvent::SyncUpdated;
         assert!(shelf_cli::ipc::notify_listener(self.other.dir.path(), &ev));
-        self.other.clock.advance(50);
     }
 }
 
@@ -923,4 +923,139 @@ fn every_scene_lays_out_cleanly_at_every_size() {
             }
         }
     }
+}
+
+fn rep(uti: &str, bytes: &[u8]) -> ClipboardRepresentation {
+    ClipboardRepresentation {
+        uti: uti.to_owned(),
+        bytes: bytes.to_vec(),
+    }
+}
+
+impl Rig {
+    /// Another app wrote the clipboard, and the system told Shelf.
+    fn hear_copy(&mut self) {
+        self.other.clock.advance(1_000);
+        self.rt.update(|s, _| s.on_clipboard_change());
+    }
+
+    fn excerpts(&self) -> Vec<String> {
+        let slots = self.rt.state.list.slots();
+        let cards = slots.iter().filter_map(|s| s.card.as_ref());
+        cards.map(|c| c.excerpt.clone()).collect()
+    }
+}
+
+#[test]
+fn an_app_that_is_slow_to_hand_over_a_copy_holds_up_nothing() {
+    let (other, [_, bravo, _]) = abc();
+    let mut rig = other.open_shelf();
+    let slow = rig.rt.state.turns.slow;
+    rig.desk.set_read_delay(Duration::from_millis(400));
+    rig.desk
+        .simulate_user_copy(vec![rep(TEXT, b"slow to arrive")], None);
+    rig.hear_copy();
+    rig.type_text("bravo");
+    rig.until("the search answers first", |r| r.order() == [bravo]);
+    assert!(rig.other.store.count_items(None).unwrap() == 3);
+    rig.press(Key::Escape);
+    rig.until("the copy arrives", |r| {
+        r.excerpts().iter().any(|e| e == "slow to arrive")
+    });
+    assert!(
+        rig.rt.state.turns.slow < slow + 5,
+        "only debug-build frames were slow, never 400 ms of waiting"
+    );
+}
+
+#[test]
+fn a_copy_made_with_the_shelf_open_or_in_two_steps_is_kept() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let later = vec![vec![rep(TEXT, b"cleared, then written")]];
+    rig.desk.simulate_clear_then_write(later, None, 1);
+    rig.hear_copy();
+    rig.until("it is kept", |r| {
+        r.excerpts().iter().any(|e| e == "cleared, then written")
+    });
+}
+
+#[test]
+fn shelf_says_when_a_copy_was_too_large_to_keep_and_leaves_secrets_alone() {
+    let (other, _) = abc();
+    let mut rig = other.start();
+    let missing = shelf_platform::MissingRepresentation {
+        item_index: 0,
+        uti: "public.tiff".to_owned(),
+        reason: shelf_platform::MissingReason::TooLarge { byte_size: None },
+    };
+    rig.desk
+        .simulate_partial_copy(vec![vec![rep(TEXT, b"a caption")]], vec![missing], None);
+    rig.hear_copy();
+    rig.until("Shelf says so", |r| {
+        matches!(r.rt.state.notice, Some(Notice::NotKept(_)))
+    });
+    if cfg!(target_os = "macos") {
+        assert_eq!(rig.rt.state.panel, Panel::NoticeBar);
+    }
+    rig.until("what could be read is kept", |r| {
+        r.excerpts()[0] == "a caption"
+    });
+
+    let secret = vec![
+        rep(TEXT, b"hunter2"),
+        rep("org.nspasteboard.ConcealedType", b""),
+    ];
+    rig.desk.simulate_user_copy(secret, None);
+    rig.hear_copy();
+    rig.settle();
+    assert_eq!(rig.other.store.count_items(None).unwrap(), 4);
+}
+
+#[test]
+fn the_first_frame_after_opening_is_already_right() {
+    let mut other = Elsewhere::new();
+    let picture = {
+        let mut png = std::io::Cursor::new(Vec::new());
+        let pixels = image::RgbaImage::from_pixel(64, 40, image::Rgba([20, 90, 200, 255]));
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        png.into_inner()
+    };
+    for n in 0..80 {
+        other.copy_text(&format!("clip {n}"));
+    }
+    let shown = other.copy(&[&[("public.png", &picture)]]);
+    let mut rig = other.open_shelf();
+    rig.type_text("clip 7");
+    rig.settle();
+    rig.press(Key::PageDown);
+    rig.toggle();
+    rig.settle();
+
+    // Copied with the shelf closed.
+    rig.desk
+        .simulate_user_copy(vec![rep(TEXT, b"the newest")], None);
+    rig.hear_copy();
+    rig.until("it is listed while hidden", |r| {
+        r.excerpts().first().is_some_and(|e| e == "the newest")
+    });
+
+    rig.toggle();
+    rig.rt.frame(1.0 / 60.0);
+    let state = &rig.rt.state;
+    assert_eq!(state.search_edit.text, "");
+    assert_eq!(state.list.selected_index(), Some(0));
+    assert_eq!(state.list.slots()[1].id, shown);
+    let thumb = state.list.card(shown).unwrap().thumb_hash.unwrap();
+    assert!(state.thumbs.get(thumb).is_some(), "no picture pops in");
+}
+
+#[test]
+fn a_slow_turn_of_the_main_thread_is_reported() {
+    let (other, _) = abc();
+    let mut rig = other.start();
+    let before = rig.rt.state.turns.slow;
+    rig.rt
+        .update(|_, _| std::thread::park_timeout(Duration::from_millis(12)));
+    assert_eq!(rig.rt.state.turns.slow, before + 1);
 }

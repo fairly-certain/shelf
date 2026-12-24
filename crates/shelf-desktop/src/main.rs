@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 mod away;
+mod capture;
 mod desktop;
 mod fixtures;
 mod list;
@@ -19,6 +20,8 @@ mod sync_bridge;
 #[cfg(test)]
 mod tests;
 mod theme;
+#[cfg(debug_assertions)]
+mod turns;
 mod ui;
 mod worker;
 
@@ -74,7 +77,7 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
                 s.toggle_shelf(tx);
             }
         })
-        .on_clipboard_change(|s: &mut ShelfState, _tx| s.capture_clipboard_on_main_thread())
+        .on_clipboard_change(|s: &mut ShelfState, _tx| s.on_clipboard_change())
         .on_key_capture(ShelfState::handle_key_capture)
         .on_modifiers(ui::on_modifiers)
         .on_focus(ShelfState::handle_focus_change)
@@ -137,6 +140,8 @@ fn main() {
 
     #[cfg(not(debug_assertions))]
     let app = app.args([]);
+    #[cfg(debug_assertions)]
+    let app = turns::report_slow_ones(app);
 
     let handle = app.handle();
     let data_dir = default_data_dir();
