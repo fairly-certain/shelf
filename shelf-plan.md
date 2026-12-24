@@ -109,10 +109,10 @@ Any local agent on the machine should be able to inspect recent copies, pull a c
 | `shelf latest [--kind K] [--live] [--json]` | `shelf_latest` | Fetch newest item metadata (with `--live`, captures current OS pasteboard first even if `Shelf.app` is closed) |
 | `shelf list [--limit N] [--kind K] [--app A] [--saved] [--json]` | `shelf_list` | Paginated metadata list (`preview_text` bounded, never dumps raw binary blobs) |
 | `shelf search "<query>" [--limit N] [--json]` | `shelf_search` | Full FTS5 + inline filter search (`type:`, `app:`, `is:saved`, `-term`, `"phrase"`) |
-| `shelf get <id\|latest> [--uti U] [--out <path>] [--meta]` | `shelf_get` | Read full text (`<= 32 KiB` inline cap on MCP; `--out <path>` materialises large text, images, or binary blobs as a file path so agents inspect screenshots without blowing up tokens) |
-| `shelf put [--copy] [--save] [--title T] [--file P] [--agent A]` | `shelf_put` | Capture stdin or `--file` into Shelf (and live OS pasteboard if `--copy`), auto-classified and tagged with agent provenance (`source_app = "agent:<name>"`) |
+| `shelf get [id\|latest] [--type T] [--raw\|--out <path> [--force]\|--meta]` | `shelf_get` | Read text (`<= 32 KiB` inline). Pictures and longer text are written to `<data dir>/exports/` for a day and the path returned; MCP can write nowhere else |
+| `shelf put [--copy] [--save] [--title T] [--type T] [--file P] [--agent A]` | `shelf_put` | Capture stdin (any bytes) or `--file` into Shelf. MCP takes `text`, `base64` or a `path` outside private folders (and live OS pasteboard if `--copy`), auto-classified and tagged with agent provenance (`source_app = "agent:<name>"`) |
 | `shelf copy <id\|latest> [--plain]` | `shelf_copy` | Promote an existing Shelf item onto the live OS pasteboard so the user can press `⌘V` immediately |
-| `shelf save <id>` / `shelf unsave <id>` / `shelf delete <id>` | `shelf_save` / `shelf_delete` | Organise or tombstone items cleanly |
+| `shelf save <id>` / `shelf unsave <id>` / `shelf delete <id>` | `shelf_save` / `shelf_delete` | Mark as saved, or erase |
 | `shelf status --json` / `shelf audit [--limit N]` | `shelf_status` | Store health, watcher status, Accessibility permission state, and recent agent read/write audit trail |
 
 ### Agent Safety, Provenance & Wire Guardrails
