@@ -66,8 +66,20 @@ def rgba(text: str) -> tuple[float, float, float, float]:
 
 
 def over(top, under):
+    """Lays a colour over a layer whose own colour is already multiplied by its strength."""
     a = top[3]
-    return (*(t * a + u * (1 - a) for t, u in zip(top[:3], under[:3])), 1.0)
+    return (*(t * a + u * (1 - a) for t, u in zip(top[:3], under[:3])), a + under[3] * (1 - a))
+
+
+def on_desktop(window, desktop: float):
+    """What the window shows over a plain desktop of brightness `desktop`. The system lays windows
+    down in display values, not in linear light, so a dark panel lets through less than it seems."""
+    shown = []
+    for c in window[:3]:
+        c = c * 12.92 if c <= 0.0031308 else 1.055 * c ** (1 / 2.4) - 0.055
+        c += (1 - window[3]) * desktop
+        shown.append(c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4)
+    return shown
 
 
 def contrast(one, two) -> float:
@@ -181,18 +193,17 @@ def check_contrast(state: State):
         words = any(c.isalnum() for c in e["text"])
         large = style["size"] >= 18 or (style["size"] >= 14 and style["weight"] >= 700)
         needed = TEXT_CONTRAST if words and not large else LARGE_CONTRAST
-        worst = None
+        ground = (0.0, 0.0, 0.0, 0.0)
+        for box in behind:
+            fill = rgba(box["fill"])
+            ground = over((*fill[:3], fill[3] * box["opacity"]), ground)
+        ink = rgba(e["color"])
+        ink = over((*ink[:3], ink[3] * state.opacity(e)), ground)
         # The panel lets some of the desktop through. What is there may be white or black.
-        for desktop, name in (((1, 1, 1, 1), "white"), ((0, 0, 0, 1), "black")):
-            ground = desktop
-            for box in behind:
-                fill = rgba(box["fill"])
-                ground = over((*fill[:3], fill[3] * box["opacity"]), ground)
-            ink = rgba(e["color"])
-            ink = over((*ink[:3], ink[3] * state.opacity(e)), ground)
-            ratio = contrast(ink, ground)
-            if worst is None or ratio < worst[0]:
-                worst = (ratio, name)
+        worst = min(
+            (contrast(on_desktop(ink, shade), on_desktop(ground, shade)), name)
+            for shade, name in ((1.0, "white"), (0.0, "black"))
+        )
         if worst[0] < needed - 0.005:
             yield "contrast", f"{short(e)} {worst[0]:.2f}:1 over a {worst[1]} desktop, needs {needed}:1"
 
