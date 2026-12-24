@@ -1,46 +1,60 @@
-//! Native Linux clipboard backend supporting Wayland (`wl-paste`/`wl-copy`) and X11 (`xclip`)
-//! with canonical UTI normalisation, concealed password-manager filtering, bounded reads, and
-//! loop-free internal write tracking.
+//! The Linux clipboard, read and written in process through Rune (Wayland data-control where the
+//! compositor has it, X11 elsewhere, which on GNOME is Mutter's mirror of the same clipboard).
+//!
+//! No `wl-paste`, `wl-copy` or `xclip`: on GNOME `wl-paste` takes the keyboard focus on every call.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::linux::mime::{
-    CONCEALED_UTI, SHELF_INTERNAL_MIME, is_concealed_mime, mime_read_priority, mime_to_uti,
-    parse_uri_list, uti_to_mime, uti_write_priority,
+use rune_transfer::clipboard::watch::is_wayland_focused_active;
+use rune_transfer::clipboard::{
+    ClipboardOffer, ClipboardSubscription, MAX_FORMAT_BYTES, clipboard_available_formats,
+    clipboard_read_format, clipboard_write_formats, on_changed, revision,
 };
-use crate::linux::process::{command_exists, run_bounded_stdout, write_detached_stdin};
+
+use crate::linux::holder;
+use crate::linux::mime::{
+    CONCEALED_UTI, MIME_GNOME_FILES, MIME_TEXT, MIME_URI_LIST, SHELF_INTERNAL_MIME, UTI_FILE,
+    UTI_TEXT, UTI_URL, formats_to_read, is_concealed, is_internal, mime_for_uti, parse_uri_list,
+    path_from_file_url,
+};
 use crate::linux::workspace::LinuxWorkspace;
 use crate::{
-    ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
-    MAX_REPRESENTATION_BYTES, PlatformError, SHELF_INTERNAL_UTI,
+    ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot, PlatformError,
 };
 
-/// Upper bound on how long a clipboard helper process (`wl-paste` / `xclip`) may block before we
-/// cancel it (prevents hung X11/Wayland selection owners from wedging Shelf).
-const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_millis(800);
-/// Cap on how many distinct canonical UTIs we capture per clipboard snapshot.
-const MAX_SNAPSHOT_REPS: usize = 4;
+/// How often a read starts again because another app copied in the middle of it.
+const READ_ATTEMPTS: usize = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackendKind {
-    Wayland,
-    X11,
-}
-
-#[derive(Debug, Default)]
-struct ClipboardTracker {
-    change_count: i64,
-    last_fingerprint: Option<u64>,
-    last_internal_fingerprint: Option<u64>,
-}
-
-/// Thread-safe Linux clipboard adapter (`Wayland` via `wl-clipboard`, `X11` via `xclip`).
-#[derive(Debug, Clone)]
+/// The system clipboard. Safe to call from any thread; a stuck source app can hold a read for
+/// about five seconds per format, so do not read on the UI thread.
+#[derive(Clone)]
 pub struct LinuxClipboard {
-    tracker: Arc<Mutex<ClipboardTracker>>,
-    forced_backend: Option<BackendKind>,
+    memory: Arc<Mutex<Memory>>,
+    outlives_process: bool,
+}
+
+/// What the last read saw, as keyed hashes. Never the content itself.
+#[derive(Default)]
+struct Memory {
+    keys: RandomState,
+    last: Seen,
+    watch: Option<ClipboardSubscription>,
+}
+
+#[derive(Default)]
+struct Seen {
+    concealed: bool,
+    formats: Vec<(&'static str, u64)>,
+}
+
+impl std::fmt::Debug for LinuxClipboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxClipboard")
+            .field("outlives_process", &self.outlives_process)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for LinuxClipboard {
@@ -50,241 +64,62 @@ impl Default for LinuxClipboard {
 }
 
 impl LinuxClipboard {
-    /// Creates a clipboard adapter that auto-detects Wayland (`wl-paste`/`wl-copy`) or X11
-    /// (`xclip`) from the current environment.
+    /// For a process that stays running: it answers pastes itself for as long as it owns the
+    /// clipboard.
     #[must_use]
     pub fn new() -> Self {
         Self {
-            tracker: Arc::new(Mutex::new(ClipboardTracker::default())),
-            forced_backend: None,
+            memory: Arc::default(),
+            outlives_process: false,
         }
     }
 
-    fn resolve_backend(&self) -> Result<BackendKind, PlatformError> {
-        if let Some(kind) = self.forced_backend {
-            return Ok(kind);
-        }
-        let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
-        let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        let prefer_x11_bridge = should_prefer_x11_over_wl_clipboard(
-            std::env::var("WINIT_UNIX_BACKEND").ok().as_deref(),
-            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
-        );
-
-        if prefer_x11_bridge && has_x11 && command_exists("xclip") {
-            return Ok(BackendKind::X11);
-        }
-        if has_wayland && command_exists("wl-paste") && command_exists("wl-copy") {
-            return Ok(BackendKind::Wayland);
-        }
-        if has_x11 && command_exists("xclip") {
-            return Ok(BackendKind::X11);
-        }
-        if has_wayland {
-            return Err(PlatformError::Unavailable(
-                "WAYLAND_DISPLAY is set but wl-clipboard (wl-paste/wl-copy) is not installed"
-                    .into(),
-            ));
-        }
-        if has_x11 {
-            return Err(PlatformError::Unavailable(
-                "DISPLAY is set but xclip is not installed".into(),
-            ));
-        }
-        Err(PlatformError::Unavailable(
-            "no Linux display server (WAYLAND_DISPLAY or DISPLAY) is active".into(),
-        ))
-    }
-
-    fn list_types(backend: BackendKind) -> Result<Vec<String>, PlatformError> {
-        let out = match backend {
-            BackendKind::Wayland => run_bounded_stdout(
-                "wl-paste",
-                &["--list-types"],
-                64 * 1024,
-                CLIPBOARD_CMD_TIMEOUT,
-            )?,
-            BackendKind::X11 => run_bounded_stdout(
-                "xclip",
-                &["-selection", "clipboard", "-o", "-t", "TARGETS"],
-                64 * 1024,
-                CLIPBOARD_CMD_TIMEOUT,
-            )?,
-        };
-        let text = String::from_utf8_lossy(&out);
-        Ok(text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(ToOwned::to_owned)
-            .collect())
-    }
-
-    fn read_mime(backend: BackendKind, mime: &str) -> Result<Vec<u8>, PlatformError> {
-        match backend {
-            BackendKind::Wayland => run_bounded_stdout(
-                "wl-paste",
-                &["--no-newline", "--type", mime],
-                MAX_REPRESENTATION_BYTES,
-                CLIPBOARD_CMD_TIMEOUT,
-            ),
-            BackendKind::X11 => run_bounded_stdout(
-                "xclip",
-                &["-selection", "clipboard", "-o", "-t", mime],
-                MAX_REPRESENTATION_BYTES,
-                CLIPBOARD_CMD_TIMEOUT,
-            ),
+    /// For a command that exits after writing. A Linux clipboard lives in the process that wrote
+    /// it, so a small background process keeps the clip until something else is copied. The
+    /// program must call [`crate::linux::begin`] first in `main`.
+    #[must_use]
+    pub fn outliving_process() -> Self {
+        Self {
+            outlives_process: true,
+            ..Self::new()
         }
     }
 
-    fn probe_fingerprint(&self, backend: BackendKind) -> Result<(u64, Vec<String>), PlatformError> {
-        let types = Self::list_types(backend)?;
-        if types.is_empty() {
-            return Ok((0, types));
-        }
-        if types.iter().any(|t| is_concealed_mime(t)) {
-            return Ok((fnv1a_hash_str("concealed"), types));
-        }
-        let primary = pick_probe_mime(&types);
-        let payload = primary
-            .and_then(|m| Self::read_mime(backend, m).ok())
-            .unwrap_or_default();
-        let fp = fingerprint_payload(primary.unwrap_or(""), &payload);
-        Ok((fp, types))
+    fn memory(&self) -> MutexGuard<'_, Memory> {
+        self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 impl ClipboardBackend for LinuxClipboard {
+    /// Counts copies seen since the first call, from the display server's own events.
     fn change_count(&self) -> Result<i64, PlatformError> {
-        let backend = self.resolve_backend()?;
-        let (fp, _types) = self.probe_fingerprint(backend)?;
-        let mut guard = self
-            .tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.last_fingerprint != Some(fp) {
-            guard.last_fingerprint = Some(fp);
-            guard.change_count += 1;
+        self.memory().watch.get_or_insert_with(|| on_changed(|| {}));
+        if is_wayland_focused_active() {
+            return Err(PlatformError::Unavailable(
+                "this compositor hides other apps' copies from Wayland programs, and there is no \
+                 X11 display to watch instead"
+                    .into(),
+            ));
         }
-        Ok(guard.change_count)
+        revision()
+            .map(|count| i64::try_from(count).unwrap_or(i64::MAX))
+            .ok_or_else(no_display)
     }
 
     fn read_snapshot(&self) -> Result<ClipboardSnapshot, PlatformError> {
-        let backend = self.resolve_backend()?;
-        let types = Self::list_types(backend)?;
-        let has_concealed = types.iter().any(|t| is_concealed_mime(t));
-        let has_internal_mime = types
-            .iter()
-            .any(|t| t.eq_ignore_ascii_case(SHELF_INTERNAL_MIME) || t == SHELF_INTERNAL_UTI);
-
-        if types.is_empty() {
-            let count = self
-                .tracker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .change_count;
-            return Ok(ClipboardSnapshot {
-                change_count: count,
-                items: Vec::new(),
-                source_app: None,
-                is_internal: false,
-            });
+        if !has_display() {
+            return Err(no_display());
         }
-
-        if has_concealed {
-            let count = self
-                .tracker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .change_count;
-            return Ok(ClipboardSnapshot {
-                change_count: count,
-                items: vec![vec![ClipboardRepresentation {
-                    uti: CONCEALED_UTI.to_owned(),
-                    bytes: Vec::new(),
-                }]],
-                source_app: LinuxWorkspace.frontmost_app(),
-                is_internal: false,
-            });
-        }
-
-        // Order supported MIME types by priority and deduplicate by canonical UTI.
-        let mut ranked: Vec<(&str, u8)> = types
-            .iter()
-            .filter_map(|m| mime_read_priority(m).map(|prio| (m.as_str(), prio)))
-            .collect();
-        ranked.sort_by_key(|&(_, prio)| prio);
-
-        let mut seen_utis = HashSet::new();
-        let mut reps = Vec::new();
-        let mut file_items: Vec<Vec<ClipboardRepresentation>> = Vec::new();
-        let mut primary_fp: Option<u64> = None;
-
-        for (mime, _prio) in ranked {
-            if reps.len() >= MAX_SNAPSHOT_REPS {
-                break;
-            }
-            let Some(uti) = mime_to_uti(mime) else {
-                continue;
-            };
-            if !seen_utis.insert(uti) {
-                continue;
-            }
-            let Ok(bytes) = Self::read_mime(backend, mime) else {
-                continue;
-            };
-            if bytes.is_empty() {
-                continue;
-            }
-            if primary_fp.is_none() {
-                primary_fp = Some(fingerprint_payload(mime, &bytes));
-            }
-            if uti == "public.file-url" {
-                let uris = parse_uri_list(&bytes);
-                for uri in uris {
-                    file_items.push(vec![ClipboardRepresentation {
-                        uti: "public.file-url".to_owned(),
-                        bytes: uri.into_bytes(),
-                    }]);
-                }
-            } else {
-                reps.push(ClipboardRepresentation {
-                    uti: uti.to_owned(),
-                    bytes,
-                });
-            }
-        }
-
-        let (change_count, matches_internal) = {
-            let mut guard = self
-                .tracker
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(fp) = primary_fp {
-                if guard.last_fingerprint != Some(fp) {
-                    guard.last_fingerprint = Some(fp);
-                    guard.change_count += 1;
-                }
-                let matched = guard.last_internal_fingerprint == Some(fp);
-                (guard.change_count, matched)
-            } else {
-                (guard.change_count, false)
-            }
+        let read = {
+            let mut memory = self.memory();
+            let Memory { keys, last, .. } = &mut *memory;
+            read_board(&System, keys, last)?
         };
-
-        let items = if !file_items.is_empty() {
-            file_items
-        } else if reps.is_empty() {
-            Vec::new()
-        } else {
-            vec![reps]
-        };
-
         Ok(ClipboardSnapshot {
-            change_count,
-            items,
+            change_count: revision().map_or(0, |count| i64::try_from(count).unwrap_or(i64::MAX)),
+            items: read.items,
             source_app: LinuxWorkspace.frontmost_app(),
-            is_internal: has_internal_mime || matches_internal,
+            is_internal: read.is_internal,
         })
     }
 
@@ -293,120 +128,447 @@ impl ClipboardBackend for LinuxClipboard {
         reps: &[ClipboardRepresentation],
         mark_internal: bool,
     ) -> Result<i64, PlatformError> {
-        let backend = self.resolve_backend()?;
-        let primary = reps
-            .iter()
-            .filter(|r| r.uti != SHELF_INTERNAL_UTI && !r.bytes.is_empty())
-            .min_by_key(|r| uti_write_priority(&r.uti))
-            .ok_or_else(|| {
-                PlatformError::InvalidData(
-                    "cannot write empty clipboard representation list".into(),
-                )
-            })?;
+        self.write_items(&[reps.to_vec()], mark_internal)
+    }
 
-        let mime = uti_to_mime(&primary.uti);
-        match backend {
-            BackendKind::Wayland => {
-                write_detached_stdin(
-                    "wl-copy",
-                    &["--type", mime],
-                    &primary.bytes,
-                    CLIPBOARD_CMD_TIMEOUT,
-                )?;
-            }
-            BackendKind::X11 => {
-                write_detached_stdin(
-                    "xclip",
-                    &["-selection", "clipboard", "-i", "-t", mime],
-                    &primary.bytes,
-                    CLIPBOARD_CMD_TIMEOUT,
-                )?;
-            }
+    /// Offers every format at once. Linux clipboards have no items, so files go in one list and
+    /// plain text is joined by line, as pasting several items on macOS does.
+    fn write_items(
+        &self,
+        items: &[Vec<ClipboardRepresentation>],
+        mark_internal: bool,
+    ) -> Result<i64, PlatformError> {
+        let formats = formats_to_write(items, mark_internal)?;
+        if !has_display() {
+            return Err(no_display());
+        }
+        if self.outlives_process {
+            holder::spawn(&formats)?;
+        } else {
+            offer(formats, ClipboardOffer::new())?;
+        }
+        self.memory().last = Seen::default();
+        Ok(revision().map_or(0, |count| i64::try_from(count).unwrap_or(i64::MAX)))
+    }
+}
+
+/// Puts `formats` on the clipboard from this process.
+pub(crate) fn offer(
+    formats: Vec<(String, Vec<u8>)>,
+    offer: ClipboardOffer,
+) -> Result<(), PlatformError> {
+    let offer = formats
+        .into_iter()
+        .fold(offer, |offer, (mime, bytes)| offer.mime(mime, bytes));
+    clipboard_write_formats(offer).map_err(|e| PlatformError::Unavailable(e.to_string()))
+}
+
+fn has_display() -> bool {
+    ["DISPLAY", "WAYLAND_DISPLAY"]
+        .iter()
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+}
+
+fn no_display() -> PlatformError {
+    PlatformError::Unavailable("no display server (DISPLAY or WAYLAND_DISPLAY) to reach".into())
+}
+
+/// The clipboard as a list of types and their bytes.
+trait Board {
+    fn types(&self) -> Vec<String>;
+    fn read(&self, mime: &str) -> Option<Vec<u8>>;
+}
+
+struct System;
+
+impl Board for System {
+    fn types(&self) -> Vec<String> {
+        clipboard_available_formats()
+    }
+
+    fn read(&self, mime: &str) -> Option<Vec<u8>> {
+        clipboard_read_format(mime)
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Read {
+    items: Vec<Vec<ClipboardRepresentation>>,
+    is_internal: bool,
+}
+
+impl Read {
+    fn concealed() -> Self {
+        Self {
+            items: vec![vec![ClipboardRepresentation {
+                uti: CONCEALED_UTI.to_owned(),
+                bytes: Vec::new(),
+            }]],
+            is_internal: false,
+        }
+    }
+}
+
+fn read_board(
+    board: &dyn Board,
+    keys: &RandomState,
+    last: &mut Seen,
+) -> Result<Read, PlatformError> {
+    for _ in 0..READ_ATTEMPTS {
+        let types = board.types();
+        if types.is_empty() {
+            return Ok(Read::default());
+        }
+        if types.iter().any(|t| is_concealed(t)) {
+            // Mutter keeps the text of a closed app on the clipboard but not its marker, so the
+            // password would come back as an ordinary copy. Remember it well enough to know it.
+            let mut secret = board.read(MIME_TEXT).unwrap_or_default();
+            *last = Seen {
+                concealed: true,
+                formats: vec![(UTI_TEXT, keys.hash_one(&secret))],
+            };
+            secret.fill(0);
+            std::hint::black_box(&secret);
+            return Ok(Read::concealed());
+        }
+        if types.iter().any(|t| is_internal(t)) {
+            *last = Seen::default();
+            return Ok(Read {
+                is_internal: true,
+                ..Read::default()
+            });
         }
 
-        let fp = fingerprint_payload(mime, &primary.bytes);
-        let mut guard = self
-            .tracker
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.change_count += 1;
-        guard.last_fingerprint = Some(fp);
-        guard.last_internal_fingerprint = if mark_internal { Some(fp) } else { None };
-        Ok(guard.change_count)
+        let wanted = formats_to_read(&types);
+        let read: Vec<(&'static str, Vec<u8>)> = wanted
+            .iter()
+            .filter_map(|(mime, uti)| Some((*uti, board.read(mime)?)))
+            .filter(|(_, bytes)| !bytes.is_empty())
+            .collect();
+        // Another app may have copied since the types were listed. Without this check its password
+        // would be stored under the previous copy's types.
+        if board.types() != types {
+            continue;
+        }
+        if read.is_empty() && !wanted.is_empty() {
+            return Err(PlatformError::Unavailable(format!(
+                "the copied content did not arrive, or is over {} MB",
+                MAX_FORMAT_BYTES / (1024 * 1024)
+            )));
+        }
+
+        let formats: Vec<_> = read
+            .iter()
+            .map(|(uti, bytes)| (*uti, keys.hash_one(bytes)))
+            .collect();
+        let known = formats.iter().any(|format| last.formats.contains(format));
+        if last.concealed && known {
+            return Ok(Read::concealed());
+        }
+        if !last.concealed && known && formats.len() == 1 && last.formats.len() > 1 {
+            // The same keeper again: the app closed, and one format of its copy came back.
+            return Ok(Read::default());
+        }
+        *last = Seen {
+            concealed: false,
+            formats,
+        };
+        return Ok(Read {
+            items: into_items(read),
+            is_internal: false,
+        });
+    }
+    Err(PlatformError::Unavailable(
+        "the clipboard kept changing while it was read".into(),
+    ))
+}
+
+/// One item per file, with the other formats on the first. Everything else is a single item.
+fn into_items(read: Vec<(&'static str, Vec<u8>)>) -> Vec<Vec<ClipboardRepresentation>> {
+    let rep = |uti: &str, bytes: Vec<u8>| ClipboardRepresentation {
+        uti: uti.to_owned(),
+        bytes,
+    };
+    let mut files = Vec::new();
+    let mut others = Vec::new();
+    for (uti, bytes) in read {
+        if uti != UTI_FILE {
+            others.push(rep(uti, bytes));
+            continue;
+        }
+        for uri in parse_uri_list(&bytes) {
+            if uri.starts_with("file:") {
+                files.push(vec![rep(UTI_FILE, uri.into_bytes())]);
+            } else if !others.iter().any(|r| r.uti == UTI_URL) {
+                others.push(rep(UTI_URL, uri.into_bytes()));
+            }
+        }
+    }
+    match files.first_mut() {
+        Some(first) => {
+            first.append(&mut others);
+            files
+        }
+        None if others.is_empty() => Vec::new(),
+        None => vec![others],
     }
 }
 
-fn pick_probe_mime(types: &[String]) -> Option<&str> {
-    types
-        .iter()
-        .filter_map(|m| mime_read_priority(m).map(|prio| (m.as_str(), prio)))
-        .min_by_key(|&(_, prio)| prio)
-        .map(|(m, _)| m)
-}
-
-fn fingerprint_payload(mime: &str, bytes: &[u8]) -> u64 {
-    // Normalise text MIME aliases (`text/plain;charset=utf-8` vs `UTF8_STRING` vs `text/plain`) so
-    // an internal write stamped as `text/plain;charset=utf-8` matches even if X11/Wayland reports
-    // `UTF8_STRING` or `text/plain`.
-    let canonical = mime_to_uti(mime).unwrap_or(mime);
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in canonical.as_bytes() {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+fn formats_to_write(
+    items: &[Vec<ClipboardRepresentation>],
+    mark_internal: bool,
+) -> Result<Vec<(String, Vec<u8>)>, PlatformError> {
+    let mut files: Vec<String> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    let mut link: Option<String> = None;
+    let mut formats: Vec<(String, Vec<u8>)> = Vec::new();
+    for rep in items.iter().flatten().filter(|rep| !rep.bytes.is_empty()) {
+        match rep.uti.as_str() {
+            UTI_FILE => files.extend(parse_uri_list(&rep.bytes)),
+            UTI_TEXT | "public.plain-text" | "public.text" => {
+                let text = String::from_utf8_lossy(&rep.bytes).into_owned();
+                if texts.last() != Some(&text) {
+                    texts.push(text);
+                }
+            }
+            UTI_URL => {
+                link.get_or_insert_with(|| String::from_utf8_lossy(&rep.bytes).trim().to_owned());
+            }
+            uti => {
+                if let Some(mime) = mime_for_uti(uti)
+                    && !formats.iter().any(|(seen, _)| seen == mime)
+                {
+                    formats.push((mime.to_owned(), rep.bytes.clone()));
+                }
+            }
+        }
     }
-    hash ^= 0xff;
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
-    for b in bytes {
-        hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    if texts.is_empty() {
+        texts.extend(files.iter().filter_map(|url| path_from_file_url(url)));
     }
-    hash
-}
-
-fn fnv1a_hash_str(s: &str) -> u64 {
-    fingerprint_payload("meta", s.as_bytes())
-}
-
-/// On GNOME Wayland (which lacks `zwlr_data_control_manager_v1`), `wl-paste` creates a temporary
-/// surface that steals keyboard focus from the active window on every call. Preferring XWayland
-/// `xclip` on GNOME or explicit `WINIT_UNIX_BACKEND=x11` reads the exact same Mutter-bridged
-/// clipboard with zero focus stealing.
-fn should_prefer_x11_over_wl_clipboard(
-    winit_backend: Option<&str>,
-    xdg_current_desktop: Option<&str>,
-) -> bool {
-    if winit_backend.is_some_and(|b| b.eq_ignore_ascii_case("x11")) {
-        return true;
+    if texts.is_empty() && formats.is_empty() {
+        texts.extend(link);
     }
-    xdg_current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("gnome"))
+    if !files.is_empty() {
+        let list = files
+            .iter()
+            .map(|url| format!("{url}\r\n"))
+            .collect::<String>();
+        let copied = format!("copy\n{}", files.join("\n"));
+        formats.insert(0, (MIME_URI_LIST.to_owned(), list.into_bytes()));
+        formats.insert(1, (MIME_GNOME_FILES.to_owned(), copied.into_bytes()));
+    }
+    if !texts.is_empty() {
+        let text = texts.join("\n").into_bytes();
+        formats.push((MIME_TEXT.to_owned(), text.clone()));
+        formats.push(("text/plain".to_owned(), text));
+    }
+    if formats.is_empty() {
+        return Err(PlatformError::InvalidData(
+            "this clip has no format that Linux apps can paste".into(),
+        ));
+    }
+    if let Some((mime, bytes)) = formats.iter().find(|(_, b)| b.len() > MAX_FORMAT_BYTES) {
+        return Err(PlatformError::InvalidData(format!(
+            "{mime} is {} MB and the Linux clipboard takes {} MB",
+            bytes.len().div_ceil(1024 * 1024),
+            MAX_FORMAT_BYTES / (1024 * 1024)
+        )));
+    }
+    if mark_internal {
+        formats.push((SHELF_INTERNAL_MIME.to_owned(), b"1".to_vec()));
+    }
+    Ok(formats)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+
     use super::*;
 
-    #[test]
-    fn prefers_x11_xclip_on_gnome_and_x11_backend_but_keeps_wayland_on_hyprland() {
-        assert!(should_prefer_x11_over_wl_clipboard(
-            None,
-            Some("ubuntu:GNOME")
-        ));
-        assert!(should_prefer_x11_over_wl_clipboard(
-            Some("x11"),
-            Some("Hyprland")
-        ));
-        assert!(!should_prefer_x11_over_wl_clipboard(None, Some("Hyprland")));
-        assert!(!should_prefer_x11_over_wl_clipboard(None, Some("KDE")));
+    /// A clipboard that moves on to the next copy after a number of `types()` calls.
+    struct Copies {
+        copies: Vec<Vec<(&'static str, &'static [u8])>>,
+        lists_before_next: usize,
+        listed: RefCell<usize>,
+    }
+
+    impl Copies {
+        fn one(copy: &[(&'static str, &'static [u8])]) -> Self {
+            Self {
+                copies: vec![copy.to_vec()],
+                lists_before_next: usize::MAX,
+                listed: RefCell::new(0),
+            }
+        }
+
+        fn current(&self) -> &[(&'static str, &'static [u8])] {
+            let at = *self.listed.borrow() / self.lists_before_next;
+            &self.copies[at.min(self.copies.len() - 1)]
+        }
+    }
+
+    impl Board for Copies {
+        fn types(&self) -> Vec<String> {
+            let types = self
+                .current()
+                .iter()
+                .map(|(m, _)| (*m).to_owned())
+                .collect();
+            *self.listed.borrow_mut() += 1;
+            types
+        }
+
+        fn read(&self, mime: &str) -> Option<Vec<u8>> {
+            let plain = |m: &str| m.starts_with("text/plain") || m == "UTF8_STRING";
+            self.current()
+                .iter()
+                .find(|(m, _)| *m == mime || (plain(mime) && plain(m)))
+                .map(|(_, bytes)| bytes.to_vec())
+        }
+    }
+
+    const HINT: (&str, &[u8]) = ("x-kde-passwordManagerHint", b"secret");
+
+    fn rep(uti: &str, bytes: &[u8]) -> ClipboardRepresentation {
+        ClipboardRepresentation {
+            uti: uti.to_owned(),
+            bytes: bytes.to_vec(),
+        }
+    }
+
+    fn written(items: &[Vec<ClipboardRepresentation>], mime: &str) -> Option<String> {
+        formats_to_write(items, true)
+            .unwrap()
+            .into_iter()
+            .find(|(m, _)| m == mime)
+            .map(|(_, bytes)| String::from_utf8(bytes).unwrap())
     }
 
     #[test]
-    fn fingerprint_normalises_utf8_mime_aliases() {
-        let a = fingerprint_payload("text/plain;charset=utf-8", b"hello shelf");
-        let b = fingerprint_payload("UTF8_STRING", b"hello shelf");
-        let c = fingerprint_payload("text/plain", b"hello shelf");
-        let d = fingerprint_payload("text/plain", b"different");
-        assert_eq!(a, b);
-        assert_eq!(b, c);
-        assert_ne!(a, d);
+    fn a_password_stays_concealed_when_the_compositor_drops_its_marker() {
+        let (keys, mut last) = (RandomState::new(), Seen::default());
+        let marked = Copies::one(&[("text/plain;charset=utf-8", b"hunter2"), HINT]);
+        assert_eq!(
+            read_board(&marked, &keys, &mut last).unwrap(),
+            Read::concealed()
+        );
+        let kept = Copies::one(&[
+            ("text/plain;charset=utf-8", b"hunter2"),
+            ("UTF8_STRING", b"hunter2"),
+        ]);
+        for _ in 0..2 {
+            assert_eq!(
+                read_board(&kept, &keys, &mut last).unwrap(),
+                Read::concealed()
+            );
+        }
+        let next = Copies::one(&[("text/plain", b"ordinary")]);
+        assert_eq!(
+            read_board(&next, &keys, &mut last).unwrap().items,
+            [[rep(UTI_TEXT, b"ordinary")]]
+        );
+    }
+
+    #[test]
+    fn a_password_copied_during_a_read_is_never_stored_under_the_older_types() {
+        let board = Copies {
+            copies: vec![
+                vec![("text/plain", b"ordinary")],
+                vec![("text/plain", b"hunter2"), HINT],
+            ],
+            lists_before_next: 1,
+            listed: RefCell::new(0),
+        };
+        let read = read_board(&board, &RandomState::new(), &mut Seen::default()).unwrap();
+        assert_eq!(read, Read::concealed());
+    }
+
+    #[test]
+    fn the_leftover_of_a_closed_app_is_not_a_second_clip() {
+        let (keys, mut last) = (RandomState::new(), Seen::default());
+        let rich = Copies::one(&[("text/html", b"<b>x</b>"), ("text/plain", b"x")]);
+        assert_eq!(
+            read_board(&rich, &keys, &mut last).unwrap().items[0].len(),
+            2
+        );
+        let left = Copies::one(&[("text/plain", b"x")]);
+        assert_eq!(
+            read_board(&left, &keys, &mut last).unwrap(),
+            Read::default()
+        );
+        // Copying the same thing again in full is a copy.
+        assert_eq!(read_board(&rich, &keys, &mut last).unwrap().items.len(), 1);
+    }
+
+    #[test]
+    fn content_that_never_arrives_is_an_error_not_an_empty_clipboard() {
+        struct Stuck;
+        impl Board for Stuck {
+            fn types(&self) -> Vec<String> {
+                vec!["image/png".to_owned()]
+            }
+            fn read(&self, _: &str) -> Option<Vec<u8>> {
+                None
+            }
+        }
+        assert!(read_board(&Stuck, &RandomState::new(), &mut Seen::default()).is_err());
+    }
+
+    #[test]
+    fn three_files_in_are_three_files_out() {
+        let board = Copies::one(&[
+            (
+                MIME_URI_LIST,
+                b"file:///t/a%20b.txt\r\nfile:///t/b\r\nfile:///t/c\r\n",
+            ),
+            ("text/plain", b"/t/a b.txt\n/t/b\n/t/c"),
+        ]);
+        let items = read_board(&board, &RandomState::new(), &mut Seen::default())
+            .unwrap()
+            .items;
+        assert_eq!(items.len(), 3);
+        assert_eq!(
+            written(&items, MIME_URI_LIST).unwrap(),
+            "file:///t/a%20b.txt\r\nfile:///t/b\r\nfile:///t/c\r\n"
+        );
+        assert_eq!(
+            written(&items, MIME_GNOME_FILES).unwrap(),
+            "copy\nfile:///t/a%20b.txt\nfile:///t/b\nfile:///t/c"
+        );
+        assert_eq!(
+            written(&items, MIME_TEXT).unwrap(),
+            "/t/a b.txt\n/t/b\n/t/c"
+        );
+        // Without stored text the paths are used, so a terminal still gets something true.
+        let bare = [vec![rep(UTI_FILE, b"file:///t/a%20b.txt")]];
+        assert_eq!(written(&bare, MIME_TEXT).unwrap(), "/t/a b.txt");
+    }
+
+    #[test]
+    fn a_rich_clip_offers_every_format_and_no_stand_ins() {
+        let clip = [vec![
+            rep("public.html", b"<b>x</b>"),
+            rep("public.png", b"png"),
+            rep("com.apple.webarchive", b"mac only"),
+            rep(UTI_TEXT, b"x"),
+        ]];
+        let formats = formats_to_write(&clip, true).unwrap();
+        let types: Vec<_> = formats.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            types,
+            [
+                "text/html",
+                "image/png",
+                MIME_TEXT,
+                "text/plain",
+                SHELF_INTERNAL_MIME
+            ]
+        );
+        let mac_only = [vec![rep("com.apple.webarchive", b"mac only")]];
+        assert!(formats_to_write(&mac_only, true).is_err());
+        let huge = [vec![rep("public.png", &vec![1; MAX_FORMAT_BYTES + 1])]];
+        assert!(formats_to_write(&huge, true).is_err());
     }
 }

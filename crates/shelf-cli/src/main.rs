@@ -17,6 +17,8 @@ use shelf_protocol::{ContentKind, DeviceId};
 use shelf_store::{ShelfStore, StoreConfig, default_data_dir};
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    shelf_platform::linux::begin();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
@@ -38,7 +40,7 @@ fn open_native_backends() -> (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBa
 #[cfg(target_os = "linux")]
 fn open_native_backends() -> (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBackend>) {
     (
-        Box::new(shelf_platform::LinuxClipboard::new()),
+        Box::new(shelf_platform::LinuxClipboard::outliving_process()),
         Box::new(shelf_platform::LinuxPasteInjector),
     )
 }

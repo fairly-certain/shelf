@@ -3643,6 +3643,8 @@ name = "shelf-platform"
 version = "0.1.0"
 dependencies = [
  "rune-objc",
+ "rune-transfer",
+ "rune-x11",
  "thiserror 2.0.24",
 ]
 

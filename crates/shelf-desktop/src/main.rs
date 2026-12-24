@@ -28,6 +28,10 @@ use crate::theme::{DEFAULT_WIDTH, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    shelf_platform::linux::begin();
+    rune::set_app_id("dev.fairlycertain.shelf");
+
     let mut spec = AppSpec::new(
         "Shelf",
         (DEFAULT_WIDTH, SHELF_HEIGHT),
@@ -50,6 +54,10 @@ fn main() {
     // Let Rune handle headless fixture/snapshot flags before spawning live worker/IPC handles.
     if rune::is_headless() {
         rune::run(spec);
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !rune::single_instance("dev.fairlycertain.shelf") {
         return;
     }
 
@@ -118,6 +126,12 @@ fn main() {
                 s.toggle_shelf(tx);
             },
         )
+        .on_open_args(|s: &mut ShelfState, launch, tx| {
+            // A second launch lands here instead of running: show the shelf, as the first would.
+            if !s.visible && !launch.args.iter().any(|arg| arg == "--hidden") {
+                s.toggle_shelf(tx);
+            }
+        })
         .on_clipboard_change(|s: &mut ShelfState, _tx| {
             s.capture_clipboard_on_main_thread();
         })
