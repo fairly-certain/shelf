@@ -212,6 +212,10 @@ fn capture(place: &Place) -> Result<Round, Failure> {
     let mut dice = Dice::new(SystemClock.now_unix_ms());
     let filler = "what somebody copied out of a page they were reading ".repeat(10);
     let mut round = Round::default();
+    // Opening costs once a day. Kept apart, so it does not pass for the slowest copy in a hundred.
+    let start = now();
+    take(&mut store, vec![plain("the first copy after opening")])?;
+    round.add("first after opening", "ms", None, ms_since(start));
     let mut timed = |round: &mut Round, name: &str, formats: Vec<RawRepresentation>, word: &str| {
         let start = now();
         let item = take(&mut store, formats)?;
@@ -225,7 +229,8 @@ fn capture(place: &Place) -> Result<Round, Failure> {
             || format!("{name} was not the newest clip, or searching did not find it"),
         )
     };
-    for _ in 0..15 {
+    // Enough copies to meet whatever the database only does now and then.
+    for _ in 0..60 {
         let word = marker(&mut dice);
         let text = format!("{word} {filler}");
         timed(&mut round, "text", vec![plain(&text)], &word)?;
