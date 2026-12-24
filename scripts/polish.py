@@ -91,7 +91,8 @@ def meet(a, b):
 class State:
     """One scene at one size, as Rune describes it."""
 
-    def __init__(self, tree: dict):
+    def __init__(self, tree: dict, picture=None):
+        self.picture = picture
         self.width, self.height = tree["viewport"]
         self.window = [0, 0, self.width, self.height]
         self.elements = {e["path"]: e for e in tree["elements"]}
@@ -123,6 +124,23 @@ class State:
     @staticmethod
     def clickable(node: dict) -> bool:
         return "click" in (node.get("actions") or [])
+
+    def ink_at(self, x: float, y: float, w: float, h: float) -> bool:
+        """Whether letters reach this sliver. Text that fades out before the edge, or loses only the
+        gap under its last line, is not cut. Letters step sharply from one pixel to the next, which
+        neither a flat colour nor a fade does."""
+        if self.picture is None:
+            return True
+        box = (max(0, round(x)), max(0, round(y)), round(x + w), round(y + h))
+        box = (*box[:2], min(box[2], self.picture.width), min(box[3], self.picture.height))
+        if box[0] >= box[2] or box[1] >= box[3]:
+            return False
+        sliver = self.picture.crop(box)
+        if box[3] - box[1] > box[2] - box[0]:
+            sliver = sliver.transpose(2)  # a tall one is read down, not across
+        wide, pixels = sliver.width, sliver.tobytes()
+        rows = [pixels[at : at + wide] for at in range(0, len(pixels), wide)]
+        return any(abs(a - b) > 40 for row in rows for a, b in zip(row, row[1:]))
 
     def opacity(self, element: dict) -> float:
         chain = [self.elements[p] for p in ancestors(element["path"]) if p in self.elements]
@@ -181,38 +199,34 @@ def check_contrast(state: State):
 
 def check_cut(state: State):
     for e, seen, _ in state.texts():
-        ink = e.get("inkBounds") or e["rect"]
-        line = e["textStyle"]["lineHeight"]
+        x, y, w, h = e.get("inkBounds") or e["rect"]
+        # Where something other than a scroll view stops this text. What a scroll view hides can be
+        # scrolled to, but only the way it scrolls: a strip that moves sideways may not cut at its foot.
+        edges, scrolled = [state.window], False
         across = down = False
         for path in ancestors(e["path"]):
             box = state.elements.get(path)
             if not (box and box.get("clips")):
                 continue
             node = state.scrolling.get(box.get("key"))
-            x, y, w, h = box["rect"]
-            # What a scroll view cuts can be scrolled to. A strip that scrolls sideways does not
-            # excuse text cut at its foot, unless the person can scroll that way too.
-            offsets = (node or {}).get("scroll") or []
-            up_and_down = len(offsets) == 3 and len(ink) == 4 and node and tall(node)
-            if not node:
-                across |= ink[0] < x - 1 or ink[0] + ink[2] > x + w + 1
-            if not up_and_down:
-                hidden_from = y + h - ink[1]
-                lines = hidden_from / line
-                runs_past = ink[1] + ink[3] > y + h + 1
-                part = lines - int(lines)
-                down |= ink[1] < y - 1 or (runs_past and 0.12 < part < 0.95 and lines < 400)
-        x, y, w, h = ink
-        inside_scroll = any(
-            (b := state.elements.get(p)) and b.get("key") in state.scrolling
-            for p in ancestors(e["path"])
-        )
-        if not inside_scroll:
-            across |= x < -1 or x + w > state.width + 1
-            down |= y < -1 or y + h > state.height + 1
+            if node:
+                scrolled = True
+                if not tall(node):
+                    edges.append([-1e6, box["rect"][1], 2e6, box["rect"][3]])
+            else:
+                edges.append(box["rect"])
+        for left, top, wide, high in edges[1:] if scrolled else edges:
+            right, bottom = left + wide, top + high
+            if x < left - 1:
+                across |= state.ink_at(left, seen[1], 2, seen[3])
+            if x + w > right + 1:
+                across |= state.ink_at(right - 2, seen[1], 2, seen[3])
+            if y < top - 1:
+                down |= state.ink_at(seen[0], top, seen[2], 2)
+            if y + h > bottom + 1:
+                down |= state.ink_at(seen[0], bottom - 2, seen[2], 2)
         if across or down:
-            how = "cut at the side" if across else "cut through a line"
-            yield "cut", f"{short(e)} {how}"
+            yield "cut", f"{short(e)} {'cut at the side' if across else 'cut through a line'}"
 
 
 def tall(node: dict) -> bool:
@@ -235,7 +249,12 @@ def check_controls(state: State):
             x < -1 or y < -1 or x + w > state.width + 1 or y + h > state.height + 1
         ):
             yield "off-screen", f"{short(node)} ends at {x + w:.0f}, {y + h:.0f}"
-        controls.append((node, above, [x, y, w, h]))
+        seen = [x, y, w, h]
+        for box in above:
+            if state.scrolls(box):
+                seen = seen and meet(seen, box["bounds"])
+        if seen:
+            controls.append((node, above, seen))
     for i, (one, above_one, a) in enumerate(controls):
         for two, above_two, b in controls[i + 1 :]:
             if any(n is one for n in above_two) or any(n is two for n in above_one):
@@ -271,8 +290,8 @@ def check_selection(state: State):
             yield "selection", f"{len(clips)} clips in {box.get('key') or box['role']}"
 
 
-def check_state(tree: dict, audit: list[dict]) -> list[tuple[str, str]]:
-    state = State(tree)
+def check_state(tree: dict, audit: list[dict], picture=None) -> list[tuple[str, str]]:
+    state = State(tree, picture)
     found = []
     for rule in (
         check_contrast,
@@ -307,11 +326,14 @@ def check_settings(trees: dict) -> list[tuple[str, str]]:
     has_text = any((e.get("text") or "").strip() for e in trees["normal"]["elements"])
     if not has_text:
         return found
-    size = lambda name: sum(  # noqa: E731
-        (e.get("textStyle") or {}).get("size", 0) for e in trees[name]["elements"]
-    )
-    if not size("normal") < size("larger") < size("largest"):
-        found.append(("text-size", "text is the same size at 100, 150 and 200%"))
+    sizes = [
+        {e["path"]: e["textStyle"]["size"] for e in trees[name]["elements"] if e.get("textStyle")}
+        for name in ("normal", "larger", "largest")
+    ]
+    # Fewer clips fit when text is larger, so only what is in all three is compared.
+    shared = sizes[0].keys() & sizes[1].keys() & sizes[2].keys()
+    if not all(sizes[0][p] < sizes[1][p] < sizes[2][p] for p in shared):
+        found.append(("text-size", "some or all text is the same size at 100, 150 and 200%"))
     colours = ("fill", "borderColor", "color")
     if looks(trees["normal"], *colours) == looks(trees["contrast"], *colours):
         found.append(("more-contrast", "every colour stays the same"))
@@ -360,6 +382,13 @@ class Drawn:
         self.child.wait()
 
 
+def grey(png: pathlib.Path):
+    from PIL import Image
+
+    with Image.open(png) as picture:
+        return picture.convert("L")
+
+
 def draw_scene(binary: pathlib.Path, scene: str, out: pathlib.Path) -> list[dict]:
     """Every size and theme of one scene: `{scene, width, theme, scale, png, found}`."""
     states = []
@@ -389,7 +418,7 @@ def draw_scene(binary: pathlib.Path, scene: str, out: pathlib.Path) -> list[dict
                             "theme": theme,
                             "scale": scale,
                             "png": png,
-                            "found": check_state(tree, audit),
+                            "found": check_state(tree, audit, grey(png)),
                         }
                     )
                 drawn.ask("window.appearance", textScale=1.0, increaseContrast=True)
@@ -551,6 +580,18 @@ def self_test() -> None:
         "small-target",
         lambda t: [{"rule": "small-target", "role": "button", "key": "x", "detail": ""}],
     )
+
+    class Blank:
+        """A picture with nothing drawn at any edge, as when text fades out before it."""
+
+        width, height = 900, 336
+        crop = lambda self, box: self  # noqa: E731
+        transpose = lambda self, how: self  # noqa: E731
+        tobytes = lambda self: bytes(at // 8 for at in range(900))  # noqa: E731
+
+    faded = copy.deepcopy(good)
+    faded["elements"][2].update(rect=[16, 56, 252, 36])
+    assert check_state(faded, [], Blank()) == []
 
     larger, largest, more = (copy.deepcopy(good) for _ in range(3))
     for tree, by in ((larger, 1.5), (largest, 2)):
