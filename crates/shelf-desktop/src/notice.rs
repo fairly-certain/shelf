@@ -1,0 +1,71 @@
+//! The one line Shelf uses to say something: what just happened, and the way out of it.
+
+#[cfg(target_os = "macos")]
+const PASTE_KEYS: &str = "⌘V";
+#[cfg(not(target_os = "macos"))]
+const PASTE_KEYS: &str = "Ctrl+V";
+#[cfg(target_os = "macos")]
+const UNDO_KEYS: &str = "⌘Z";
+#[cfg(not(target_os = "macos"))]
+const UNDO_KEYS: &str = "Ctrl+Z";
+
+/// How long a deleted clip can be brought back.
+pub(crate) const UNDO_WINDOW_MS: u64 = 10_000;
+/// How long other notices stay.
+const NOTICE_MS: u64 = 6_000;
+
+/// Something worth telling the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Notice {
+    Deleted,
+    /// The clip is on the clipboard, but the app it was meant for did not come forward.
+    PasteYourself,
+    /// The clip is on the clipboard, but the system has not allowed Shelf to press keys.
+    MayNotPressKeys,
+    ClipboardRefused,
+    /// The clip was erased between choosing it and pasting it.
+    ClipIsGone,
+    /// Its bytes are not on this device.
+    NothingToPaste,
+    /// Paste without formatting was asked of a clip that has no text.
+    NoPlainText,
+    /// Shelf cannot work at all.
+    Fatal(String),
+}
+
+impl Notice {
+    pub(crate) fn text(&self) -> String {
+        match self {
+            Self::Deleted => format!("Deleted. {UNDO_KEYS} brings it back."),
+            Self::PasteYourself | Self::MayNotPressKeys => {
+                format!("Copied. Press {PASTE_KEYS} to paste.")
+            }
+            Self::ClipboardRefused => {
+                "Not pasted. The clipboard did not accept this clip.".to_owned()
+            }
+            Self::ClipIsGone => "Not pasted. This clip has been deleted.".to_owned(),
+            Self::NothingToPaste => {
+                "Not pasted. This clip’s content is not on this computer.".to_owned()
+            }
+            Self::NoPlainText => "Not pasted. This clip has no plain text.".to_owned(),
+            Self::Fatal(message) => message.clone(),
+        }
+    }
+
+    /// The button beside the text, if the person can fix the cause.
+    pub(crate) const fn action(&self) -> Option<&'static str> {
+        match self {
+            Self::MayNotPressKeys if cfg!(target_os = "macos") => Some("Allow direct paste"),
+            _ => None,
+        }
+    }
+
+    /// How long it stays, or `None` for good.
+    pub(crate) const fn lasts_ms(&self) -> Option<u64> {
+        match self {
+            Self::Deleted => Some(UNDO_WINDOW_MS),
+            Self::Fatal(_) => None,
+            _ => Some(NOTICE_MS),
+        }
+    }
+}

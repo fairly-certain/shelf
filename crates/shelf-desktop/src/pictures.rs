@@ -1,0 +1,132 @@
+//! Decoded pictures held for the strip, letting go of the least recently shown first.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use rune::{Image, ImageCache};
+use shelf_protocol::ContentHash;
+
+#[derive(Debug)]
+struct Held {
+    image: Image,
+    shown_at: u64,
+}
+
+/// A bounded set of decoded pictures. One instance holds thumbnails, another app icons.
+#[derive(Debug)]
+pub(crate) struct Pictures {
+    held: HashMap<ContentHash, Held>,
+    /// Asked for and not answered yet, so a scroll does not ask twice.
+    asked: HashSet<ContentHash>,
+    /// The store has no such picture. Asking again would not help.
+    absent: HashSet<ContentHash>,
+    capacity: usize,
+    now: u64,
+}
+
+impl Pictures {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self {
+            held: HashMap::new(),
+            asked: HashSet::new(),
+            absent: HashSet::new(),
+            capacity,
+            now: 0,
+        }
+    }
+
+    pub(crate) fn get(&self, hash: ContentHash) -> Option<&Image> {
+        self.held.get(&hash).map(|h| &h.image)
+    }
+
+    /// Marks `on_screen` as in use and returns the ones that still need loading.
+    pub(crate) fn want(
+        &mut self,
+        on_screen: impl IntoIterator<Item = ContentHash>,
+    ) -> Vec<ContentHash> {
+        self.now += 1;
+        let mut missing = Vec::new();
+        for hash in on_screen {
+            if let Some(held) = self.held.get_mut(&hash) {
+                held.shown_at = self.now;
+            } else if !self.absent.contains(&hash) && self.asked.insert(hash) {
+                missing.push(hash);
+            }
+        }
+        missing
+    }
+
+    /// Takes the answer to [`Self::want`]. `None` means the store has no such picture.
+    pub(crate) fn admit(
+        &mut self,
+        cache: &ImageCache,
+        hash: ContentHash,
+        bytes: Option<Arc<[u8]>>,
+    ) {
+        self.asked.remove(&hash);
+        match bytes {
+            Some(bytes) => self.insert(hash, cache.load(bytes)),
+            None => {
+                self.absent.insert(hash);
+            }
+        }
+    }
+
+    pub(crate) fn insert(&mut self, hash: ContentHash, image: Image) {
+        let shown_at = self.now;
+        self.held.insert(hash, Held { image, shown_at });
+        while self.held.len() > self.capacity {
+            let oldest = self
+                .held
+                .iter()
+                .filter(|(_, h)| h.shown_at < self.now)
+                .min_by_key(|(_, h)| h.shown_at)
+                .map(|(hash, _)| *hash);
+            // Everything left is on screen now. A very wide display may hold more than capacity.
+            let Some(oldest) = oldest else { break };
+            self.held.remove(&oldest);
+        }
+    }
+
+    /// Lets go of everything except `keep`.
+    pub(crate) fn keep_only(&mut self, keep: &HashSet<ContentHash>) {
+        self.held.retain(|hash, _| keep.contains(hash));
+        self.held.shrink_to_fit();
+        self.asked.clear();
+        self.absent.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.held.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shelf_core::hash_bytes;
+
+    #[test]
+    fn the_least_recently_shown_picture_goes_first_and_shown_ones_never_go() {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let h: Vec<ContentHash> = (0u8..5).map(|n| hash_bytes(&[n])).collect();
+        let px = |cache: &ImageCache| cache.rgba(1, 1, Arc::<[u8]>::from(vec![0u8; 4]));
+        let mut p = Pictures::new(3);
+        for hash in &h[..3] {
+            assert_eq!(p.want([*hash]), [*hash]);
+            p.insert(*hash, px(&cache));
+        }
+        assert!(p.want([h[0]]).is_empty(), "already held");
+        p.want([h[3]]);
+        p.insert(h[3], px(&cache));
+        assert!(p.get(h[1]).is_none(), "1 was shown longest ago");
+        assert!(p.get(h[0]).is_some() && p.get(h[2]).is_some());
+
+        p.want(h.iter().copied());
+        for hash in &h {
+            p.insert(*hash, px(&cache));
+        }
+        assert_eq!(p.len(), 5, "all five are on screen");
+    }
+}

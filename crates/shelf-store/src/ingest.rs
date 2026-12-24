@@ -97,7 +97,7 @@ pub fn ingest_clipboard_items(
     let mut representations: Vec<RepresentationMeta> = Vec::new();
     let mut hash_inputs: Vec<u8> = Vec::new();
 
-    for pb_item in pasteboard_items {
+    for (item_index, pb_item) in (0u32..).zip(pasteboard_items) {
         for rep in pb_item {
             if rep.bytes.is_empty() || should_skip_live_uti(&rep.uti) {
                 continue;
@@ -146,7 +146,7 @@ pub fn ingest_clipboard_items(
                 mime: uti_to_mime(&rep.uti).to_owned(),
                 blob_hash,
                 byte_size: u64::try_from(rep.bytes.len()).unwrap_or(u64::MAX),
-                item_index: 0,
+                item_index,
             });
         }
     }

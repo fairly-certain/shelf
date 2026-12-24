@@ -1,11 +1,11 @@
 //! Dedicated background worker thread for `shelf-desktop`.
 //!
-//! Owns `ShelfStore`, `IpcListener` (`shelf.sock`), and Zstd/WebP disk I/O so the Metal UI thread
-//! never blocks on SQLite queries, compression, or thumbnail generation. Never calls AppKit APIs
-//! (`NSPasteboard` runs strictly on the main thread via Rune's `on_clipboard_change`). Strictly
-//! joins on `Drop`.
+//! Owns `ShelfStore`, `IpcListener` (`shelf.sock`), and Zstd/WebP disk I/O so the UI thread never
+//! blocks on SQLite queries, compression, syntax highlighting or thumbnail reads. Never calls
+//! AppKit. Strictly joins on `Drop`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -13,77 +13,114 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rune::Waker;
+use rune_highlights::Highlighter;
 use shelf_cli::ipc::{IpcListener, ShelfNotifyEvent};
-use shelf_core::{AgentPolicy, Clock, ParsedQuery, SystemClock};
-use shelf_platform::{ClipboardSnapshot, PasteInjectorBackend};
+use shelf_core::{AgentPolicy, Clock, ParsedQuery};
+use shelf_platform::{ClipboardRepresentation, ClipboardSnapshot, PasteInjectorBackend};
 use shelf_protocol::{
-    ClipItem, ContentHash, ContentKind, DeviceId, FetchState, ItemDetails, ItemId,
+    ClipItem, ContentHash, ContentKind, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence,
+    RepresentationMeta,
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
     StoreStats, ingest_clipboard_items,
 };
-use shelf_sync::MAX_FETCH_BLOB_BYTES;
 
-use crate::model::FilterTab;
+use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code};
+use crate::notice::UNDO_WINDOW_MS;
 use crate::sync_bridge::SyncBridge;
 
-/// Poll interval for draining `shelf.sock` (low latency for `shelf toggle`, < 0.01% idle CPU).
-const POLL_INTERVAL: Duration = Duration::from_millis(30);
-/// Non-blocking focus-transfer retry interval for `⌘V` paste injection (milliseconds).
-const PASTE_TICK_INTERVAL_MS: u64 = 20;
-/// Number of idle ticks (~60 s at 30 ms) before triggering SQLite memory trimming.
-const IDLE_TRIM_TICKS: u64 = 2_000;
-/// Ticks between fallback DB stat probes (~1 s at 30 ms) when `shelf watch` owns `shelf.sock`.
-const FALLBACK_STATS_TICKS: u64 = 33;
-/// Maximum decompressed text bytes read for `Space` quick preview (prevents unbounded RAM spikes).
+/// How often `shelf.sock` is checked.
+const SOCKET_POLL_MS: u64 = 30;
+/// How often the database is checked for outside changes when `shelf watch` owns the socket.
+const WATCH_STORE_MS: u64 = 1_000;
+/// Quiet time before SQLite is asked to give memory back.
+const IDLE_TRIM_MS: u64 = 60_000;
+/// Grace after the undo window, so a last-moment ⌘Z always wins.
+const ERASE_GRACE_MS: u64 = 1_000;
+/// Clips read from the store at a time when more than a page is wanted. Bounds memory.
+const READ_CHUNK: usize = 500;
+/// Maximum decompressed text bytes read for quick preview.
 const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
-/// Maximum raw image bytes read for `Space` image quick preview (falls back to WebP thumb above).
+/// Maximum raw image bytes read for quick preview. Larger ones show their thumbnail.
 const MAX_PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
-/// Maximum number of image thumbnails eagerly preloaded per query (keeps peak RGBA RAM low).
-const MAX_PRELOAD_THUMBS: usize = 20;
-/// Maximum number of app icons eagerly preloaded per query.
-const MAX_PRELOAD_ICONS: usize = 24;
+
+/// What the person is looking for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Search {
+    pub(crate) text: String,
+    pub(crate) filter: FilterTab,
+}
+
+impl Search {
+    fn parse(&self) -> ParsedQuery {
+        let mut parsed = ParsedQuery::parse(&self.text);
+        if self.filter == FilterTab::Saved {
+            parsed.saved_only = true;
+        } else if parsed.kind.is_none() {
+            parsed.kind = self.filter.content_kind();
+        }
+        parsed
+    }
+}
+
+/// How a set of results relates to what is already on the strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reading {
+    /// The first page of a new search.
+    New,
+    /// The same search read again because something changed.
+    Again,
+    /// Older clips to add at the end.
+    More,
+}
+
+/// Something the UI wants to be woken for, also while the panel is hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Timer {
+    /// Look again whether the app being pasted into has come forward.
+    PasteCheck,
+    /// The notice with this number has been up long enough.
+    NoticeDone(u64),
+}
 
 /// Requests sent from the UI thread to the background [`ShelfWorker`].
 #[derive(Debug)]
 pub(crate) enum WorkerCommand {
-    /// Run an FTS5/filter query and preload compact WebP thumbs + app icons for returned cards.
+    /// Read clips `span` of `search`, newest first, building cards for those in `detail`.
     Query {
-        request_id: u64,
-        raw_query: String,
-        filter: FilterTab,
-        limit: usize,
+        generation: u64,
+        search: Search,
+        reading: Reading,
+        span: Range<usize>,
+        detail: Range<usize>,
     },
-    /// Ingest a raw clipboard snapshot captured on the main AppKit thread.
+    /// Build cards that were let go earlier.
+    LoadCards { ids: Vec<ItemId> },
+    /// Read thumbnails and app icons.
+    LoadPictures {
+        thumbs: Vec<ContentHash>,
+        icons: Vec<ContentHash>,
+    },
+    /// Ingest a raw clipboard snapshot.
     IngestSnapshot(ClipboardSnapshot),
-    /// Load full representations of `id` from `BlobStore` so the main thread can write them back
-    /// to `NSPasteboard` and schedule `⌘V`.
-    PreparePaste {
-        id: ItemId,
-        plain_only: bool,
-        target_pid: Option<i32>,
-    },
-    /// Arm a 20 ms timer in the worker to wake the main thread (even while hidden) for verifying
-    /// target-app focus before `CGEventPost` `⌘V`.
-    SchedulePasteTick,
+    /// Load everything needed to paste `id`.
+    PreparePaste { id: ItemId, plain_only: bool },
+    /// Send [`WorkerEvent::Due`] after `after_ms`.
+    StartTimer { timer: Timer, after_ms: u64 },
     /// Toggle `is_saved` on `id`.
     ToggleSaved { id: ItemId, saved: bool },
-    /// Soft-delete (tombstone) `id`.
+    /// Hide `id` now and erase it once it can no longer be undone.
     DeleteItem { id: ItemId },
+    /// Bring back a clip that has not been erased yet.
+    RestoreItem { id: ItemId },
     /// Pull a large clip that is still on another device (progress via [`WorkerEvent::FetchUpdate`]).
-    #[expect(
-        dead_code,
-        reason = "contract for the large-item states; the UI wires it next"
-    )]
+    #[expect(dead_code, reason = "the large-item states arrive in the next commit")]
     StartFetch { id: ItemId },
     /// Stop pulling `id`.
-    #[expect(
-        dead_code,
-        reason = "contract for the large-item states; the UI wires it next"
-    )]
+    #[expect(dead_code, reason = "the large-item states arrive in the next commit")]
     CancelFetch { id: ItemId },
-    /// Load bounded text or image bytes for the `Space` quick preview panel.
+    /// Load bounded text or image bytes for the quick preview.
     LoadFullPreview { id: ItemId },
     /// Persist updated [`AgentPolicy`] into `settings`.
     UpdateAgentPolicy(AgentPolicy),
@@ -95,35 +132,59 @@ pub(crate) enum WorkerCommand {
     Shutdown,
 }
 
+/// A clip's content, or why there is none. A preview or label is never offered as content.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PasteAnswer {
+    /// Each inner list is one pasteboard item, in the order it was copied.
+    Ready(Vec<Vec<ClipboardRepresentation>>),
+    /// Some of it is not on this device.
+    NotHere,
+    NoPlainText,
+    /// The clip was erased.
+    Gone,
+}
+
 /// Responses pushed from [`ShelfWorker`] back to the UI thread.
 #[derive(Debug)]
 pub(crate) enum WorkerEvent {
-    QueryResult {
-        request_id: u64,
-        items: Vec<ClipItem>,
+    Results {
+        generation: u64,
+        reading: Reading,
+        rows: Vec<Row>,
+        /// The oldest matching clip is included.
+        complete: bool,
         total_active: u64,
-        now_ms: u64,
-        /// Raw WebP bytes keyed by `ContentHash` for card thumbnails and app icons.
-        thumb_bytes: HashMap<ContentHash, Arc<[u8]>>,
-        icon_bytes: HashMap<ContentHash, Arc<[u8]>>,
     },
-    /// Signals the UI to refresh its current query (after live capture or `shelf.sock` IPC event).
+    Cards(Vec<CardItem>),
+    /// Encoded pictures. `None` means the store does not have it.
+    Pictures {
+        thumbs: Vec<(ContentHash, Option<Arc<[u8]>>)>,
+        icons: Vec<(ContentHash, Option<Arc<[u8]>>)>,
+    },
+    /// Clips changed for a reason other than a command from the UI.
     StoreMutated,
     /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`),
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
-    ToggleRequested { activation_token: Option<String> },
-    /// Representations fetched from `BlobStore`, ready for main-thread pasteboard write + `⌘V`.
-    PasteReady {
-        reps: Vec<shelf_platform::ClipboardRepresentation>,
-        target_pid: Option<i32>,
+    ToggleRequested {
+        activation_token: Option<String>,
     },
-    /// Wakes main thread after `PASTE_TICK_INTERVAL` to complete deferred `CGEventPost` `⌘V`.
-    PasteTick,
-    /// Bounded decoded text for quick preview.
-    FullTextPreviewLoaded { id: ItemId, text: String },
+    Paste {
+        id: ItemId,
+        answer: PasteAnswer,
+    },
+    Due(Timer),
+    /// Bounded decoded text for quick preview, with syntax colours for code.
+    FullTextPreviewLoaded {
+        id: ItemId,
+        text: String,
+        code: Option<CodeSpans>,
+    },
     /// Decodable image bytes (full PNG/JPEG/WebP or fallback thumb) for quick preview.
-    FullImagePreviewLoaded { id: ItemId, bytes: Arc<[u8]> },
-    /// Status and policy snapshot for the Settings drawer.
+    FullImagePreviewLoaded {
+        id: ItemId,
+        bytes: Arc<[u8]>,
+    },
+    /// Status and policy snapshot for Settings.
     StatusUpdated {
         stats: StoreStats,
         agent_policy: AgentPolicy,
@@ -134,11 +195,11 @@ pub(crate) enum WorkerEvent {
         sync_active: bool,
     },
     /// Progress or outcome of pulling a large clip from another device.
-    #[expect(
-        dead_code,
-        reason = "contract for the large-item states; the UI wires it next"
-    )]
-    FetchUpdate { id: ItemId, state: FetchState },
+    #[expect(dead_code, reason = "the large-item states arrive in the next commit")]
+    FetchUpdate {
+        id: ItemId,
+        state: FetchState,
+    },
     /// Fatal worker initialisation error surfaced clearly in the UI.
     FatalError(String),
 }
@@ -165,7 +226,11 @@ impl ShelfWorker {
         clippy::disallowed_methods,
         reason = "home(spawn): ShelfWorker owns and cleanly joins its single background thread on Drop"
     )]
-    pub(crate) fn spawn(data_dir: PathBuf, device_id: DeviceId) -> std::io::Result<Self> {
+    pub(crate) fn spawn(
+        data_dir: PathBuf,
+        device_id: DeviceId,
+        clock: Arc<dyn Clock>,
+    ) -> std::io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
         let waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
@@ -174,7 +239,13 @@ impl ShelfWorker {
         let handle = std::thread::Builder::new()
             .name("shelf-worker".into())
             .spawn(move || {
-                run_worker(data_dir, device_id, cmd_rx, ev_tx, waker_bg);
+                let outbox = Outbox {
+                    tx: ev_tx,
+                    waker: waker_bg,
+                };
+                if let Some(mut worker) = Worker::open(data_dir, device_id, clock, outbox) {
+                    worker.run(&cmd_rx);
+                }
             })?;
 
         Ok(Self {
@@ -223,18 +294,25 @@ impl Drop for ShelfWorker {
     }
 }
 
-fn wake_ui(waker: &Mutex<Option<Waker>>) {
-    let slot = waker
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(w) = slot.as_ref() {
-        w();
-    }
+/// The way back to the UI thread. Cloned into the sync thread's callbacks.
+#[derive(Clone)]
+struct Outbox {
+    tx: Sender<WorkerEvent>,
+    waker: Arc<Mutex<Option<Waker>>>,
 }
 
-fn send_event(ev_tx: &Sender<WorkerEvent>, waker: &Mutex<Option<Waker>>, ev: WorkerEvent) {
-    if ev_tx.send(ev).is_ok() {
-        wake_ui(waker);
+impl Outbox {
+    fn send(&self, ev: WorkerEvent) {
+        if self.tx.send(ev).is_err() {
+            return;
+        }
+        let slot = self
+            .waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(wake) = slot.as_ref() {
+            wake();
+        }
     }
 }
 
@@ -253,544 +331,547 @@ fn check_accessibility() -> bool {
     false
 }
 
-fn run_worker(
+/// Everything the worker thread owns.
+struct Worker {
+    store: ShelfStore,
     data_dir: PathBuf,
     device_id: DeviceId,
-    cmd_rx: Receiver<WorkerCommand>,
-    ev_tx: Sender<WorkerEvent>,
-    waker: Arc<Mutex<Option<Waker>>>,
-) {
-    let mut store = match ShelfStore::open(&StoreConfig::new(data_dir.clone()), device_id.clone()) {
-        Ok(s) => s,
-        Err(err) => {
-            send_event(
-                &ev_tx,
-                &waker,
-                WorkerEvent::FatalError(format!("Failed to open Shelf database: {err}")),
-            );
-            return;
-        }
-    };
-    let ipc = match IpcListener::bind(&data_dir) {
-        Ok(listener) => Some(listener),
-        Err(err) => {
-            eprintln!("shelf-desktop: IPC socket already owned ({err}); falling back to DB watch");
-            None
-        }
-    };
-    let ipc_listening = ipc.is_some();
-    let clock = SystemClock;
-    let mut idle_ticks: u64 = 0;
-    let mut paste_deadline_ms: Option<u64> = None;
-    let mut last_seen_stats_sig: Option<(u64, u64)> = store
-        .stats()
-        .ok()
-        .map(|s| (s.active_items, s.tombstoned_items));
-    let mut sync: Option<SyncBridge> = None;
-
-    reconcile_sync_runtime(&store, &data_dir, &device_id, &ev_tx, &waker, &mut sync);
-
-    // Emit initial status & login-item state off the UI thread.
-    emit_status(&store, ipc_listening, sync.is_some(), &ev_tx, &waker);
-
-    loop {
-        let wait = match paste_deadline_ms {
-            Some(deadline_ms) => {
-                Duration::from_millis(deadline_ms.saturating_sub(clock.now_unix_ms()))
-                    .min(POLL_INTERVAL)
-            }
-            None => POLL_INTERVAL,
-        };
-
-        match cmd_rx.recv_timeout(wait) {
-            Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
-                if let Some(mut sb) = sync.take() {
-                    sb.shutdown();
-                }
-                drop(store.trim_memory());
-                break;
-            }
-            Ok(WorkerCommand::SchedulePasteTick) => {
-                paste_deadline_ms =
-                    Some(clock.now_unix_ms().saturating_add(PASTE_TICK_INTERVAL_MS));
-            }
-            Ok(cmd) => {
-                idle_ticks = 0;
-                handle_command(
-                    cmd,
-                    &mut store,
-                    &data_dir,
-                    ipc_listening,
-                    &device_id,
-                    &clock,
-                    &ev_tx,
-                    &waker,
-                    &mut sync,
-                );
-            }
-            Err(RecvTimeoutError::Timeout) => {
-                // 1. Fire deferred paste focus-check tick if due.
-                if let Some(deadline_ms) = paste_deadline_ms
-                    && clock.now_unix_ms() >= deadline_ms
-                {
-                    paste_deadline_ms = None;
-                    send_event(&ev_tx, &waker, WorkerEvent::PasteTick);
-                    continue;
-                }
-
-                // 2. Drain same-user `shelf.sock` IPC notifications from CLI / MCP agents.
-                if let Some(ref listener) = ipc {
-                    let events = listener.drain_events();
-                    if !events.is_empty() {
-                        idle_ticks = 0;
-                        let mut toggled = false;
-                        let mut toggle_token: Option<String> = None;
-                        let mut mutated = false;
-                        let mut sync_updated = false;
-                        for ev in events {
-                            match ev {
-                                ShelfNotifyEvent::ToggleShelf { activation_token } => {
-                                    toggled = true;
-                                    if activation_token.is_some() {
-                                        toggle_token = activation_token;
-                                    }
-                                }
-                                ShelfNotifyEvent::SyncUpdated => {
-                                    sync_updated = true;
-                                    mutated = true;
-                                }
-                                _ => mutated = true,
-                            }
-                        }
-                        if sync_updated {
-                            reconcile_sync_runtime(
-                                &store, &data_dir, &device_id, &ev_tx, &waker, &mut sync,
-                            );
-                            emit_status(&store, ipc_listening, sync.is_some(), &ev_tx, &waker);
-                        }
-                        if toggled {
-                            send_event(
-                                &ev_tx,
-                                &waker,
-                                WorkerEvent::ToggleRequested {
-                                    activation_token: toggle_token,
-                                },
-                            );
-                        }
-                        if mutated {
-                            send_event(&ev_tx, &waker, WorkerEvent::StoreMutated);
-                        }
-                    }
-                } else if idle_ticks.is_multiple_of(FALLBACK_STATS_TICKS) {
-                    // When `shelf watch` owns `shelf.sock`, lightly check stats (~1 s) so agent
-                    // mutations still show up automatically in Shelf.app.
-                    let sig = store
-                        .stats()
-                        .ok()
-                        .map(|s| (s.active_items, s.tombstoned_items));
-                    if sig.is_some() && sig != last_seen_stats_sig {
-                        last_seen_stats_sig = sig;
-                        send_event(&ev_tx, &waker, WorkerEvent::StoreMutated);
-                    }
-                }
-
-                // 3. Periodic idle SQLite memory trim (~60 s).
-                idle_ticks += 1;
-                if idle_ticks == IDLE_TRIM_TICKS {
-                    drop(store.trim_memory());
-                }
-            }
-        }
-    }
+    clock: Arc<dyn Clock>,
+    out: Outbox,
+    ipc: Option<IpcListener>,
+    sync: Option<SyncBridge>,
+    highlighter: Highlighter,
+    timers: Vec<(u64, Timer)>,
+    /// Hidden clips and when each stops being recoverable.
+    erasures: Vec<(u64, ItemId)>,
+    next_socket_check: u64,
+    next_store_check: u64,
+    trim_at: Option<u64>,
+    last_counts: Option<(u64, u64)>,
 }
 
-fn reconcile_sync_runtime(
-    store: &ShelfStore,
-    data_dir: &std::path::Path,
-    device_id: &DeviceId,
-    ev_tx: &Sender<WorkerEvent>,
-    waker: &Arc<Mutex<Option<Waker>>>,
-    sync: &mut Option<SyncBridge>,
-) {
-    let active_peers = store.list_sync_peers(false).map_or(0, |list| list.len());
-    if active_peers > 0 && sync.is_none() {
-        let tx_cb = ev_tx.clone();
-        let waker_cb = Arc::clone(waker);
-        let on_mutation = Arc::new(move || {
-            send_event(&tx_cb, &waker_cb, WorkerEvent::StoreMutated);
-        });
-        let tx_fetch = ev_tx.clone();
-        let waker_fetch = Arc::clone(waker);
-        let on_fetch = Arc::new(move |id, state| {
-            send_event(
-                &tx_fetch,
-                &waker_fetch,
-                WorkerEvent::FetchUpdate { id, state },
-            );
-        });
-        match SyncBridge::start(
-            data_dir.to_path_buf(),
-            device_id.clone(),
-            on_mutation,
-            on_fetch,
-        ) {
-            Ok(bridge) => {
-                *sync = Some(bridge);
-            }
+impl Worker {
+    fn open(
+        data_dir: PathBuf,
+        device_id: DeviceId,
+        clock: Arc<dyn Clock>,
+        out: Outbox,
+    ) -> Option<Self> {
+        let store = match ShelfStore::open(&StoreConfig::new(data_dir.clone()), device_id.clone()) {
+            Ok(store) => store,
             Err(err) => {
-                eprintln!("shelf-desktop: could not start sync node ({err})");
+                out.send(WorkerEvent::FatalError(format!(
+                    "Shelf could not open its history: {err}"
+                )));
+                return None;
+            }
+        };
+        let ipc = match IpcListener::bind(&data_dir) {
+            Ok(listener) => Some(listener),
+            Err(err) => {
+                eprintln!(
+                    "shelf-desktop: IPC socket already owned ({err}); falling back to DB watch"
+                );
+                None
+            }
+        };
+        let mut worker = Self {
+            last_counts: counts(&store),
+            store,
+            data_dir,
+            device_id,
+            clock,
+            out,
+            ipc,
+            sync: None,
+            highlighter: Highlighter::new(),
+            timers: Vec::new(),
+            erasures: Vec::new(),
+            next_socket_check: 0,
+            next_store_check: 0,
+            trim_at: None,
+        };
+        worker.reconcile_sync();
+        worker.emit_status();
+        Some(worker)
+    }
+
+    fn run(&mut self, inbox: &Receiver<WorkerCommand>) {
+        let mut waiting: VecDeque<WorkerCommand> = VecDeque::new();
+        loop {
+            if waiting.is_empty() {
+                let now = self.clock.now_unix_ms();
+                let wait = Duration::from_millis(self.next_deadline().saturating_sub(now));
+                match inbox.recv_timeout(wait) {
+                    Ok(cmd) => waiting.push_back(cmd),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            waiting.extend(inbox.try_iter());
+            if let Some(cmd) = waiting.pop_front() {
+                if matches!(cmd, WorkerCommand::Shutdown) {
+                    break;
+                }
+                self.trim_at = Some(self.clock.now_unix_ms().saturating_add(IDLE_TRIM_MS));
+                if !is_overtaken(&cmd, &waiting) {
+                    self.handle(cmd);
+                }
+            }
+            self.do_what_is_due();
+        }
+        if let Some(mut sync) = self.sync.take() {
+            sync.shutdown();
+        }
+        drop(self.store.trim_memory());
+    }
+
+    fn next_deadline(&self) -> u64 {
+        let watch = if self.ipc.is_some() {
+            self.next_socket_check
+        } else {
+            self.next_store_check
+        };
+        self.timers
+            .iter()
+            .map(|(at, _)| *at)
+            .chain(self.erasures.iter().map(|(at, _)| *at))
+            .chain(self.trim_at)
+            .fold(watch, u64::min)
+    }
+
+    fn do_what_is_due(&mut self) {
+        let now = self.clock.now_unix_ms();
+        let mut due = Vec::new();
+        self.timers.retain(|(at, timer)| {
+            let is_due = *at <= now;
+            if is_due {
+                due.push(*timer);
+            }
+            !is_due
+        });
+        for timer in due {
+            self.out.send(WorkerEvent::Due(timer));
+        }
+
+        let mut expired = Vec::new();
+        self.erasures.retain(|(at, id)| {
+            let is_due = *at <= now;
+            if is_due {
+                expired.push(*id);
+            }
+            !is_due
+        });
+        for id in expired {
+            if self.store.erase_item(id, self.clock.as_ref()).is_ok() {
+                self.sync_soon();
             }
         }
-    } else if active_peers == 0
-        && let Some(mut bridge) = sync.take()
-    {
-        bridge.shutdown();
-    }
-}
 
-fn load_blob_or_lazy_fetch(
-    store: &ShelfStore,
-    sync: Option<&SyncBridge>,
-    hash: ContentHash,
-    max_bytes: u64,
-) -> Option<Vec<u8>> {
-    if let Ok(Some(bytes)) = store.blobs().get_blob(hash) {
-        return Some(bytes);
-    }
-    if let Some(sb) = sync
-        && sb.fetch_blob(hash, max_bytes)
-        && let Ok(Some(bytes)) = store.blobs().get_blob(hash)
-    {
-        return Some(bytes);
-    }
-    None
-}
+        if self.trim_at.is_some_and(|at| at <= now) {
+            self.trim_at = None;
+            drop(self.store.trim_memory());
+        }
 
-#[allow(clippy::too_many_arguments)]
-fn handle_command(
-    cmd: WorkerCommand,
-    store: &mut ShelfStore,
-    data_dir: &std::path::Path,
-    ipc_listening: bool,
-    device_id: &DeviceId,
-    clock: &dyn Clock,
-    ev_tx: &Sender<WorkerEvent>,
-    waker: &Arc<Mutex<Option<Waker>>>,
-    sync: &mut Option<SyncBridge>,
-) {
-    match cmd {
-        WorkerCommand::Query {
-            request_id,
-            raw_query,
-            filter,
-            limit,
-        } => {
-            let mut parsed = ParsedQuery::parse(&raw_query);
-            if filter == FilterTab::Saved {
-                parsed.saved_only = true;
-            } else if parsed.kind.is_none() {
-                parsed.kind = filter.content_kind();
+        if self.ipc.is_some() {
+            if self.next_socket_check <= now {
+                self.next_socket_check = now + SOCKET_POLL_MS;
+                let events = self
+                    .ipc
+                    .as_ref()
+                    .map(IpcListener::drain_events)
+                    .unwrap_or_default();
+                self.on_socket_events(events);
             }
-            if let Ok(page) = store.search(&parsed, limit, 0) {
-                let mut thumb_bytes = HashMap::new();
-                let mut icon_bytes = HashMap::new();
+        } else if self.next_store_check <= now {
+            self.next_store_check = now + WATCH_STORE_MS;
+            let seen = counts(&self.store);
+            if seen.is_some() && seen != self.last_counts {
+                self.last_counts = seen;
+                self.out.send(WorkerEvent::StoreMutated);
+            }
+        }
+    }
 
-                for item in &page.items {
-                    if thumb_bytes.len() < MAX_PRELOAD_THUMBS
-                        && let Some(th) = match &item.details {
-                            ItemDetails::Image(m) => m.thumb_hash,
-                            ItemDetails::File(m) => m.thumb_hash,
-                            _ => None,
-                        }
-                        && !thumb_bytes.contains_key(&th)
-                        && let Ok(Some(bytes)) = store.blobs().get_thumb(th)
-                    {
-                        thumb_bytes.insert(th, Arc::<[u8]>::from(bytes));
-                    }
-                    if icon_bytes.len() < MAX_PRELOAD_ICONS
-                        && let Some(ih) = item.source_app.as_ref().and_then(|a| a.icon_hash)
-                        && !icon_bytes.contains_key(&ih)
-                        && let Ok(Some(bytes)) = store.blobs().get_thumb(ih)
-                    {
-                        icon_bytes.insert(ih, Arc::<[u8]>::from(bytes));
+    fn on_socket_events(&mut self, events: Vec<ShelfNotifyEvent>) {
+        let mut mutated = false;
+        for ev in events {
+            match ev {
+                ShelfNotifyEvent::ToggleShelf { activation_token } => {
+                    self.out
+                        .send(WorkerEvent::ToggleRequested { activation_token });
+                }
+                ShelfNotifyEvent::SyncUpdated => {
+                    self.reconcile_sync();
+                    self.emit_status();
+                    mutated = true;
+                }
+                _ => mutated = true,
+            }
+        }
+        if mutated {
+            self.out.send(WorkerEvent::StoreMutated);
+        }
+    }
+
+    fn handle(&mut self, cmd: WorkerCommand) {
+        match cmd {
+            WorkerCommand::Query {
+                generation,
+                search,
+                reading,
+                span,
+                detail,
+            } => {
+                if let Some((rows, complete, total_active)) = self.read(&search, span, &detail) {
+                    self.out.send(WorkerEvent::Results {
+                        generation,
+                        reading,
+                        rows,
+                        complete,
+                        total_active,
+                    });
+                }
+            }
+            WorkerCommand::LoadCards { ids } => {
+                let mut cards = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Ok(Some(item)) = self.store.get_item(id) {
+                        cards.push(self.card(&item));
                     }
                 }
-
-                send_event(
-                    ev_tx,
-                    waker,
-                    WorkerEvent::QueryResult {
-                        request_id,
-                        items: page.items,
-                        total_active: page.total_active,
-                        now_ms: clock.now_unix_ms(),
-                        thumb_bytes,
-                        icon_bytes,
-                    },
-                );
+                self.out.send(WorkerEvent::Cards(cards));
             }
-        }
-        WorkerCommand::IngestSnapshot(snap) => {
-            if snap.is_internal || snap.items.is_empty() {
-                return;
-            }
-            let raw_items: Vec<Vec<RawRepresentation>> = snap
-                .items
-                .into_iter()
-                .map(|item| {
-                    item.into_iter()
-                        .map(|rep| RawRepresentation {
-                            uti: rep.uti,
-                            bytes: rep.bytes,
+            WorkerCommand::LoadPictures { thumbs, icons } => {
+                let read = |hashes: Vec<ContentHash>| {
+                    hashes
+                        .into_iter()
+                        .map(|h| {
+                            let bytes = self.store.blobs().get_thumb(h).ok().flatten();
+                            (h, bytes.map(Arc::from))
                         })
                         .collect()
-                })
-                .collect();
-            let source_app = snap.source_app.map(|a| IngestSourceApp {
-                bundle_id: a.bundle_id,
-                name: a.name,
-                accent_argb: None,
-                icon_png: a.icon_png,
-            });
-            let privacy = store.load_privacy_policy().unwrap_or_default();
-            if let Ok(IngestOutcome::Stored { .. }) = ingest_clipboard_items(
-                store,
-                &raw_items,
-                source_app.as_ref(),
-                &privacy,
-                device_id,
-                clock,
-                &IngestOptions::default(),
-            ) {
-                if let Some(ref sb) = *sync {
-                    sb.trigger_sync_now();
-                }
-                send_event(ev_tx, waker, WorkerEvent::StoreMutated);
-            }
-        }
-        WorkerCommand::PreparePaste {
-            id,
-            plain_only,
-            target_pid,
-        } => {
-            let Ok(Some(item)) = store.get_item(id) else {
-                return;
-            };
-            let mut reps = Vec::new();
-            if plain_only {
-                let bytes = item
-                    .representations
-                    .iter()
-                    .find(|r| r.uti == "public.utf8-plain-text" || r.mime == "text/plain")
-                    .and_then(|r| {
-                        load_blob_or_lazy_fetch(
-                            store,
-                            sync.as_ref(),
-                            r.blob_hash,
-                            MAX_FETCH_BLOB_BYTES,
-                        )
-                    })
-                    .unwrap_or_else(|| item.preview_text.as_bytes().to_vec());
-                reps.push(shelf_platform::ClipboardRepresentation {
-                    uti: "public.utf8-plain-text".to_owned(),
-                    bytes,
+                };
+                self.out.send(WorkerEvent::Pictures {
+                    thumbs: read(thumbs),
+                    icons: read(icons),
                 });
-            } else {
-                for rep in &item.representations {
-                    if rep.uti == shelf_platform::SHELF_INTERNAL_UTI {
-                        continue;
-                    }
-                    if let Some(bytes) = load_blob_or_lazy_fetch(
-                        store,
-                        sync.as_ref(),
-                        rep.blob_hash,
-                        MAX_FETCH_BLOB_BYTES,
-                    ) {
-                        reps.push(shelf_platform::ClipboardRepresentation {
-                            uti: rep.uti.clone(),
-                            bytes,
-                        });
-                    }
-                }
-                if reps.is_empty() {
-                    reps.push(shelf_platform::ClipboardRepresentation {
-                        uti: "public.utf8-plain-text".to_owned(),
-                        bytes: item.preview_text.as_bytes().to_vec(),
-                    });
+            }
+            WorkerCommand::IngestSnapshot(snap) => self.ingest(snap),
+            WorkerCommand::PreparePaste { id, plain_only } => {
+                let answer = self.prepare_paste(id, plain_only);
+                self.out.send(WorkerEvent::Paste { id, answer });
+            }
+            WorkerCommand::StartTimer { timer, after_ms } => {
+                let at = self.clock.now_unix_ms().saturating_add(after_ms);
+                self.timers.push((at, timer));
+            }
+            WorkerCommand::ToggleSaved { id, saved } => {
+                if self.store.set_saved(id, saved, self.clock.as_ref()).is_ok() {
+                    self.sync_soon();
                 }
             }
-            send_event(ev_tx, waker, WorkerEvent::PasteReady { reps, target_pid });
-        }
-        WorkerCommand::ToggleSaved { id, saved } => {
-            if store.set_saved(id, saved, clock).is_ok() {
-                if let Some(ref sb) = *sync {
-                    sb.trigger_sync_now();
+            WorkerCommand::DeleteItem { id } => {
+                if matches!(self.store.hide_item(id, self.clock.as_ref()), Ok(true)) {
+                    let at = self.clock.now_unix_ms() + UNDO_WINDOW_MS + ERASE_GRACE_MS;
+                    self.erasures.push((at, id));
                 }
-                send_event(ev_tx, waker, WorkerEvent::StoreMutated);
             }
-        }
-        WorkerCommand::DeleteItem { id } => {
-            if store.tombstone(id, clock).is_ok() {
-                if let Some(ref sb) = *sync {
-                    sb.trigger_sync_now();
-                }
-                send_event(ev_tx, waker, WorkerEvent::StoreMutated);
+            WorkerCommand::RestoreItem { id } => {
+                self.erasures.retain(|(_, pending)| *pending != id);
+                drop(self.store.restore_item(id));
             }
-        }
-        WorkerCommand::StartFetch { id } => match sync.as_ref() {
-            Some(sb) => sb.start_fetch(id),
-            None => send_event(
-                ev_tx,
-                waker,
-                WorkerEvent::FetchUpdate {
+            WorkerCommand::StartFetch { id } => match &self.sync {
+                Some(sync) => sync.start_fetch(id),
+                None => self.out.send(WorkerEvent::FetchUpdate {
                     id,
                     state: FetchState::Offline,
-                },
-            ),
-        },
-        WorkerCommand::CancelFetch { id } => {
-            if let Some(sb) = sync.as_ref() {
-                sb.cancel_fetch(id);
+                }),
+            },
+            WorkerCommand::CancelFetch { id } => {
+                if let Some(sync) = &self.sync {
+                    sync.cancel_fetch(id);
+                }
+            }
+            WorkerCommand::LoadFullPreview { id } => self.load_preview(id),
+            WorkerCommand::UpdateAgentPolicy(policy) => {
+                drop(self.store.save_agent_policy(&policy));
+                self.emit_status();
+            }
+            WorkerCommand::RefreshStatus => {
+                self.reconcile_sync();
+                self.emit_status();
+            }
+            WorkerCommand::TrimMemory => drop(self.store.trim_memory()),
+            WorkerCommand::Shutdown => {}
+        }
+    }
+
+    /// Reads `span` in chunks, so asking for all of history never holds all of it at once.
+    fn read(
+        &mut self,
+        search: &Search,
+        span: Range<usize>,
+        detail: &Range<usize>,
+    ) -> Option<(Vec<Row>, bool, u64)> {
+        let parsed = search.parse();
+        let mut rows = Vec::new();
+        let mut at = span.start;
+        loop {
+            let want = READ_CHUNK.min(span.end.saturating_sub(at));
+            let page = self.store.search(&parsed, want, at).ok()?;
+            let got = page.items.len();
+            for (index, item) in (at..).zip(&page.items) {
+                rows.push(Row {
+                    id: item.id,
+                    recency_ms: item.updated_at_ms,
+                    width: card_width(item),
+                    card: detail.contains(&index).then(|| Box::new(self.card(item))),
+                });
+            }
+            at += got;
+            if got < want || at >= span.end {
+                self.highlighter.shrink_idle();
+                return Some((rows, got < want, page.total_active));
             }
         }
-        WorkerCommand::LoadFullPreview { id } => {
-            let Ok(Some(item)) = store.get_item(id) else {
-                return;
-            };
-            if item.kind == ContentKind::Image {
-                // Prefer full raster image when reasonably sized (<= 8 MiB), lazily pulling from
-                // paired peers if needed, else fall back to the pre-rendered WebP thumbnail.
-                let full_bytes = item
-                    .representations
-                    .iter()
-                    .find(|r| {
-                        matches!(
-                            r.mime.as_str(),
-                            "image/png" | "image/jpeg" | "image/webp" | "image/gif"
-                        ) && r.byte_size <= MAX_PREVIEW_IMAGE_BYTES
-                    })
-                    .and_then(|r| {
-                        load_blob_or_lazy_fetch(
-                            store,
-                            sync.as_ref(),
-                            r.blob_hash,
-                            MAX_PREVIEW_IMAGE_BYTES,
-                        )
-                    })
-                    .or_else(|| {
-                        if let ItemDetails::Image(ref meta) = item.details {
-                            meta.thumb_hash
-                                .and_then(|h| store.blobs().get_thumb(h).ok().flatten())
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(bytes) = full_bytes {
-                    send_event(
-                        ev_tx,
-                        waker,
-                        WorkerEvent::FullImagePreviewLoaded {
-                            id,
-                            bytes: Arc::<[u8]>::from(bytes),
-                        },
-                    );
-                }
-                return;
-            }
+    }
 
+    fn card(&mut self, item: &ClipItem) -> CardItem {
+        CardItem::from_clip(item, &mut self.highlighter)
+    }
+
+    fn ingest(&mut self, snap: ClipboardSnapshot) {
+        if snap.is_internal || snap.items.is_empty() {
+            return;
+        }
+        let raw_items: Vec<Vec<RawRepresentation>> = snap
+            .items
+            .into_iter()
+            .map(|item| {
+                item.into_iter()
+                    .map(|rep| RawRepresentation {
+                        uti: rep.uti,
+                        bytes: rep.bytes,
+                    })
+                    .collect()
+            })
+            .collect();
+        let source_app = snap.source_app.map(|a| IngestSourceApp {
+            bundle_id: a.bundle_id,
+            name: a.name,
+            accent_argb: None,
+            icon_png: a.icon_png,
+        });
+        let privacy = self.store.load_privacy_policy().unwrap_or_default();
+        if let Ok(IngestOutcome::Stored { .. }) = ingest_clipboard_items(
+            &mut self.store,
+            &raw_items,
+            source_app.as_ref(),
+            &privacy,
+            &self.device_id,
+            self.clock.as_ref(),
+            &IngestOptions::default(),
+        ) {
+            self.sync_soon();
+            self.out.send(WorkerEvent::StoreMutated);
+        }
+    }
+
+    /// Everything needed to put `id` on the clipboard, or why that cannot be done.
+    fn prepare_paste(&self, id: ItemId, plain_only: bool) -> PasteAnswer {
+        let Ok(Some(item)) = self.store.get_item(id) else {
+            return PasteAnswer::Gone;
+        };
+        if item.deleted_at_ms.is_some() {
+            return PasteAnswer::Gone;
+        }
+        let mut by_item: BTreeMap<u32, Vec<&RepresentationMeta>> = BTreeMap::new();
+        for rep in &item.representations {
+            by_item.entry(rep.item_index).or_default().push(rep);
+        }
+        if plain_only {
+            let texts: Vec<&RepresentationMeta> = by_item
+                .values()
+                .filter_map(|reps| plain_text_of(reps.iter().copied()))
+                .collect();
+            if texts.is_empty() {
+                return PasteAnswer::NoPlainText;
+            }
+            let mut lines = Vec::with_capacity(texts.len());
+            for rep in texts {
+                let Ok(Some(bytes)) = self.store.blobs().get_blob(rep.blob_hash) else {
+                    return PasteAnswer::NotHere;
+                };
+                lines.push(shelf_store::ingest::decode_text(&rep.uti, &bytes));
+            }
+            return PasteAnswer::Ready(vec![vec![ClipboardRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: lines.join("\n").into_bytes(),
+            }]]);
+        }
+        if self.store.item_presence(&item) != ItemPresence::Here {
+            return PasteAnswer::NotHere;
+        }
+        let mut items = Vec::with_capacity(by_item.len());
+        for reps in by_item.values() {
+            let mut out = Vec::with_capacity(reps.len());
+            for rep in reps {
+                if rep.uti == shelf_platform::SHELF_INTERNAL_UTI {
+                    continue;
+                }
+                let Ok(Some(bytes)) = self.store.blobs().get_blob(rep.blob_hash) else {
+                    return PasteAnswer::NotHere;
+                };
+                out.push(ClipboardRepresentation {
+                    uti: rep.uti.clone(),
+                    bytes,
+                });
+            }
+            if !out.is_empty() {
+                items.push(out);
+            }
+        }
+        if items.is_empty() {
+            return PasteAnswer::NotHere;
+        }
+        PasteAnswer::Ready(items)
+    }
+
+    fn load_preview(&mut self, id: ItemId) {
+        let Ok(Some(item)) = self.store.get_item(id) else {
+            return;
+        };
+        if item.kind == ContentKind::Image {
             let full = item
                 .representations
                 .iter()
                 .find(|r| {
                     matches!(
-                        r.uti.as_str(),
-                        "public.utf8-plain-text"
-                            | "public.plain-text"
-                            | "public.text"
-                            | "public.url"
-                            | "public.file-url"
-                    )
+                        r.mime.as_str(),
+                        "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                    ) && r.byte_size <= MAX_PREVIEW_IMAGE_BYTES
                 })
-                .and_then(|r| {
-                    let prefix = match store
-                        .blobs()
-                        .get_blob_prefix(r.blob_hash, MAX_PREVIEW_TEXT_BYTES)
-                        .ok()
-                        .flatten()
-                    {
-                        Some(p) => Some(p),
-                        None => {
-                            if let Some(sb) = sync.as_ref()
-                                && sb.fetch_blob(r.blob_hash, MAX_FETCH_BLOB_BYTES)
-                            {
-                                store
-                                    .blobs()
-                                    .get_blob_prefix(r.blob_hash, MAX_PREVIEW_TEXT_BYTES)
-                                    .ok()
-                                    .flatten()
-                            } else {
-                                None
-                            }
-                        }
-                    };
-                    prefix.map(|(b, truncated)| {
-                        let mut text = shelf_store::ingest::decode_text(&r.uti, &b);
-                        if truncated {
-                            text.push_str("\n\n… (preview truncated at 64 KiB)");
-                        }
-                        text
-                    })
-                })
-                .unwrap_or(item.preview_text);
-            send_event(
-                ev_tx,
-                waker,
-                WorkerEvent::FullTextPreviewLoaded { id, text: full },
-            );
+                .and_then(|r| self.store.blobs().get_blob(r.blob_hash).ok().flatten());
+            let thumb = || match item.details {
+                ItemDetails::Image(ref meta) => meta
+                    .thumb_hash
+                    .and_then(|h| self.store.blobs().get_thumb(h).ok().flatten()),
+                _ => None,
+            };
+            if let Some(bytes) = full.or_else(thumb) {
+                self.out.send(WorkerEvent::FullImagePreviewLoaded {
+                    id,
+                    bytes: Arc::from(bytes),
+                });
+            }
+            return;
         }
-        WorkerCommand::UpdateAgentPolicy(policy) => {
-            drop(store.save_agent_policy(&policy));
-            emit_status(store, ipc_listening, sync.is_some(), ev_tx, waker);
+
+        let Some(rep) = plain_text_of(&item.representations) else {
+            return;
+        };
+        let Ok(Some((bytes, truncated))) = self
+            .store
+            .blobs()
+            .get_blob_prefix(rep.blob_hash, MAX_PREVIEW_TEXT_BYTES)
+        else {
+            return;
+        };
+        let mut text = shelf_store::ingest::decode_text(&rep.uti, &bytes);
+        if truncated {
+            text.push_str("\n\nOnly the first 64 KB is shown here. Pasting uses all of it.");
         }
-        WorkerCommand::RefreshStatus => {
-            reconcile_sync_runtime(store, data_dir, device_id, ev_tx, waker, sync);
-            emit_status(store, ipc_listening, sync.is_some(), ev_tx, waker);
+        let code = if let ItemDetails::Code(ref meta) = item.details {
+            Some(highlight_code(&text, meta.language, &mut self.highlighter))
+        } else {
+            None
+        };
+        self.out
+            .send(WorkerEvent::FullTextPreviewLoaded { id, text, code });
+    }
+
+    fn sync_soon(&self) {
+        if let Some(sync) = &self.sync {
+            sync.trigger_sync_now();
         }
-        WorkerCommand::TrimMemory => {
-            drop(store.trim_memory());
+    }
+
+    fn reconcile_sync(&mut self) {
+        let peers = self.store.list_sync_peers(false).map_or(0, |l| l.len());
+        if peers > 0 && self.sync.is_none() {
+            let changed = self.out.clone();
+            let on_mutation = Arc::new(move || changed.send(WorkerEvent::StoreMutated));
+            let fetched = self.out.clone();
+            let on_fetch =
+                Arc::new(move |id, state| fetched.send(WorkerEvent::FetchUpdate { id, state }));
+            match SyncBridge::start(
+                self.data_dir.clone(),
+                self.device_id.clone(),
+                on_mutation,
+                on_fetch,
+            ) {
+                Ok(bridge) => self.sync = Some(bridge),
+                Err(err) => eprintln!("shelf-desktop: could not start sync node ({err})"),
+            }
+        } else if peers == 0
+            && let Some(mut bridge) = self.sync.take()
+        {
+            bridge.shutdown();
         }
-        WorkerCommand::SchedulePasteTick | WorkerCommand::Shutdown => {}
+    }
+
+    fn emit_status(&self) {
+        let Ok(stats) = self.store.stats() else {
+            return;
+        };
+        self.out.send(WorkerEvent::StatusUpdated {
+            stats,
+            agent_policy: self.store.load_agent_policy().unwrap_or_default(),
+            accessibility_granted: check_accessibility(),
+            login_item_enabled: matches!(
+                rune::login_item::status(),
+                rune::login_item::LoginItemStatus::Enabled
+            ),
+            ipc_listening: self.ipc.is_some(),
+            sync_peer_count: self.store.list_sync_peers(false).map_or(0, |l| l.len()),
+            sync_active: self.sync.is_some(),
+        });
     }
 }
 
-fn emit_status(
-    store: &ShelfStore,
-    ipc_listening: bool,
-    sync_active: bool,
-    ev_tx: &Sender<WorkerEvent>,
-    waker: &Mutex<Option<Waker>>,
-) {
-    let Ok(stats) = store.stats() else {
-        return;
+/// Whether a newer search is already waiting, which makes this one's answer worthless.
+fn is_overtaken(cmd: &WorkerCommand, waiting: &VecDeque<WorkerCommand>) -> bool {
+    let WorkerCommand::Query { generation, .. } = cmd else {
+        return false;
     };
-    let agent_policy = store.load_agent_policy().unwrap_or_default();
-    let accessibility_granted = check_accessibility();
-    let login_item_enabled = matches!(
-        rune::login_item::status(),
-        rune::login_item::LoginItemStatus::Enabled
-    );
-    let sync_peer_count = store.list_sync_peers(false).map_or(0, |list| list.len());
-    send_event(
-        ev_tx,
-        waker,
-        WorkerEvent::StatusUpdated {
-            stats,
-            agent_policy,
-            accessibility_granted,
-            login_item_enabled,
-            ipc_listening,
-            sync_peer_count,
-            sync_active,
-        },
-    );
+    waiting
+        .iter()
+        .any(|w| matches!(w, WorkerCommand::Query { generation: g, .. } if g > generation))
+}
+
+/// The representation that reads as text, preferring real text over an address.
+fn plain_text_of<'a>(
+    reps: impl IntoIterator<Item = &'a RepresentationMeta>,
+) -> Option<&'a RepresentationMeta> {
+    const TEXT: [&str; 7] = [
+        "public.utf8-plain-text",
+        "public.plain-text",
+        "public.text",
+        "public.utf16-plain-text",
+        "public.utf16-external-plain-text",
+        "public.url",
+        "public.file-url",
+    ];
+    reps.into_iter()
+        .filter_map(|rep| Some((TEXT.iter().position(|uti| *uti == rep.uti)?, rep)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, rep)| rep)
+}
+
+fn counts(store: &ShelfStore) -> Option<(u64, u64)> {
+    store
+        .stats()
+        .ok()
+        .map(|s| (s.active_items, s.tombstoned_items))
 }

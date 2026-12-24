@@ -3,20 +3,22 @@
 //! `Space` quick preview, and Settings drawer.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use rune::{
-    Color, Cx, El, InputMode, IntoTextStr, ScrollSpec, SurfaceFit, SystemMaterial, TextStyle, Tx,
-    col, el, row, text, text_input,
+    Color, Cx, El, InputMode, IntoTextStr, ScrollSpec, Span, SurfaceFit, SystemMaterial, TextStyle,
+    Tx, col, el, row, text, text_input,
 };
 use shelf_protocol::{ContentKind, ItemDetails};
 
-use crate::model::{CardItem, FilterTab};
-use crate::state::ShelfState;
+use crate::list::Slot;
+use crate::model::{CardItem, FilterTab, SharedSpans};
+use crate::notice::Notice;
+use crate::state::{Panel, ShelfState};
 use crate::theme::{
     CARD_GAP, CARD_HEIGHT, CARD_RADIUS, CARD_WIDTH, Palette, color_from_argb, format_bytes,
-    format_count, header_tint,
+    format_count, format_relative_time, header_tint,
 };
-use crate::worker::WorkerCommand;
 
 #[inline]
 fn sans(content: impl IntoTextStr, size: f32, weight: f32, color: Color) -> El {
@@ -32,10 +34,49 @@ fn mono(content: impl IntoTextStr, size: f32, weight: f32, color: Color) -> El {
         .color(color)
 }
 
+/// The syntax colours for this theme, or none.
+fn spans_for(spans: Option<&SharedSpans>, dark: bool) -> Rc<[Span]> {
+    spans.map_or_else(
+        || Rc::from([]),
+        |(on_dark, on_light)| Rc::clone(if dark { on_dark } else { on_light }),
+    )
+}
+
+/// The one line shown after the shelf has gone.
+fn notice_bar(s: &ShelfState, p: Palette) -> El {
+    let mut bar = row()
+        .key("notice-bar")
+        .w_full()
+        .h_full()
+        .px(16.0)
+        .gap(12.0)
+        .center_y()
+        .fill(p.modal_bg);
+    if let Some(notice) = &s.notice {
+        bar = bar
+            .child(sans(notice.text(), 13.0, 400.0, p.text))
+            .child(el().grow(1.0));
+        if let Some(action) = notice.action() {
+            bar = bar.child(
+                row()
+                    .key("notice-action")
+                    .label(action)
+                    .on_press(ShelfState::open_accessibility_settings)
+                    .child(sans(action, 13.0, 500.0, p.accent)),
+            );
+        }
+    }
+    bar
+}
+
 /// Root Rune view function rendered at 60/120 Hz on Metal.
 pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     let dark = cx.system_dark();
     let p = Palette::for_mode(dark);
+
+    if s.panel == Panel::NoticeBar {
+        return notice_bar(s, p);
+    }
 
     let mut root = el()
         .key("shelf-root")
@@ -57,7 +98,7 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
         );
 
     if s.preview_open
-        && let Some(item) = s.selected_item()
+        && let Some(item) = s.list.selected_card()
     {
         root = root.child(preview_overlay(s, item, p, dark));
     } else if s.settings_open {
@@ -101,9 +142,7 @@ fn top_bar(s: &ShelfState, p: Palette) -> El {
                 .input_mode(InputMode::Search)
                 .placeholder(placeholder_text, p.text_muted)
                 .on_edit(|st: &mut ShelfState| &mut st.search_edit)
-                .on_input_change(|st: &mut ShelfState, tx: &mut Tx| {
-                    st.on_search_changed(tx);
-                }),
+                .on_input_change(ShelfState::search_if_edited),
         );
 
     if !s.search_edit.text.is_empty() {
@@ -171,15 +210,7 @@ fn top_bar(s: &ShelfState, p: Palette) -> El {
         } else {
             p.chip_bg
         })
-        .on_press(|st: &mut ShelfState, _tx: &mut Tx| {
-            st.settings_open = !st.settings_open;
-            st.preview_open = false;
-            if st.settings_open
-                && let Some(ref worker) = st.worker
-            {
-                worker.send(WorkerCommand::RefreshStatus);
-            }
-        })
+        .on_press(ShelfState::toggle_settings)
         .child(sans(
             "Settings",
             12.0,
@@ -204,7 +235,7 @@ fn top_bar(s: &ShelfState, p: Palette) -> El {
 }
 
 fn card_strip(s: &ShelfState, p: Palette, dark: bool) -> El {
-    if s.items.is_empty() {
+    if s.list.is_empty() {
         let msg = if s.search_edit.text.is_empty() {
             "Copy anything — text, code, links, colours, images, or files — to see it here."
         } else {
@@ -231,17 +262,27 @@ fn card_strip(s: &ShelfState, p: Palette, dark: bool) -> El {
                 .h(CARD_HEIGHT)
                 .gap(CARD_GAP)
                 .virtual_cols(
-                    s.items.len(),
+                    s.list.len(),
                     CARD_WIDTH + CARD_GAP,
-                    |st: &ShelfState, i| Cow::Borrowed(st.items[i].id_key.as_str()),
+                    |st: &ShelfState, i| Cow::Owned(st.list.slots()[i].id.to_string()),
                     move |st: &ShelfState, i| render_card(st, i, p, dark),
-                ),
+                )
+                .virtual_rows_version(s.list.order_version())
+                .virtual_rows_append_only()
+                .on_visible_rows(|st: &mut ShelfState, range| {
+                    st.on_visible(range);
+                    false
+                }),
         )
 }
 
 fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
-    let item = &s.items[idx];
-    let selected = idx == s.selected_idx;
+    let slot = &s.list.slots()[idx];
+    let id = slot.id;
+    let selected = s.list.selected() == Some(id);
+    let Some(item) = slot.card.as_deref() else {
+        return el().key(id.to_string()).size(slot.width, CARD_HEIGHT);
+    };
 
     let tint = header_tint(item.accent_argb, item.is_agent, dark);
     let badge_slot = if idx < 9 {
@@ -254,7 +295,7 @@ fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
         None
     };
 
-    let icon_el = if let Some(icon_img) = item.icon_hash.and_then(|h| s.app_icons.get(&h)) {
+    let icon_el = if let Some(icon_img) = item.icon_hash.and_then(|h| s.icons.get(h)) {
         el().size(18.0, 18.0)
             .radius(4.0)
             .pixels_fit(icon_img.pixels(), SurfaceFit::Fit)
@@ -284,7 +325,12 @@ fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
                 .shrink()
                 .gap(1.0)
                 .child(sans(item.source_name.as_str(), 12.0, 600.0, p.text).truncate())
-                .child(sans(item.relative_time.as_str(), 10.0, 400.0, p.text_muted)),
+                .child(sans(
+                    format_relative_time(slot.recency_ms, s.now_ms),
+                    10.0,
+                    400.0,
+                    p.text_muted,
+                )),
         );
 
     if item.is_agent {
@@ -308,7 +354,7 @@ fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
         )));
     }
 
-    let body = render_card_body(s, item, p, dark);
+    let body = render_card_body(s, slot, item, p, dark);
 
     let footer = row()
         .w_full()
@@ -318,7 +364,7 @@ fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
         .child(sans(item.footer_badge.as_str(), 10.5, 400.0, p.text_muted).truncate());
 
     col()
-        .key(item.id_key.as_str())
+        .key(id.to_string())
         .size(CARD_WIDTH, CARD_HEIGHT)
         .radius(CARD_RADIUS)
         .clip_rounded(CARD_RADIUS)
@@ -335,20 +381,13 @@ fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
                 p.card_border
             },
         )
-        .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
-            if st.selected_idx == idx {
-                st.paste_index(idx, false, tx);
-            } else {
-                st.selected_idx = idx;
-                tx.haptic(rune::Haptic::Selection);
-            }
-        })
+        .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.click_card(id, tx))
         .child(header)
         .child(body)
         .child(footer)
 }
 
-fn render_card_body(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> El {
+fn render_card_body(s: &ShelfState, slot: &Slot, item: &CardItem, p: Palette, dark: bool) -> El {
     let body_h = CARD_HEIGHT - 38.0 - 26.0;
 
     match &item.details {
@@ -372,7 +411,7 @@ fn render_card_body(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> 
                 .child(mono(c.to_hsl_css(), 10.5, 400.0, fg_sub))
         }
         ItemDetails::Image(meta) => {
-            if let Some(img) = meta.thumb_hash.and_then(|h| s.thumbs.get(&h)) {
+            if let Some(img) = meta.thumb_hash.and_then(|h| s.thumbs.get(h)) {
                 el().w_full()
                     .h(body_h)
                     .fill(p.code_bg)
@@ -394,11 +433,7 @@ fn render_card_body(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> 
             }
         }
         ItemDetails::Code(meta) => {
-            let spans = if dark {
-                item.code_spans_dark.clone()
-            } else {
-                item.code_spans_light.clone()
-            };
+            let spans = spans_for(slot.spans.as_ref(), dark);
             col()
                 .w_full()
                 .h(body_h)
@@ -525,8 +560,9 @@ fn render_card_body(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> 
 }
 
 fn footer_hints(s: &ShelfState, p: Palette) -> El {
-    let left_status = if let Some(ref toast) = s.status_toast {
-        toast.as_str()
+    let notice = s.notice.as_ref().map(Notice::text);
+    let left_status = if let Some(ref notice) = notice {
+        notice.as_str()
     } else if cfg!(target_os = "macos") {
         "↩ Paste  ·  ⇧↩ Plain  ·  Space Preview  ·  ⌘S Save  ·  ⌘⌫ Delete  ·  ⌘1–9 Quick Paste  ·  Esc Close"
     } else {
@@ -537,10 +573,10 @@ fn footer_hints(s: &ShelfState, p: Palette) -> El {
         .w_full()
         .h(18.0)
         .center_y()
-        .child(sans(left_status, 11.0, 400.0, p.text_muted))
+        .child(sans(left_status.to_owned(), 11.0, 400.0, p.text_muted))
         .child(el().grow(1.0))
         .child(sans(
-            format!("{} shown", s.items.len()),
+            format!("{} shown", s.list.len()),
             11.0,
             500.0,
             p.text_muted,
@@ -551,7 +587,7 @@ fn preview_overlay(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> E
     let preview_body = if item.kind == ContentKind::Image {
         let img_opt = s.preview_image.as_ref().or_else(|| {
             if let ItemDetails::Image(ref m) = item.details {
-                m.thumb_hash.and_then(|h| s.thumbs.get(&h))
+                m.thumb_hash.and_then(|h| s.thumbs.get(h))
             } else {
                 None
             }
@@ -579,21 +615,11 @@ fn preview_overlay(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> E
             .preview_full_text
             .as_deref()
             .unwrap_or(item.body_preview.as_str());
-        let spans = if item.kind == ContentKind::Code {
-            if s.preview_full_text.is_some() {
-                if dark {
-                    s.preview_spans_dark.clone()
-                } else {
-                    s.preview_spans_light.clone()
-                }
-            } else if dark {
-                item.code_spans_dark.clone()
-            } else {
-                item.code_spans_light.clone()
-            }
-        } else {
-            std::rc::Rc::from([])
-        };
+        let on_card = s
+            .list
+            .selected_index()
+            .and_then(|at| s.list.slots()[at].spans.as_ref());
+        let spans = spans_for(s.preview_spans.as_ref().or(on_card), dark);
 
         let text_el = if item.kind == ContentKind::Code {
             text(body)
@@ -779,10 +805,7 @@ fn settings_overlay(s: &ShelfState, p: Palette) -> El {
                     s.agent_policy.allow_read,
                     p,
                     |st, _tx| {
-                        st.agent_policy.allow_read = !st.agent_policy.allow_read;
-                        if let Some(ref w) = st.worker {
-                            w.send(WorkerCommand::UpdateAgentPolicy(st.agent_policy.clone()));
-                        }
+                        st.update_agent_policy(|p| p.allow_read = !p.allow_read);
                     },
                 ))
                 .child(toggle_row(
@@ -792,11 +815,10 @@ fn settings_overlay(s: &ShelfState, p: Palette) -> El {
                     |st, _tx| {
                         let next = !(st.agent_policy.allow_put
                             && st.agent_policy.allow_live_clipboard_write);
-                        st.agent_policy.allow_put = next;
-                        st.agent_policy.allow_live_clipboard_write = next;
-                        if let Some(ref w) = st.worker {
-                            w.send(WorkerCommand::UpdateAgentPolicy(st.agent_policy.clone()));
-                        }
+                        st.update_agent_policy(|p| {
+                            p.allow_put = next;
+                            p.allow_live_clipboard_write = next;
+                        });
                     },
                 )),
         )

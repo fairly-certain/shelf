@@ -11,6 +11,9 @@ use rune_highlights::Token;
 pub(crate) const SHELF_HEIGHT: f32 = 336.0;
 /// Default desktop preview window width in logical points.
 pub(crate) const DEFAULT_WIDTH: f32 = 1360.0;
+/// Size of the bar that says one line after the shelf has gone.
+pub(crate) const NOTICE_WIDTH: f32 = 440.0;
+pub(crate) const NOTICE_HEIGHT: f32 = 52.0;
 /// Width of each clipboard card in the horizontal strip.
 pub(crate) const CARD_WIDTH: f32 = 252.0;
 /// Height of each clipboard card in the horizontal strip.

@@ -7,27 +7,35 @@
 
 #![forbid(unsafe_code)]
 
+mod desktop;
 mod fixtures;
+mod list;
 mod model;
+mod notice;
+mod pictures;
 mod state;
 mod sync_bridge;
+#[cfg(test)]
+mod tests;
 mod theme;
 mod ui;
 mod worker;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{
     App, AppSpec, GpuBudget, KeyboardDispatch, PointerDispatch, WindowBackdrop, WindowOptions,
 };
+use shelf_core::SystemClock;
 use shelf_protocol::DeviceId;
 use shelf_store::default_data_dir;
 
-use crate::state::ShelfState;
+use crate::state::{MIN_WIDTH, ShelfState};
 use crate::theme::{DEFAULT_WIDTH, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
 
-fn main() {
+fn spec() -> AppSpec<ShelfState> {
     let mut spec = AppSpec::new(
         "Shelf",
         (DEFAULT_WIDTH, SHELF_HEIGHT),
@@ -38,43 +46,46 @@ fn main() {
     spec.poll = Some(ShelfState::poll);
     spec.fonts = rune_theme_opencode::FONTS;
     spec.families = rune_theme_opencode::FAMILIES;
-    spec.scenes = &[
-        ("default", |s| *s = fixtures::scene_default()),
-        ("files", |s| *s = fixtures::scene_files_and_tokens()),
-        ("preview", |s| *s = fixtures::scene_preview()),
-        ("preview-image", |s| *s = fixtures::scene_preview_image()),
-        ("settings", |s| *s = fixtures::scene_settings()),
-        ("empty", |s| *s = fixtures::scene_empty()),
-    ];
+    spec.scenes = fixtures::SCENES;
+    spec
+}
 
-    // Let Rune handle headless fixture/snapshot flags before spawning live worker/IPC handles.
+/// The app with everything that decides how it behaves. Headless runs use exactly this, so a
+/// script can press keys and be believed.
+fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd+shift+b"
+    } else {
+        "ctrl+shift+b"
+    };
+    App::new(spec)
+        .global_shortcut_named(
+            shortcut,
+            "toggle-shelf",
+            "Toggle Shelf clipboard history",
+            ShelfState::toggle_shelf,
+        )
+        .on_clipboard_change(|s: &mut ShelfState, _tx| s.capture_clipboard_on_main_thread())
+        .on_key_capture(ShelfState::handle_key_capture)
+        .on_focus(ShelfState::handle_focus_change)
+        .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
+        .on_active_trim(|s: &mut ShelfState, _tx| s.trim_memory(false))
+        .on_memory_warning(|s: &mut ShelfState, _tx| s.trim_memory(true))
+        .on_close(|s: &mut ShelfState, _tx| s.shut_down())
+        .on_quit(|s: &mut ShelfState, _tx| s.shut_down())
+}
+
+fn main() {
+    let mut spec = spec();
     if rune::is_headless() {
-        rune::run(spec);
+        app(spec).run();
         return;
     }
 
     let start_hidden = std::env::args().any(|a| a == "--hidden");
-
-    #[cfg(target_os = "macos")]
-    let initial_width = {
-        use shelf_platform::DisplayGeometryBackend;
-        shelf_platform::MacDisplayGeometry
-            .active_shelf_bounds(SHELF_HEIGHT)
-            .width
-            .max(900.0)
-    };
-    #[cfg(target_os = "linux")]
-    let initial_width = {
-        use shelf_platform::DisplayGeometryBackend;
-        shelf_platform::LinuxDisplayGeometry
-            .active_shelf_bounds(SHELF_HEIGHT)
-            .width
-            .max(900.0)
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let initial_width = DEFAULT_WIDTH;
-
-    spec.size = (initial_width, SHELF_HEIGHT);
+    let width =
+        state::active_bounds(SHELF_HEIGHT).map_or(DEFAULT_WIDTH, |b| b.width.max(MIN_WIDTH));
+    spec.size = (width, SHELF_HEIGHT);
 
     let opts = WindowOptions::launcher_panel()
         .visible(!start_hidden)
@@ -87,13 +98,7 @@ fn main() {
                 .accepts_first_mouse(true)
         });
 
-    let shortcut_accel = if cfg!(target_os = "macos") {
-        "cmd+shift+b"
-    } else {
-        "ctrl+shift+b"
-    };
-
-    let app = App::new(spec)
+    let app = app(spec)
         .accessory()
         .keep_running()
         .window_options(opts)
@@ -109,35 +114,7 @@ fn main() {
             resident: 12 * 1024 * 1024,
             volatile: 4 * 1024 * 1024,
         }))
-        .rest_after(Duration::from_secs(5))
-        .global_shortcut_named(
-            shortcut_accel,
-            "toggle-shelf",
-            "Toggle Shelf clipboard history",
-            |s: &mut ShelfState, tx| {
-                s.toggle_shelf(tx);
-            },
-        )
-        .on_clipboard_change(|s: &mut ShelfState, _tx| {
-            s.capture_clipboard_on_main_thread();
-        })
-        .on_key_capture(|s: &mut ShelfState, ev, tx| s.handle_key_capture(ev, tx))
-        .on_focus(|s: &mut ShelfState, focused, tx| {
-            s.handle_focus_change(focused, tx);
-        })
-        .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
-        .on_active_trim(|s: &mut ShelfState, _tx| s.trim_memory(false))
-        .on_memory_warning(|s: &mut ShelfState, _tx| s.trim_memory(true))
-        .on_close(|s: &mut ShelfState, _tx| {
-            if let Some(ref mut worker) = s.worker {
-                worker.shutdown();
-            }
-        })
-        .on_quit(|s: &mut ShelfState, _tx| {
-            if let Some(ref mut worker) = s.worker {
-                worker.shutdown();
-            }
-        });
+        .rest_after(Duration::from_secs(5));
 
     #[cfg(not(debug_assertions))]
     let app = app.args([]);
@@ -151,7 +128,7 @@ fn main() {
             "local:linux"
         })
     });
-    let worker = ShelfWorker::spawn(data_dir, device_id)
+    let worker = ShelfWorker::spawn(data_dir, device_id, Arc::new(SystemClock))
         .unwrap_or_else(|e| panic!("failed to spawn shelf-worker: {e}"));
 
     app.init(move || ShelfState::live(worker, handle, !start_hidden))

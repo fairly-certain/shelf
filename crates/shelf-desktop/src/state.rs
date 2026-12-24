@@ -1,31 +1,35 @@
-//! Central UI state, keyboard shortcuts, memory trimming, and main-thread AppKit hand-offs for
-//! `shelf-desktop`.
+//! What Shelf is showing and what each key, click, clip and answer does to it.
 
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::HashSet;
+use std::ops::Range;
 use std::sync::Arc;
 
 use rune::{
     AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
-    OverlayPlacement, Span, TextEdit, Tx, Waker,
+    OverlayPlacement, TextEdit, Tx, Waker,
 };
-use rune_highlights::Highlighter;
 use shelf_core::{AgentPolicy, Clock, SystemClock};
-use shelf_protocol::{ContentHash, ItemDetails, ItemId};
+use shelf_platform::FakePlatform;
+use shelf_protocol::{ContentHash, ItemId};
 use shelf_store::StoreStats;
 
-use crate::model::{CardItem, FilterTab, highlight_code};
-use crate::theme::SHELF_HEIGHT;
-use crate::worker::{ShelfWorker, WorkerCommand, WorkerEvent};
+use crate::desktop::Desktop;
+use crate::list::{PAGE, ResultList, Slot};
+use crate::model::{CodeSpans, FilterTab, SharedSpans};
+use crate::notice::{Notice, UNDO_WINDOW_MS};
+use crate::pictures::Pictures;
+use crate::theme::{NOTICE_HEIGHT, NOTICE_WIDTH, SHELF_HEIGHT};
+use crate::worker::{PasteAnswer, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent};
 
-/// Maximum number of cards loaded per window query (virtualised strip keeps memory flat).
-const QUERY_LIMIT: usize = 60;
-/// Cap on decoded thumbnail `Image` handles retained while open.
-const MAX_CACHED_THUMBS: usize = 24;
-/// Cap on decoded app-icon `Image` handles retained while open.
-const MAX_CACHED_ICONS: usize = 24;
-/// Maximum number of 20 ms focus-transfer checks (~120 ms) before firing `⌘V`.
-const PASTE_FOCUS_MAX_ATTEMPTS: u8 = 6;
+/// Decoded thumbnails held at once, unless more than this are on screen.
+const MAX_THUMBS: usize = 32;
+/// Decoded app icons held at once, unless more than this are on screen.
+const MAX_ICONS: usize = 48;
+/// Cards whose pictures stay ready while hidden, so the next open is complete on its first frame.
+const FIRST_SCREEN: usize = 14;
+/// How often, and how many times, to look again for the app being pasted into.
+const PASTE_CHECK_MS: u64 = 20;
+const PASTE_CHECKS: u8 = 10;
 /// Grace period after showing before `on_focus(false)` may auto-hide the shelf.
 /// On Wayland/GNOME, global shortcut release and initial `xdg_toplevel` map can briefly bounce
 /// focus right after mapping; ignoring focus-loss within this window prevents instant flash-hide.
@@ -35,31 +39,78 @@ const FOCUS_HIDE_GRACE_MS: u64 = 400;
 const FOCUS_HIDE_GRACE_MS: u64 = 150;
 /// Debounce window suppressing accidental duplicate toggle bursts (e.g. shortcut key-repeat).
 const TOGGLE_DEBOUNCE_MS: u64 = 200;
+/// The narrowest the shelf is ever placed.
+pub(crate) const MIN_WIDTH: f32 = 900.0;
 
-#[derive(Debug, Clone, Copy)]
-struct PendingPaste {
-    target_pid: Option<i32>,
-    attempts_left: u8,
+/// What the window is being used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Panel {
+    Hidden,
+    Open,
+    /// A small bar with one line, shown without taking the keyboard from the app in front.
+    NoticeBar,
+}
+
+/// Where a paste has got to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Paste {
+    /// Waiting for the clip's bytes. The panel is still up.
+    Loading(ItemId),
+    /// On the clipboard, panel gone, waiting for the target app to have the keyboard.
+    Leaving {
+        target: Option<i32>,
+        checks_left: u8,
+        may_press_keys: bool,
+    },
+}
+
+/// Which clip a paste key meant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Choice {
+    Selected,
+    Place(usize),
+}
+
+/// A clip that can still be brought back.
+#[derive(Debug)]
+struct Deleted {
+    slot: Slot,
+    until_ms: u64,
+}
+
+/// Which readings of the store are under way.
+#[derive(Debug, Default)]
+struct Readings {
+    /// Counts searches. Answers to older ones are ignored.
+    generation: u64,
+    /// The current search has not answered yet, so what is on screen may not match it.
+    awaiting: bool,
+    refreshing: bool,
+    /// Something changed while a reading was under way.
+    stale: bool,
+    loading_more: bool,
+    /// End was pressed before the last clip had been loaded.
+    seeking_end: bool,
+    searched: Option<Search>,
 }
 
 /// Top-level Shelf desktop application state.
 pub(crate) struct ShelfState {
-    pub(crate) visible: bool,
+    pub(crate) panel: Panel,
     pub(crate) previous_app_pid: Option<i32>,
     pub(crate) search_edit: TextEdit,
     pub(crate) active_filter: FilterTab,
-    pub(crate) selected_idx: usize,
-    pub(crate) items: Vec<CardItem>,
+    pub(crate) list: ResultList,
     pub(crate) total_active: u64,
-    pub(crate) search_request_id: u64,
-    pub(crate) thumbs: HashMap<ContentHash, Image>,
-    pub(crate) app_icons: HashMap<ContentHash, Image>,
+    pub(crate) now_ms: u64,
+    /// Cards overlapping the strip's viewport.
+    pub(crate) on_screen: Range<usize>,
+    pub(crate) thumbs: Pictures,
+    pub(crate) icons: Pictures,
     pub(crate) image_cache: Option<ImageCache>,
-    pub(crate) highlighter: Highlighter,
     pub(crate) preview_open: bool,
     pub(crate) preview_full_text: Option<String>,
-    pub(crate) preview_spans_dark: Rc<[Span]>,
-    pub(crate) preview_spans_light: Rc<[Span]>,
+    pub(crate) preview_spans: Option<SharedSpans>,
     pub(crate) preview_image: Option<Image>,
     pub(crate) settings_open: bool,
     pub(crate) agent_policy: AgentPolicy,
@@ -69,24 +120,30 @@ pub(crate) struct ShelfState {
     pub(crate) ipc_listening: bool,
     pub(crate) sync_peer_count: usize,
     pub(crate) sync_active: bool,
-    pub(crate) status_toast: Option<String>,
+    pub(crate) notice: Option<Notice>,
     pub(crate) worker: Option<ShelfWorker>,
     pub(crate) app_handle: Option<AppHandle<Self>>,
-    last_queried_text: String,
-    last_queried_filter: FilterTab,
-    pending_scroll_reset: bool,
-    pending_paste: Option<PendingPaste>,
+    pub(crate) desktop: Desktop,
+    pub(crate) clock: Arc<dyn Clock>,
+    notice_number: u64,
+    readings: Readings,
+    /// The person has moved the selection since the current search began.
+    chose: bool,
+    waiting_paste: Option<(Choice, bool)>,
+    paste: Option<Paste>,
+    deleted: Vec<Deleted>,
     shown_at_ms: u64,
     last_toggle_ms: u64,
+    has_focus: bool,
     received_focus_since_show: bool,
 }
 
 impl std::fmt::Debug for ShelfState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ShelfState")
-            .field("visible", &self.visible)
-            .field("items_len", &self.items.len())
-            .field("selected_idx", &self.selected_idx)
+            .field("panel", &self.panel)
+            .field("clips", &self.list.len())
+            .field("selected", &self.list.selected())
             .field("active_filter", &self.active_filter)
             .finish_non_exhaustive()
     }
@@ -103,47 +160,43 @@ impl ShelfState {
     #[must_use]
     pub(crate) fn headless_base() -> Self {
         Self {
-            visible: true,
+            panel: Panel::Open,
             previous_app_pid: None,
             search_edit: TextEdit::new(""),
             active_filter: FilterTab::All,
-            selected_idx: 0,
-            items: Vec::new(),
+            list: ResultList::default(),
             total_active: 0,
-            search_request_id: 0,
-            thumbs: HashMap::new(),
-            app_icons: HashMap::new(),
+            now_ms: 0,
+            on_screen: 0..FIRST_SCREEN,
+            thumbs: Pictures::new(MAX_THUMBS),
+            icons: Pictures::new(MAX_ICONS),
             image_cache: None,
-            highlighter: Highlighter::new(),
             preview_open: false,
             preview_full_text: None,
-            preview_spans_dark: Rc::from([]),
-            preview_spans_light: Rc::from([]),
+            preview_spans: None,
             preview_image: None,
             settings_open: false,
             agent_policy: AgentPolicy::default(),
-            stats: Some(StoreStats {
-                active_items: 23_095,
-                saved_items: 14,
-                tombstoned_items: 0,
-                source_apps: 113,
-                sync_ops: 0,
-                db_bytes: 52_617_216,
-            }),
+            stats: None,
             accessibility_granted: true,
             login_item_enabled: false,
             ipc_listening: true,
             sync_peer_count: 0,
             sync_active: false,
-            status_toast: None,
+            notice: None,
             worker: None,
             app_handle: None,
-            last_queried_text: String::new(),
-            last_queried_filter: FilterTab::All,
-            pending_scroll_reset: false,
-            pending_paste: None,
+            desktop: Desktop::fake(&FakePlatform::new()),
+            clock: Arc::new(SystemClock),
+            notice_number: 0,
+            readings: Readings::default(),
+            chose: false,
+            waiting_paste: None,
+            paste: None,
+            deleted: Vec::new(),
             shown_at_ms: 0,
             last_toggle_ms: 0,
+            has_focus: false,
             received_focus_since_show: false,
         }
     }
@@ -156,13 +209,15 @@ impl ShelfState {
         start_visible: bool,
     ) -> Self {
         let mut s = Self::headless_base();
-        s.visible = start_visible;
-        s.stats = None;
+        s.panel = if start_visible {
+            Panel::Open
+        } else {
+            Panel::Hidden
+        };
+        s.desktop = Desktop::native();
         s.worker = Some(worker);
         s.app_handle = Some(app_handle);
-        if start_visible {
-            s.request_query();
-        }
+        s.start_search();
         s
     }
 
@@ -172,9 +227,13 @@ impl ShelfState {
         if let Some(ref worker) = self.worker {
             worker.set_waker(waker);
         }
-        if self.visible {
-            self.position_on_active_display();
+        if self.is_open() {
+            self.place(SHELF_HEIGHT);
         }
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.panel == Panel::Open
     }
 
     /// Called by Rune's `App::on_clipboard_change` strictly on the main thread.
@@ -183,171 +242,578 @@ impl ShelfState {
         // on compositors without data-control, `wl-paste` creates a temporary popup that steals
         // focus from Shelf and bounces `on_focus(false)` back to us.
         #[cfg(target_os = "linux")]
-        if self.visible {
+        if self.is_open() {
             return;
         }
-        if let Some(snap) = read_live_clipboard_on_main_thread()
-            && let Some(ref worker) = self.worker
-        {
-            worker.send(WorkerCommand::IngestSnapshot(snap));
+        if let Some(snap) = self.desktop.read_clipboard() {
+            self.send(WorkerCommand::IngestSnapshot(snap));
         }
     }
 
-    /// Drains background worker events on each Rune poll tick without blocking.
+    /// Takes in everything the worker has answered since the last turn.
     pub(crate) fn poll(&mut self, _t: f64, tx: &mut Tx) -> bool {
-        if self.visible
-            && (self.search_edit.text != self.last_queried_text
-                || self.active_filter != self.last_queried_filter)
-        {
-            self.on_search_changed(tx);
+        if self.is_open() {
+            self.search_if_edited(tx);
         }
         let Some(events) = self.worker.as_ref().map(ShelfWorker::drain_events) else {
             return false;
         };
-        if events.is_empty() {
-            return false;
-        }
         let mut changed = false;
         for ev in events {
-            match ev {
-                WorkerEvent::QueryResult {
-                    request_id,
-                    items,
-                    total_active,
-                    now_ms,
-                    thumb_bytes,
-                    icon_bytes,
-                } => {
-                    if request_id < self.search_request_id {
-                        continue;
-                    }
-                    self.total_active = total_active;
-                    self.items = items
-                        .iter()
-                        .map(|clip| CardItem::from_clip(clip, now_ms, &mut self.highlighter))
-                        .collect();
-                    self.highlighter.shrink_idle();
-                    if self.selected_idx >= self.items.len() {
-                        self.selected_idx = 0;
-                    }
-                    self.load_images_into_cache(thumb_bytes, icon_bytes);
-                    if self.pending_scroll_reset {
-                        self.pending_scroll_reset = false;
-                        tx.scroll_to_instant("strip", 0.0, 0.0);
-                    }
-                    changed = true;
-                }
-                WorkerEvent::StoreMutated => {
-                    if self.visible {
-                        self.request_query();
-                    }
-                }
-                WorkerEvent::ToggleRequested { activation_token } => {
-                    self.toggle_shelf_with_token(activation_token, tx);
-                    changed = true;
-                }
-                WorkerEvent::PasteReady { reps, target_pid } => {
-                    if write_pasteboard_and_activate_on_main_thread(&reps, target_pid) {
-                        self.pending_paste = Some(PendingPaste {
-                            target_pid,
-                            attempts_left: PASTE_FOCUS_MAX_ATTEMPTS,
-                        });
-                        if let Some(ref worker) = self.worker {
-                            worker.send(WorkerCommand::SchedulePasteTick);
-                        }
-                    } else {
-                        self.status_toast = Some("Could not write to clipboard".into());
-                        changed = true;
-                    }
-                }
-                WorkerEvent::PasteTick => {
-                    if let Some(mut pending) = self.pending_paste {
-                        let focused = pending.target_pid.is_none()
-                            || frontmost_pid_on_main_thread() == pending.target_pid;
-                        if focused || pending.attempts_left == 0 {
-                            self.pending_paste = None;
-                            let outcome = send_paste_shortcut_on_main_thread();
-                            self.status_toast = match outcome {
-                                Some(shelf_platform::PasteOutcome::Pasted) => None,
-                                Some(shelf_platform::PasteOutcome::CopiedOnlyNoAccessibility) => {
-                                    Some(
-                                        "Copied to clipboard (grant Accessibility for auto-paste)"
-                                            .into(),
-                                    )
-                                }
-                                None => Some("Copied to clipboard".into()),
-                            };
-                            changed = true;
-                        } else {
-                            pending.attempts_left -= 1;
-                            self.pending_paste = Some(pending);
-                            if let Some(ref worker) = self.worker {
-                                worker.send(WorkerCommand::SchedulePasteTick);
-                            }
-                        }
-                    }
-                }
-                WorkerEvent::FullTextPreviewLoaded { id, text } => {
-                    if let Some(lang) = self.selected_item().filter(|it| it.id == id).map(|it| {
-                        if let ItemDetails::Code(ref m) = it.details {
-                            Some(m.language)
-                        } else {
-                            None
-                        }
-                    }) {
-                        let (dark_spans, light_spans) = match lang {
-                            Some(code_lang) => {
-                                highlight_code(&text, code_lang, &mut self.highlighter)
-                            }
-                            None => (Rc::from([]), Rc::from([])),
-                        };
-                        self.preview_spans_dark = dark_spans;
-                        self.preview_spans_light = light_spans;
-                        self.preview_full_text = Some(text);
-                        changed = true;
-                    }
-                }
-                WorkerEvent::FullImagePreviewLoaded { id, bytes } => {
-                    if self.selected_item().is_some_and(|it| it.id == id)
-                        && let Some(ref cache) = self.image_cache
-                    {
-                        self.preview_image = Some(cache.load(bytes));
-                        changed = true;
-                    }
-                }
-                WorkerEvent::StatusUpdated {
-                    stats,
-                    agent_policy,
-                    accessibility_granted,
-                    login_item_enabled,
-                    ipc_listening,
-                    sync_peer_count,
-                    sync_active,
-                } => {
-                    self.stats = Some(stats);
-                    self.agent_policy = agent_policy;
-                    self.accessibility_granted = accessibility_granted;
-                    self.login_item_enabled = login_item_enabled;
-                    self.ipc_listening = ipc_listening;
-                    self.sync_peer_count = sync_peer_count;
-                    self.sync_active = sync_active;
-                    changed = true;
-                }
-                WorkerEvent::FetchUpdate { id: _, state: _ } => {
-                    changed = true;
-                }
-                WorkerEvent::FatalError(msg) => {
-                    self.status_toast = Some(msg);
-                    changed = true;
-                }
-            }
+            changed |= self.on_event(ev, tx);
         }
-        let _ = tx;
         changed
     }
 
-    /// Global `⌘⇧B` toggle: shows docked at the bottom of the active display, or hides and trims
-    /// decoded textures/SQLite memory immediately.
+    fn on_event(&mut self, ev: WorkerEvent, tx: &mut Tx) -> bool {
+        match ev {
+            WorkerEvent::Results {
+                generation,
+                reading,
+                rows,
+                complete,
+                total_active,
+            } => {
+                if generation != self.readings.generation {
+                    return false;
+                }
+                self.total_active = total_active;
+                self.on_results(reading, rows, complete, tx);
+                true
+            }
+            WorkerEvent::Cards(cards) => {
+                self.list.adopt_cards(cards);
+                self.load_pictures();
+                true
+            }
+            WorkerEvent::Pictures { thumbs, icons } => {
+                if let Some(ref cache) = self.image_cache {
+                    for (hash, bytes) in thumbs {
+                        self.thumbs.admit(cache, hash, bytes);
+                    }
+                    for (hash, bytes) in icons {
+                        self.icons.admit(cache, hash, bytes);
+                    }
+                }
+                self.is_open()
+            }
+            WorkerEvent::StoreMutated => {
+                self.refresh();
+                false
+            }
+            WorkerEvent::ToggleRequested { activation_token } => {
+                self.toggle_shelf_with_token(activation_token, tx);
+                true
+            }
+            WorkerEvent::Paste { id, answer } => {
+                self.on_paste_answer(id, answer, tx);
+                true
+            }
+            WorkerEvent::Due(Timer::PasteCheck) => {
+                self.finish_paste(true, tx);
+                true
+            }
+            WorkerEvent::Due(Timer::NoticeDone(number)) => {
+                if number != self.notice_number {
+                    return false;
+                }
+                self.dismiss_notice();
+                true
+            }
+            WorkerEvent::FullTextPreviewLoaded { id, text, code } => {
+                if self.list.selected() != Some(id) || !self.preview_open {
+                    return false;
+                }
+                self.preview_spans = code.as_ref().map(CodeSpans::share);
+                self.preview_full_text = Some(text);
+                true
+            }
+            WorkerEvent::FullImagePreviewLoaded { id, bytes } => {
+                if self.list.selected() != Some(id) || !self.preview_open {
+                    return false;
+                }
+                self.preview_image = self.image_cache.as_ref().map(|c| c.load(bytes));
+                true
+            }
+            WorkerEvent::StatusUpdated {
+                stats,
+                agent_policy,
+                accessibility_granted,
+                login_item_enabled,
+                ipc_listening,
+                sync_peer_count,
+                sync_active,
+            } => {
+                self.stats = Some(stats);
+                self.agent_policy = agent_policy;
+                self.accessibility_granted = accessibility_granted;
+                self.login_item_enabled = login_item_enabled;
+                self.ipc_listening = ipc_listening;
+                self.sync_peer_count = sync_peer_count;
+                self.sync_active = sync_active;
+                true
+            }
+            WorkerEvent::FetchUpdate { .. } => false,
+            WorkerEvent::FatalError(message) => {
+                self.say(Notice::Fatal(message));
+                true
+            }
+        }
+    }
+
+    // Finding clips.
+
+    fn on_results(
+        &mut self,
+        reading: Reading,
+        rows: Vec<crate::model::Row>,
+        complete: bool,
+        tx: &mut Tx,
+    ) {
+        self.now_ms = self.clock.now_unix_ms();
+        match reading {
+            Reading::New => {
+                self.list.replace(rows, complete);
+                self.readings.awaiting = false;
+                if !self.chose || self.list.selected().is_none() {
+                    self.list.select_first();
+                    self.on_screen = 0..self.on_screen.len();
+                    tx.scroll_to_instant("strip", 0.0, 0.0);
+                }
+            }
+            Reading::Again => {
+                self.readings.refreshing = false;
+                self.list.refresh(rows, complete);
+            }
+            Reading::More => {
+                self.readings.loading_more = false;
+                self.list.append(rows, complete);
+            }
+        }
+        if self.readings.stale {
+            self.readings.stale = false;
+            self.refresh();
+        }
+        if self.readings.seeking_end {
+            self.select_last(tx);
+        }
+        self.settle_window();
+        if reading == Reading::New
+            && let Some((choice, plain)) = self.waiting_paste.take()
+        {
+            self.paste_choice(choice, plain, tx);
+        }
+    }
+
+    /// Loads what the visible part of the strip needs and lets go of what it does not.
+    fn settle_window(&mut self) {
+        let window = self.list.window(&self.on_screen);
+        let ids = self.list.trim_to(&window);
+        if !ids.is_empty() {
+            self.send(WorkerCommand::LoadCards { ids });
+        }
+        self.load_pictures();
+        if self.on_screen.end + PAGE / 2 >= self.list.len() {
+            self.load_more(PAGE);
+        }
+    }
+
+    fn load_pictures(&mut self) {
+        let near = self.on_screen.start.saturating_sub(2)..self.on_screen.end.saturating_add(4);
+        let (thumbs, icons) = self.pictures_in(near);
+        let thumbs = self.thumbs.want(thumbs);
+        let icons = self.icons.want(icons);
+        if !(thumbs.is_empty() && icons.is_empty()) {
+            self.send(WorkerCommand::LoadPictures { thumbs, icons });
+        }
+    }
+
+    fn pictures_in(&self, places: Range<usize>) -> (HashSet<ContentHash>, HashSet<ContentHash>) {
+        let cards = || {
+            let end = places.end.min(self.list.len());
+            let start = places.start.min(end);
+            self.list.slots()[start..end]
+                .iter()
+                .filter_map(|slot| slot.card.as_ref())
+        };
+        (
+            cards().filter_map(|c| c.thumb_hash).collect(),
+            cards().filter_map(|c| c.icon_hash).collect(),
+        )
+    }
+
+    /// The strip reports which cards overlap its viewport.
+    pub(crate) fn on_visible(&mut self, range: Range<usize>) {
+        if self.on_screen != range {
+            self.on_screen = range;
+            self.settle_window();
+        }
+    }
+
+    fn load_more(&mut self, how_many: usize) {
+        let r = &mut self.readings;
+        if self.list.is_complete() || self.list.is_empty() || r.loading_more || r.awaiting {
+            return;
+        }
+        let Some(search) = r.searched.clone() else {
+            return;
+        };
+        r.loading_more = true;
+        let generation = r.generation;
+        let start = self.list.len();
+        let detail = if how_many == PAGE {
+            start..start + PAGE
+        } else {
+            0..0
+        };
+        self.send(WorkerCommand::Query {
+            generation,
+            search,
+            reading: Reading::More,
+            span: start..start.saturating_add(how_many),
+            detail,
+        });
+    }
+
+    fn current_search(&self) -> Search {
+        Search {
+            text: self.search_edit.text.clone(),
+            filter: self.active_filter,
+        }
+    }
+
+    /// Starts a search from the top. Return waits for its answer.
+    pub(crate) fn start_search(&mut self) {
+        let search = self.current_search();
+        self.readings = Readings {
+            generation: self.readings.generation + 1,
+            awaiting: self.worker.is_some(),
+            searched: Some(search.clone()),
+            ..Readings::default()
+        };
+        self.chose = false;
+        self.waiting_paste = None;
+        self.send(WorkerCommand::Query {
+            generation: self.readings.generation,
+            search,
+            reading: Reading::New,
+            span: 0..PAGE,
+            detail: 0..PAGE,
+        });
+    }
+
+    /// Reads the same search again after a change. While hidden there is nothing to hold still, so
+    /// the list simply starts over.
+    fn refresh(&mut self) {
+        if !self.is_open() {
+            self.start_search();
+            return;
+        }
+        if self.readings.awaiting || self.readings.refreshing || self.readings.loading_more {
+            self.readings.stale = true;
+            return;
+        }
+        self.read_again();
+    }
+
+    /// Changes the store, then reads what is on screen again. Answers to readings taken before the
+    /// change are ignored, so a clip just deleted, restored or starred never flickers back.
+    fn change(&mut self, cmd: WorkerCommand) {
+        self.send(cmd);
+        if self.readings.awaiting {
+            let chose = self.chose;
+            self.start_search();
+            self.chose = chose;
+        } else {
+            self.readings.generation += 1;
+            self.readings.stale = false;
+            self.readings.loading_more = false;
+            self.read_again();
+        }
+    }
+
+    fn read_again(&mut self) {
+        let Some(search) = self.readings.searched.clone() else {
+            return;
+        };
+        self.readings.refreshing = true;
+        self.send(WorkerCommand::Query {
+            generation: self.readings.generation,
+            search,
+            reading: Reading::Again,
+            span: 0..self.list.len() + PAGE,
+            detail: self.list.window(&self.on_screen),
+        });
+    }
+
+    /// Searches again if the text or filter differs from the last search.
+    pub(crate) fn search_if_edited(&mut self, tx: &mut Tx) {
+        let edited = self
+            .readings
+            .searched
+            .as_ref()
+            .is_some_and(|s| s.text != self.search_edit.text || s.filter != self.active_filter);
+        if edited || self.readings.searched.is_none() && !self.search_edit.text.is_empty() {
+            self.reset_preview_payload();
+            tx.scroll_to_instant("strip", 0.0, 0.0);
+            self.start_search();
+        }
+    }
+
+    /// Clears the search box and returns to the latest clips.
+    pub(crate) fn clear_search(&mut self, tx: &mut Tx) {
+        self.search_edit = TextEdit::new("");
+        self.search_if_edited(tx);
+    }
+
+    pub(crate) fn set_filter(&mut self, tab: FilterTab, tx: &mut Tx) {
+        self.active_filter = tab;
+        self.search_if_edited(tx);
+    }
+
+    // Choosing one.
+
+    /// Moves the selection by `delta` cards and brings the new one into view.
+    pub(crate) fn move_selection(&mut self, delta: isize, tx: &mut Tx) {
+        if self.list.step(delta).is_some() {
+            self.after_choosing(tx);
+        }
+    }
+
+    pub(crate) fn select(&mut self, id: ItemId, tx: &mut Tx) {
+        if self.list.selected() != Some(id) && self.list.select(id) {
+            self.after_choosing(tx);
+        }
+    }
+
+    fn select_last(&mut self, tx: &mut Tx) {
+        self.readings.seeking_end = !self.list.is_complete();
+        if self.readings.seeking_end {
+            self.load_more(usize::MAX / 2);
+        } else if self
+            .list
+            .select_index(self.list.len().saturating_sub(1))
+            .is_some()
+        {
+            self.after_choosing(tx);
+        }
+    }
+
+    fn after_choosing(&mut self, tx: &mut Tx) {
+        self.chose = true;
+        self.waiting_paste = None;
+        self.reset_preview_payload();
+        if let Some(id) = self.list.selected() {
+            tx.scroll_into_view_in("strip", id.to_string());
+            if self.preview_open {
+                self.send(WorkerCommand::LoadFullPreview { id });
+            }
+        }
+    }
+
+    /// A click selects a card, and a click on the selected one pastes it.
+    pub(crate) fn click_card(&mut self, id: ItemId, tx: &mut Tx) {
+        if self.list.selected() == Some(id) {
+            self.paste_clip(id, false, tx);
+        } else {
+            self.select(id, tx);
+        }
+    }
+
+    // Pasting.
+
+    /// Pastes `choice`, after the search on screen has answered.
+    fn paste_choice(&mut self, choice: Choice, plain: bool, tx: &mut Tx) {
+        self.search_if_edited(tx);
+        if self.readings.awaiting {
+            self.waiting_paste = Some((choice, plain));
+            return;
+        }
+        let id = match choice {
+            Choice::Selected => self.list.selected(),
+            Choice::Place(at) => self.list.slots().get(at).map(|s| s.id),
+        };
+        if let Some(id) = id {
+            self.list.select(id);
+            self.paste_clip(id, plain, tx);
+        }
+    }
+
+    fn paste_clip(&mut self, id: ItemId, plain_only: bool, tx: &mut Tx) {
+        if self.paste.is_some() {
+            return;
+        }
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+        self.dismiss_notice();
+        self.paste = Some(Paste::Loading(id));
+        self.send(WorkerCommand::PreparePaste { id, plain_only });
+    }
+
+    fn on_paste_answer(&mut self, id: ItemId, answer: PasteAnswer, tx: &mut Tx) {
+        // The panel was closed or something else chosen since. Never paste late.
+        if self.paste != Some(Paste::Loading(id)) {
+            return;
+        }
+        self.paste = None;
+        let items = match answer {
+            PasteAnswer::Ready(items) => items,
+            PasteAnswer::NotHere => return self.say(Notice::NothingToPaste),
+            PasteAnswer::NoPlainText => return self.say(Notice::NoPlainText),
+            PasteAnswer::Gone => {
+                self.refresh();
+                return self.say(Notice::ClipIsGone);
+            }
+        };
+        if !self.desktop.write_items(&items) {
+            return self.say(Notice::ClipboardRefused);
+        }
+        let target = self.previous_app_pid;
+        self.hide_shelf(tx);
+        if let Some(pid) = target
+            && self.desktop.front_pid() != Some(pid)
+        {
+            self.desktop.activate(pid);
+        }
+        self.paste = Some(Paste::Leaving {
+            target,
+            checks_left: PASTE_CHECKS,
+            may_press_keys: self.desktop.may_press_keys(),
+        });
+        self.finish_paste(false, tx);
+    }
+
+    /// Presses the paste keys as soon as the target app has the keyboard, and never otherwise.
+    ///
+    /// `waited` is false on the first look, straight after hiding. The window has not left the
+    /// screen yet then, so keys would land in Shelf unless it has already lost focus.
+    fn finish_paste(&mut self, waited: bool, tx: &mut Tx) {
+        let Some(Paste::Leaving {
+            target,
+            checks_left,
+            may_press_keys,
+        }) = self.paste
+        else {
+            return;
+        };
+        let target_in_front = match target {
+            Some(pid) => self.desktop.front_pid() == Some(pid),
+            None => !self.desktop.knows_front_app,
+        };
+        let left = waited || !self.has_focus;
+        if left && (target_in_front || !may_press_keys) {
+            self.paste = None;
+            if !(may_press_keys && self.desktop.press_paste()) {
+                self.show_notice_bar(Notice::MayNotPressKeys, tx);
+            }
+        } else if checks_left == 0 {
+            self.paste = None;
+            self.show_notice_bar(Notice::PasteYourself, tx);
+        } else {
+            self.paste = Some(Paste::Leaving {
+                target,
+                checks_left: checks_left - 1,
+                may_press_keys,
+            });
+            self.start_timer(Timer::PasteCheck, PASTE_CHECK_MS);
+        }
+    }
+
+    // Keeping and deleting.
+
+    /// Toggles Saved / Starred (`⌘S`) on the selected card.
+    pub(crate) fn toggle_saved_selected(&mut self) {
+        let Some((id, saved)) = self.list.selected_card().map(|c| (c.id, !c.is_saved)) else {
+            return;
+        };
+        self.list.edit_card(id, |card| card.is_saved = saved);
+        self.list.hold(id);
+        self.change(WorkerCommand::ToggleSaved { id, saved });
+    }
+
+    /// Takes the selected card away, with ten seconds to change your mind.
+    pub(crate) fn delete_selected(&mut self, tx: &mut Tx) {
+        let Some(id) = self.list.selected() else {
+            return;
+        };
+        let Some(slot) = self.list.remove(id) else {
+            return;
+        };
+        let now = self.clock.now_unix_ms();
+        self.deleted.retain(|d| d.until_ms > now);
+        self.deleted.push(Deleted {
+            slot,
+            until_ms: now + UNDO_WINDOW_MS,
+        });
+        self.after_choosing(tx);
+        self.change(WorkerCommand::DeleteItem { id });
+        self.say(Notice::Deleted);
+    }
+
+    /// Brings back the last clip deleted, if there is still time. Returns whether there was one.
+    fn undo_delete(&mut self, tx: &mut Tx) -> bool {
+        let now = self.clock.now_unix_ms();
+        self.deleted.retain(|d| d.until_ms > now);
+        let Some(Deleted { slot, .. }) = self.deleted.pop() else {
+            return false;
+        };
+        let id = slot.id;
+        if !self.list.contains(id) {
+            self.list.insert(slot);
+        }
+        self.dismiss_notice();
+        self.select(id, tx);
+        self.change(WorkerCommand::RestoreItem { id });
+        true
+    }
+
+    // Saying things.
+
+    fn say(&mut self, notice: Notice) {
+        self.notice_number += 1;
+        if let Some(after_ms) = notice.lasts_ms() {
+            self.start_timer(Timer::NoticeDone(self.notice_number), after_ms);
+        }
+        self.notice = Some(notice);
+    }
+
+    pub(crate) fn dismiss_notice(&mut self) {
+        if matches!(self.notice, Some(Notice::Fatal(_))) {
+            return;
+        }
+        self.notice = None;
+        if self.panel == Panel::NoticeBar {
+            self.panel = Panel::Hidden;
+            if let Some(ref handle) = self.app_handle {
+                handle.hide();
+            }
+        }
+    }
+
+    /// Says something after the panel has gone, without taking the keyboard: the person is about
+    /// to press the paste keys in the app they came from.
+    fn show_notice_bar(&mut self, notice: Notice, tx: &mut Tx) {
+        self.say(notice);
+        self.panel = Panel::NoticeBar;
+        self.place(NOTICE_HEIGHT);
+        if let Some(ref handle) = self.app_handle {
+            handle.show();
+        }
+        if let Some(notice) = &self.notice {
+            tx.announce(notice.text(), rune::LiveRegion::Assertive);
+        }
+    }
+
+    /// Opens the system page where Shelf can be allowed to press the paste keys.
+    pub(crate) fn open_accessibility_settings(&mut self, tx: &mut Tx) {
+        const PAGE: &str =
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
+        if tx.open_url(PAGE).is_ok() {
+            self.dismiss_notice();
+        }
+    }
+
+    // Opening and closing.
+
     pub(crate) fn toggle_shelf(&mut self, tx: &mut Tx) {
         self.toggle_shelf_with_token(None, tx);
     }
@@ -359,7 +825,7 @@ impl ShelfState {
         activation_token: Option<String>,
         tx: &mut Tx,
     ) {
-        let now_ms = SystemClock.now_unix_ms();
+        let now_ms = self.clock.now_unix_ms();
         self.toggle_shelf_at(activation_token, now_ms, tx);
     }
 
@@ -376,7 +842,7 @@ impl ShelfState {
             return;
         }
         self.last_toggle_ms = now_ms;
-        if self.visible {
+        if self.is_open() {
             self.hide_shelf(tx);
         } else {
             self.show_shelf_at(activation_token, now_ms, tx);
@@ -389,27 +855,29 @@ impl ShelfState {
     /// post-show grace window has elapsed, preventing GNOME/Wayland shortcut release or initial
     /// map configures from immediately dismissing the shelf.
     pub(crate) fn handle_focus_change(&mut self, focused: bool, tx: &mut Tx) {
-        let now_ms = SystemClock.now_unix_ms();
+        let now_ms = self.clock.now_unix_ms();
         self.handle_focus_change_at(focused, now_ms, tx);
     }
 
     pub(crate) fn handle_focus_change_at(&mut self, focused: bool, now_ms: u64, tx: &mut Tx) {
+        self.has_focus = focused;
         if focused {
-            let first_focus_after_show = self.visible && !self.received_focus_since_show;
-            if self.visible {
+            let first_focus_after_show = self.is_open() && !self.received_focus_since_show;
+            if self.is_open() {
                 self.received_focus_since_show = true;
             }
             // On Linux/XWayland, GNOME Mutter re-centers newly mapped windows; re-applying bottom
             // docking on the first focus event after map snaps Shelf flush to the bottom edge.
             #[cfg(target_os = "linux")]
             if first_focus_after_show {
-                self.position_on_active_display();
+                self.place(SHELF_HEIGHT);
             }
             let _ = first_focus_after_show;
             trace_lifecycle("focus gained");
             return;
         }
-        if !self.visible {
+        if !self.is_open() {
+            self.finish_paste(false, tx);
             return;
         }
         let elapsed_ms = now_ms.saturating_sub(self.shown_at_ms);
@@ -426,33 +894,31 @@ impl ShelfState {
         self.hide_shelf(tx);
     }
 
-    /// Captures previous active PID, resets search/filter back to latest clips, docks & resizes to
-    /// the active display's bottom edge, focuses search, and refreshes cards.
-    #[cfg(test)]
-    pub(crate) fn show_shelf(&mut self, tx: &mut Tx) {
-        let now_ms = SystemClock.now_unix_ms();
-        self.show_shelf_at(None, now_ms, tx);
-    }
-
+    /// Shows the shelf on the active display. Search, filter and selection were reset when it was
+    /// last hidden, so the first frame is already the right one.
     fn show_shelf_at(&mut self, activation_token: Option<String>, now_ms: u64, tx: &mut Tx) {
         trace_lifecycle(&format!(
             "show_shelf (has_token={})",
             activation_token.as_deref().is_some_and(|t| !t.is_empty())
         ));
-        self.previous_app_pid = frontmost_pid_on_main_thread();
-        self.pending_paste = None;
-        self.visible = true;
+        self.previous_app_pid = self.desktop.front_pid();
+        // A paste still waiting for its app is over. It must not arrive in the panel or later.
+        self.paste = None;
+        self.panel = Panel::Open;
         self.shown_at_ms = now_ms;
+        self.now_ms = now_ms;
         self.received_focus_since_show = false;
-        self.close_preview();
-        self.settings_open = false;
-        self.status_toast = None;
-        self.search_edit = TextEdit::new("");
-        self.active_filter = FilterTab::All;
-        self.selected_idx = 0;
-        self.pending_scroll_reset = true;
+        self.deleted.retain(|d| d.until_ms > now_ms);
+        if let Some(last) = self.deleted.last() {
+            let left = last.until_ms - now_ms;
+            self.notice_number += 1;
+            self.notice = Some(Notice::Deleted);
+            self.start_timer(Timer::NoticeDone(self.notice_number), left);
+        } else if !matches!(self.notice, Some(Notice::Fatal(_))) {
+            self.notice = None;
+        }
 
-        self.position_on_active_display();
+        self.place(SHELF_HEIGHT);
         if let Some(ref handle) = self.app_handle {
             #[cfg(target_os = "macos")]
             {
@@ -469,607 +935,242 @@ impl ShelfState {
                 }
             }
         }
-        tx.scroll_to_instant("strip", 0.0, 0.0);
         tx.focus("search-input", false);
-        tx.haptic(Haptic::Selection);
-        self.request_query();
-        if let Some(ref worker) = self.worker {
-            worker.send(WorkerCommand::RefreshStatus);
-        }
+        self.start_search();
+        self.send(WorkerCommand::RefreshStatus);
     }
 
-    /// Hides the bottom shelf panel (never calling `[NSApp hide:]` so `.accessory()` +
-    /// `nonactivating_panel` can always reveal cleanly) and drops decoded textures immediately.
-    pub(crate) fn hide_shelf(&mut self, _tx: &mut Tx) {
+    /// Hides the panel (never calling `[NSApp hide:]` so `.accessory()` + `nonactivating_panel` can
+    /// always reveal cleanly) and gets the next open ready.
+    pub(crate) fn hide_shelf(&mut self, tx: &mut Tx) {
         trace_lifecycle("hide_shelf");
-        self.visible = false;
+        self.panel = Panel::Hidden;
         self.received_focus_since_show = false;
+        self.paste = None;
         self.close_preview();
         self.settings_open = false;
+        if !matches!(self.notice, Some(Notice::Fatal(_))) {
+            self.notice = None;
+        }
         if let Some(ref handle) = self.app_handle {
             handle.hide();
         }
-        self.evict_hidden_memory();
+        self.search_edit = TextEdit::new("");
+        self.active_filter = FilterTab::All;
+        self.list.rewind();
+        self.on_screen = 0..self.on_screen.len();
+        tx.scroll_to_instant("strip", 0.0, 0.0);
+        self.start_search();
+        self.trim_memory(false);
     }
 
-    /// Invoked by Rune's `on_rest`, `on_active_trim`, and `on_memory_warning` hooks.
-    pub(crate) fn trim_memory(&mut self, aggressive: bool) -> bool {
-        if !self.visible || aggressive {
-            self.evict_hidden_memory();
-            return false;
+    /// Lets go of what is not needed. Invoked on hide and by Rune's rest, trim and memory-warning
+    /// hooks. While hidden the first screen's pictures stay, unless memory is short.
+    pub(crate) fn trim_memory(&mut self, urgent: bool) -> bool {
+        if !self.is_open() {
+            let first = if urgent {
+                0
+            } else {
+                FIRST_SCREEN.max(self.on_screen.len())
+            };
+            let (thumbs, icons) = self.pictures_in(0..first);
+            self.thumbs.keep_only(&thumbs);
+            self.icons.keep_only(&icons);
         }
-        if self.thumbs.len() > MAX_CACHED_THUMBS {
-            let keep: HashSet<ContentHash> =
-                self.items.iter().filter_map(|it| it.thumb_hash).collect();
-            self.thumbs.retain(|k, _| keep.contains(k));
-        }
-        if self.app_icons.len() > MAX_CACHED_ICONS {
-            let keep: HashSet<ContentHash> =
-                self.items.iter().filter_map(|it| it.icon_hash).collect();
-            self.app_icons.retain(|k, _| keep.contains(k));
-        }
-        self.highlighter.shrink_idle();
-        if let Some(ref worker) = self.worker {
-            worker.send(WorkerCommand::TrimMemory);
-        }
+        self.send(WorkerCommand::TrimMemory);
         false
     }
 
-    /// Resets selection and horizontal scroll to the newest matching clip and triggers a fresh
-    /// query whenever the search text changes or is cleared.
-    pub(crate) fn on_search_changed(&mut self, tx: &mut Tx) {
-        self.selected_idx = 0;
-        self.pending_scroll_reset = true;
-        tx.scroll_to_instant("strip", 0.0, 0.0);
-        self.request_query();
-    }
+    // Preview.
 
-    /// Clears the search box and returns immediately to the latest clips.
-    pub(crate) fn clear_search(&mut self, tx: &mut Tx) {
-        self.search_edit = TextEdit::new("");
-        self.on_search_changed(tx);
-    }
-
-    /// Enqueues a debounced latest-wins search query to [`ShelfWorker`].
-    pub(crate) fn request_query(&mut self) {
-        self.search_request_id = self.search_request_id.wrapping_add(1);
-        let raw_query = self.search_edit.text.clone();
-        self.last_queried_text.clone_from(&raw_query);
-        self.last_queried_filter = self.active_filter;
-        if let Some(ref worker) = self.worker {
-            worker.send(WorkerCommand::Query {
-                request_id: self.search_request_id,
-                raw_query,
-                filter: self.active_filter,
-                limit: QUERY_LIMIT,
-            });
-        }
-    }
-
-    /// Selects filter tab and refreshes cards.
-    pub(crate) fn set_filter(&mut self, tab: FilterTab, tx: &mut Tx) {
-        if self.active_filter != tab {
-            self.active_filter = tab;
-            self.selected_idx = 0;
-            self.pending_scroll_reset = true;
-            tx.scroll_to_instant("strip", 0.0, 0.0);
-            tx.haptic(Haptic::Selection);
-            self.request_query();
-        }
-    }
-
-    /// Returns the currently highlighted card if any.
-    #[must_use]
-    pub(crate) fn selected_item(&self) -> Option<&CardItem> {
-        self.items.get(self.selected_idx)
-    }
-
-    /// Moves horizontal selection left or right and reveals the card inside `"strip"`.
-    pub(crate) fn move_selection(&mut self, delta: isize, tx: &mut Tx) {
-        if self.items.is_empty() {
-            return;
-        }
-        let max_idx = self.items.len() - 1;
-        let next = if delta < 0 {
-            self.selected_idx.saturating_sub(delta.unsigned_abs())
-        } else {
-            (self.selected_idx + delta.unsigned_abs()).min(max_idx)
-        };
-        if next != self.selected_idx {
-            self.selected_idx = next;
-            self.reset_preview_payload();
-            if let Some(item) = self.items.get(next) {
-                tx.scroll_into_view_in("strip", item.id_key.as_str());
-                if self.preview_open
-                    && let Some(ref worker) = self.worker
-                {
-                    worker.send(WorkerCommand::LoadFullPreview { id: item.id });
-                }
-            }
-            tx.haptic(Haptic::Selection);
-        }
-    }
-
-    /// Initiates paste-back for `idx` (closing the shelf immediately for instant feel).
-    pub(crate) fn paste_index(&mut self, idx: usize, plain_only: bool, tx: &mut Tx) {
-        let Some(id) = self.items.get(idx).map(|it| it.id) else {
-            return;
-        };
-        self.paste_item_id(id, plain_only, tx);
-    }
-
-    /// Initiates paste-back for a specific [`ItemId`].
-    pub(crate) fn paste_item_id(&mut self, id: ItemId, plain_only: bool, tx: &mut Tx) {
-        let target_pid = self.previous_app_pid;
-        tx.haptic(Haptic::Impact(ImpactStrength::Light));
-        self.hide_shelf(tx);
-        if let Some(ref worker) = self.worker {
-            worker.send(WorkerCommand::PreparePaste {
-                id,
-                plain_only,
-                target_pid,
-            });
-        }
-    }
-
-    /// Toggles Saved / Starred (`⌘S`) on the selected card.
-    pub(crate) fn toggle_saved_selected(&mut self, tx: &mut Tx) {
-        let Some(item) = self.items.get_mut(self.selected_idx) else {
-            return;
-        };
-        let next_saved = !item.is_saved;
-        item.is_saved = next_saved;
-        let id = item.id;
-        tx.haptic(Haptic::Selection);
-        if let Some(ref worker) = self.worker {
-            worker.send(WorkerCommand::ToggleSaved {
-                id,
-                saved: next_saved,
-            });
-        }
-    }
-
-    /// Deletes (tombstones) the selected card (`⌘⌫`).
-    pub(crate) fn delete_selected(&mut self, tx: &mut Tx) {
-        if self.selected_idx >= self.items.len() {
-            return;
-        }
-        let removed = self.items.remove(self.selected_idx);
-        if self.selected_idx >= self.items.len() && !self.items.is_empty() {
-            self.selected_idx = self.items.len() - 1;
-        }
-        tx.haptic(Haptic::Impact(ImpactStrength::Light));
-        if let Some(ref worker) = self.worker {
-            worker.send(WorkerCommand::DeleteItem { id: removed.id });
-        }
-    }
-
-    /// Closes the quick preview overlay and releases any full preview payload.
+    /// Closes the quick preview and releases what it had loaded.
     pub(crate) fn close_preview(&mut self) {
         self.preview_open = false;
         self.reset_preview_payload();
     }
 
-    /// Toggles the `Space` quick-preview overlay for the selected card.
-    pub(crate) fn toggle_preview(&mut self, tx: &mut Tx) {
-        if self.items.is_empty() {
-            return;
-        }
+    pub(crate) fn toggle_preview(&mut self) {
         if self.preview_open {
             self.close_preview();
-            tx.haptic(Haptic::Selection);
             return;
         }
+        let Some(id) = self.list.selected() else {
+            return;
+        };
         self.preview_open = true;
         self.settings_open = false;
-        self.reset_preview_payload();
-        tx.haptic(Haptic::Selection);
-        if let Some((id, preview, spans_dark, spans_light)) = self.selected_item().map(|item| {
-            (
-                item.id,
-                item.body_preview.clone(),
-                item.code_spans_dark.clone(),
-                item.code_spans_light.clone(),
-            )
-        }) {
-            self.preview_full_text = Some(preview);
-            self.preview_spans_dark = spans_dark;
-            self.preview_spans_light = spans_light;
-            if let Some(ref worker) = self.worker {
-                worker.send(WorkerCommand::LoadFullPreview { id });
-            }
-        }
-    }
-
-    /// Handles window-level keyboard shortcuts before they hit the search text field.
-    pub(crate) fn handle_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
-        if ev.key == Key::Escape {
-            if self.preview_open {
-                self.close_preview();
-                return true;
-            }
-            if self.settings_open {
-                self.settings_open = false;
-                return true;
-            }
-            if !self.search_edit.text.is_empty() {
-                self.clear_search(tx);
-                return true;
-            }
-            if self.active_filter != FilterTab::All {
-                self.set_filter(FilterTab::All, tx);
-                return true;
-            }
-            self.hide_shelf(tx);
-            return true;
-        }
-
-        if ev.is_command(',') {
-            self.settings_open = !self.settings_open;
-            self.close_preview();
-            if self.settings_open
-                && let Some(ref worker) = self.worker
-            {
-                worker.send(WorkerCommand::RefreshStatus);
-            }
-            return true;
-        }
-
-        if self.settings_open {
-            return false;
-        }
-
-        if ev.key == Key::Enter {
-            self.paste_index(self.selected_idx, ev.mods.shift, tx);
-            return true;
-        }
-
-        if ev.key == Key::Left && (self.search_edit.text.is_empty() || ev.mods.alt || ev.mods.cmd) {
-            self.move_selection(-1, tx);
-            return true;
-        }
-        if ev.key == Key::Right && (self.search_edit.text.is_empty() || ev.mods.alt || ev.mods.cmd)
-        {
-            self.move_selection(1, tx);
-            return true;
-        }
-        if ev.key == Key::Tab {
-            let next = if ev.mods.shift {
-                self.active_filter.prev()
-            } else {
-                self.active_filter.next()
-            };
-            self.set_filter(next, tx);
-            return true;
-        }
-        if ev.is_command('s') {
-            self.toggle_saved_selected(tx);
-            return true;
-        }
-        if ev.key == Key::Backspace && ev.mods.cmd {
-            if !ev.mods.shift && !self.search_edit.text.is_empty() {
-                // Match macOS text-field expectation: ⌘⌫ clears an active search back to latest
-                // clips instead of deleting a history item. Use ⌘⌫ on an empty search (or ⌘⇧⌫)
-                // to delete the selected clip.
-                self.clear_search(tx);
-            } else {
-                self.delete_selected(tx);
-            }
-            return true;
-        }
-        if let Key::Command(ch) = ev.key
-            && let Some(idx) = command_slot_index(ch)
-        {
-            self.paste_index(idx, ev.mods.shift, tx);
-            return true;
-        }
-        if matches!(&ev.key, Key::Text(t) if t == " ")
-            && !ev.mods.cmd
-            && (self.search_edit.text.is_empty() || self.preview_open)
-        {
-            self.toggle_preview(tx);
-            return true;
-        }
-
-        false
+        self.send(WorkerCommand::LoadFullPreview { id });
     }
 
     fn reset_preview_payload(&mut self) {
         self.preview_full_text = None;
-        self.preview_spans_dark = Rc::from([]);
-        self.preview_spans_light = Rc::from([]);
+        self.preview_spans = None;
         self.preview_image = None;
     }
 
-    fn load_images_into_cache(
-        &mut self,
-        thumb_bytes: HashMap<ContentHash, Arc<[u8]>>,
-        icon_bytes: HashMap<ContentHash, Arc<[u8]>>,
-    ) {
-        let Some(ref cache) = self.image_cache else {
-            return;
-        };
-        if self.thumbs.len() + thumb_bytes.len() > MAX_CACHED_THUMBS {
-            self.thumbs.clear();
-        }
-        for (hash, bytes) in thumb_bytes {
-            self.thumbs.entry(hash).or_insert_with(|| cache.load(bytes));
-        }
-        if self.app_icons.len() + icon_bytes.len() > MAX_CACHED_ICONS {
-            self.app_icons.clear();
-        }
-        for (hash, bytes) in icon_bytes {
-            self.app_icons
-                .entry(hash)
-                .or_insert_with(|| cache.load(bytes));
+    pub(crate) fn toggle_settings(&mut self) {
+        self.settings_open = !self.settings_open;
+        self.close_preview();
+        if self.settings_open {
+            self.send(WorkerCommand::RefreshStatus);
         }
     }
 
-    fn evict_hidden_memory(&mut self) {
-        self.thumbs.clear();
-        self.thumbs.shrink_to_fit();
-        self.app_icons.clear();
-        self.app_icons.shrink_to_fit();
-        self.reset_preview_payload();
-        self.highlighter.shrink_idle();
+    // Keys.
+
+    /// Handles window-level keyboard shortcuts before they hit the search text field.
+    pub(crate) fn handle_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.key == Key::Escape {
+            self.step_back(tx);
+            return true;
+        }
+        if ev.is_command(',') {
+            self.toggle_settings();
+            return true;
+        }
+        if self.settings_open {
+            return false;
+        }
+        let plain_key = !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && !ev.mods.ctrl;
+        // With text in the box, a modifier still moves the text caret.
+        let moves = plain_key || self.search_edit.text.is_empty();
+        let page = isize::try_from(self.on_screen.len().saturating_sub(2)).unwrap_or(1);
+        match ev.key {
+            Key::Enter => self.paste_choice(Choice::Selected, ev.mods.shift, tx),
+            Key::Home if moves => self.move_selection(isize::MIN, tx),
+            Key::Left if moves && ev.mods.cmd => self.move_selection(isize::MIN, tx),
+            Key::End if moves => self.select_last(tx),
+            Key::Right if moves && ev.mods.cmd => self.select_last(tx),
+            Key::Left | Key::Up if moves => self.move_selection(-1, tx),
+            Key::Right | Key::Down if moves => self.move_selection(1, tx),
+            Key::PageUp => self.move_selection(-page.max(1), tx),
+            Key::PageDown => self.move_selection(page.max(1), tx),
+            Key::Tab => {
+                let next = if ev.mods.shift {
+                    self.active_filter.prev()
+                } else {
+                    self.active_filter.next()
+                };
+                self.set_filter(next, tx);
+            }
+            Key::Backspace if ev.mods.cmd => {
+                // As in any text field, ⌘⌫ clears an active search. ⌘⇧⌫, or ⌘⌫ on an empty
+                // search, deletes the selected clip.
+                if ev.mods.shift || self.search_edit.text.is_empty() {
+                    self.delete_selected(tx);
+                } else {
+                    self.clear_search(tx);
+                }
+            }
+            // Only without Shift: ⌘⇧3, ⌘⇧4 and ⌘⇧5 take screenshots on a Mac.
+            Key::Command(digit @ '1'..='9') if !ev.mods.shift => {
+                self.paste_choice(Choice::Place(digit as usize - '1' as usize), false, tx);
+            }
+            Key::Command('s') => self.toggle_saved_selected(),
+            Key::Command('z') if !ev.mods.shift => return self.undo_delete(tx),
+            Key::Text(ref t)
+                if t == " "
+                    && !ev.mods.cmd
+                    && (self.search_edit.text.is_empty() || self.preview_open) =>
+            {
+                self.toggle_preview();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Escape undoes one thing at a time: preview, settings, search, filter, then the panel.
+    fn step_back(&mut self, tx: &mut Tx) {
+        self.waiting_paste = None;
+        if self.preview_open {
+            self.close_preview();
+        } else if self.settings_open {
+            self.settings_open = false;
+        } else if !self.search_edit.text.is_empty() {
+            self.clear_search(tx);
+        } else if self.active_filter != FilterTab::All {
+            self.set_filter(FilterTab::All, tx);
+        } else {
+            self.hide_shelf(tx);
+        }
+    }
+
+    // Plumbing.
+
+    fn send(&self, cmd: WorkerCommand) {
         if let Some(ref worker) = self.worker {
-            worker.send(WorkerCommand::TrimMemory);
+            worker.send(cmd);
         }
     }
 
-    fn position_on_active_display(&self) {
+    pub(crate) fn shut_down(&mut self) {
+        if let Some(ref mut worker) = self.worker {
+            worker.shutdown();
+        }
+    }
+
+    fn start_timer(&self, timer: Timer, after_ms: u64) {
+        self.send(WorkerCommand::StartTimer { timer, after_ms });
+    }
+
+    pub(crate) fn update_agent_policy(&mut self, edit: impl FnOnce(&mut AgentPolicy)) {
+        edit(&mut self.agent_policy);
+        self.send(WorkerCommand::UpdateAgentPolicy(self.agent_policy.clone()));
+    }
+
+    /// Docks the window at the bottom of the active display: the whole width for the shelf, a
+    /// short centred bar for a notice.
+    fn place(&self, height: f32) {
         let Some(ref handle) = self.app_handle else {
             return;
         };
-        #[cfg(target_os = "macos")]
-        {
-            use shelf_platform::DisplayGeometryBackend;
-            let bounds = shelf_platform::MacDisplayGeometry.active_shelf_bounds(SHELF_HEIGHT);
-            handle.place(
-                DisplayTarget::Primary,
-                OverlayPlacement::Rect {
-                    x: bounds.x,
-                    y: bounds.y,
-                    width: bounds.width.max(900.0),
-                    height: SHELF_HEIGHT,
-                },
-            );
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use shelf_platform::DisplayGeometryBackend;
-            let bounds = shelf_platform::LinuxDisplayGeometry.active_shelf_bounds(SHELF_HEIGHT);
-            handle.place(
-                DisplayTarget::Primary,
-                OverlayPlacement::Rect {
-                    x: bounds.x,
-                    y: bounds.y,
-                    width: bounds.width.max(900.0),
-                    height: SHELF_HEIGHT,
-                },
-            );
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            let _ = (handle, DisplayTarget::Primary, SHELF_HEIGHT);
-            let _ = OverlayPlacement::FullScreen;
-        }
+        let Some(bounds) = active_bounds(height) else {
+            return;
+        };
+        let width = if height < SHELF_HEIGHT {
+            NOTICE_WIDTH.min(bounds.width)
+        } else {
+            bounds.width.max(MIN_WIDTH)
+        };
+        let inset = if height < SHELF_HEIGHT {
+            (bounds.width - width) * 0.5
+        } else {
+            0.0
+        };
+        handle.place(
+            DisplayTarget::Primary,
+            OverlayPlacement::Rect {
+                x: bounds.x + inset,
+                y: bounds.y,
+                width,
+                height,
+            },
+        );
     }
 }
 
-/// Maps `⌘1`–`⌘9` and shifted `⌘⇧1`–`⌘⇧9` (US and UK/Irish ISO layouts) to card slot `0..9`.
-pub(crate) const fn command_slot_index(ch: char) -> Option<usize> {
-    match ch {
-        '1' | '!' => Some(0),
-        '2' | '@' | '"' => Some(1),
-        '3' | '#' | '£' => Some(2),
-        '4' | '$' => Some(3),
-        '5' | '%' => Some(4),
-        '6' | '^' => Some(5),
-        '7' | '&' => Some(6),
-        '8' | '*' => Some(7),
-        '9' | '(' => Some(8),
-        _ => None,
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn linux_clipboard() -> &'static shelf_platform::LinuxClipboard {
-    static CLIP: std::sync::OnceLock<shelf_platform::LinuxClipboard> = std::sync::OnceLock::new();
-    CLIP.get_or_init(shelf_platform::LinuxClipboard::new)
-}
-
-#[cfg(target_os = "macos")]
-fn read_live_clipboard_on_main_thread() -> Option<shelf_platform::ClipboardSnapshot> {
-    use shelf_platform::ClipboardBackend;
-    shelf_platform::MacClipboard::general().read_snapshot().ok()
-}
-
-#[cfg(target_os = "linux")]
-fn read_live_clipboard_on_main_thread() -> Option<shelf_platform::ClipboardSnapshot> {
-    use shelf_platform::ClipboardBackend;
-    linux_clipboard().read_snapshot().ok()
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn read_live_clipboard_on_main_thread() -> Option<shelf_platform::ClipboardSnapshot> {
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn frontmost_pid_on_main_thread() -> Option<i32> {
-    use shelf_platform::ActiveAppBackend;
-    let me = i32::try_from(std::process::id()).unwrap_or(-1);
-    shelf_platform::MacWorkspace
-        .frontmost_app()
-        .filter(|app| app.pid != me)
-        .map(|app| app.pid)
-}
-
-#[cfg(target_os = "linux")]
-fn frontmost_pid_on_main_thread() -> Option<i32> {
-    use shelf_platform::ActiveAppBackend;
-    let me = i32::try_from(std::process::id()).unwrap_or(-1);
-    shelf_platform::LinuxWorkspace
-        .frontmost_app()
-        .filter(|app| app.pid > 0 && app.pid != me)
-        .map(|app| app.pid)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn frontmost_pid_on_main_thread() -> Option<i32> {
-    None
-}
-
-#[cfg(target_os = "macos")]
-fn write_pasteboard_and_activate_on_main_thread(
-    reps: &[shelf_platform::ClipboardRepresentation],
-    target_pid: Option<i32>,
-) -> bool {
-    use shelf_platform::{ActiveAppBackend, ClipboardBackend};
-    let cb = shelf_platform::MacClipboard::general();
-    if cb.write_representations(reps, true).is_err() {
-        return false;
-    }
-    if let Some(pid) = target_pid
-        && frontmost_pid_on_main_thread() != Some(pid)
+/// Where a bar of `height` docks on the display in use.
+pub(crate) fn active_bounds(height: f32) -> Option<shelf_platform::ShelfBounds> {
+    #[cfg(target_os = "macos")]
     {
-        drop(shelf_platform::MacWorkspace.activate_pid(pid));
+        use shelf_platform::DisplayGeometryBackend;
+        Some(shelf_platform::MacDisplayGeometry.active_shelf_bounds(height))
     }
-    true
-}
-
-#[cfg(target_os = "linux")]
-fn write_pasteboard_and_activate_on_main_thread(
-    reps: &[shelf_platform::ClipboardRepresentation],
-    target_pid: Option<i32>,
-) -> bool {
-    use shelf_platform::{ActiveAppBackend, ClipboardBackend};
-    if linux_clipboard().write_representations(reps, true).is_err() {
-        return false;
-    }
-    if let Some(pid) = target_pid
-        && frontmost_pid_on_main_thread() != Some(pid)
+    #[cfg(target_os = "linux")]
     {
-        drop(shelf_platform::LinuxWorkspace.activate_pid(pid));
+        use shelf_platform::DisplayGeometryBackend;
+        Some(shelf_platform::LinuxDisplayGeometry.active_shelf_bounds(height))
     }
-    true
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn write_pasteboard_and_activate_on_main_thread(
-    _reps: &[shelf_platform::ClipboardRepresentation],
-    _target_pid: Option<i32>,
-) -> bool {
-    false
-}
-
-#[cfg(target_os = "macos")]
-fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> {
-    use shelf_platform::PasteInjectorBackend;
-    shelf_platform::MacPasteInjector.send_paste_shortcut().ok()
-}
-
-#[cfg(target_os = "linux")]
-fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> {
-    use shelf_platform::PasteInjectorBackend;
-    shelf_platform::LinuxPasteInjector
-        .send_paste_shortcut()
-        .ok()
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> {
-    None
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = height;
+        None
+    }
 }
 
 fn trace_lifecycle(msg: &str) {
     if std::env::var_os("SHELF_DEBUG_LIFECYCLE").is_some() {
         eprintln!("shelf-desktop[{}]: {msg}", SystemClock.now_unix_ms());
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn focus_loss_grace_and_toggle_debounce_prevent_wayland_flash_hide() {
-        let mut state = ShelfState::headless_base();
-        state.visible = false;
-        let mut tx = Tx::default();
-
-        // First toggle opens the shelf.
-        state.toggle_shelf_at(Some("tok".into()), 10_000, &mut tx);
-        assert!(state.visible);
-
-        // Duplicate toggle burst within debounce window (< 200 ms) must not immediately hide it.
-        state.toggle_shelf_at(None, 10_050, &mut tx);
-        assert!(state.visible);
-
-        // Focus loss before ever receiving focus must not hide the shelf.
-        state.handle_focus_change_at(false, 10_100, &mut tx);
-        assert!(state.visible);
-
-        // Focus gain followed by an immediate shortcut-release blur within grace window must not hide.
-        state.handle_focus_change_at(true, 10_120, &mut tx);
-        state.handle_focus_change_at(false, 10_140, &mut tx);
-        assert!(state.visible);
-
-        // Genuine focus loss after the grace window hides the shelf cleanly.
-        state.handle_focus_change_at(false, 10_000 + FOCUS_HIDE_GRACE_MS + 10, &mut tx);
-        assert!(!state.visible);
-
-        // Subsequent explicit toggle after debounce opens again.
-        state.toggle_shelf_at(None, 11_000, &mut tx);
-        assert!(state.visible);
-    }
-
-    #[test]
-    fn command_slot_handles_digits_and_shifted_us_uk_symbols() {
-        assert_eq!(command_slot_index('1'), Some(0));
-        assert_eq!(command_slot_index('!'), Some(0));
-        assert_eq!(command_slot_index('3'), Some(2));
-        assert_eq!(command_slot_index('#'), Some(2));
-        assert_eq!(command_slot_index('£'), Some(2));
-        assert_eq!(command_slot_index('9'), Some(8));
-        assert_eq!(command_slot_index('('), Some(8));
-        assert_eq!(command_slot_index('0'), None);
-        assert_eq!(command_slot_index('s'), None);
-    }
-
-    #[test]
-    fn search_clear_and_fresh_open_reset_selection_filter_and_query_state() {
-        let mut state = crate::fixtures::scene_default();
-        let initial_len = state.items.len();
-        state.active_filter = FilterTab::Code;
-        state.selected_idx = 3;
-        state.search_edit = TextEdit::new("rust");
-
-        let mut tx = Tx::default();
-        // ⌘⌫ while search is non-empty clears the search instead of deleting a clip.
-        let cmd_bs = KeyEvent {
-            key: Key::Backspace,
-            mods: rune::Mods {
-                cmd: true,
-                ..rune::Mods::default()
-            },
-        };
-        assert!(state.handle_key_capture(&cmd_bs, &mut tx));
-        assert!(state.search_edit.text.is_empty());
-        assert_eq!(state.selected_idx, 0);
-        assert_eq!(state.items.len(), initial_len);
-        assert!(state.pending_scroll_reset);
-        assert_eq!(state.last_queried_text, "");
-
-        // Fresh show_shelf resets filter, search, and selection back to latest.
-        state.active_filter = FilterTab::Images;
-        state.search_edit = TextEdit::new("screenshot");
-        state.selected_idx = 2;
-        state.show_shelf(&mut tx);
-        assert_eq!(state.active_filter, FilterTab::All);
-        assert!(state.search_edit.text.is_empty());
-        assert_eq!(state.selected_idx, 0);
-        assert!(state.pending_scroll_reset);
     }
 }

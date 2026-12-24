@@ -11,16 +11,44 @@ use shelf_protocol::{
     SourceAppMeta,
 };
 
-use crate::model::{CardItem, FilterTab};
+use crate::model::{CardItem, Row, card_width};
 use crate::state::ShelfState;
 
 const FIXTURE_NOW_MS: u64 = 1_766_586_000_000;
+
+type Scene = (&'static str, fn(&mut ShelfState));
+
+/// Every scene, by the name `--scene` takes.
+pub(crate) const SCENES: &[Scene] = &[
+    ("default", |s| *s = scene_default()),
+    ("files", |s| *s = scene_files_and_tokens()),
+    ("preview", |s| *s = scene_preview()),
+    ("preview-image", |s| *s = scene_preview_image()),
+    ("settings", |s| *s = scene_settings()),
+    ("empty", |s| *s = scene_empty()),
+];
+
+/// Puts `cards` on the strip, newest first.
+fn show(state: &mut ShelfState, cards: Vec<ClipItem>) {
+    let mut hl = Highlighter::new();
+    let rows = cards
+        .iter()
+        .map(|item| Row {
+            id: item.id,
+            recency_ms: item.updated_at_ms,
+            width: card_width(item),
+            card: Some(Box::new(CardItem::from_clip(item, &mut hl))),
+        })
+        .collect();
+    state.list.replace(rows, true);
+    state.list.select_first();
+    state.now_ms = FIXTURE_NOW_MS;
+}
 
 /// Builds the default rich showcase scene with every card type (Code, Colour, Image, Link,
 /// Agent-contributed snippet, File, and Text with UUID badge).
 #[must_use]
 pub(crate) fn scene_default() -> ShelfState {
-    let mut hl = Highlighter::new();
     let mut state = ShelfState::headless_base();
 
     let (thumb_hash, thumb_img) = synthetic_preview_image();
@@ -38,7 +66,6 @@ pub(crate) fn scene_default() -> ShelfState {
                 icon_hash: None,
             }),
             true,
-            &mut hl,
         ),
         make_fixture_card(
             2,
@@ -46,7 +73,6 @@ pub(crate) fn scene_default() -> ShelfState {
             "SELECT kind, count(*) AS total\nFROM items\nWHERE deleted_at_ms IS NULL\nGROUP BY kind\nORDER BY total DESC;",
             Some(agent_source_app("claude-code")),
             false,
-            &mut hl,
         ),
         make_fixture_card(
             3,
@@ -59,15 +85,13 @@ pub(crate) fn scene_default() -> ShelfState {
                 icon_hash: None,
             }),
             false,
-            &mut hl,
         ),
-        make_image_card(4, FIXTURE_NOW_MS - 900_000, thumb_hash, &mut hl),
+        make_image_card(4, FIXTURE_NOW_MS - 900_000, thumb_hash),
         make_link_card(
             5,
             FIXTURE_NOW_MS - 3_600_000,
             "https://fairlycertain.dev/shelf/architecture",
             "Shelf — Native Clipboard Architecture",
-            &mut hl,
         ),
         make_file_card(
             6,
@@ -76,7 +100,6 @@ pub(crate) fn scene_default() -> ShelfState {
                 "/Users/micheal/Desktop/shelf-architecture.pdf".to_owned(),
                 "/Users/micheal/Desktop/benchmark-chart.png".to_owned(),
             ],
-            &mut hl,
         ),
         make_fixture_card(
             7,
@@ -89,42 +112,35 @@ pub(crate) fn scene_default() -> ShelfState {
                 icon_hash: None,
             }),
             false,
-            &mut hl,
         ),
     ];
 
-    state.items = items;
+    show(&mut state, items);
     state.total_active = 23_095;
-    state.selected_idx = 0;
     state
 }
 
-/// Builds a scene highlighting File, Token-badge Text (UUID), and plain prose cards.
+/// File, token and prose clips, with one that is not the newest selected.
 #[must_use]
 pub(crate) fn scene_files_and_tokens() -> ShelfState {
     let mut state = scene_default();
-    state.items.rotate_left(4);
-    state.selected_idx = 1;
+    state.list.select_index(5);
     state
 }
 
-/// Builds a filtered `Code` search scene with quick preview open.
+/// A code clip in quick preview.
 #[must_use]
 pub(crate) fn scene_preview() -> ShelfState {
     let mut state = scene_default();
-    state.active_filter = FilterTab::Code;
     state.preview_open = true;
-    state.preview_full_text = Some(state.items[0].body_preview.clone());
-    state.preview_spans_dark = state.items[0].code_spans_dark.clone();
-    state.preview_spans_light = state.items[0].code_spans_light.clone();
     state
 }
 
-/// Builds an `Image` quick preview scene verifying image rendering inside the overlay.
+/// A picture in quick preview.
 #[must_use]
 pub(crate) fn scene_preview_image() -> ShelfState {
     let mut state = scene_default();
-    state.selected_idx = 3;
+    state.list.select_index(3);
     state.preview_open = true;
     state
 }
@@ -156,13 +172,12 @@ fn make_fixture_card(
     text: &str,
     source_app: Option<SourceAppMeta>,
     is_saved: bool,
-    hl: &mut Highlighter,
-) -> CardItem {
+) -> ClipItem {
     let cls = classify(&ClassificationInput {
         plain_text: Some(text),
         ..Default::default()
     });
-    let item = ClipItem {
+    ClipItem {
         id: ItemId::from_unix_ms(ts, [seq; 10]),
         created_at_ms: ts,
         updated_at_ms: ts,
@@ -178,17 +193,16 @@ fn make_fixture_card(
         is_saved,
         is_local_only: false,
         deleted_at_ms: None,
-    };
-    CardItem::from_clip(&item, FIXTURE_NOW_MS, hl)
+    }
 }
 
-fn make_link_card(seq: u8, ts: u64, url: &str, title: &str, hl: &mut Highlighter) -> CardItem {
+fn make_link_card(seq: u8, ts: u64, url: &str, title: &str) -> ClipItem {
     let cls = classify(&ClassificationInput {
         plain_text: Some(url),
         url_title: Some(title),
         ..Default::default()
     });
-    let item = ClipItem {
+    ClipItem {
         id: ItemId::from_unix_ms(ts, [seq; 10]),
         created_at_ms: ts,
         updated_at_ms: ts,
@@ -209,16 +223,15 @@ fn make_link_card(seq: u8, ts: u64, url: &str, title: &str, hl: &mut Highlighter
         is_saved: false,
         is_local_only: false,
         deleted_at_ms: None,
-    };
-    CardItem::from_clip(&item, FIXTURE_NOW_MS, hl)
+    }
 }
 
-fn make_file_card(seq: u8, ts: u64, paths: &[String], hl: &mut Highlighter) -> CardItem {
+fn make_file_card(seq: u8, ts: u64, paths: &[String]) -> ClipItem {
     let cls = classify(&ClassificationInput {
         file_paths: paths,
         ..Default::default()
     });
-    let item = ClipItem {
+    ClipItem {
         id: ItemId::from_unix_ms(ts, [seq; 10]),
         created_at_ms: ts,
         updated_at_ms: ts,
@@ -239,12 +252,11 @@ fn make_file_card(seq: u8, ts: u64, paths: &[String], hl: &mut Highlighter) -> C
         is_saved: false,
         is_local_only: false,
         deleted_at_ms: None,
-    };
-    CardItem::from_clip(&item, FIXTURE_NOW_MS, hl)
+    }
 }
 
-fn make_image_card(seq: u8, ts: u64, thumb_hash: ContentHash, hl: &mut Highlighter) -> CardItem {
-    let item = ClipItem {
+fn make_image_card(seq: u8, ts: u64, thumb_hash: ContentHash) -> ClipItem {
+    ClipItem {
         id: ItemId::from_unix_ms(ts, [seq; 10]),
         created_at_ms: ts,
         updated_at_ms: ts,
@@ -271,8 +283,7 @@ fn make_image_card(seq: u8, ts: u64, thumb_hash: ContentHash, hl: &mut Highlight
         is_saved: true,
         is_local_only: false,
         deleted_at_ms: None,
-    };
-    CardItem::from_clip(&item, FIXTURE_NOW_MS, hl)
+    }
 }
 
 fn synthetic_preview_image() -> (ContentHash, Image) {

@@ -1,0 +1,404 @@
+//! The clips on the strip: which are loaded, which one is selected, and how new results are taken
+//! in without moving anything the person is looking at.
+//!
+//! Selection is an [`ItemId`]. A slot's place is fixed from the moment it is first listed until the
+//! next search or open, so a clip that is starred or copied again stays where it was.
+
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+use std::rc::Rc;
+
+use shelf_protocol::ItemId;
+
+use crate::model::{CardItem, CodeSpans, Row, SharedSpans};
+
+/// Clips asked for at a time.
+pub(crate) const PAGE: usize = 60;
+/// Cards kept in full on each side of the ones on screen. Slots further away keep only their ID,
+/// time and width, so scrolling through all of history costs about 40 bytes a clip.
+const KEEP_AROUND: usize = 90;
+
+/// One place on the strip.
+#[derive(Debug, Clone)]
+pub(crate) struct Slot {
+    pub(crate) id: ItemId,
+    /// The clip's time when it was first listed. Decides where new arrivals go.
+    pub(crate) recency_ms: u64,
+    /// Card width in points at normal text size.
+    pub(crate) width: f32,
+    pub(crate) card: Option<Rc<CardItem>>,
+    pub(crate) spans: Option<SharedSpans>,
+}
+
+impl Slot {
+    fn from_row(row: Row) -> Self {
+        let mut slot = Self {
+            id: row.id,
+            recency_ms: row.recency_ms,
+            width: row.width,
+            card: None,
+            spans: None,
+        };
+        if let Some(card) = row.card {
+            slot.adopt(*card);
+        }
+        slot
+    }
+
+    /// Takes `card` unless it is what the slot already shows. Returns whether anything changed.
+    fn adopt(&mut self, card: CardItem) -> bool {
+        if self.card.as_deref() == Some(&card) {
+            return false;
+        }
+        self.width = card.width;
+        self.spans = card.code.as_ref().map(CodeSpans::share);
+        self.card = Some(Rc::new(card));
+        true
+    }
+}
+
+/// Everything found so far for the current search, newest first.
+#[derive(Debug, Default)]
+pub(crate) struct ResultList {
+    slots: Vec<Slot>,
+    selected: Option<ItemId>,
+    /// Where the selection was when its clip disappeared, so an arrow key carries on from there.
+    resume_at: usize,
+    /// The last clip has been loaded.
+    complete: bool,
+    /// Kept through a refresh even when the store no longer lists them (unstarred under "Saved").
+    held: HashSet<ItemId>,
+    /// Changes when an ID or its place changes. Lets the strip skip rereading 23,000 keys.
+    order_version: u64,
+}
+
+impl ResultList {
+    pub(crate) fn slots(&self) -> &[Slot] {
+        &self.slots
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub(crate) const fn is_complete(&self) -> bool {
+        self.complete
+    }
+
+    pub(crate) const fn order_version(&self) -> u64 {
+        self.order_version
+    }
+
+    pub(crate) const fn selected(&self) -> Option<ItemId> {
+        self.selected
+    }
+
+    pub(crate) fn position(&self, id: ItemId) -> Option<usize> {
+        self.slots.iter().position(|s| s.id == id)
+    }
+
+    pub(crate) fn contains(&self, id: ItemId) -> bool {
+        self.position(id).is_some()
+    }
+
+    pub(crate) fn selected_index(&self) -> Option<usize> {
+        self.selected.and_then(|id| self.position(id))
+    }
+
+    pub(crate) fn card(&self, id: ItemId) -> Option<&Rc<CardItem>> {
+        self.slots.iter().find(|s| s.id == id)?.card.as_ref()
+    }
+
+    pub(crate) fn selected_card(&self) -> Option<&Rc<CardItem>> {
+        self.selected.and_then(|id| self.card(id))
+    }
+
+    /// Changes a loaded card in place.
+    pub(crate) fn edit_card(&mut self, id: ItemId, edit: impl FnOnce(&mut CardItem)) {
+        if let Some(card) = self
+            .slots
+            .iter_mut()
+            .find(|s| s.id == id)
+            .and_then(|s| s.card.as_mut())
+        {
+            edit(Rc::make_mut(card));
+        }
+    }
+
+    pub(crate) fn hold(&mut self, id: ItemId) {
+        self.held.insert(id);
+    }
+
+    /// Selects `id` if it is listed.
+    pub(crate) fn select(&mut self, id: ItemId) -> bool {
+        let Some(at) = self.position(id) else {
+            return false;
+        };
+        self.selected = Some(id);
+        self.resume_at = at;
+        true
+    }
+
+    pub(crate) fn select_index(&mut self, at: usize) -> Option<ItemId> {
+        let id = self.slots.get(at)?.id;
+        self.selected = Some(id);
+        self.resume_at = at;
+        Some(id)
+    }
+
+    pub(crate) fn select_first(&mut self) {
+        self.selected = None;
+        self.resume_at = 0;
+        self.select_index(0);
+    }
+
+    /// Moves the selection by `delta` places, stopping at the ends. Returns the clip now selected
+    /// if it changed.
+    pub(crate) fn step(&mut self, delta: isize) -> Option<ItemId> {
+        let last = self.slots.len().checked_sub(1)?;
+        let next = match self.selected_index() {
+            Some(at) => at.saturating_add_signed(delta).min(last),
+            // The selected clip went away. Its old place now holds what followed it.
+            None if delta > 0 => (self.resume_at + delta.unsigned_abs() - 1).min(last),
+            None => self.resume_at.saturating_add_signed(delta).min(last),
+        };
+        let before = self.selected;
+        let now = self.select_index(next);
+        (now != before).then_some(now).flatten()
+    }
+
+    /// Starts over with the results of a new search.
+    pub(crate) fn replace(&mut self, rows: Vec<Row>, complete: bool) {
+        let keep = self.selected;
+        let mut old: HashMap<ItemId, Slot> = self.slots.drain(..).map(|s| (s.id, s)).collect();
+        self.slots = rows
+            .into_iter()
+            .map(|row| match old.remove(&row.id) {
+                Some(mut slot) => {
+                    slot.recency_ms = row.recency_ms;
+                    if let Some(card) = row.card {
+                        slot.adopt(*card);
+                    }
+                    slot
+                }
+                None => Slot::from_row(row),
+            })
+            .collect();
+        self.complete = complete;
+        self.held.clear();
+        self.order_version += 1;
+        self.selected = keep.filter(|id| self.contains(*id));
+    }
+
+    /// Takes in a fresh reading of the same search. Clips already listed keep their places, new
+    /// ones go where their time puts them, and ones that are gone leave.
+    pub(crate) fn refresh(&mut self, rows: Vec<Row>, complete: bool) {
+        let at = self.selected_index();
+        let asked = rows.len();
+        let mut fresh: HashMap<ItemId, Row> = HashMap::with_capacity(asked);
+        let mut order = Vec::with_capacity(asked);
+        for row in rows {
+            order.push(row.id);
+            fresh.insert(row.id, row);
+        }
+        let known: HashSet<ItemId> = self.slots.iter().map(|s| s.id).collect();
+        let arrivals: Vec<ItemId> = order.into_iter().filter(|id| !known.contains(id)).collect();
+        // A reading that stops short of the end can push old clips off its bottom.
+        let missing_means_gone = complete || arrivals.len() < PAGE;
+
+        let before = self.slots.len();
+        let held = &self.held;
+        self.slots.retain_mut(|slot| match fresh.remove(&slot.id) {
+            Some(row) => {
+                if let Some(card) = row.card {
+                    slot.adopt(*card);
+                }
+                true
+            }
+            None => !missing_means_gone || held.contains(&slot.id),
+        });
+        let removed = before != self.slots.len();
+
+        for id in &arrivals {
+            if let Some(row) = fresh.remove(id) {
+                self.insert(Slot::from_row(row));
+            }
+        }
+        self.complete = complete;
+        if removed || !arrivals.is_empty() {
+            self.order_version += 1;
+        }
+        self.forget_missing_selection(at);
+    }
+
+    /// Adds the next page.
+    pub(crate) fn append(&mut self, rows: Vec<Row>, complete: bool) {
+        let mut arriving: HashSet<ItemId> = rows.iter().map(|r| r.id).collect();
+        for slot in &self.slots {
+            arriving.remove(&slot.id);
+        }
+        self.slots.extend(
+            rows.into_iter()
+                .filter(|r| arriving.contains(&r.id))
+                .map(Slot::from_row),
+        );
+        self.complete = complete;
+    }
+
+    /// Fills in cards that were let go earlier.
+    pub(crate) fn adopt_cards(&mut self, cards: Vec<CardItem>) {
+        let mut by_id: HashMap<ItemId, CardItem> = cards.into_iter().map(|c| (c.id, c)).collect();
+        for slot in &mut self.slots {
+            if let Some(card) = by_id.remove(&slot.id) {
+                slot.adopt(card);
+            }
+            if by_id.is_empty() {
+                break;
+            }
+        }
+    }
+
+    /// Takes `id` off the strip and selects what moved into its place.
+    pub(crate) fn remove(&mut self, id: ItemId) -> Option<Slot> {
+        let at = self.position(id)?;
+        let slot = self.slots.remove(at);
+        self.order_version += 1;
+        if self.selected == Some(id) {
+            self.selected = None;
+            self.select_index(at.min(self.slots.len().saturating_sub(1)));
+        }
+        Some(slot)
+    }
+
+    /// Puts a slot where its time says it belongs.
+    pub(crate) fn insert(&mut self, slot: Slot) {
+        let at = self
+            .slots
+            .iter()
+            .position(|s| s.recency_ms <= slot.recency_ms)
+            .unwrap_or(self.slots.len());
+        self.slots.insert(at, slot);
+        self.order_version += 1;
+    }
+
+    /// Keeps only the first page, for when the panel is put away.
+    pub(crate) fn rewind(&mut self) {
+        if self.slots.len() > PAGE {
+            self.slots.truncate(PAGE);
+            self.slots.shrink_to_fit();
+            self.complete = false;
+            self.order_version += 1;
+        }
+        self.select_first();
+    }
+
+    /// The slots worth holding in full when `visible` is on screen.
+    pub(crate) fn window(&self, visible: &Range<usize>) -> Range<usize> {
+        let end = visible
+            .end
+            .saturating_add(KEEP_AROUND)
+            .min(self.slots.len());
+        visible.start.saturating_sub(KEEP_AROUND).min(end)..end
+    }
+
+    /// Lets go of cards outside `window` and lists the ones inside it that need loading again.
+    pub(crate) fn trim_to(&mut self, window: &Range<usize>) -> Vec<ItemId> {
+        let selected = self.selected;
+        for (at, slot) in self.slots.iter_mut().enumerate() {
+            if !window.contains(&at) && slot.card.is_some() && Some(slot.id) != selected {
+                slot.card = None;
+                slot.spans = None;
+            }
+        }
+        self.slots
+            .get(window.clone())
+            .unwrap_or_default()
+            .iter()
+            .filter(|s| s.card.is_none())
+            .map(|s| s.id)
+            .collect()
+    }
+
+    fn forget_missing_selection(&mut self, at: Option<usize>) {
+        if let Some(id) = self.selected
+            && !self.contains(id)
+        {
+            // Selecting whatever slid into its place would let Return paste a clip nobody chose.
+            self.selected = None;
+            self.resume_at = at.unwrap_or(0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(n: u8) -> ItemId {
+        ItemId::from_unix_ms(u64::from(n), [n; 10])
+    }
+
+    fn row(n: u8) -> Row {
+        Row {
+            id: id(n),
+            recency_ms: u64::from(n),
+            width: 200.0,
+            card: None,
+        }
+    }
+
+    fn rows(ns: impl IntoIterator<Item = u8>) -> Vec<Row> {
+        ns.into_iter().map(row).collect()
+    }
+
+    fn ids(list: &ResultList) -> Vec<ItemId> {
+        list.slots().iter().map(|s| s.id).collect()
+    }
+
+    #[test]
+    fn a_clip_that_vanishes_leaves_nothing_selected_and_arrows_resume_from_its_place() {
+        let mut list = ResultList::default();
+        list.replace(rows([5, 4, 3, 2, 1]), true);
+        list.select(id(3));
+        list.refresh(rows([5, 4, 2, 1]), true);
+        assert_eq!(list.selected(), None);
+        assert_eq!(list.step(1), Some(id(2)));
+
+        list.select(id(4));
+        list.refresh(rows([5, 2, 1]), true);
+        assert_eq!(list.step(-1), Some(id(5)));
+    }
+
+    #[test]
+    fn a_refresh_keeps_places_and_files_arrivals_by_time() {
+        let mut list = ResultList::default();
+        list.replace(rows([9, 7, 5, 3]), false);
+        // 3 was starred, so the store now lists it first. 8 and 10 are new. 7 is gone.
+        let mut fresh = rows([3, 10, 9, 8, 5]);
+        fresh[0].recency_ms = 99;
+        list.refresh(fresh, false);
+        assert_eq!(ids(&list), [10, 9, 8, 5, 3].map(id));
+    }
+
+    #[test]
+    fn a_full_page_of_arrivals_does_not_drop_clips_pushed_off_the_bottom() {
+        let mut list = ResultList::default();
+        list.replace(rows([2, 1]), false);
+        list.refresh(rows((3..3 + PAGE as u8).rev()), false);
+        assert!(list.contains(id(1)) && list.contains(id(2)));
+        assert_eq!(list.len(), PAGE + 2);
+    }
+
+    #[test]
+    fn pages_overlap_without_repeating_a_clip() {
+        let mut list = ResultList::default();
+        list.replace(rows([5, 4, 3]), false);
+        list.append(rows([3, 2, 1]), true);
+        assert_eq!(ids(&list), [5, 4, 3, 2, 1].map(id));
+        assert!(list.is_complete());
+    }
+}

@@ -8,7 +8,7 @@ use shelf_protocol::{
     ClipItem, CodeLanguage, ContentHash, ContentKind, ItemDetails, ItemId, TokenHint,
 };
 
-use crate::theme::{format_bytes, format_relative_time, syntax_color};
+use crate::theme::{CARD_WIDTH, format_bytes, syntax_color};
 
 /// Top-bar filter chips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,78 +96,90 @@ impl FilterTab {
     }
 }
 
-/// Lightweight card view-model kept in UI state (heavy payloads stay on disk until paste/preview).
-#[derive(Debug, Clone)]
+/// One clip as the worker found it. `card` is present for clips near the screen.
+#[derive(Debug)]
+pub(crate) struct Row {
+    pub(crate) id: ItemId,
+    pub(crate) recency_ms: u64,
+    pub(crate) width: f32,
+    pub(crate) card: Option<Box<CardItem>>,
+}
+
+/// Syntax colours as Rune wants to share them: for the dark theme, and for the light one.
+pub(crate) type SharedSpans = (Rc<[Span]>, Rc<[Span]>);
+
+/// Syntax colours for a code clip, one set per theme.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct CodeSpans {
+    pub(crate) dark: Vec<Span>,
+    pub(crate) light: Vec<Span>,
+}
+
+impl CodeSpans {
+    pub(crate) fn share(&self) -> SharedSpans {
+        (
+            Rc::from(self.dark.as_slice()),
+            Rc::from(self.light.as_slice()),
+        )
+    }
+}
+
+/// What a card draws. Built on the worker so highlighting never runs on the main thread.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CardItem {
     pub(crate) id: ItemId,
-    pub(crate) id_key: String,
     pub(crate) kind: ContentKind,
     pub(crate) details: ItemDetails,
     /// Bounded preview text displayed inside the card body.
     pub(crate) body_preview: String,
-    /// Pre-computed syntax spans for code cards (dark and light cached cheaply).
-    pub(crate) code_spans_dark: Rc<[Span]>,
-    pub(crate) code_spans_light: Rc<[Span]>,
+    pub(crate) code: Option<CodeSpans>,
     pub(crate) source_name: String,
     pub(crate) is_agent: bool,
     pub(crate) accent_argb: Option<u32>,
     pub(crate) icon_hash: Option<ContentHash>,
     pub(crate) thumb_hash: Option<ContentHash>,
     pub(crate) is_saved: bool,
-    pub(crate) relative_time: String,
     pub(crate) footer_badge: String,
+    pub(crate) width: f32,
 }
 
 impl CardItem {
     /// Converts a persisted [`ClipItem`] into a render-ready [`CardItem`].
     #[must_use]
-    pub(crate) fn from_clip(item: &ClipItem, now_ms: u64, highlighter: &mut Highlighter) -> Self {
-        let is_agent = item
-            .source_app
-            .as_ref()
-            .is_some_and(|a| a.bundle_id.starts_with("agent."));
-        let source_name = item
-            .source_app
-            .as_ref()
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| "Clipboard".to_owned());
-        let accent_argb = item.source_app.as_ref().and_then(|a| a.accent_argb);
-        let icon_hash = item.source_app.as_ref().and_then(|a| a.icon_hash);
-
+    pub(crate) fn from_clip(item: &ClipItem, highlighter: &mut Highlighter) -> Self {
+        let app = item.source_app.as_ref();
         let thumb_hash = match &item.details {
             ItemDetails::Image(meta) => meta.thumb_hash,
             ItemDetails::File(meta) => meta.thumb_hash,
             _ => None,
         };
-
         let body_preview = clip_card_lines(&item.preview_text, 9, 420);
-
-        let (code_spans_dark, code_spans_light) = if let ItemDetails::Code(meta) = &item.details {
-            highlight_code(&body_preview, meta.language, highlighter)
+        let code = if let ItemDetails::Code(meta) = &item.details {
+            Some(highlight_code(&body_preview, meta.language, highlighter))
         } else {
-            (Rc::from([]), Rc::from([]))
+            None
         };
-
-        let footer_badge = build_footer_badge(&item.details);
-
         Self {
             id: item.id,
-            id_key: item.id.to_string(),
             kind: item.kind,
             details: item.details.clone(),
             body_preview,
-            code_spans_dark,
-            code_spans_light,
-            source_name,
-            is_agent,
-            accent_argb,
-            icon_hash,
+            code,
+            source_name: app.map_or_else(|| "Clipboard".to_owned(), |a| a.name.clone()),
+            is_agent: app.is_some_and(|a| a.bundle_id.starts_with("agent.")),
+            accent_argb: app.and_then(|a| a.accent_argb),
+            icon_hash: app.and_then(|a| a.icon_hash),
             thumb_hash,
             is_saved: item.is_saved,
-            relative_time: format_relative_time(item.updated_at_ms, now_ms),
-            footer_badge,
+            footer_badge: build_footer_badge(&item.details),
+            width: card_width(item),
         }
     }
+}
+
+/// Card width in points at normal text size.
+pub(crate) const fn card_width(_item: &ClipItem) -> f32 {
+    CARD_WIDTH
 }
 
 fn clip_card_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
@@ -194,22 +206,24 @@ pub(crate) fn highlight_code(
     src: &str,
     lang: CodeLanguage,
     highlighter: &mut Highlighter,
-) -> (Rc<[Span]>, Rc<[Span]>) {
+) -> CodeSpans {
+    let mut spans = CodeSpans::default();
     let Some(hl_lang) = code_lang_to_rune(lang) else {
-        return (Rc::from([]), Rc::from([]));
+        return spans;
     };
-    let tokens = highlighter.highlight(hl_lang, src);
-    let mut dark = Vec::with_capacity(tokens.len());
-    let mut light = Vec::with_capacity(tokens.len());
-    for (range, tok) in tokens {
+    for (range, tok) in highlighter.highlight(hl_lang, src) {
         if let Some(c) = syntax_color(tok, true) {
-            dark.push(Span::new(range.start, range.end).color(c).mono());
+            spans
+                .dark
+                .push(Span::new(range.start, range.end).color(c).mono());
         }
         if let Some(c) = syntax_color(tok, false) {
-            light.push(Span::new(range.start, range.end).color(c).mono());
+            spans
+                .light
+                .push(Span::new(range.start, range.end).color(c).mono());
         }
     }
-    (Rc::from(dark), Rc::from(light))
+    spans
 }
 
 fn code_lang_to_rune(lang: CodeLanguage) -> Option<Lang> {
@@ -323,20 +337,18 @@ mod tests {
     }
 
     #[test]
-    fn fixture_scene_highlights_rust_and_sql_and_trims_memory() {
-        let mut state = fixtures::scene_default();
-        assert_eq!(state.items.len(), 7);
-        assert_eq!(state.items[0].kind, ContentKind::Code);
-        assert!(!state.items[0].code_spans_dark.is_empty());
-        assert_eq!(state.items[1].kind, ContentKind::Code);
-        assert!(state.items[1].is_agent);
-        assert!(!state.items[1].code_spans_dark.is_empty());
-        assert_eq!(state.items[2].kind, ContentKind::Colour);
-        assert_eq!(state.items[3].kind, ContentKind::Image);
-        assert!(!state.thumbs.is_empty());
-
-        // Aggressive memory trim clears cached thumbnails cleanly.
-        assert!(!state.trim_memory(true));
-        assert!(state.thumbs.is_empty());
+    fn code_cards_carry_colours_for_both_themes() {
+        let state = fixtures::scene_default();
+        let code: Vec<_> = state
+            .list
+            .slots()
+            .iter()
+            .filter(|s| s.card.as_ref().is_some_and(|c| c.kind == ContentKind::Code))
+            .collect();
+        assert_eq!(code.len(), 2, "Rust and SQL");
+        for slot in code {
+            let (dark, light) = slot.spans.as_ref().unwrap();
+            assert!(!dark.is_empty() && !light.is_empty());
+        }
     }
 }

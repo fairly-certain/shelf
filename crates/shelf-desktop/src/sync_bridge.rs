@@ -10,19 +10,12 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use shelf_protocol::{ContentHash, DeviceId, FetchState, ItemId};
+use shelf_protocol::{DeviceId, FetchState, ItemId};
 use shelf_sync::{FetchCallback, MutationCallback, SyncNode, SyncNodeConfig};
 use tokio::sync::{Notify, mpsc as async_mpsc, watch};
 
-const BLOB_FETCH_WAIT_TIMEOUT: Duration = Duration::from_millis(2_500);
-
 enum SyncRequest {
     SyncNow,
-    FetchBlob {
-        hash: ContentHash,
-        max_bytes: u64,
-        reply: mpsc::Sender<bool>,
-    },
     StartFetch(ItemId),
     CancelFetch(ItemId),
     Shutdown,
@@ -107,26 +100,6 @@ impl SyncBridge {
         drop(self.tx.send(SyncRequest::CancelFetch(id)));
     }
 
-    /// Synchronously requests a missing full-resolution blob from paired peers (called only on
-    /// `shelf-worker`, never on the Metal UI thread).
-    pub(crate) fn fetch_blob(&self, hash: ContentHash, max_bytes: u64) -> bool {
-        let (reply_tx, reply_rx) = mpsc::channel::<bool>();
-        if self
-            .tx
-            .send(SyncRequest::FetchBlob {
-                hash,
-                max_bytes,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        reply_rx
-            .recv_timeout(BLOB_FETCH_WAIT_TIMEOUT)
-            .unwrap_or(false)
-    }
-
     /// Gracefully shuts down [`SyncNode`] (cancelling any in-flight dials immediately) and joins
     /// the `shelf-sync` thread.
     pub(crate) fn shutdown(&mut self) {
@@ -204,23 +177,6 @@ fn run_sync_thread(
             match req {
                 SyncRequest::SyncNow => {
                     sync_notify.notify_one();
-                }
-                SyncRequest::FetchBlob {
-                    hash,
-                    max_bytes,
-                    reply,
-                } => {
-                    let node_fetch = Arc::clone(&node);
-                    let mut stop_fetch = stop_rx.clone();
-                    tokio::spawn(async move {
-                        let ok = tokio::select! {
-                            _ = stop_fetch.changed() => false,
-                            res = node_fetch.fetch_missing_blob(hash, max_bytes) => {
-                                res.unwrap_or(false)
-                            }
-                        };
-                        let _sent = reply.send(ok).is_ok();
-                    });
                 }
                 SyncRequest::StartFetch(id) => {
                     fetches.retain(|_, task| !task.is_finished());
