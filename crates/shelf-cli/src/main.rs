@@ -624,7 +624,7 @@ COMMANDS:
   status                                    Store stats, Accessibility state, and active policy
   audit [--limit N]                         Recent agent read/write audit trail
   watch [--interval-ms 250]                 Run headless background clipboard capture daemon
-  sync <status|ticket|pair|unpair|peers|now|fetch|serve>
+  sync <status|ticket|pair|pending|approve|reject|unpair|peers|now|fetch|serve>
                                             Sovereign E2EE P2P clipboard sync over Iroh
   mcp serve                                 Start stdio JSON-RPC 2.0 MCP server
 ";

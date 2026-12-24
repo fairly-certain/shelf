@@ -4,11 +4,11 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use iroh::{Endpoint, EndpointId};
 use shelf_core::{Clock, SystemClock};
-use shelf_protocol::{ContentHash, DeviceId, FetchState, ItemId, RepresentationMeta};
+use shelf_protocol::{DeviceId, FetchState, ItemId};
 use shelf_store::{ShelfStore, StoreConfig, SyncPeerRecord};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -16,17 +16,19 @@ use tokio::task::JoinHandle;
 use crate::SyncError;
 use crate::endpoint::{EndpointOptions, RelayPolicy, bind_sovereign_endpoint};
 use crate::engine::{
-    FetchCallback, MutationCallback, PeerSyncReport, SyncContext, fetch_blob_from_peer,
-    handle_incoming_connection, sync_with_peer,
+    FetchCallback, MutationCallback, PeerSyncReport, SyncContext, handle_incoming_connection,
+    sync_with_peer,
 };
+use crate::fetch;
 use crate::identity::{
     DEFAULT_SYNC_PORT, default_device_label, detect_direct_addrs, load_or_create_secret_key,
 };
 use crate::ticket::PairingTicket;
-use crate::wire::MAX_FETCH_BLOB_BYTES;
 
 /// Hard ceiling on simultaneous inbound peer connections.
 const MAX_CONCURRENT_INBOUND_CONNECTIONS: usize = 16;
+/// An unfinished transfer nobody continued for this long is deleted at the next start.
+const PARTIAL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 /// Configuration for starting a live [`SyncNode`].
 #[derive(Clone)]
@@ -96,6 +98,8 @@ pub struct SyncNode {
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<JoinHandle<()>>>,
     reconcile_task: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(test)]
+    inbound: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for SyncNode {
@@ -116,6 +120,10 @@ impl SyncNode {
         let store = ShelfStore::open(
             &StoreConfig::new(config.data_dir.clone()),
             config.device_id.clone(),
+        )?;
+        store.sweep_partials(
+            UNIX_EPOCH + Duration::from_millis(SystemClock.now_unix_ms()),
+            PARTIAL_MAX_AGE,
         )?;
         let relay_url = match &config.relay_policy {
             RelayPolicy::Custom(urls) => urls.first().cloned(),
@@ -149,6 +157,9 @@ impl SyncNode {
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let inbound_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_CONNECTIONS));
+
+        #[cfg(test)]
+        let inbound = Arc::clone(&inbound_permits);
 
         let ep_accept = endpoint.clone();
         let ctx_accept = ctx.clone();
@@ -199,7 +210,7 @@ impl SyncNode {
                                 if *rx_rec.borrow() {
                                     break;
                                 }
-                                drop(sync_with_peer(&ep_rec, &peer, &ctx_rec).await);
+                                drop(sync_and_note(&ep_rec, &peer, &ctx_rec).await);
                             }
                         }
                     }
@@ -216,7 +227,15 @@ impl SyncNode {
             shutdown_tx,
             accept_task: Mutex::new(Some(accept_task)),
             reconcile_task: Mutex::new(reconcile_task),
+            #[cfg(test)]
+            inbound,
         })
+    }
+
+    /// Peer connections being served right now.
+    #[cfg(test)]
+    pub(crate) fn inbound_connections(&self) -> usize {
+        MAX_CONCURRENT_INBOUND_CONNECTIONS - self.inbound.available_permits()
     }
 
     /// Returns this node's authenticated Ed25519 [`EndpointId`].
@@ -272,52 +291,6 @@ impl SyncNode {
         PairingTicket::new(self.endpoint.id(), label, addrs, self.relay_url.clone())
     }
 
-    /// Validates and persists a remote peer from a `shelf://pair?...` [`PairingTicket`].
-    pub fn pair_ticket(
-        &self,
-        ticket: &PairingTicket,
-        name_override: Option<&str>,
-    ) -> Result<SyncPeerRecord, SyncError> {
-        if ticket.endpoint_id == self.endpoint.id() {
-            return Err(SyncError::InvalidTicket(
-                "cannot pair a device with itself".into(),
-            ));
-        }
-        let name = name_override
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(&ticket.name)
-            .to_owned();
-        let record = SyncPeerRecord {
-            endpoint_id: ticket.endpoint_id.to_string(),
-            name,
-            addrs: ticket.addrs.iter().map(ToString::to_string).collect(),
-            relay_url: ticket.relay_url.clone(),
-            last_pulled_seq: 0,
-            last_pushed_seq: 0,
-            last_seen_ms: None,
-            created_at_ms: SystemClock.now_unix_ms(),
-            revoked: false,
-        };
-        let guard = self
-            .ctx
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.upsert_sync_peer(&record)?;
-        Ok(record)
-    }
-
-    /// Revokes a paired peer in `sync_peers`.
-    pub fn revoke_peer(&self, endpoint_id: &str) -> Result<bool, SyncError> {
-        let guard = self
-            .ctx
-            .store
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(guard.revoke_sync_peer(endpoint_id)?)
-    }
-
     /// Triggers an immediate bidirectional E2EE sync across all active paired peers (or one
     /// specific peer if `peer_id_filter` is provided). When syncing all peers, offline/sleeping
     /// peers do not prevent healthy peers from syncing.
@@ -331,7 +304,7 @@ impl SyncNode {
             .with_store(move |store| {
                 if let Some(target_id) = filter {
                     match store.get_sync_peer(&target_id)? {
-                        Some(p) if !p.revoked => Ok(vec![p]),
+                        Some(p) if p.is_active() => Ok(vec![p]),
                         _ => Err(SyncError::UnauthorizedPeer { peer_id: target_id }),
                     }
                 } else {
@@ -343,7 +316,7 @@ impl SyncNode {
         let mut reports = Vec::with_capacity(peers.len());
         let mut first_err: Option<SyncError> = None;
         for peer in &peers {
-            match sync_with_peer(&self.endpoint, peer, &self.ctx).await {
+            match sync_and_note(&self.endpoint, peer, &self.ctx).await {
                 Ok(report) => reports.push(report),
                 Err(err) => {
                     if peer_id_filter.is_some() {
@@ -363,98 +336,14 @@ impl SyncNode {
         Ok(reports)
     }
 
-    /// Lazily fetches a missing full-resolution blob from any active paired peer, verifies its
-    /// BLAKE3 digest, and persists it into the local `BlobStore`.
-    pub async fn fetch_missing_blob(
-        &self,
-        hash: ContentHash,
-        max_bytes: u64,
-    ) -> Result<bool, SyncError> {
-        let already_present = self
-            .ctx
-            .with_store(move |store| Ok(store.blobs().has_blob(hash)))
-            .await?;
-        if already_present {
-            return Ok(true);
-        }
-
-        let peers = self
-            .ctx
-            .with_store(|store| Ok(store.list_sync_peers(false)?))
-            .await?;
-        let cap = max_bytes.min(MAX_FETCH_BLOB_BYTES);
-        for peer in &peers {
-            if let Ok(Some(bytes)) =
-                fetch_blob_from_peer(&self.endpoint, peer, &self.ctx.device_id, hash, cap).await
-            {
-                self.ctx
-                    .with_store(move |store| {
-                        let _ = store.blobs().put_blob(&bytes)?;
-                        Ok(())
-                    })
-                    .await?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     /// Pulls everything `id` is missing from whichever paired device has it, reporting progress
-    /// through `on_update` and returning the final state. Dropping the future cancels the transfer
-    /// and keeps any bytes already received.
+    /// through `on_update` (at most about ten times a second) and returning the final state, which is
+    /// also reported. Dropping the future cancels the transfer, stops the sender, and keeps the bytes
+    /// already received for the next attempt.
     pub async fn fetch_item(&self, id: ItemId, on_update: &FetchCallback) -> FetchState {
-        let missing = self
-            .ctx
-            .with_store(move |store| {
-                Ok(store.get_item(id)?.map(|item| {
-                    item.representations
-                        .into_iter()
-                        .filter(|rep| !store.blobs().has_blob(rep.blob_hash))
-                        .collect::<Vec<_>>()
-                }))
-            })
-            .await;
-        let state = match missing {
-            Ok(None) => FetchState::Gone,
-            Ok(Some(reps)) => self.fetch_representations(id, &reps, on_update).await,
-            Err(err) => FetchState::Failed {
-                message: err.to_string(),
-            },
-        };
+        let state = fetch::fetch_item(&self.endpoint, &self.ctx, id, on_update).await;
         on_update(id, state.clone());
         state
-    }
-
-    async fn fetch_representations(
-        &self,
-        id: ItemId,
-        reps: &[RepresentationMeta],
-        on_update: &FetchCallback,
-    ) -> FetchState {
-        let total_bytes = reps.iter().map(|rep| rep.byte_size).sum();
-        let mut received_bytes = 0;
-        for rep in reps {
-            on_update(
-                id,
-                FetchState::Fetching {
-                    received_bytes,
-                    total_bytes,
-                },
-            );
-            match self
-                .fetch_missing_blob(rep.blob_hash, MAX_FETCH_BLOB_BYTES)
-                .await
-            {
-                Ok(true) => received_bytes += rep.byte_size,
-                Ok(false) => return FetchState::Offline,
-                Err(err) => {
-                    return FetchState::Failed {
-                        message: err.to_string(),
-                    };
-                }
-            }
-        }
-        FetchState::Done
     }
 
     /// Stops background accept/reconcile tasks and closes the Iroh endpoint cleanly.
@@ -480,4 +369,27 @@ impl SyncNode {
         }
         self.endpoint.close().await;
     }
+}
+
+/// Runs one sync pass and records failures a person has to act on, so the status can show them.
+async fn sync_and_note(
+    endpoint: &Endpoint,
+    peer: &SyncPeerRecord,
+    ctx: &SyncContext,
+) -> Result<PeerSyncReport, SyncError> {
+    let result = sync_with_peer(endpoint, peer, ctx).await;
+    let note = match &result {
+        Ok(_) => None,
+        Err(err @ (SyncError::VersionMismatch { .. } | SyncError::NotApproved { .. })) => {
+            Some(err.to_string())
+        }
+        // Being offline is normal and says nothing new.
+        Err(_) => return result,
+    };
+    if note != peer.last_error {
+        let id = peer.endpoint_id.clone();
+        ctx.with_store(move |store| Ok(store.set_peer_error(&id, note.as_deref())?))
+            .await?;
+    }
+    result
 }

@@ -6,16 +6,20 @@ pub mod blobs;
 pub mod db;
 pub mod durable;
 pub mod ingest;
+pub mod transfer;
 
 use thiserror::Error;
 
 pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX};
 pub use db::{
-    DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, SearchPage, ShelfStore, StoreConfig,
-    StoreStats, SyncPeerRecord, default_data_dir,
+    DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, SearchPage, ShareState, ShelfStore,
+    StoreConfig, StoreStats, SyncPeerRecord, default_data_dir,
 };
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
+};
+pub use transfer::{
+    ContentPart, ContentSource, Grant, MissingPart, Partial, Received, Unavailable,
 };
 
 /// Errors produced by local SQLite, blob, or thumbnail operations.

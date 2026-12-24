@@ -386,9 +386,8 @@ impl ShelfOps<'_> {
             return Err(CmdError::new(
                 WireErrorCode::NotFound,
                 format!(
-                    "blob {} not present locally (run `shelf sync fetch {}` if synced lazily from a peer)",
-                    rep.blob_hash,
-                    rep.blob_hash.to_hex()
+                    "the content is on another machine (run `shelf sync fetch {}` to bring it here)",
+                    item.id
                 ),
             ));
         };
