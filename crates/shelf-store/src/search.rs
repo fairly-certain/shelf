@@ -1,7 +1,7 @@
 //! Newest-first search over the whole history.
 
 use rusqlite::types::Value as SqlValue;
-use rusqlite::{params, params_from_iter};
+use rusqlite::{StatementStatus, params, params_from_iter};
 use shelf_core::{AgentPolicy, Clock, LocalTime, ParsedQuery};
 use shelf_protocol::{ClipItem, ContentKind};
 
@@ -18,6 +18,16 @@ pub struct SearchPage {
     pub items: Vec<ClipItem>,
     /// Where the next page starts, or `None` when this was the last one.
     pub next: Option<SearchCursor>,
+}
+
+/// What SQLite did to produce one page. The same on a busy machine as on a quiet one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchWork {
+    /// Rows on the page.
+    pub rows: usize,
+    /// Virtual machine steps. They grow with every row looked at, kept or not.
+    pub steps: i32,
+    pub sorts: i32,
 }
 
 enum Start {
@@ -80,6 +90,25 @@ impl ShelfStore {
         offset: usize,
     ) -> Result<SearchPage, StoreError> {
         self.search_from(query, Some(policy), limit, &Start::Offset(offset))
+    }
+
+    /// Runs [`Self::search`] and says what it cost. For the work budgets in `shelf-climb`.
+    pub fn search_work(
+        &self,
+        query: &ParsedQuery,
+        limit: usize,
+        offset: usize,
+    ) -> Result<SearchWork, StoreError> {
+        let page = page_query(query, None, limit, &Start::Offset(offset));
+        let mut stmt = self.conn.prepare(&page.sql)?;
+        let rows = stmt
+            .query_map(params_from_iter(page.values), row_to_clip_item)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(SearchWork {
+            rows: rows.len(),
+            steps: stmt.get_status(StatementStatus::VmStep),
+            sorts: stmt.get_status(StatementStatus::Sort),
+        })
     }
 
     /// Counts every clip, or every clip `policy` lets an agent see. Searches do not count, so ask
@@ -260,22 +289,16 @@ impl Filter {
 mod tests {
     use super::*;
     use crate::{DedupeMode, StoreConfig};
-    use rusqlite::StatementStatus;
     use shelf_core::{FakeClock, classify_text, hash_bytes};
     use shelf_protocol::{DeviceId, ItemId};
 
-    /// SQLite steps and sorts needed for the first page of `input`.
-    fn work(store: &ShelfStore, input: &str) -> (i32, i32) {
-        let page = page_query(&ParsedQuery::parse(input), None, 60, &Start::Offset(0));
-        let mut stmt = store.conn.prepare(&page.sql).unwrap();
-        let rows = stmt
-            .query_map(params_from_iter(page.values), |r| r.get::<_, String>(0))
+    /// What the first page of `input` costs.
+    fn work(store: &ShelfStore, input: &str) -> SearchWork {
+        let work = store
+            .search_work(&ParsedQuery::parse(input), 60, 0)
             .unwrap();
-        assert_eq!(rows.count(), 61, "{input:?}");
-        (
-            stmt.get_status(StatementStatus::VmStep),
-            stmt.get_status(StatementStatus::Sort),
-        )
+        assert_eq!(work.rows, 61, "{input:?}");
+        work
     }
 
     #[test]

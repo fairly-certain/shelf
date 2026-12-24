@@ -1,6 +1,6 @@
 # Shelf — Native clipboard shelf & cross-device pasteboard engine (Fairly Certain).
 
-.PHONY: run build check fmt fmt-fix clippy test pins path-deps hooks snap qa-linux qa-remote migrate install-cli install install-dev open clean
+.PHONY: run build check fmt fmt-fix clippy test pins path-deps scripts-test hooks climb climb-build climb-log climb-keep climb-budget polish tokens snap qa-linux qa-remote migrate install-cli install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -9,7 +9,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for pure
 # local development goals. Stock Rust, release/install, hooks, open, clean, and mixed invocations
 # stay isolated from Ohm env vars.
-OHM_DEV_GOALS := run build check fmt fmt-fix clippy test pins path-deps snap qa-linux migrate
+OHM_DEV_GOALS := run build check fmt fmt-fix clippy test pins path-deps scripts-test climb-budget tokens snap qa-linux migrate
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -59,7 +59,34 @@ pins:
 path-deps:
 	python3 scripts/check-path-deps.py
 
-check: pins path-deps fmt clippy test
+scripts-test:
+	python3 scripts/climb.py --self-test
+
+# Work budgets (`perf/budget.json`) are ordinary tests in crates/shelf-climb, so `test` holds them.
+check: pins path-deps scripts-test fmt clippy test
+
+# Speed, one area at a time. The rules are at the top of scripts/climb.py.
+#   make climb AREA=search                    this build against the baseline
+#   make climb AREA=search OLD=dir NEW=dir    two builds, taking turns
+#   make climb-log AREA=search WHY="..."      log an attempt that was thrown away
+#   make climb-keep AREA=search WHY="..."     log it as kept and move the baseline
+AREA ?= search
+SET ?= tuning
+NEW ?= target/release
+climb-build:
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-climb -p shelf-cli
+
+climb: $(if $(filter target/release,$(NEW)),climb-build)
+	python3 scripts/climb.py run "$(AREA)" --set "$(SET)" --new "$(NEW)" $(if $(OLD),--old "$(OLD)")
+
+climb-log:
+	python3 scripts/climb.py log "$(AREA)" thrown "$(WHY)"
+
+climb-keep:
+	python3 scripts/climb.py keep "$(AREA)" "$(WHY)" --new "$(NEW)"
+
+climb-budget:
+	SHELF_WRITE_BUDGET=1 $(CARGO) test -p shelf-climb --test budget
 
 hooks:
 	@current="$$(git config --get core.hooksPath || true)"; \

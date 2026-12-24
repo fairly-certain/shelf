@@ -1,0 +1,182 @@
+//! Puts a made-up history into a real store.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use shelf_core::{ClassificationInput, FakeClock, classify, hash_bytes};
+use shelf_protocol::{
+    ClipItem, ContentHash, ContentKind, DeviceId, ItemDetails, ItemId, RepresentationMeta,
+    SourceAppMeta,
+};
+use shelf_store::{BlobStore, DedupeMode, ShelfStore, StoreConfig};
+
+use crate::Failure;
+use crate::history::{Clip, NOW_MS};
+
+/// Name of the device the history belongs to.
+pub const DEVICE: &str = "climb";
+
+/// Opens the store in `dir` the way the app does.
+pub fn open(dir: &Path) -> Result<ShelfStore, Failure> {
+    let config = StoreConfig::new(dir.to_path_buf());
+    Ok(ShelfStore::open(&config, DeviceId::new(DEVICE))?)
+}
+
+/// Writes `clips` into a new store in `dir`, with their files, and returns them as stored.
+///
+/// The rows go through [`ShelfStore::insert_batch`], as an import does. Capturing each one would flush
+/// the disk 25,000 times and take minutes, so the files are written here without a flush.
+/// `tests/history.rs` checks that both ways store the same thing.
+pub fn build(dir: &Path, clips: &[Clip]) -> Result<Vec<ClipItem>, Failure> {
+    let mut store = open(dir)?;
+    let items = rows(clips, Some(store.blobs()))?;
+    let clock = FakeClock::new(NOW_MS);
+    for part in items.chunks(2_000) {
+        store.insert_batch(part, DedupeMode::PreserveHistory, &clock, false)?;
+    }
+    Ok(items)
+}
+
+/// The rows capture would have made of `clips`, writing their files if `blobs` is given.
+pub fn rows(clips: &[Clip], blobs: Option<&BlobStore>) -> Result<Vec<ClipItem>, Failure> {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let share = clips.len().div_ceil(workers).max(1);
+    std::thread::scope(|scope| {
+        let running: Vec<_> = clips
+            .chunks(share)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|clip| row(clip, blobs))
+                        .collect::<Result<Vec<_>, Failure>>()
+                })
+            })
+            .collect();
+        let mut items = Vec::with_capacity(clips.len());
+        for worker in running {
+            items.extend(
+                worker
+                    .join()
+                    .map_err(|_| Failure::new("a worker stopped"))??,
+            );
+        }
+        Ok(items)
+    })
+}
+
+fn row(clip: &Clip, blobs: Option<&BlobStore>) -> Result<ClipItem, Failure> {
+    let format = |uti: &str| clip.formats.iter().find(|f| f.uti == uti);
+    let words =
+        |uti: &str| format(uti).map(|f| String::from_utf8_lossy(&f.bytes).trim().to_owned());
+    let picture = format("public.png").map(|f| f.bytes.as_slice());
+    let files: Vec<String> = words("public.file-url")
+        .and_then(|url| url.strip_prefix("file://").map(str::to_owned))
+        .into_iter()
+        .collect();
+    let plain = format("public.utf8-plain-text").map(|f| String::from_utf8_lossy(&f.bytes));
+    let mut found = classify(&ClassificationInput {
+        plain_text: plain.as_deref(),
+        explicit_url: words("public.url").as_deref(),
+        url_title: None,
+        file_paths: &files,
+        image_bytes: picture,
+        image_hint: picture.map(|_| "public.png"),
+    });
+
+    let mut representations = Vec::with_capacity(clip.formats.len());
+    let mut hashes = Vec::with_capacity(clip.formats.len() * 32);
+    for f in &clip.formats {
+        let blob_hash = hash_bytes(&f.bytes);
+        if let Some(path) = blobs
+            .map(|b| b.blob_path(blob_hash))
+            .filter(|p| !p.exists())
+        {
+            write_quickly(&path, &zstd::bulk::compress(&f.bytes, 3)?)?;
+        }
+        hashes.extend_from_slice(&blob_hash.0);
+        representations.push(RepresentationMeta {
+            uti: f.uti.clone(),
+            mime: mime(&f.uti).to_owned(),
+            blob_hash,
+            byte_size: f.bytes.len() as u64,
+            item_index: 0,
+        });
+    }
+    if let (ItemDetails::Image(meta), Some(png)) = (&mut found.details, picture) {
+        let webp = webp(png)?;
+        let thumb: ContentHash = hash_bytes(&webp);
+        if let Some(blobs) = blobs {
+            write_quickly(&blobs.thumb_path(thumb), &webp)?;
+        }
+        meta.thumb_hash = Some(thumb);
+        let label = format!("{} · {}×{}", meta.format.label(), meta.width, meta.height);
+        found.title = Some(label.clone());
+        found.preview_text = label;
+    }
+    let content_hash = hash_bytes(&hashes);
+    let mut rand = [0; 10];
+    let id_seed = hash_bytes(&[&content_hash.0[..], &clip.copied_ms.to_be_bytes()].concat());
+    rand.copy_from_slice(&id_seed.0[..10]);
+    Ok(ClipItem {
+        id: ItemId::from_unix_ms(clip.copied_ms, rand),
+        created_at_ms: clip.copied_ms,
+        updated_at_ms: clip.used_ms,
+        origin_device: DeviceId::new(DEVICE),
+        kind: found.kind,
+        details: found.details,
+        title: found.title,
+        preview_text: found.preview_text,
+        search_text: found.search_text,
+        content_hash,
+        source_app: clip.source().map(|app| SourceAppMeta {
+            bundle_id: app.bundle_id,
+            name: app.name,
+            accent_argb: app.accent_argb,
+            icon_hash: None,
+        }),
+        source_url: words("org.chromium.source-url"),
+        representations,
+        is_saved: clip.starred,
+        is_local_only: false,
+        deleted_at_ms: None,
+    })
+}
+
+fn webp(png: &[u8]) -> Result<Vec<u8>, Failure> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::load_from_memory(png)?.write_to(&mut out, image::ImageFormat::WebP)?;
+    Ok(out.into_inner())
+}
+
+fn mime(uti: &str) -> &'static str {
+    match uti {
+        "public.utf8-plain-text" => "text/plain",
+        "public.html" => "text/html",
+        "public.png" => "image/png",
+        "public.file-url" => "text/uri-list",
+        _ => "text/x-uri",
+    }
+}
+
+/// Writes a file and lets the system get it to the disk when it likes.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "a made-up history can be made again, so it needs no flush"
+)]
+pub fn write_quickly(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    Ok(std::fs::write(path, bytes)?)
+}
+
+/// Clips by kind, as `(kind, count)`.
+pub fn kinds(items: &[ClipItem]) -> Vec<(ContentKind, usize)> {
+    let all: HashSet<ContentKind> = items.iter().map(|item| item.kind).collect();
+    let mut counts: Vec<_> = all
+        .into_iter()
+        .map(|kind| (kind, items.iter().filter(|i| i.kind == kind).count()))
+        .collect();
+    counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+    counts
+}

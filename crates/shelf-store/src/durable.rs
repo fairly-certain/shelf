@@ -7,6 +7,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// Times this process has waited for the drive here. For the work budgets in `shelf-climb`.
+pub fn flushes() -> u64 {
+    FLUSHES.load(Ordering::Relaxed)
+}
+
+fn flush(file: impl std::os::fd::AsFd) -> io::Result<()> {
+    FLUSHES.fetch_add(1, Ordering::Relaxed);
+    Ok(rustix::fs::fsync(file)?)
+}
 
 /// Atomically writes `bytes` to `target` through a sibling temp file, a flush and a rename.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -42,16 +53,17 @@ pub fn write_all_atomic(files: &[(&Path, &[u8])]) -> io::Result<()> {
             written?;
         }
         for (_, file) in &temps {
-            rustix::fs::fsync(file)?;
+            flush(file)?;
         }
         for ((target, _), (tmp, _)) in files.iter().zip(&temps) {
             fs::rename(tmp, target)?;
         }
         for dir in dirs {
-            rustix::fs::fsync(File::open(dir)?)?;
+            flush(File::open(dir)?)?;
         }
         #[cfg(target_vendor = "apple")]
         if let Some((_, file)) = temps.last() {
+            FLUSHES.fetch_add(1, Ordering::Relaxed);
             rustix::fs::fcntl_fullfsync(file)?;
         }
         Ok(())

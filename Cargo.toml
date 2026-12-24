@@ -15,6 +15,7 @@ members = [
     "crates/shelf-cli",
     "crates/shelf-migrate",
     "crates/shelf-desktop",
+    "crates/shelf-climb",
 ]
 # Future mobile UniFFI workspace (Phase 7) stays excluded from the desktop graph, matching
 # `somewhere-desktop` (`mobile/ffi` owns its own lockfile and Tokio/Iroh sync stack).
@@ -71,6 +72,7 @@ rustix = { version = "1", features = ["fs"] }
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+stats_alloc = "0.1"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }

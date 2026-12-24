@@ -13,10 +13,12 @@
 - `shelf-cli`: agent-first `shelf` CLI + `shelf mcp serve` stdio MCP server (Phase 4). Zero Rune/GUI deps, `#![forbid(unsafe_code)]`, bounded inline outputs, and explicit `AgentPolicy` privacy boundaries.
 - `shelf-migrate`: read-only importer for Setapp Paste backups/live stores. Never mutates source DBs.
 - `shelf-desktop`: Anomaly Rune native UI binary. `#![forbid(unsafe_code)]`. Never imports `tokio` or `iroh` directly into the default v1 graph.
+- `shelf-climb`: made-up history, timing samplers and work budgets. Never shipped, and nothing depends on it.
 
 ## Local Builds & Quality Gates (Ohm)
 - Run `RUSTUP_TOOLCHAIN=ohm make check` for local dev loops (`pins`, `path-deps`, `fmt`, `clippy`, `test`).
 - `make fmt` is check-only; use `make fmt-fix` to rewrite formatting.
 - Keep stock Rust (`1.100.0`) for release builds, app installs (`make install`), and CI.
+- `make climb AREA=search` times one area against the baseline. `make check` fails if a change does more work than `perf/budget.json` allows.
 - Run `make hooks` once to activate `.githooks/pre-commit`.
 - Keep all `fairly-certain/rune` pins at one exact 40-char SHA matching `somewhere-desktop` so Ohm's shared build cache (`~/.cache/ohm-build-dir`) hits cleanly.

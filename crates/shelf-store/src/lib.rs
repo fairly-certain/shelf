@@ -23,7 +23,7 @@ pub use db::{
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };
-pub use search::{SearchCursor, SearchPage};
+pub use search::{SearchCursor, SearchPage, SearchWork};
 pub use transfer::{
     ContentPart, ContentSource, Grant, MissingPart, Partial, Received, Unavailable,
 };
