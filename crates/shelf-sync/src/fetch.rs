@@ -17,8 +17,8 @@ use tokio::time::{Instant, timeout};
 use crate::SyncError;
 use crate::engine::{FetchCallback, RPC_TIMEOUT, Session, SyncContext};
 use crate::wire::{
-    FETCH_CHUNK_BYTES, FETCH_FRAME_MAX_BYTES, FetchAnswer, FetchRequest, SyncFrame, read_frame,
-    write_frame,
+    FETCH_CHUNK_BYTES, FETCH_FRAME_MAX_BYTES, FetchAnswer, FetchRequest, SyncFrame,
+    UNANNOUNCED_MAX_BYTES, read_frame, write_frame,
 };
 
 /// Progress is reported at most this often.
@@ -248,8 +248,17 @@ async fn receive_part_inner(
         };
         write_in_time(write_frame(&mut session.send, &SyncFrame::Fetch(request))).await?;
         let total = match next_frame(session, RPC_TIMEOUT).await? {
+            SyncFrame::FetchAnswer(FetchAnswer::Have { byte_size, .. })
+                if missing.byte_size.is_none() && byte_size > UNANNOUNCED_MAX_BYTES =>
+            {
+                return Ok(PartEnd::Failed(format!(
+                    "The file is larger than the {} GiB Shelf fetches when its size was not known",
+                    UNANNOUNCED_MAX_BYTES / (1024 * 1024 * 1024)
+                )));
+            }
             SyncFrame::FetchAnswer(FetchAnswer::Have { byte_size, offset })
                 if missing.byte_size.is_none_or(|size| size == byte_size)
+                    && offset <= byte_size
                     && (offset == resumed_from || offset == 0) =>
             {
                 if offset != resumed_from {
@@ -433,7 +442,9 @@ pub(crate) async fn fetch_item(
         id,
         on_update: Arc::clone(on_update),
         done: 0,
-        total: missing.iter().filter_map(|m| m.byte_size).sum(),
+        total: missing
+            .iter()
+            .fold(0, |sum, m| sum.saturating_add(m.byte_size.unwrap_or(0))),
         reported: None,
     };
     let mut lines: Vec<Line> = peers.into_iter().map(Line::new).collect();

@@ -115,8 +115,9 @@ pub struct SyncPeerRecord {
     /// When a person approved this pairing (Unix ms). `None` is a request still waiting for one,
     /// and nothing flows in either direction until then.
     pub approved_at_ms: Option<u64>,
-    /// Why the last contact failed when a person has to do something about it (update Shelf, or
-    /// approve this device on the other machine). Cleared by the next good contact.
+    /// What a person should know about the last contact: why it failed when they have to do something
+    /// about it (update Shelf, approve this device on the other machine, free some space), or that
+    /// something was left behind. Cleared by the next contact with nothing to say.
     pub last_error: Option<String>,
 }
 

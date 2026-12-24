@@ -18,5 +18,8 @@ Clips flow once both machines have approved. `shelf sync unpair <endpoint_id>` e
 - A copied file is fetched from where it was copied. If it has since been moved, deleted or edited, Shelf says so and sends nothing. Folders can't be fetched yet.
 - A machine can only ask for a file you copied, by clip. It cannot name a path. Files that an agent put into Shelf are not sent.
 - Deleting a clip deletes it on both machines, along with any file fetched for it.
+- Starring a clip and copying the same thing again cross too, so both machines show the same clips in the same order.
+- There is a ceiling on what arrives without being asked for: 128 MiB of text for one clip, and 1 GiB in one go. Text over the first waits until you open the clip. Anything over the second comes in the next pass, a few seconds later.
+- Both clocks have to be roughly right. If the other machine's is more than a day ahead, sync stops and says so.
 
 Both machines need the same version of Shelf. If they differ, sync stops and `shelf sync status` says which machine to look at.

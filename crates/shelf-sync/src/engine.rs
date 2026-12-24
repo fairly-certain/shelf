@@ -20,6 +20,7 @@ use shelf_store::{
 };
 
 use crate::SyncError;
+use crate::budget::{Budget, Limits, Take};
 use crate::endpoint::{
     ALPN_SHELF_SYNC, APP_ERR_PROTOCOL, APP_ERR_UNAUTHORIZED, APP_ERR_ZERO_RTT_REJECTED,
 };
@@ -30,7 +31,7 @@ use crate::wire::{
     MAX_OPS_PER_BATCH, SyncFrame, WIRE_PROTOCOL_VERSION, read_frame, write_frame,
 };
 
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long either side waits for the other's next frame or bytes.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a clip deleted here holds back its unsent operations while the delete can be undone.
@@ -51,6 +52,7 @@ pub struct SyncContext {
     pub store: Arc<Mutex<ShelfStore>>,
     pub device_id: DeviceId,
     pub on_remote_mutation: Option<MutationCallback>,
+    pub(crate) limits: Limits,
 }
 
 impl std::fmt::Debug for SyncContext {
@@ -97,6 +99,9 @@ pub struct PeerSyncReport {
     pub pushed_ops: u32,
     pub inline_blobs_received: u32,
     pub inline_thumbs_received: u32,
+    /// Something a person may want to know about a pass that otherwise went well.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 fn is_peer_authorized(store: &ShelfStore, remote_id: &str) -> Result<bool, SyncError> {
@@ -128,13 +133,14 @@ pub async fn handle_incoming_connection(
         return Err(err);
     }
 
+    let mut pushed_bytes = 0;
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         if recv.is_0rtt() {
             conn.close(APP_ERR_ZERO_RTT_REJECTED, b"0-rtt rejected");
             return Err(SyncError::Wire("rejected 0-rtt stream".into()));
         }
         // Checked again for every frame, so revoking a peer ends sessions that are already open.
-        match handle_bidi_stream(&remote_id, &mut send, &mut recv, &ctx).await {
+        match handle_bidi_stream(&remote_id, &mut send, &mut recv, &ctx, &mut pushed_bytes).await {
             Ok(()) => {
                 drop(send.finish());
             }
@@ -161,6 +167,7 @@ async fn handle_bidi_stream(
     send: &mut SendStream,
     recv: &mut RecvStream,
     ctx: &SyncContext,
+    pushed_bytes: &mut u64,
 ) -> Result<(), SyncError> {
     let mut negotiated_device: Option<DeviceId> = None;
 
@@ -242,6 +249,13 @@ async fn handle_bidi_stream(
                         MAX_OPS_PER_BATCH
                     )));
                 }
+                *pushed_bytes += payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
+                if *pushed_bytes > ctx.limits.pass_bytes {
+                    return Err(SyncError::Wire(format!(
+                        "more than {} MiB pushed over one connection",
+                        ctx.limits.pass_bytes / (1024 * 1024)
+                    )));
+                }
                 let ops = decode_ops_json(&ops_json)?;
                 let rid = remote_id.to_owned();
                 let (applied, ignored, max_seq) = ctx
@@ -315,12 +329,21 @@ async fn exchange_ops(
         pushed_ops: 0,
         inline_blobs_received: 0,
         inline_thumbs_received: 0,
+        note: None,
     };
 
     // 2. Pull missed remote ops since `last_pulled_seq`
     let distinct_device_ids = remote_device_id != ctx.device_id;
     let mut pulled_cursor = peer.last_pulled_seq;
-    loop {
+    let mut budget = Budget::new(ctx.limits);
+    let in_parts = || {
+        let mib = ctx.limits.pass_bytes / (1024 * 1024);
+        let name = &peer.name;
+        Some(format!(
+            "{name} has more than {mib} MiB waiting, so it is coming in parts"
+        ))
+    };
+    'pull: loop {
         write_frame(
             &mut session.send,
             &SyncFrame::PullOps {
@@ -356,6 +379,7 @@ async fn exchange_ops(
             return Err(SyncError::Wire("peer returned a stuck OpsBatch".into()));
         }
 
+        budget.start_batch(payload_bytes(&ops_json, &inline_blobs, &inline_thumbs));
         let ops = decode_ops_json(&ops_json)?;
         let batch = ctx
             .with_store(move |store| {
@@ -371,6 +395,20 @@ async fn exchange_ops(
         // Text too long for the batch is fetched before the cursor moves, so an interruption
         // replays the batch rather than leaving a clip without its text.
         for (item_id, missing) in batch.eager {
+            match budget.take(item_id, missing.byte_size.unwrap_or(0)) {
+                Take::Now => {}
+                Take::WhenAsked => {
+                    report.note = Some(format!(
+                        "{} sent more text than Shelf fetches by itself. Open the clip to get it",
+                        peer.name
+                    ));
+                    continue;
+                }
+                Take::NextPass => {
+                    report.note = in_parts();
+                    break 'pull;
+                }
+            }
             match receive_part(ctx, session, item_id, &missing, &mut |_, _| {}).await {
                 PartEnd::Lost(err) => return Err(err),
                 PartEnd::NotSaved(err) => return Err(err.into()),
@@ -394,10 +432,15 @@ async fn exchange_ops(
         if !has_more {
             break;
         }
+        if budget.is_spent() {
+            report.note = in_parts();
+            break;
+        }
     }
 
     // 3. Push new local ops since `last_pushed_seq`
     let mut pushed_cursor = peer.last_pushed_seq;
+    let mut pushed_bytes = 0;
     loop {
         let exclude = distinct_device_ids.then(|| remote_device_id.as_str().to_owned());
         let cursor_snap = pushed_cursor;
@@ -419,11 +462,17 @@ async fn exchange_ops(
             })
             .await?;
         if !ops.is_empty() {
+            let ops_json = encode_ops_json(&ops)?;
+            pushed_bytes += payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
+            // The other side would refuse it. The next pass goes on from here.
+            if pushed_bytes > ctx.limits.pass_bytes {
+                break;
+            }
             report.pushed_ops += u32::try_from(ops.len()).unwrap_or(0);
             write_frame(
                 &mut session.send,
                 &SyncFrame::PushOps {
-                    ops_json: encode_ops_json(&ops)?,
+                    ops_json,
                     inline_blobs,
                     inline_thumbs,
                 },
@@ -587,6 +636,12 @@ pub(crate) struct OutgoingBatch {
     has_more: bool,
     /// Every operation up to here was sent or deliberately withheld.
     pub(crate) next_seq: i64,
+}
+
+fn payload_bytes(ops: &[(i64, Vec<u8>)], blobs: &[InlineBlob], thumbs: &[InlineBlob]) -> u64 {
+    let ops = ops.iter().map(|(_, json)| json.len() as u64);
+    let content = blobs.iter().chain(thumbs).map(|b| b.bytes.len() as u64);
+    ops.chain(content).sum()
 }
 
 fn encode_ops_json(ops: &[(i64, SyncOp)]) -> Result<Vec<(i64, Vec<u8>)>, SyncError> {

@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod budget;
 pub mod endpoint;
 pub mod engine;
 pub mod error;
