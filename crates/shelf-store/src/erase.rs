@@ -1,0 +1,309 @@
+//! Hiding, restoring and erasing clips.
+//!
+//! Hiding is instant and can be undone. Erasing leaves an ID and nothing else: the row, its index
+//! entries, its journal entries, the words agents searched for to find it, and every file no other
+//! clip needs. The database half commits first together with a list of the files to remove, so a
+//! crash in between finishes the job later instead of forgetting it.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::str::FromStr;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use shelf_core::{AgentAction, Clock, ParsedQuery, QueryTerm};
+use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
+
+use crate::StoreError;
+use crate::db::{ShelfStore, append_sync_op, to_i64};
+use crate::schema::{ROLE_BLOB, ROLE_THUMB};
+
+impl ShelfStore {
+    /// Hides an item at once while keeping everything needed to bring it back with
+    /// [`Self::restore_item`]. Nothing is sent to other devices until [`Self::erase_item`].
+    pub fn hide_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE items SET deleted_at_ms = ?1 WHERE id = ?2 AND deleted_at_ms IS NULL",
+            params![to_i64(clock.now_unix_ms()), id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Brings back an item hidden by [`Self::hide_item`] and not yet erased. Nothing is sent to
+    /// other devices, because hiding never told them.
+    pub fn restore_item(&mut self, id: ItemId) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE items SET deleted_at_ms = NULL WHERE id = ?1 AND deleted_at_ms IS NOT NULL",
+            params![id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Removes an item for good, hidden or not, and records the deletion for other devices.
+    ///
+    /// Returns `false` when there is no such item. An error after the item is already gone means
+    /// some of its files are still on disk; [`Self::erase_hidden_older_than`] tries again.
+    pub fn erase_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
+        Ok(self.erase_items(&[id], clock)? > 0)
+    }
+
+    /// Erases every item hidden at or before `cutoff_ms`, and finishes any erase that was cut
+    /// short. Call it when the app starts, for clips whose undo window ended with the app closed,
+    /// and on a timer after that. Returns how many items were erased.
+    pub fn erase_hidden_older_than(
+        &mut self,
+        cutoff_ms: u64,
+        clock: &dyn Clock,
+    ) -> Result<u64, StoreError> {
+        let ids: Vec<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM items INDEXED BY idx_items_hidden WHERE deleted_at_ms <= ?1",
+            )?
+            .query_map(params![to_i64(cutoff_ms)], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        let ids = ids
+            .iter()
+            .map(|id| ItemId::from_str(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        self.erase_items(&ids, clock)
+    }
+
+    fn erase_items(&mut self, ids: &[ItemId], clock: &dyn Clock) -> Result<u64, StoreError> {
+        let mut erased = 0;
+        if !ids.is_empty() {
+            let now = clock.now_unix_ms();
+            let tx = self.conn.transaction()?;
+            for id in ids {
+                let Some(row) = erase_in_tx(&tx, *id, now)? else {
+                    continue;
+                };
+                erased += 1;
+                if !row.is_local_only && !row.others_were_told {
+                    append_sync_op(
+                        &tx,
+                        &mut self.hlc,
+                        &mut self.op_counter,
+                        now,
+                        *id,
+                        &SyncOpKind::TombstoneItem { deleted_at_ms: now },
+                    )?;
+                }
+            }
+            tx.commit()?;
+        }
+        self.finish_erasing()?;
+        Ok(erased)
+    }
+
+    /// Removes the files of erased clips and the old database pages that held their text.
+    pub(crate) fn finish_erasing(&mut self) -> Result<(), StoreError> {
+        let pending: Vec<(String, String)> = self
+            .conn
+            .prepare_cached("SELECT kind, target FROM pending_erase")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+
+        // Capture writes its files and its row under this same lock, so a file cannot be removed
+        // just as a new clip starts to need it.
+        let tx = self.conn.transaction()?;
+        for (kind, target) in &pending {
+            match kind.as_str() {
+                "blob" => {
+                    let hash = ContentHash::from_str(target)?;
+                    if !is_referenced(&tx, hash, ROLE_BLOB)? {
+                        gone(fs::remove_file(self.blobs.blob_path(hash)))?;
+                    }
+                }
+                "thumb" => {
+                    let hash = ContentHash::from_str(target)?;
+                    if !is_referenced(&tx, hash, ROLE_THUMB)? {
+                        gone(fs::remove_file(self.blobs.thumb_path(hash)))?;
+                    }
+                }
+                "files" => {
+                    let root = self.db_path.parent().unwrap_or_else(|| Path::new("."));
+                    remove_fetched(root, target)?;
+                }
+                _ => continue,
+            }
+            tx.prepare_cached("DELETE FROM pending_erase WHERE kind = ?1 AND target = ?2")?
+                .execute(params![kind, target])?;
+        }
+        tx.commit()?;
+
+        match self.scrub_pages(pending.iter().any(|(kind, _)| kind == "vacuum")) {
+            Ok(true) => {
+                self.conn.execute(
+                    "DELETE FROM pending_erase WHERE kind IN ('pages', 'vacuum')",
+                    [],
+                )?;
+                Ok(())
+            }
+            // Someone is reading. The request stays recorded for the next call.
+            Ok(false) | Err(StoreError::Busy) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Empties the write-ahead log, which still holds the pages as they were before the erase.
+    /// Returns `false` if another connection was in the way.
+    fn scrub_pages(&self, vacuum: bool) -> Result<bool, StoreError> {
+        if vacuum {
+            self.conn.execute_batch("VACUUM")?;
+        }
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        Ok(busy == 0)
+    }
+}
+
+/// What [`erase_in_tx`] removed.
+pub(crate) struct ErasedRow {
+    is_local_only: bool,
+    /// A deletion for this item is already in the journal.
+    others_were_told: bool,
+}
+
+/// Replaces an item with its ID in `tombstones` and queues its files for removal. Returns `None`
+/// when there is no such item. Follow the commit with [`ShelfStore::finish_erasing`].
+pub(crate) fn erase_in_tx(
+    tx: &Transaction<'_>,
+    id: ItemId,
+    now_ms: u64,
+) -> Result<Option<ErasedRow>, StoreError> {
+    let id_str = id.to_string();
+    let row: Option<(i64, bool, String, String)> = tx
+        .prepare_cached(
+            "SELECT seq, is_local_only, coalesce(title, ''), search_text FROM items WHERE id = ?1",
+        )?
+        .query_row(params![id_str], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    let Some((seq, is_local_only, title, search_text)) = row else {
+        return Ok(None);
+    };
+
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO pending_erase
+         SELECT CASE role WHEN 0 THEN 'blob' ELSE 'thumb' END, lower(hex(hash))
+         FROM blob_refs WHERE item_seq = ?1",
+    )?
+    .execute(params![seq])?;
+    tx.prepare_cached("INSERT OR IGNORE INTO pending_erase VALUES ('files', ?1), ('pages', '')")?
+        .execute(params![id_str])?;
+    tx.prepare_cached("DELETE FROM blob_refs WHERE item_seq = ?1")?
+        .execute(params![seq])?;
+    tx.prepare_cached("DELETE FROM items WHERE seq = ?1")?
+        .execute(params![seq])?;
+    tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind <> 'tombstone_item'")?
+        .execute(params![id_str])?;
+    tx.prepare_cached("UPDATE agent_audit SET detail = NULL WHERE item_id = ?1")?
+        .execute(params![id_str])?;
+    remember_tombstone(tx, &id_str, now_ms)?;
+    forget_searches(tx, &format!("{title}\n{search_text}"))?;
+
+    let others_were_told = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_ops WHERE item_id = ?1)")?
+        .query_row(params![id_str], |r| r.get(0))?;
+    Ok(Some(ErasedRow {
+        is_local_only,
+        others_were_told,
+    }))
+}
+
+pub(crate) fn remember_tombstone(
+    conn: &Connection,
+    id: &str,
+    erased_at_ms: u64,
+) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO tombstones (item_id, erased_at_ms) VALUES (?1, ?2)",
+    )?
+    .execute(params![id, to_i64(erased_at_ms)])?;
+    Ok(())
+}
+
+/// Whether this ID was erased, here or on another device. Such an ID never comes back.
+pub(crate) fn is_erased(conn: &Connection, id: &str) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM tombstones WHERE item_id = ?1)")?
+        .query_row(params![id], |r| r.get(0))?)
+}
+
+/// Clears the words of any audited agent search that this text would have answered. The entry
+/// itself stays, so the audit still says who searched and when.
+fn forget_searches(tx: &Transaction<'_>, erased_text: &str) -> Result<(), StoreError> {
+    let searches: Vec<(i64, String)> = tx
+        .prepare_cached(
+            "SELECT seq, detail FROM agent_audit WHERE action = ?1 AND detail IS NOT NULL",
+        )?
+        .query_map(params![AgentAction::Search.as_str()], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    if searches.is_empty() {
+        return Ok(());
+    }
+    let text = erased_text.to_lowercase();
+    for (seq, detail) in searches {
+        let query = ParsedQuery::parse(&detail);
+        let answered = !query.terms.is_empty()
+            && query.terms.iter().all(|term| {
+                let (QueryTerm::Token(word) | QueryTerm::Phrase(word)) = term;
+                text.contains(&word.to_lowercase())
+            });
+        if answered {
+            tx.execute(
+                "UPDATE agent_audit SET detail = NULL WHERE seq = ?1",
+                params![seq],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a clip, or an app icon, still needs this file.
+pub(crate) fn is_referenced(
+    conn: &Connection,
+    hash: ContentHash,
+    role: i64,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash = ?1 AND role = ?2)
+                 OR (?2 = 1 AND EXISTS(SELECT 1 FROM apps WHERE icon_hash = ?3))",
+        )?
+        .query_row(params![hash.0, role, hash.to_hex()], |r| r.get(0))?)
+}
+
+/// Removes what sync fetched for an item: `files/<id>/`, and downloads cut short as
+/// `partial/<id>.*`.
+fn remove_fetched(root: &Path, id: &str) -> io::Result<()> {
+    gone(fs::remove_dir_all(root.join("files").join(id)))?;
+    let entries = match fs::read_dir(root.join("partial")) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with(id) {
+            gone(fs::remove_file(entry.path()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Treats a file that is already missing as removed.
+fn gone(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}

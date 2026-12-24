@@ -71,11 +71,6 @@ impl PrivacyPolicy {
         self.ignored_bundles.insert(bundle_id.into());
     }
 
-    /// Removes a bundle identifier from the ignore list.
-    pub fn allow_bundle(&mut self, bundle_id: &str) {
-        self.ignored_bundles.remove(bundle_id);
-    }
-
     /// Marks a bundle identifier as local-only (captured locally, never synced across devices).
     pub fn mark_local_only_bundle(&mut self, bundle_id: impl Into<String>) {
         self.local_only_bundles.insert(bundle_id.into());

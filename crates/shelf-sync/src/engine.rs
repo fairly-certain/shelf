@@ -754,14 +754,6 @@ fn apply_received_batch(
     let thumbs = verify_inline(inline_thumbs)?;
     let outcome = store.apply_remote_sync_ops_batch(ops, clock)?;
 
-    for (_, op) in ops {
-        if matches!(op.kind, SyncOpKind::TombstoneItem { .. })
-            && store.share_state(op.item_id)? != ShareState::Active
-        {
-            store.forget_transfers(op.item_id)?;
-        }
-    }
-
     // Keep only content a live clip refers to. This looks at every insert, not just the ones that
     // changed something, so replaying a batch repairs a clip whose content never made it to disk.
     let mut eager = Vec::new();

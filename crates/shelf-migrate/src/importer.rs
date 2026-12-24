@@ -253,7 +253,7 @@ pub fn repair_missing_image_thumbs(
     dest_dir: &Path,
     device_id: DeviceId,
 ) -> Result<(u64, u64), MigrateError> {
-    let store = ShelfStore::open(&StoreConfig::new(dest_dir.to_path_buf()), device_id)?;
+    let mut store = ShelfStore::open(&StoreConfig::new(dest_dir.to_path_buf()), device_id)?;
     let missing = store.list_images_missing_thumbs()?;
     let mut repaired = 0u64;
     let mut skipped = 0u64;
@@ -400,6 +400,7 @@ fn build_clip_item(
 ) -> Result<(ClipItem, Option<Vec<u8>>, u64), MigrateError> {
     let mut plain_text: Option<String> = None;
     let mut explicit_url: Option<String> = None;
+    let mut source_url: Option<String> = None;
     let mut file_paths: Vec<String> = Vec::new();
     let mut image_bytes: Option<Vec<u8>> = None;
     let mut image_hint: Option<String> = None;
@@ -407,7 +408,7 @@ fn build_clip_item(
     let mut representations: Vec<RepresentationMeta> = Vec::new();
     let mut hash_inputs: Vec<u8> = Vec::new();
 
-    for pb in pb_items {
+    for (item_index, pb) in (0u32..).zip(pb_items) {
         for uti in &pb.types {
             let Some(bytes) = pb.data_by_type.get(uti) else {
                 continue;
@@ -432,13 +433,17 @@ fn build_clip_item(
             }
 
             if explicit_url.is_none()
-                && matches!(uti.as_str(), "public.url" | "org.chromium.source-url")
+                && uti == "public.url"
                 && let Some(u) = decode_text_bytes(uti, bytes)
             {
                 let trimmed = u.trim();
                 if !trimmed.is_empty() {
                     explicit_url = Some(trimmed.to_owned());
                 }
+            }
+
+            if source_url.is_none() && uti == "org.chromium.source-url" {
+                source_url = decode_text_bytes(uti, bytes).map(|u| u.trim().to_owned());
             }
 
             if uti == "public.file-url"
@@ -468,7 +473,7 @@ fn build_clip_item(
                 mime: uti_to_mime(uti).to_owned(),
                 blob_hash,
                 byte_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
-                item_index: 0,
+                item_index,
             });
         }
     }
@@ -561,6 +566,7 @@ fn build_clip_item(
         search_text: cls.search_text,
         content_hash,
         source_app,
+        source_url,
         representations,
         is_saved: false,
         is_local_only: false,

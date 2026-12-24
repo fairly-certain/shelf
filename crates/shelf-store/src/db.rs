@@ -4,14 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use rusqlite::{
-    Connection, OptionalExtension, Transaction, TransactionBehavior, params,
-    types::Value as SqlValue,
-};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use shelf_core::{
-    AgentAction, AgentAuditEntry, AgentPolicy, Clock, MergeOutcome, ParsedQuery, PrivacyPolicy,
-    apply_sync_op,
+    AgentAction, AgentAuditEntry, AgentPolicy, Clock, MergeOutcome, PrivacyPolicy, apply_sync_op,
 };
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
@@ -19,7 +15,10 @@ use shelf_protocol::{
 };
 
 use crate::StoreError;
-use crate::blobs::BlobStore;
+use crate::blobs::{BlobStore, StagedFile};
+use crate::durable::write_all_atomic;
+use crate::erase::{erase_in_tx, is_erased, is_referenced, remember_tombstone};
+use crate::schema::{self, SCHEMA_VERSION, free_recency, set_blob_refs};
 
 /// Settings key storing serialized [`AgentPolicy`].
 const SETTING_AGENT_POLICY: &str = "agent_policy";
@@ -90,13 +89,6 @@ pub enum DedupeMode {
     PreserveHistory,
 }
 
-/// Paginated search output returned to the UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchPage {
-    pub items: Vec<ClipItem>,
-    pub total_active: u64,
-}
-
 /// Paired remote sync peer persisted in `sync_peers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncPeerRecord {
@@ -151,7 +143,7 @@ pub enum ShareState {
 /// Outcome of applying a remote [`SyncOp`] via HLC reconciliation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteApplyOutcome {
-    /// Remote op inserted or updated local item state (without echoing a duplicate `sync_op`).
+    /// Remote op inserted, updated or erased a local item (without echoing a duplicate `sync_op`).
     Applied,
     /// Remote op was stale, duplicate, or refused (`is_local_only`).
     Ignored,
@@ -163,6 +155,7 @@ pub struct RemoteBatchOutcome {
     pub applied: u32,
     pub ignored: u32,
     pub max_seq: i64,
+    /// Items inserted or updated and still present once the whole batch was applied.
     pub applied_items: Vec<ClipItem>,
 }
 
@@ -171,6 +164,7 @@ pub struct RemoteBatchOutcome {
 pub struct StoreStats {
     pub active_items: u64,
     pub saved_items: u64,
+    /// Clips erased here or on another device, of which only the ID remains.
     pub tombstoned_items: u64,
     pub source_apps: u64,
     pub sync_ops: u64,
@@ -181,10 +175,10 @@ pub struct StoreStats {
 #[derive(Debug)]
 pub struct ShelfStore {
     pub(crate) conn: Connection,
-    blobs: BlobStore,
-    db_path: PathBuf,
+    pub(crate) blobs: BlobStore,
+    pub(crate) db_path: PathBuf,
     pub(crate) hlc: Hlc,
-    op_counter: u64,
+    pub(crate) op_counter: u64,
 }
 
 impl ShelfStore {
@@ -197,10 +191,21 @@ impl ShelfStore {
         std::fs::create_dir_all(&config.root_dir)?;
         let blobs = BlobStore::open(&config.root_dir)?;
         let db_path = config.root_dir.join("history.sqlite");
-        let conn = Connection::open(&db_path)?;
+        let mut conn = Connection::open(&db_path)?;
+        // Take the write lock when a transaction starts. One that starts as a reader cannot wait
+        // for another writer: SQLite refuses it at once, whatever the busy timeout says.
+        conn.set_transaction_behavior(TransactionBehavior::Immediate);
 
         apply_pragmas(&conn, config.sqlite_cache_kib, config.mmap_bytes)?;
+        let found = schema::user_version(&conn)?;
+        if found > SCHEMA_VERSION {
+            return Err(StoreError::NewerSchema {
+                found,
+                known: SCHEMA_VERSION,
+            });
+        }
         migrate_schema(&conn)?;
+        schema::upgrade(&mut conn, &blobs)?;
 
         let latest_hlc = load_latest_hlc(&conn, &device_id)?;
         Ok(Self {
@@ -245,6 +250,60 @@ impl ShelfStore {
         Ok(res)
     }
 
+    /// Stores one capture: its files, then its row, under one lock and with one flush.
+    ///
+    /// The files reach the drive before the row is committed, so a crash can leave a file without a
+    /// row but never a row without its file. Holding the lock throughout keeps an erase in another
+    /// process from removing a file between the two.
+    pub(crate) fn insert_capture(
+        &mut self,
+        item: &ClipItem,
+        files: &[StagedFile],
+        clock: &dyn Clock,
+    ) -> Result<(ItemId, bool), StoreError> {
+        let tx = self.conn.transaction()?;
+        let mut missing: Vec<(&Path, &[u8])> = Vec::new();
+        for file in files {
+            // Only a file that a committed row relies on is known to have reached the drive.
+            let settled = file.path.exists() && is_referenced(&tx, file.hash, file.role)?;
+            if !settled && missing.iter().all(|(path, _)| *path != file.path) {
+                missing.push((&file.path, &file.bytes));
+            }
+        }
+        let written_before: Vec<bool> = missing.iter().map(|(path, _)| path.exists()).collect();
+        let result = (|| -> Result<(ItemId, bool), StoreError> {
+            if !missing.is_empty() {
+                write_all_atomic(&missing)?;
+            }
+            let (id, deduplicated) = insert_item_in_tx(
+                &tx,
+                &mut self.hlc,
+                &mut self.op_counter,
+                item,
+                DedupeMode::BumpExisting,
+                clock,
+            )?;
+            if deduplicated && item.is_saved {
+                set_saved_in_tx(&tx, &mut self.hlc, &mut self.op_counter, id, true, clock)?;
+            }
+            Ok((id, deduplicated))
+        })();
+        // Take the files back while the lock still keeps every other process from relying on them.
+        // Dropping the transaction then undoes the rest.
+        let result = result.and_then(|stored| {
+            tx.execute_batch("COMMIT")?;
+            Ok(stored)
+        });
+        if result.is_err() {
+            for ((path, _), existed) in missing.iter().zip(written_before) {
+                if !existed {
+                    drop(std::fs::remove_file(path));
+                }
+            }
+        }
+        result
+    }
+
     /// Inserts a batch of items inside one SQLite transaction (fast path for Paste migration and
     /// initial sync catch-up).
     ///
@@ -275,214 +334,9 @@ impl ShelfStore {
         Ok((inserted, deduped))
     }
 
-    /// Fetches a single non-deleted or tombstoned item by [`ItemId`].
+    /// Fetches a single item, hidden or not, by [`ItemId`]. An erased item is gone.
     pub fn get_item(&self, id: ItemId) -> Result<Option<ClipItem>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
-                    i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
-                    i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
-                    i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
-             FROM items i
-             LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-             WHERE i.id = ?1",
-        )?;
-        stmt.query_row(params![id.to_string()], row_to_clip_item)
-            .optional()
-            .map_err(StoreError::from)
-    }
-
-    /// Executes an instant filter or FTS5 search query ordered newest-first.
-    pub fn search(
-        &self,
-        query: &ParsedQuery,
-        limit: usize,
-        offset: usize,
-    ) -> Result<SearchPage, StoreError> {
-        let fts_expr = query.to_fts5_match();
-        let kind_str = query.kind.map(ContentKind::as_str);
-        let app_like = query.app.as_ref().map(|a| format!("%{a}%"));
-        let saved_flag: i64 = i64::from(query.saved_only);
-        let limit_i64 = i64::try_from(limit).unwrap_or(100);
-        let offset_i64 = i64::try_from(offset).unwrap_or(0);
-
-        let items = if let Some(fts) = fts_expr {
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
-                        i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
-                        i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
-                        i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
-                 FROM items_fts f
-                 JOIN items i ON i.seq = f.rowid
-                 LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-                 WHERE items_fts MATCH ?1
-                   AND i.deleted_at_ms IS NULL
-                   AND (?2 IS NULL OR i.kind = ?2)
-                   AND (?3 = 0 OR i.is_saved = 1)
-                   AND (?4 IS NULL OR lower(i.source_name) LIKE ?4 OR lower(coalesce(i.source_bundle_id, '')) LIKE ?4)
-                 ORDER BY i.updated_at_ms DESC, i.seq DESC
-                 LIMIT ?5 OFFSET ?6",
-            )?;
-            let rows = stmt.query_map(
-                params![fts, kind_str, saved_flag, app_like, limit_i64, offset_i64],
-                row_to_clip_item,
-            )?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let mut stmt = self.conn.prepare_cached(
-                "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
-                        i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
-                        i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
-                        i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
-                 FROM items i
-                 LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-                 WHERE i.deleted_at_ms IS NULL
-                   AND (?1 IS NULL OR i.kind = ?1)
-                   AND (?2 = 0 OR i.is_saved = 1)
-                   AND (?3 IS NULL OR lower(i.source_name) LIKE ?3 OR lower(coalesce(i.source_bundle_id, '')) LIKE ?3)
-                 ORDER BY i.updated_at_ms DESC, i.seq DESC
-                 LIMIT ?4 OFFSET ?5",
-            )?;
-            let rows = stmt.query_map(
-                params![kind_str, saved_flag, app_like, limit_i64, offset_i64],
-                row_to_clip_item,
-            )?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        let total_active: i64 = self.conn.query_row(
-            "SELECT count(*) FROM items WHERE deleted_at_ms IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-
-        Ok(SearchPage {
-            items,
-            total_active: u64::try_from(total_active).unwrap_or(0),
-        })
-    }
-
-    /// Executes a search scoped by [`AgentPolicy`] directly inside SQLite (`is_local_only = 0`
-    /// and blocked-bundle exclusion applied before `LIMIT`/`OFFSET` and on `total_active`).
-    pub fn search_for_agent(
-        &self,
-        query: &ParsedQuery,
-        policy: &AgentPolicy,
-        limit: usize,
-        offset: usize,
-    ) -> Result<SearchPage, StoreError> {
-        if !policy.allow_read {
-            return Ok(SearchPage {
-                items: Vec::new(),
-                total_active: 0,
-            });
-        }
-        let blocked: Vec<String> = policy
-            .blocked_bundles
-            .iter()
-            .map(|b| b.to_ascii_lowercase())
-            .collect();
-        let fts_expr = query.to_fts5_match();
-        let kind_str = query.kind.map(ContentKind::as_str);
-        let app_like = query.app.as_ref().map(|a| format!("%{a}%"));
-        let saved_flag: i64 = i64::from(query.saved_only);
-        let limit_i64 = i64::try_from(limit).unwrap_or(100);
-        let offset_i64 = i64::try_from(offset).unwrap_or(0);
-
-        let mut blocked_clause = String::new();
-        if !blocked.is_empty() {
-            let placeholders = vec!["?"; blocked.len()].join(", ");
-            blocked_clause = format!(
-                " AND (i.source_bundle_id IS NULL OR lower(i.source_bundle_id) NOT IN ({placeholders}))"
-            );
-        }
-
-        let items = if let Some(fts) = fts_expr {
-            let sql = format!(
-                "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
-                        i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
-                        i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
-                        i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
-                 FROM items_fts f
-                 JOIN items i ON i.seq = f.rowid
-                 LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-                 WHERE items_fts MATCH ?
-                   AND i.deleted_at_ms IS NULL
-                   AND i.is_local_only = 0
-                   AND (? IS NULL OR i.kind = ?)
-                   AND (? = 0 OR i.is_saved = 1)
-                   AND (? IS NULL OR lower(i.source_name) LIKE ? OR lower(coalesce(i.source_bundle_id, '')) LIKE ?)
-                   {blocked_clause}
-                 ORDER BY i.updated_at_ms DESC, i.seq DESC
-                 LIMIT ? OFFSET ?"
-            );
-            let mut values: Vec<SqlValue> = Vec::with_capacity(9 + blocked.len());
-            values.push(SqlValue::Text(fts));
-            values.push(opt_text(kind_str));
-            values.push(opt_text(kind_str));
-            values.push(SqlValue::Integer(saved_flag));
-            values.push(opt_text(app_like.as_deref()));
-            values.push(opt_text(app_like.as_deref()));
-            values.push(opt_text(app_like.as_deref()));
-            for b in &blocked {
-                values.push(SqlValue::Text(b.clone()));
-            }
-            values.push(SqlValue::Integer(limit_i64));
-            values.push(SqlValue::Integer(offset_i64));
-
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows =
-                stmt.query_map(rusqlite::params_from_iter(values.iter()), row_to_clip_item)?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        } else {
-            let sql = format!(
-                "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
-                        i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
-                        i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
-                        i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
-                 FROM items i
-                 LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-                 WHERE i.deleted_at_ms IS NULL
-                   AND i.is_local_only = 0
-                   AND (? IS NULL OR i.kind = ?)
-                   AND (? = 0 OR i.is_saved = 1)
-                   AND (? IS NULL OR lower(i.source_name) LIKE ? OR lower(coalesce(i.source_bundle_id, '')) LIKE ?)
-                   {blocked_clause}
-                 ORDER BY i.updated_at_ms DESC, i.seq DESC
-                 LIMIT ? OFFSET ?"
-            );
-            let mut values: Vec<SqlValue> = Vec::with_capacity(8 + blocked.len());
-            values.push(opt_text(kind_str));
-            values.push(opt_text(kind_str));
-            values.push(SqlValue::Integer(saved_flag));
-            values.push(opt_text(app_like.as_deref()));
-            values.push(opt_text(app_like.as_deref()));
-            values.push(opt_text(app_like.as_deref()));
-            for b in &blocked {
-                values.push(SqlValue::Text(b.clone()));
-            }
-            values.push(SqlValue::Integer(limit_i64));
-            values.push(SqlValue::Integer(offset_i64));
-
-            let mut stmt = self.conn.prepare(&sql)?;
-            let rows =
-                stmt.query_map(rusqlite::params_from_iter(values.iter()), row_to_clip_item)?;
-            rows.collect::<Result<Vec<_>, _>>()?
-        };
-
-        let count_sql = format!(
-            "SELECT count(*) FROM items i WHERE i.deleted_at_ms IS NULL AND i.is_local_only = 0{blocked_clause}"
-        );
-        let blocked_vals: Vec<SqlValue> = blocked.into_iter().map(SqlValue::Text).collect();
-        let total_active: i64 = self.conn.query_row(
-            &count_sql,
-            rusqlite::params_from_iter(blocked_vals.iter()),
-            |r| r.get(0),
-        )?;
-
-        Ok(SearchPage {
-            items,
-            total_active: u64::try_from(total_active).unwrap_or(0),
-        })
+        read_item(&self.conn, &id.to_string())
     }
 
     /// Loads [`PrivacyPolicy`] merging default password-manager ignores with any user-configured
@@ -497,24 +351,6 @@ impl ShelfStore {
             }
         }
         Ok(policy)
-    }
-
-    /// Returns the newest non-deleted item matching optional `kind` (optionally hiding local-only
-    /// items for agent callers).
-    pub fn latest_item(
-        &self,
-        kind: Option<ContentKind>,
-        policy: Option<&AgentPolicy>,
-    ) -> Result<Option<ClipItem>, StoreError> {
-        let q = ParsedQuery {
-            kind,
-            ..Default::default()
-        };
-        let page = match policy {
-            Some(p) => self.search_for_agent(&q, p, 1, 0)?,
-            None => self.search(&q, 1, 0)?,
-        };
-        Ok(page.items.into_iter().next())
     }
 
     /// Loads [`AgentPolicy`] from `settings`, falling back to [`AgentPolicy::default`] (all three
@@ -582,69 +418,25 @@ impl ShelfStore {
             .map_err(StoreError::from)
     }
 
-    /// Toggles the Saved / Starred flag (`⌘S`) and records a `SetSaved` sync op.
+    /// Toggles the Saved / Starred flag (`⌘S`) and records a `SetSaved` sync op. The clip keeps its
+    /// place in the list: starring is not using.
     pub fn set_saved(
         &mut self,
         id: ItemId,
         is_saved: bool,
         clock: &dyn Clock,
     ) -> Result<bool, StoreError> {
-        let now = clock.now_unix_ms();
         let tx = self.conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE items SET is_saved = ?1, updated_at_ms = max(updated_at_ms, ?2)
-             WHERE id = ?3 AND deleted_at_ms IS NULL",
-            params![i64::from(is_saved), to_i64(now), id.to_string()],
+        let changed = set_saved_in_tx(
+            &tx,
+            &mut self.hlc,
+            &mut self.op_counter,
+            id,
+            is_saved,
+            clock,
         )?;
-        if changed > 0 {
-            let is_local_only: i64 = tx.query_row(
-                "SELECT is_local_only FROM items WHERE id = ?1",
-                params![id.to_string()],
-                |r| r.get(0),
-            )?;
-            if is_local_only == 0 {
-                append_sync_op(
-                    &tx,
-                    &mut self.hlc,
-                    &mut self.op_counter,
-                    now,
-                    id,
-                    &SyncOpKind::SetSaved { is_saved },
-                )?;
-            }
-        }
         tx.commit()?;
-        Ok(changed > 0)
-    }
-
-    /// Soft-deletes (tombstones) an item (`⌘⌫`) and records a `TombstoneItem` sync op.
-    pub fn tombstone(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
-        let now = clock.now_unix_ms();
-        let tx = self.conn.transaction()?;
-        let changed = tx.execute(
-            "UPDATE items SET deleted_at_ms = ?1, updated_at_ms = max(updated_at_ms, ?1)
-             WHERE id = ?2 AND deleted_at_ms IS NULL",
-            params![to_i64(now), id.to_string()],
-        )?;
-        if changed > 0 {
-            let is_local_only: i64 = tx.query_row(
-                "SELECT is_local_only FROM items WHERE id = ?1",
-                params![id.to_string()],
-                |r| r.get(0),
-            )?;
-            if is_local_only == 0 {
-                append_sync_op(
-                    &tx,
-                    &mut self.hlc,
-                    &mut self.op_counter,
-                    now,
-                    id,
-                    &SyncOpKind::TombstoneItem { deleted_at_ms: now },
-                )?;
-            }
-        }
-        tx.commit()?;
-        Ok(changed > 0)
+        Ok(changed)
     }
 
     /// Reads append-only `sync_ops` rows after `after_seq` for Phase 7 peer sync.
@@ -704,56 +496,19 @@ impl ShelfStore {
 
     /// Whether content belonging to `id` may still be offered to other devices.
     pub fn share_state(&self, id: ItemId) -> Result<ShareState, StoreError> {
-        let id_str = id.to_string();
-        let row: Option<(Option<i64>, bool, bool)> = self
+        let row: Option<(Option<i64>, bool)> = self
             .conn
-            .query_row(
-                "SELECT i.deleted_at_ms, i.is_local_only,
-                        EXISTS(SELECT 1 FROM sync_ops o
-                               WHERE o.item_id = i.id AND o.op_kind = 'tombstone_item')
-                        OR EXISTS(SELECT 1 FROM item_sync_state st
-                                  WHERE st.item_id = i.id
-                                    AND st.last_hlc_device != ?2
-                                    AND st.last_hlc_wall >= i.deleted_at_ms)
-                 FROM items i WHERE i.id = ?1",
-                params![id_str, self.hlc.device_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
+            .prepare_cached("SELECT deleted_at_ms, is_local_only FROM items WHERE id = ?1")?
+            .query_row(params![id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?;
+        // An erased clip has no row, so anything still here is live or waiting for undo to run out.
         Ok(match row {
-            None | Some((_, true, _) | (Some(_), _, true)) => ShareState::Never,
-            Some((None, false, _)) => ShareState::Active,
-            Some((Some(since), false, false)) => ShareState::Hidden {
+            None | Some((_, true)) => ShareState::Never,
+            Some((None, false)) => ShareState::Active,
+            Some((Some(since), false)) => ShareState::Hidden {
                 since_ms: u64::try_from(since).unwrap_or(0),
             },
         })
-    }
-
-    /// Hides an item at once while keeping everything needed to bring it back with
-    /// [`Self::restore_item`]. Nothing is sent to other devices until [`Self::erase_item`].
-    pub fn hide_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
-            "UPDATE items SET deleted_at_ms = ?1 WHERE id = ?2 AND deleted_at_ms IS NULL",
-            params![to_i64(clock.now_unix_ms()), id.to_string()],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// Brings back an item hidden by [`Self::hide_item`] and not yet erased.
-    pub fn restore_item(&mut self, id: ItemId) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
-            "UPDATE items SET deleted_at_ms = NULL WHERE id = ?1 AND deleted_at_ms IS NOT NULL",
-            params![id.to_string()],
-        )?;
-        Ok(changed > 0)
-    }
-
-    /// Permanently removes an item, hidden or not, and records the deletion for other devices.
-    pub fn erase_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
-        self.restore_item(id)?;
-        let erased = self.tombstone(id, clock)?;
-        self.forget_transfers(id)?;
-        Ok(erased)
     }
 
     /// Reconciles a single remote [`SyncOp`] into local SQLite state using deterministic HLC
@@ -765,13 +520,14 @@ impl ShelfStore {
     ) -> Result<RemoteApplyOutcome, StoreError> {
         let now = clock.now_unix_ms();
         let tx = self.conn.transaction()?;
-        let outcome = apply_remote_sync_op_in_tx(&tx, op)?;
+        let outcome = apply_remote_sync_op_in_tx(&tx, op, now)?;
         tx.commit()?;
         self.hlc = self.hlc.merge(now, &op.hlc);
-        Ok(if outcome.is_some() {
-            RemoteApplyOutcome::Applied
-        } else {
-            RemoteApplyOutcome::Ignored
+        // The ops are applied. Files that could not go yet stay queued for the timer to retry.
+        drop(self.finish_erasing());
+        Ok(match outcome {
+            RemoteChange::Ignored => RemoteApplyOutcome::Ignored,
+            RemoteChange::Stored(_) | RemoteChange::Erased => RemoteApplyOutcome::Applied,
         })
     }
 
@@ -790,18 +546,24 @@ impl ShelfStore {
         let mut applied_items = Vec::new();
         for (seq, op) in ops {
             max_seq = max_seq.max(*seq);
-            match apply_remote_sync_op_in_tx(&tx, op)? {
-                Some(item) => {
+            match apply_remote_sync_op_in_tx(&tx, op, now)? {
+                RemoteChange::Stored(item) => {
                     applied += 1;
-                    applied_items.push(item);
+                    applied_items.push(*item);
                 }
-                None => ignored += 1,
+                RemoteChange::Erased => {
+                    applied += 1;
+                    applied_items.retain(|item: &ClipItem| item.id != op.item_id);
+                }
+                RemoteChange::Ignored => ignored += 1,
             }
         }
         tx.commit()?;
         for (_, op) in ops {
             self.hlc = self.hlc.merge(now, &op.hlc);
         }
+        // The ops are applied. Files that could not go yet stay queued for the timer to retry.
+        drop(self.finish_erasing());
         Ok(RemoteBatchOutcome {
             applied,
             ignored,
@@ -1026,33 +788,35 @@ impl ShelfStore {
     /// Updates an item's structured details, title, and preview text (used by background thumbnail
     /// generation and repair passes).
     pub fn update_item_metadata(
-        &self,
+        &mut self,
         id: ItemId,
         details: &ItemDetails,
         title: Option<&str>,
         preview_text: &str,
     ) -> Result<bool, StoreError> {
-        let details_json = serde_json::to_string(details)?;
-        let changed = self.conn.execute(
+        let id_str = id.to_string();
+        let tx = self.conn.transaction()?;
+        let Some(item) = read_item(&tx, &id_str)? else {
+            return Ok(false);
+        };
+        tx.execute(
             "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3 WHERE id = ?4",
-            params![details_json, title, preview_text, id.to_string()],
+            params![serde_json::to_string(details)?, title, preview_text, id_str],
         )?;
-        Ok(changed > 0)
+        let seq = item_seq(&tx, &id_str)?;
+        set_blob_refs(&tx, seq, &item.representations, Some(details))?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Returns all active image items whose `thumb_hash` is currently unset.
     pub fn list_images_missing_thumbs(&self) -> Result<Vec<ClipItem>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
-                    i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
-                    i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
-                    i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
-             FROM items i
-             LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
              WHERE i.deleted_at_ms IS NULL
                AND i.kind = 'image'
-               AND i.details_json LIKE '%\"thumb_hash\":null%'",
-        )?;
+               AND i.details_json LIKE '%\"thumb_hash\":null%'"
+        ))?;
         let rows = stmt.query_map([], row_to_clip_item)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
@@ -1080,11 +844,9 @@ impl ShelfStore {
             [],
             |r| r.get(0),
         )?;
-        let tombstoned_items: i64 = self.conn.query_row(
-            "SELECT count(*) FROM items WHERE deleted_at_ms IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )?;
+        let tombstoned_items: i64 =
+            self.conn
+                .query_row("SELECT count(*) FROM tombstones", [], |r| r.get(0))?;
         let source_apps: i64 = self
             .conn
             .query_row("SELECT count(*) FROM apps", [], |r| r.get(0))?;
@@ -1105,20 +867,21 @@ impl ShelfStore {
 }
 
 fn apply_pragmas(conn: &Connection, cache_kib: u32, mmap_bytes: u64) -> Result<(), StoreError> {
+    conn.busy_timeout(schema::BUSY_WAIT)?;
     let cache_pragma = -i64::from(cache_kib);
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
+         PRAGMA secure_delete = ON;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = {cache_pragma};
-         PRAGMA mmap_size = {mmap_bytes};
-         PRAGMA busy_timeout = 5000;"
+         PRAGMA mmap_size = {mmap_bytes};"
     ))?;
     Ok(())
 }
 
-fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
+pub(crate) fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current < 1 {
         conn.execute_batch(
@@ -1312,34 +1075,23 @@ fn audit_peer(
     Ok(())
 }
 
+/// What a remote op did to the local store.
+enum RemoteChange {
+    Stored(Box<ClipItem>),
+    Erased,
+    Ignored,
+}
+
 fn apply_remote_sync_op_in_tx(
     tx: &Transaction<'_>,
     op: &SyncOp,
-) -> Result<Option<ClipItem>, StoreError> {
-    if matches!(&op.kind, SyncOpKind::InsertItem { item } if item.is_local_only || item.id != op.item_id)
-    {
-        return Ok(None);
-    }
-
+    now_ms: u64,
+) -> Result<RemoteChange, StoreError> {
     let id_str = op.item_id.to_string();
-    let existing = tx
-        .query_row(
-            "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
-                    i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
-                    i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
-                    i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
-             FROM items i
-             LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-             WHERE i.id = ?1",
-            params![id_str],
-            row_to_clip_item,
-        )
-        .optional()?;
-
-    if existing.as_ref().is_some_and(|item| item.is_local_only) {
-        return Ok(None);
+    let existing = read_item(tx, &id_str)?;
+    if existing.as_ref().is_some_and(|item| item.is_local_only) || is_erased(tx, &id_str)? {
+        return Ok(RemoteChange::Ignored);
     }
-
     let existing_hlc: Option<Hlc> = tx
         .query_row(
             "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device
@@ -1355,117 +1107,48 @@ fn apply_remote_sync_op_in_tx(
         )
         .optional()?;
 
-    // Record out-of-order tombstones in `item_sync_state` even before `InsertItem` arrives so a
-    // belated older `InsertItem` can never resurrect an already-deleted clip.
-    if existing.is_none() && matches!(&op.kind, SyncOpKind::TombstoneItem { .. }) {
-        if existing_hlc.as_ref().is_none_or(|cur| &op.hlc > cur) {
-            tx.execute(
-                "INSERT INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(item_id) DO UPDATE SET
-                     last_hlc_wall = excluded.last_hlc_wall,
-                     last_hlc_counter = excluded.last_hlc_counter,
-                     last_hlc_device = excluded.last_hlc_device",
-                params![
-                    id_str,
-                    to_i64(op.hlc.wall_ms),
-                    i64::from(op.hlc.counter),
-                    op.hlc.device_id.as_str(),
-                ],
-            )?;
+    let change = match apply_sync_op(existing.as_ref(), existing_hlc.as_ref(), op) {
+        MergeOutcome::Ignored => return Ok(RemoteChange::Ignored),
+        MergeOutcome::Erased => {
+            if erase_in_tx(tx, op.item_id, now_ms)?.is_some() {
+                RemoteChange::Erased
+            } else {
+                // The delete overtook the clip. Remember it, so the clip is refused when it comes.
+                remember_tombstone(tx, &id_str, now_ms)?;
+                RemoteChange::Ignored
+            }
         }
-        return Ok(None);
-    }
-
-    let MergeOutcome::Updated(next) = apply_sync_op(existing.as_ref(), existing_hlc.as_ref(), op)
-    else {
-        return Ok(None);
+        MergeOutcome::Updated(next) => {
+            if existing.is_some() {
+                update_item_row(tx, &next)?;
+            } else {
+                insert_item_row(tx, &next)?;
+            }
+            RemoteChange::Stored(next)
+        }
     };
-
-    if let Some(app) = &next.source_app {
-        upsert_app_in_conn(tx, app, next.updated_at_ms)?;
+    if existing_hlc.is_none_or(|current| op.hlc > current) {
+        record_item_hlc(tx, &id_str, &op.hlc)?;
     }
+    Ok(change)
+}
 
-    let details_json = serde_json::to_string(&next.details)?;
-    let reps_json = serde_json::to_string(&next.representations)?;
-    let source_bundle = next.source_app.as_ref().map(|a| a.bundle_id.as_str());
-    let source_name = next.source_app.as_ref().map_or("", |a| a.name.as_str());
-
-    if existing.is_some() {
-        tx.execute(
-            "UPDATE items SET
-                updated_at_ms = ?1,
-                kind = ?2,
-                details_json = ?3,
-                title = ?4,
-                preview_text = ?5,
-                search_text = ?6,
-                content_hash = ?7,
-                source_bundle_id = ?8,
-                source_name = ?9,
-                representations_json = ?10,
-                is_saved = ?11,
-                deleted_at_ms = ?12
-             WHERE id = ?13",
-            params![
-                to_i64(next.updated_at_ms),
-                next.kind.as_str(),
-                details_json,
-                next.title,
-                next.preview_text,
-                next.search_text,
-                next.content_hash.to_hex(),
-                source_bundle,
-                source_name,
-                reps_json,
-                i64::from(next.is_saved),
-                next.deleted_at_ms.map(to_i64),
-                id_str,
-            ],
-        )?;
-    } else {
-        tx.execute(
-            "INSERT INTO items (
-                id, created_at_ms, updated_at_ms, origin_device, kind, details_json, title,
-                preview_text, search_text, content_hash, source_bundle_id, source_name,
-                representations_json, is_saved, is_local_only, deleted_at_ms
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15)",
-            params![
-                id_str,
-                to_i64(next.created_at_ms),
-                to_i64(next.updated_at_ms),
-                next.origin_device.as_str(),
-                next.kind.as_str(),
-                details_json,
-                next.title,
-                next.preview_text,
-                next.search_text,
-                next.content_hash.to_hex(),
-                source_bundle,
-                source_name,
-                reps_json,
-                i64::from(next.is_saved),
-                next.deleted_at_ms.map(to_i64),
-            ],
-        )?;
-    }
-
-    tx.execute(
+fn record_item_hlc(conn: &Connection, id: &str, hlc: &Hlc) -> Result<(), StoreError> {
+    conn.prepare_cached(
         "INSERT INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
          VALUES (?1, ?2, ?3, ?4)
          ON CONFLICT(item_id) DO UPDATE SET
              last_hlc_wall = excluded.last_hlc_wall,
              last_hlc_counter = excluded.last_hlc_counter,
              last_hlc_device = excluded.last_hlc_device",
-        params![
-            id_str,
-            to_i64(op.hlc.wall_ms),
-            i64::from(op.hlc.counter),
-            op.hlc.device_id.as_str(),
-        ],
-    )?;
-
-    Ok(Some(*next))
+    )?
+    .execute(params![
+        id,
+        to_i64(hlc.wall_ms),
+        i64::from(hlc.counter),
+        hlc.device_id.as_str(),
+    ])?;
+    Ok(())
 }
 
 fn load_latest_hlc(conn: &Connection, device_id: &DeviceId) -> Result<Hlc, StoreError> {
@@ -1556,66 +1239,174 @@ fn insert_item_no_op_in_tx(
     item: &ClipItem,
     mode: DedupeMode,
 ) -> Result<(ItemId, bool), StoreError> {
-    if let Some(app) = &item.source_app {
-        upsert_app_in_conn(tx, app, item.updated_at_ms)?;
-    }
-
-    let hash_hex = item.content_hash.to_hex();
-    let kind_str = item.kind.as_str();
-
     if mode == DedupeMode::BumpExisting {
-        let existing_id: Option<String> = tx
-            .query_row(
-                "SELECT id FROM items
-                 WHERE content_hash = ?1 AND kind = ?2 AND is_local_only = ?3 AND deleted_at_ms IS NULL
+        let existing: Option<(i64, String, i64)> = tx
+            .prepare_cached(
+                "SELECT seq, id, updated_at_ms FROM items
+                 WHERE content_hash = ?1 AND kind = ?2 AND is_local_only = ?3
+                   AND deleted_at_ms IS NULL
                  ORDER BY updated_at_ms DESC LIMIT 1",
-                params![hash_hex, kind_str, i64::from(item.is_local_only)],
-                |r| r.get(0),
+            )?
+            .query_row(
+                params![
+                    item.content_hash.to_hex(),
+                    item.kind.as_str(),
+                    item.is_local_only
+                ],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        if let Some(id_str) = existing_id {
-            tx.execute(
-                "UPDATE items SET updated_at_ms = max(updated_at_ms, ?1) WHERE id = ?2",
-                params![to_i64(item.updated_at_ms), id_str],
-            )?;
-            let parsed = ItemId::from_str(&id_str)?;
-            return Ok((parsed, true));
+        if let Some((seq, id, last_used)) = existing {
+            if let Some(app) = &item.source_app {
+                upsert_app_in_conn(tx, app, item.updated_at_ms)?;
+            }
+            let used = to_i64(item.updated_at_ms);
+            if used > last_used {
+                tx.prepare_cached(
+                    "UPDATE items SET updated_at_ms = ?1, recency = ?2 WHERE seq = ?3",
+                )?
+                .execute(params![used, free_recency(tx, used)?, seq])?;
+            }
+            return Ok((ItemId::from_str(&id)?, true));
         }
     }
 
-    let details_json = serde_json::to_string(&item.details)?;
-    let reps_json = serde_json::to_string(&item.representations)?;
-    let source_bundle = item.source_app.as_ref().map(|a| a.bundle_id.as_str());
-    let source_name = item.source_app.as_ref().map_or("", |a| a.name.as_str());
+    let id = item.id.to_string();
+    let known: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)")?
+        .query_row(params![id], |r| r.get(0))?;
+    if known || is_erased(tx, &id)? {
+        return Ok((item.id, true));
+    }
+    insert_item_row(tx, item)?;
+    Ok((item.id, false))
+}
 
-    let inserted = tx.execute(
-        "INSERT OR IGNORE INTO items (
-             id, created_at_ms, updated_at_ms, origin_device, kind,
-             details_json, title, preview_text, search_text, content_hash,
-             source_bundle_id, source_name, representations_json,
-             is_saved, is_local_only, deleted_at_ms
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+/// Adds a row with its place in the order of use, its index entry and its file references.
+fn insert_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<(), StoreError> {
+    if let Some(app) = &item.source_app {
+        upsert_app_in_conn(tx, app, item.updated_at_ms)?;
+    }
+    let used = to_i64(item.updated_at_ms);
+    tx.prepare_cached(
+        "INSERT INTO items (
+             id, created_at_ms, updated_at_ms, origin_device, kind, details_json, title,
+             preview_text, search_text, content_hash, source_bundle_id, source_name,
+             representations_json, is_saved, is_local_only, deleted_at_ms, source_url, recency
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+    )?
+    .execute(params![
+        item.id.to_string(),
+        to_i64(item.created_at_ms),
+        used,
+        item.origin_device.as_str(),
+        item.kind.as_str(),
+        serde_json::to_string(&item.details)?,
+        item.title,
+        item.preview_text,
+        item.search_text,
+        item.content_hash.to_hex(),
+        item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
+        item.source_app.as_ref().map_or("", |a| a.name.as_str()),
+        serde_json::to_string(&item.representations)?,
+        item.is_saved,
+        item.is_local_only,
+        item.deleted_at_ms.map(to_i64),
+        item.source_url,
+        free_recency(tx, used)?,
+    ])?;
+    let seq = tx.last_insert_rowid();
+    set_blob_refs(tx, seq, &item.representations, Some(&item.details))
+}
+
+/// Rewrites an existing row from `item`, keeping its place unless it was used more recently.
+fn update_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<(), StoreError> {
+    if let Some(app) = &item.source_app {
+        upsert_app_in_conn(tx, app, item.updated_at_ms)?;
+    }
+    let id = item.id.to_string();
+    let (seq, last_used): (i64, i64) = tx.query_row(
+        "SELECT seq, updated_at_ms FROM items WHERE id = ?1",
+        params![id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let used = to_i64(item.updated_at_ms);
+    if used != last_used {
+        tx.execute(
+            "UPDATE items SET updated_at_ms = ?1, recency = ?2 WHERE seq = ?3",
+            params![used, free_recency(tx, used)?, seq],
+        )?;
+    }
+    tx.execute(
+        "UPDATE items SET
+             kind = ?1, details_json = ?2, title = ?3, preview_text = ?4, search_text = ?5,
+             content_hash = ?6, source_bundle_id = ?7, source_name = ?8,
+             representations_json = ?9, is_saved = ?10, deleted_at_ms = ?11, source_url = ?12
+         WHERE seq = ?13",
         params![
-            item.id.to_string(),
-            to_i64(item.created_at_ms),
-            to_i64(item.updated_at_ms),
-            item.origin_device.as_str(),
-            kind_str,
-            details_json,
+            item.kind.as_str(),
+            serde_json::to_string(&item.details)?,
             item.title,
             item.preview_text,
             item.search_text,
-            hash_hex,
-            source_bundle,
-            source_name,
-            reps_json,
-            i64::from(item.is_saved),
-            i64::from(item.is_local_only),
+            item.content_hash.to_hex(),
+            item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
+            item.source_app.as_ref().map_or("", |a| a.name.as_str()),
+            serde_json::to_string(&item.representations)?,
+            item.is_saved,
             item.deleted_at_ms.map(to_i64),
+            item.source_url,
+            seq,
         ],
     )?;
+    set_blob_refs(tx, seq, &item.representations, Some(&item.details))
+}
 
-    Ok((item.id, inserted == 0))
+fn set_saved_in_tx(
+    tx: &Transaction<'_>,
+    hlc: &mut Hlc,
+    op_counter: &mut u64,
+    id: ItemId,
+    is_saved: bool,
+    clock: &dyn Clock,
+) -> Result<bool, StoreError> {
+    let is_local_only: Option<bool> = tx
+        .query_row(
+            "UPDATE items SET is_saved = ?1 WHERE id = ?2 AND deleted_at_ms IS NULL
+             RETURNING is_local_only",
+            params![is_saved, id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if is_local_only == Some(false) {
+        append_sync_op(
+            tx,
+            hlc,
+            op_counter,
+            clock.now_unix_ms(),
+            id,
+            &SyncOpKind::SetSaved { is_saved },
+        )?;
+    }
+    Ok(is_local_only.is_some())
+}
+
+fn read_item(conn: &Connection, id: &str) -> Result<Option<ClipItem>, StoreError> {
+    conn.prepare_cached(&format!(
+        "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
+         WHERE i.id = ?1"
+    ))?
+    .query_row(params![id], row_to_clip_item)
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn item_seq(conn: &Connection, id: &str) -> Result<i64, StoreError> {
+    Ok(
+        conn.query_row("SELECT seq FROM items WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })?,
+    )
 }
 
 fn os_random_10_bytes(counter: u64) -> [u8; 10] {
@@ -1635,7 +1426,7 @@ fn os_random_10_bytes(counter: u64) -> [u8; 10] {
     out
 }
 
-fn append_sync_op(
+pub(crate) fn append_sync_op(
     tx: &Transaction<'_>,
     hlc: &mut Hlc,
     op_counter: &mut u64,
@@ -1682,26 +1473,19 @@ fn append_sync_op(
         ],
     )?;
 
-    tx.execute(
-        "INSERT INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(item_id) DO UPDATE SET
-             last_hlc_wall = excluded.last_hlc_wall,
-             last_hlc_counter = excluded.last_hlc_counter,
-             last_hlc_device = excluded.last_hlc_device",
-        params![
-            item_id.to_string(),
-            to_i64(next_hlc.wall_ms),
-            i64::from(next_hlc.counter),
-            next_hlc.device_id.as_str(),
-        ],
-    )?;
+    record_item_hlc(tx, &item_id.to_string(), &next_hlc)?;
 
     *hlc = next_hlc;
     Ok(())
 }
 
-fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
+/// Columns [`row_to_clip_item`] reads, from `items i LEFT JOIN apps a`.
+pub(crate) const ITEM_COLUMNS: &str = "i.id, i.created_at_ms, i.updated_at_ms, i.origin_device,
+    i.kind, i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
+    i.source_bundle_id, a.name, a.accent_argb, a.icon_hash, i.representations_json, i.is_saved,
+    i.is_local_only, i.deleted_at_ms, i.source_url";
+
+pub(crate) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
     let id_str: String = row.get(0)?;
     let created_at_ms: i64 = row.get(1)?;
     let updated_at_ms: i64 = row.get(2)?;
@@ -1720,6 +1504,7 @@ fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
     let is_saved: i64 = row.get(15)?;
     let is_local_only: i64 = row.get(16)?;
     let deleted_at_ms: Option<i64> = row.get(17)?;
+    let source_url: Option<String> = row.get(18)?;
 
     let id = ItemId::from_str(&id_str).map_err(sql_conv_err)?;
     let kind = ContentKind::from_str(&kind_str).map_err(sql_conv_err)?;
@@ -1757,6 +1542,7 @@ fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
         search_text,
         content_hash,
         source_app,
+        source_url,
         representations,
         is_saved: is_saved != 0,
         is_local_only: is_local_only != 0,
@@ -1797,21 +1583,14 @@ fn sql_conv_err<E: std::error::Error + Send + Sync + 'static>(err: E) -> rusqlit
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
 }
 
-fn opt_text(val: Option<&str>) -> SqlValue {
-    match val {
-        Some(s) => SqlValue::Text(s.to_owned()),
-        None => SqlValue::Null,
-    }
-}
-
-fn to_i64(v: u64) -> i64 {
+pub(crate) fn to_i64(v: u64) -> i64 {
     i64::try_from(v).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shelf_core::{ClassificationInput, FakeClock, classify, hash_bytes};
+    use shelf_core::{ClassificationInput, FakeClock, ParsedQuery, classify, hash_bytes};
 
     fn make_text_item(
         seq: u64,
@@ -1843,6 +1622,7 @@ mod tests {
                 accent_argb: Some(0xFF33_6699),
                 icon_hash: None,
             }),
+            source_url: None,
             representations: Vec::new(),
             is_saved: false,
             is_local_only,
@@ -1910,109 +1690,23 @@ mod tests {
         assert_eq!(page.items[0].id, id1);
         assert!(page.items[0].is_saved);
 
-        // Tombstone hides item from search and appends a TombstoneItem sync op.
-        clock.advance(1_000);
-        assert!(store.tombstone(id1, &clock).unwrap());
-        let after_delete = store.search(&ParsedQuery::parse("fairly"), 20, 0).unwrap();
-        assert!(after_delete.items.is_empty());
-
         let ops = store.sync_ops_since(0, 50).unwrap();
-        assert_eq!(ops.len(), 3);
         assert!(matches!(ops[0].1.kind, SyncOpKind::InsertItem { .. }));
         assert!(matches!(
             ops[1].1.kind,
             SyncOpKind::SetSaved { is_saved: true }
         ));
-        assert!(matches!(ops[2].1.kind, SyncOpKind::TombstoneItem { .. }));
+
+        // Erasing takes the item's own ops out of the journal and leaves only the deletion.
+        clock.advance(1_000);
+        assert!(store.erase_item(id1, &clock).unwrap());
+        let after_delete = store.search(&ParsedQuery::parse("fairly"), 20, 0).unwrap();
+        assert!(after_delete.items.is_empty());
+        let ops = store.sync_ops_since(0, 50).unwrap();
+        assert_eq!(ops.len(), 1);
+        assert!(matches!(ops[0].1.kind, SyncOpKind::TombstoneItem { .. }));
 
         store.trim_memory().unwrap();
-    }
-
-    #[test]
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "test benchmark measures real query latency against the < 5 ms budget"
-    )]
-    fn benchmark_25k_items_fts5_search_under_5ms_p99() {
-        let dir = tempfile::tempdir().unwrap();
-        let clock = FakeClock::new(1_766_586_000_000);
-        let mut store = ShelfStore::open(
-            &StoreConfig::new(dir.path().to_path_buf()),
-            DeviceId::new("mac-1"),
-        )
-        .unwrap();
-
-        let apps = [
-            ("company.thebrowser.Browser", "Arc"),
-            ("dev.zed.Zed", "Zed"),
-            ("com.apple.Terminal", "Terminal"),
-            ("com.tinyspeck.slackmacgap", "Slack"),
-        ];
-        let mut batch = Vec::with_capacity(25_000);
-        for i in 0..25_000u64 {
-            let app = apps[(i as usize) % apps.len()];
-            let text = match i % 5 {
-                0 => format!("https://fairlycertain.dev/docs/item-{i}?ref=shelf"),
-                1 => format!("pub fn handle_clip_{i}(id: u64) -> Result<(), String> {{ Ok(()) }}"),
-                2 => format!(
-                    "#{:02x}{:02x}{:02x}",
-                    (i % 256),
-                    ((i * 7) % 256),
-                    ((i * 13) % 256)
-                ),
-                3 => format!("git commit -m 'phase-1 bench item {i}' && cargo test"),
-                _ => {
-                    format!("Meeting notes for release milestone {i} discussing latency and memory")
-                }
-            };
-            batch.push(make_text_item(
-                i,
-                1_760_000_000_000 + i * 1000,
-                &text,
-                Some(app),
-                false,
-            ));
-        }
-
-        let (inserted, deduped) = store
-            .insert_batch(&batch, DedupeMode::PreserveHistory, &clock, false)
-            .unwrap();
-        assert_eq!(inserted, 25_000);
-        assert_eq!(deduped, 0);
-
-        let queries = [
-            ParsedQuery::parse("milestone 2499"),
-            ParsedQuery::parse("type:code handle_clip_1999"),
-            ParsedQuery::parse("type:link app:arc item 2400"),
-            ParsedQuery::parse("latency memory"),
-            ParsedQuery::parse(""),
-        ];
-
-        // Warm FTS5 page cache with one pass, then measure 50 queries.
-        for q in &queries {
-            let _ = store.search(q, 50, 0).unwrap();
-        }
-        let mut timings_us = Vec::with_capacity(50);
-        for round in 0..10 {
-            for q in &queries {
-                let start = std::time::Instant::now();
-                let page = store.search(q, 50, 0).unwrap();
-                let elapsed_us = start.elapsed().as_micros();
-                assert!(
-                    !page.items.is_empty(),
-                    "round {round} query {q:?} returned empty"
-                );
-                timings_us.push(elapsed_us);
-            }
-        }
-        timings_us.sort_unstable();
-        let p99_us = timings_us[(timings_us.len() * 99) / 100];
-        let stats = store.stats().unwrap();
-        assert_eq!(stats.active_items, 25_000);
-        assert!(
-            p99_us < 15_000,
-            "expected fast FTS5 search across 25k items (target < 5 ms; generous CI guard 15 ms), got {p99_us} us"
-        );
     }
 
     #[test]
@@ -2113,7 +1807,7 @@ mod tests {
 
         // Tombstone propagates cleanly.
         clock.advance(1_000);
-        assert!(store_a.tombstone(id, &clock).unwrap());
+        assert!(store_a.erase_item(id, &clock).unwrap());
         let tomb_ops = store_a
             .sync_ops_for_peer_since(ops_from_a[0].0, None, 100)
             .unwrap();
@@ -2171,37 +1865,5 @@ mod tests {
                 "pair_request"
             ]
         );
-    }
-
-    #[test]
-    fn upgrading_a_version_4_store_keeps_live_pairs_approved() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = StoreConfig::new(dir.path().to_path_buf());
-        let device = DeviceId::new("mac-a");
-        let clock = FakeClock::new(1_766_586_000_000);
-        let item = make_text_item(1, clock.now_unix_ms(), "kept across upgrade", None, false);
-        {
-            let mut store = ShelfStore::open(&config, device.clone()).unwrap();
-            store
-                .insert_item(&item, DedupeMode::BumpExisting, &clock)
-                .unwrap();
-            store
-                .conn
-                .execute_batch(
-                    "DROP TABLE fetched_files;
-                     ALTER TABLE sync_peers DROP COLUMN approved_at_ms;
-                     ALTER TABLE sync_peers DROP COLUMN last_error;
-                     INSERT INTO sync_peers (endpoint_id, name, addrs_json, last_pulled_seq, created_at_ms)
-                     VALUES ('live', 'maybe', '[]', 41, 7);
-                     PRAGMA user_version = 4;",
-                )
-                .unwrap();
-        }
-        let store = ShelfStore::open(&config, device).unwrap();
-        let peers = store.list_sync_peers(false).unwrap();
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].approved_at_ms, Some(7));
-        assert_eq!(peers[0].last_pulled_seq, 41);
-        assert_eq!(store.get_item(item.id).unwrap(), Some(item));
     }
 }

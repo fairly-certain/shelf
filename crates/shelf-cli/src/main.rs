@@ -298,8 +298,7 @@ fn run() -> Result<(), CmdError> {
                 kind,
                 app,
                 saved_only,
-                terms: Vec::new(),
-                excluded_terms: Vec::new(),
+                ..Default::default()
             };
             let res = ops.search(&q, limit, offset, AgentAction::List, None)?;
             write_json(&res)

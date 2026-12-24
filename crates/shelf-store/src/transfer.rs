@@ -17,6 +17,7 @@ use shelf_protocol::{
     ClipItem, ContentHash, FileEntry, ItemDetails, ItemId, ItemPresence, SyncOp, SyncOpKind,
 };
 
+use crate::erase::is_erased;
 use crate::{ShareState, ShelfStore, StoreError};
 
 const PARTIAL_DIR: &str = "partial";
@@ -192,11 +193,7 @@ impl ShelfStore {
         part: ContentPart,
     ) -> Result<Result<Grant, Unavailable>, StoreError> {
         let Some(item) = self.get_item(id)? else {
-            let known: bool = self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM item_sync_state WHERE item_id = ?1)",
-                params![id.to_string()],
-                |r| r.get(0),
-            )?;
+            let known = is_erased(&self.conn, &id.to_string())?;
             return Ok(Err(if known {
                 Unavailable::Gone
             } else {
@@ -314,26 +311,6 @@ impl ShelfStore {
         }
         tx.commit()?;
         Ok(true)
-    }
-
-    /// Removes every file fetched for `id`, finished or not. Call after the clip is erased.
-    pub fn forget_transfers(&self, id: ItemId) -> Result<(), StoreError> {
-        self.conn.execute(
-            "DELETE FROM fetched_files WHERE item_id = ?1",
-            params![id.to_string()],
-        )?;
-        ignore_missing(fs::remove_dir_all(self.fetched_dir(id)))?;
-        let prefix = format!("{id}.");
-        for path in self.partials()? {
-            if path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(|name| name.starts_with(&prefix))
-            {
-                ignore_missing(fs::remove_file(path))?;
-            }
-        }
-        Ok(())
     }
 
     /// Removes partial transfers nobody has continued for `max_age`.

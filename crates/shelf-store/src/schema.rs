@@ -1,0 +1,515 @@
+//! Schema step 6: an order of use that both the table and the search index share, blob references,
+//! and what erasing needs.
+//!
+//! `items.recency` is the time a clip was last used in Unix milliseconds, nudged forward to the next
+//! free value when two clips share one. It is also the clip's row number in the search index, so a
+//! search walks matches newest first and stops at one page instead of sorting every match.
+
+use std::time::Duration;
+
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use shelf_protocol::{ItemDetails, RepresentationMeta};
+
+use crate::StoreError;
+use crate::blobs::BlobStore;
+
+/// Schema revision this build writes.
+pub(crate) const SCHEMA_VERSION: i64 = 6;
+/// How long a write waits for another process before giving up.
+pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
+const UPGRADE_WAIT: Duration = Duration::from_secs(120);
+/// `blob_refs.role` for a representation in `blobs/`.
+pub(crate) const ROLE_BLOB: i64 = 0;
+/// `blob_refs.role` for a preview in `thumbs/`.
+pub(crate) const ROLE_THUMB: i64 = 1;
+/// UTI under which Chromium browsers record the page a clip was copied from.
+pub(crate) const SOURCE_URL_UTI: &str = "org.chromium.source-url";
+
+pub(crate) fn user_version(conn: &Connection) -> Result<i64, StoreError> {
+    Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
+}
+
+/// Applies step 6 in one transaction, then adopts any clip an older Shelf added since. An app left
+/// running across the upgrade writes rows without a `recency`, and those must not be lost.
+pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), StoreError> {
+    if user_version(conn)? < SCHEMA_VERSION {
+        // The first process to open an old store takes seconds over it. The rest wait for it.
+        conn.busy_timeout(UPGRADE_WAIT)?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Another process may have upgraded while this one waited for the lock.
+        if user_version(&tx)? < SCHEMA_VERSION {
+            apply_step_6(&tx, blobs)?;
+        }
+        tx.commit()?;
+        conn.busy_timeout(BUSY_WAIT)?;
+        return Ok(());
+    }
+    if has_unadopted_rows(conn)? {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        adopt_rows(&tx, blobs)?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "DROP TRIGGER items_ai;
+         DROP TRIGGER items_ad;
+         DROP TRIGGER items_au;
+         DROP TABLE items_fts;
+         DROP INDEX idx_items_active_updated;
+         DROP INDEX idx_items_kind_updated;
+         DROP INDEX idx_items_saved_updated;
+
+         ALTER TABLE items ADD COLUMN recency INTEGER;
+         ALTER TABLE items ADD COLUMN source_url TEXT;
+
+         -- Holds everything a filter looks at, so skipping clips never reads their text.
+         CREATE INDEX idx_items_recency ON items
+             (recency, deleted_at_ms, is_local_only, kind, is_saved, source_bundle_id);
+         -- Clips waiting for undo to run out. Nearly always empty.
+         CREATE INDEX idx_items_hidden ON items (deleted_at_ms) WHERE deleted_at_ms IS NOT NULL;
+
+         CREATE VIRTUAL TABLE items_fts USING fts5(
+             title,
+             search_text,
+             source_name,
+             content='items',
+             content_rowid='recency',
+             prefix='1 2 3',
+             tokenize='unicode61 remove_diacritics 2'
+         );
+         -- Without this, a deleted clip's words stay readable in the index file.
+         INSERT INTO items_fts(items_fts, rank) VALUES ('secure-delete', 1);
+
+         -- Which clips need which file in blobs/ (role 0) and thumbs/ (role 1).
+         CREATE TABLE blob_refs (
+             hash     BLOB NOT NULL,
+             role     INTEGER NOT NULL,
+             item_seq INTEGER NOT NULL,
+             PRIMARY KEY (hash, role, item_seq)
+         ) WITHOUT ROWID;
+         CREATE INDEX idx_blob_refs_item ON blob_refs (item_seq);
+
+         -- All that is left of an erased clip.
+         CREATE TABLE tombstones (
+             item_id      TEXT PRIMARY KEY,
+             erased_at_ms INTEGER NOT NULL
+         ) WITHOUT ROWID;
+
+         -- Cleaning up after an erase that has been promised but not finished.
+         CREATE TABLE pending_erase (
+             kind   TEXT NOT NULL,
+             target TEXT NOT NULL,
+             PRIMARY KEY (kind, target)
+         ) WITHOUT ROWID;
+         -- Older versions did not blank freed space, so old copies of deleted text may be in it.
+         INSERT INTO pending_erase SELECT 'vacuum', '' WHERE EXISTS (SELECT 1 FROM items);",
+    )?;
+    adopt_rows(tx, blobs)?;
+    // One rebuild is much quicker than having the triggers index each row as it is adopted.
+    tx.execute_batch(
+        "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
+
+         CREATE TRIGGER items_ai AFTER INSERT ON items WHEN new.recency IS NOT NULL BEGIN
+             INSERT INTO items_fts(rowid, title, search_text, source_name)
+             VALUES (new.recency, new.title, new.search_text, new.source_name);
+         END;
+         CREATE TRIGGER items_ad AFTER DELETE ON items WHEN old.recency IS NOT NULL BEGIN
+             INSERT INTO items_fts(items_fts, rowid, title, search_text, source_name)
+             VALUES ('delete', old.recency, old.title, old.search_text, old.source_name);
+         END;
+         CREATE TRIGGER items_au AFTER UPDATE OF title, search_text, source_name, recency ON items
+         BEGIN
+             INSERT INTO items_fts(items_fts, rowid, title, search_text, source_name)
+             SELECT 'delete', old.recency, old.title, old.search_text, old.source_name
+             WHERE old.recency IS NOT NULL;
+             INSERT INTO items_fts(rowid, title, search_text, source_name)
+             SELECT new.recency, new.title, new.search_text, new.source_name
+             WHERE new.recency IS NOT NULL;
+         END;",
+    )?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+fn has_unadopted_rows(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items WHERE recency IS NULL)",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// Gives every row that lacks them a `recency`, an index entry, blob references and a source URL.
+fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError> {
+    let rows: Vec<(i64, i64)> = tx
+        .prepare(
+            "SELECT seq, updated_at_ms FROM items WHERE recency IS NULL
+             ORDER BY updated_at_ms, seq",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let mut read =
+        tx.prepare("SELECT representations_json, details_json FROM items WHERE seq = ?1")?;
+    let mut write = tx.prepare("UPDATE items SET recency = ?1, source_url = ?2 WHERE seq = ?3")?;
+    let mut last = i64::MIN;
+    for (seq, updated_at_ms) in rows {
+        let (reps_json, details_json): (String, String) =
+            read.query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        // A row this build cannot read still keeps its place and its text.
+        let reps: Vec<RepresentationMeta> = serde_json::from_str(&reps_json).unwrap_or_default();
+        let details: Option<ItemDetails> = serde_json::from_str(&details_json).ok();
+        let source_url = reps
+            .iter()
+            .find(|rep| rep.uti == SOURCE_URL_UTI)
+            .and_then(|rep| blobs.get_blob(rep.blob_hash).ok().flatten())
+            .and_then(|bytes| source_url_from_bytes(&bytes));
+        last = free_recency(tx, updated_at_ms.max(last.saturating_add(1)))?;
+        write.execute(params![last, source_url, seq])?;
+        set_blob_refs(tx, seq, &reps, details.as_ref())?;
+    }
+    Ok(())
+}
+
+/// Reads the page address out of an [`SOURCE_URL_UTI`] representation.
+pub(crate) fn source_url_from_bytes(bytes: &[u8]) -> Option<String> {
+    let url = String::from_utf8_lossy(bytes);
+    let url = url.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+    (!url.is_empty()).then(|| url.to_owned())
+}
+
+/// The first unused `recency` at or after `wanted_ms`. Call inside a write transaction.
+pub(crate) fn free_recency(conn: &Connection, wanted_ms: i64) -> Result<i64, StoreError> {
+    let mut stmt = conn
+        .prepare_cached("SELECT recency FROM items WHERE recency >= ?1 ORDER BY recency LIMIT 1")?;
+    let mut slot = wanted_ms;
+    loop {
+        let taken: Option<i64> = stmt.query_row(params![slot], |r| r.get(0)).optional()?;
+        if taken != Some(slot) {
+            return Ok(slot);
+        }
+        slot += 1;
+    }
+}
+
+/// Records which files `item_seq` needs, replacing what was recorded before. Call in the same
+/// transaction as the row change.
+pub(crate) fn set_blob_refs(
+    conn: &Connection,
+    item_seq: i64,
+    representations: &[RepresentationMeta],
+    details: Option<&ItemDetails>,
+) -> Result<(), StoreError> {
+    conn.prepare_cached("DELETE FROM blob_refs WHERE item_seq = ?1")?
+        .execute(params![item_seq])?;
+    let mut insert = conn.prepare_cached(
+        "INSERT OR IGNORE INTO blob_refs (hash, role, item_seq) VALUES (?1, ?2, ?3)",
+    )?;
+    for rep in representations {
+        insert.execute(params![rep.blob_hash.0, ROLE_BLOB, item_seq])?;
+    }
+    if let Some(thumb) = details.and_then(ItemDetails::thumb_hash) {
+        insert.execute(params![thumb.0, ROLE_THUMB, item_seq])?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::db::migrate_schema;
+    use crate::{ShelfStore, StoreConfig};
+    use shelf_core::{FakeClock, ParsedQuery, classify_text, hash_bytes};
+    use shelf_protocol::{DeviceId, ImageFormat, ImageMeta, ItemId};
+
+    const CANARY: &str = "zebrafinch7731";
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(sqlite): the test writes as an older Shelf did"
+    )]
+    fn raw(dir: &Path) -> Connection {
+        Connection::open(dir.join("history.sqlite")).unwrap()
+    }
+
+    fn open(dir: &Path) -> ShelfStore {
+        ShelfStore::open(&StoreConfig::new(dir.to_path_buf()), DeviceId::new("mac")).unwrap()
+    }
+
+    /// Adds a clip with the statement schema 4 builds used.
+    fn insert_as_v4(conn: &Connection, blobs: &BlobStore, i: u64) -> ItemId {
+        let id = ItemId::from_unix_ms(1_760_000_000_000 + i, [7; 10]);
+        let word = if i == 5 { CANARY } else { "note" };
+        let cls = classify_text(&format!("the {word} number {i} {}", "words ".repeat(40)));
+        let hash = hash_bytes(&i.to_be_bytes());
+        let meta = |uti: &str, blob_hash| RepresentationMeta {
+            uti: uti.into(),
+            mime: "text/plain".into(),
+            blob_hash,
+            byte_size: 9,
+            item_index: 0,
+        };
+        let mut reps = vec![meta("public.utf8-plain-text", hash)];
+        let mut details = cls.details;
+        if i.is_multiple_of(50) {
+            let page = blobs.put_blob(format!("https://page/{i}").as_bytes());
+            reps.push(meta(SOURCE_URL_UTI, page.unwrap()));
+            details = ItemDetails::Image(ImageMeta {
+                width: 1,
+                height: 1,
+                format: ImageFormat::Png,
+                byte_size: 9,
+                thumb_hash: Some(hash),
+            });
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO items (
+                 id, created_at_ms, updated_at_ms, origin_device, kind,
+                 details_json, title, preview_text, search_text, content_hash,
+                 source_bundle_id, source_name, representations_json,
+                 is_saved, is_local_only, deleted_at_ms
+             ) VALUES (?1, ?2, ?3, 'mac', ?4, ?5, ?6, ?7, ?8, ?9, 'app.zed', 'Zed', ?10, ?11, 0, ?12)",
+            params![
+                id.to_string(),
+                i,
+                // Several clips share a time, and later rows are not always later in time.
+                (i / 3 * 7919) % 100_000,
+                details.kind().as_str(),
+                serde_json::to_string(&details).unwrap(),
+                cls.title,
+                cls.preview_text,
+                cls.search_text,
+                hash.to_hex(),
+                serde_json::to_string(&reps).unwrap(),
+                i.is_multiple_of(10),
+                (i == 5).then_some(1),
+            ],
+        )
+        .unwrap();
+        id
+    }
+
+    /// A store as schema 4 left it, without `secure_delete` and with a deleted clip's text inside.
+    fn build_v4(dir: &Path, rows: u64) {
+        let blobs = BlobStore::open(dir).unwrap();
+        let conn = raw(dir);
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        migrate_schema(&conn).unwrap();
+        conn.execute_batch(
+            "DROP TABLE fetched_files;
+             ALTER TABLE sync_peers DROP COLUMN approved_at_ms;
+             ALTER TABLE sync_peers DROP COLUMN last_error;
+             INSERT INTO sync_peers (endpoint_id, name, addrs_json, last_pulled_seq, created_at_ms)
+             VALUES ('live', 'maybe', '[]', 41, 7);
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO apps VALUES ('app.zed', 'Zed', 1, NULL, 1)", [])
+            .unwrap();
+        conn.execute_batch("BEGIN").unwrap();
+        for i in 0..rows {
+            insert_as_v4(&conn, &blobs, i);
+        }
+        // A long title since replaced: its pages are free now, and still say what they said.
+        for title in [format!("{CANARY} ").repeat(200_000), "short".to_owned()] {
+            conn.execute("UPDATE items SET title = ?1 WHERE seq = 6", [title])
+                .unwrap();
+        }
+        conn.execute_batch("COMMIT").unwrap();
+    }
+
+    /// Every column schema 4 had, for every row.
+    fn dump_v4_columns(conn: &Connection) -> Vec<String> {
+        conn.prepare(
+            "SELECT json_array(seq, id, created_at_ms, updated_at_ms, origin_device, kind,
+                 details_json, title, preview_text, search_text, content_hash, source_bundle_id,
+                 source_name, representations_json, is_saved, is_local_only, deleted_at_ms)
+             FROM items ORDER BY seq",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    fn check_index(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO items_fts(items_fts, rank) VALUES ('integrity-check', 1)",
+            [],
+        )
+        .unwrap();
+        let ok: String = conn
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ok, "ok");
+    }
+
+    #[test]
+    fn upgrading_from_schema_4_keeps_every_row_and_reopening_changes_nothing() {
+        const ROWS: u64 = 3_000;
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), ROWS);
+        let before = dump_v4_columns(&raw(dir.path()));
+
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(dump_v4_columns(&store.conn), before);
+        check_index(&store.conn);
+        // The pair that was already syncing stays approved and does not start over.
+        let peers = store.list_sync_peers(false).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].approved_at_ms, Some(7));
+        assert_eq!(peers[0].last_pulled_seq, 41);
+        let one = |sql: &str| -> i64 { store.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+        assert_eq!(
+            one("SELECT count(DISTINCT recency) FROM items"),
+            ROWS as i64
+        );
+        assert_eq!(
+            one("SELECT count(*) FROM blob_refs WHERE role = 0"),
+            ROWS as i64 + 60
+        );
+        assert_eq!(one("SELECT count(*) FROM blob_refs WHERE role = 1"), 60);
+        assert_eq!(one("SELECT count(source_url) FROM items"), 60);
+
+        // Same order as schema 4 gave, for a word every clip holds.
+        let expected: Vec<String> = store
+            .conn
+            .prepare(
+                "SELECT id FROM items WHERE deleted_at_ms IS NULL
+                 ORDER BY updated_at_ms DESC, seq DESC",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let found = store.search(&ParsedQuery::parse("the"), 5_000, 0).unwrap();
+        let found: Vec<String> = found.items.iter().map(|i| i.id.to_string()).collect();
+        assert_eq!(found, expected);
+
+        let schema = |conn: &Connection| -> String {
+            conn.query_row("SELECT group_concat(sql) FROM sqlite_schema", [], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        };
+        let (recency, first) = (one("SELECT sum(recency) FROM items"), schema(&store.conn));
+        drop(store);
+        let again = open(dir.path());
+        assert_eq!(dump_v4_columns(&again.conn), before);
+        assert_eq!(schema(&again.conn), first);
+        let sum: i64 = again
+            .conn
+            .query_row("SELECT sum(recency) FROM items", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(sum, recency);
+    }
+
+    #[test]
+    fn a_crash_half_way_through_leaves_schema_4_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 800);
+        let before = dump_v4_columns(&raw(dir.path()));
+
+        // Everything but the commit, with the changed pages already written out.
+        let mut conn = raw(dir.path());
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let tx = conn.transaction().unwrap();
+        apply_step_6(&tx, &blobs).unwrap();
+        tx.cache_flush().unwrap();
+        let crashed = tempfile::tempdir().unwrap();
+        let wal = "history.sqlite-wal";
+        for name in ["history.sqlite", wal] {
+            let bytes = std::fs::read(dir.path().join(name)).unwrap();
+            assert!(
+                name != wal || bytes.len() > 500_000,
+                "nothing had been written"
+            );
+            crate::durable::write_atomic(&crashed.path().join(name), &bytes).unwrap();
+        }
+        drop(tx);
+
+        let conn = raw(crashed.path());
+        assert_eq!(user_version(&conn).unwrap(), 4);
+        assert_eq!(dump_v4_columns(&conn), before);
+        let hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM items_fts f JOIN items i ON i.seq = f.rowid
+                 WHERE items_fts MATCH '\"note\"'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(hits, 799);
+        drop(conn);
+
+        let store = open(crashed.path());
+        assert_eq!(dump_v4_columns(&store.conn), before);
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn a_clip_added_by_an_older_shelf_after_the_upgrade_is_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 20);
+        drop(open(dir.path()));
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let id = insert_as_v4(&raw(dir.path()), &blobs, 50);
+
+        let store = open(dir.path());
+        let found = store
+            .search(&ParsedQuery::parse("n number 50"), 5, 0)
+            .unwrap();
+        assert_eq!(found.items[0].id, id);
+        assert_eq!(
+            found.items[0].source_url.as_deref(),
+            Some("https://page/50")
+        );
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn text_deleted_before_the_upgrade_is_erased_from_the_file_too() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 300);
+        let files = || -> Vec<PathBuf> {
+            let name = |suffix: &str| dir.path().join(format!("history.sqlite{suffix}"));
+            vec![name(""), name("-wal")]
+        };
+        let readable = || {
+            files().iter().any(|path| {
+                std::fs::read(path)
+                    .is_ok_and(|bytes| bytes.windows(CANARY.len()).any(|w| w == CANARY.as_bytes()))
+            })
+        };
+        assert!(readable());
+        let mut store = open(dir.path());
+        store
+            .erase_hidden_older_than(1_000, &FakeClock::new(1_000))
+            .unwrap();
+        assert!(!readable());
+        assert_eq!(store.count_items(None).unwrap(), 299);
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn a_store_from_a_newer_shelf_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        drop(open(dir.path()));
+        raw(dir.path())
+            .pragma_update(None, "user_version", 99)
+            .unwrap();
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        let refused = ShelfStore::open(&config, DeviceId::new("mac"));
+        assert!(matches!(
+            refused,
+            Err(StoreError::NewerSchema { found: 99, .. })
+        ));
+    }
+}

@@ -17,7 +17,7 @@ pub const MAX_SEARCH_BYTES: usize = 32_768;
 pub struct ClassificationInput<'a> {
     /// Plain UTF-8 text representation if available.
     pub plain_text: Option<&'a str>,
-    /// Optional explicit URL (e.g. `public.url` or `org.chromium.source-url`).
+    /// The URL that was itself copied (`public.url`). Never the page a clip was copied from.
     pub explicit_url: Option<&'a str>,
     /// Optional URL page title.
     pub url_title: Option<&'a str>,
