@@ -12,6 +12,7 @@ use shelf_protocol::{ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
+use crate::db::migrate_schema;
 
 /// Schema revision this build writes.
 pub(crate) const SCHEMA_VERSION: i64 = 6;
@@ -29,7 +30,8 @@ pub(crate) fn user_version(conn: &Connection) -> Result<i64, StoreError> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
 
-/// Applies step 6 in one transaction, then adopts any clip an older Shelf added since. An app left
+/// Applies every step still missing in one transaction, so processes that open an old or new store
+/// together cannot repeat each other's steps, then adopts any clip an older Shelf added since. An app left
 /// running across the upgrade writes rows without a `recency`, and those must not be lost.
 pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), StoreError> {
     if user_version(conn)? < SCHEMA_VERSION {
@@ -38,6 +40,7 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have upgraded while this one waited for the lock.
         if user_version(&tx)? < SCHEMA_VERSION {
+            migrate_schema(&tx)?;
             apply_step_6(&tx, blobs)?;
         }
         tx.commit()?;
@@ -221,7 +224,6 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::db::migrate_schema;
     use crate::{ShelfStore, StoreConfig};
     use shelf_core::{FakeClock, ParsedQuery, classify_text, hash_bytes};
     use shelf_protocol::{DeviceId, ImageFormat, ImageMeta, ItemId};
@@ -409,6 +411,22 @@ mod tests {
             .query_row("SELECT sum(recency) FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sum, recency);
+    }
+
+    #[test]
+    fn processes_that_open_an_old_store_together_all_get_the_upgraded_one() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 500);
+        let before = dump_v4_columns(&raw(dir.path()));
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| assert_eq!(open(dir.path()).count_items(None).unwrap(), 499));
+            }
+        });
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(dump_v4_columns(&store.conn), before);
+        check_index(&store.conn);
     }
 
     #[test]

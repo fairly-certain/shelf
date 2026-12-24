@@ -3,8 +3,11 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use serde::{Deserialize, Serialize};
 use shelf_core::{
     AgentAction, AgentAuditEntry, AgentPolicy, Clock, MergeOutcome, PrivacyPolicy, apply_sync_op,
@@ -204,7 +207,6 @@ impl ShelfStore {
                 known: SCHEMA_VERSION,
             });
         }
-        migrate_schema(&conn)?;
         schema::upgrade(&mut conn, &blobs)?;
 
         let latest_hlc = load_latest_hlc(&conn, &device_id)?;
@@ -337,6 +339,34 @@ impl ShelfStore {
     /// Fetches a single item, hidden or not, by [`ItemId`]. An erased item is gone.
     pub fn get_item(&self, id: ItemId) -> Result<Option<ClipItem>, StoreError> {
         read_item(&self.conn, &id.to_string())
+    }
+
+    /// Finds up to `limit` live items whose ID starts with these lowercase hex digits (no hyphens).
+    pub fn ids_starting_with(&self, digits: &str, limit: usize) -> Result<Vec<ItemId>, StoreError> {
+        let mut from = String::with_capacity(37);
+        for (i, digit) in digits.chars().enumerate() {
+            if matches!(i, 8 | 12 | 16 | 20) {
+                from.push('-');
+            }
+            from.push(digit);
+        }
+        // `g` sorts after every hex digit and the hyphen.
+        let to = format!("{from}g");
+        // The `+` keeps SQLite on the ID index. It prefers one on `deleted_at_ms`, and every row.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM items
+             WHERE id >= ?1 AND id < ?2 AND +deleted_at_ms IS NULL
+             ORDER BY id LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![from, to, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut ids = Vec::new();
+        for id in rows {
+            ids.push(ItemId::from_str(&id?)?);
+        }
+        Ok(ids)
     }
 
     /// Loads [`PrivacyPolicy`] merging default password-manager ignores with any user-configured
@@ -869,9 +899,9 @@ impl ShelfStore {
 fn apply_pragmas(conn: &Connection, cache_kib: u32, mmap_bytes: u64) -> Result<(), StoreError> {
     conn.busy_timeout(schema::BUSY_WAIT)?;
     let cache_pragma = -i64::from(cache_kib);
+    switch_to_wal(conn)?;
     conn.execute_batch(&format!(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA secure_delete = ON;
+        "PRAGMA secure_delete = ON;
          PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
@@ -881,12 +911,30 @@ fn apply_pragmas(conn: &Connection, cache_kib: u32, mmap_bytes: u64) -> Result<(
     Ok(())
 }
 
+/// Turns on write-ahead logging. SQLite ignores the busy timeout for this one step, so processes
+/// creating a store at the same moment would fail with "database is locked" without the retries.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(sqlite): bounded wait for another process to finish creating the store"
+)]
+fn switch_to_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let mut tries_left = 500;
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())) {
+            Err(e) if tries_left > 0 && e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                tries_left -= 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+}
+
 pub(crate) fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
     let current: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if current < 1 {
         conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS apps (
+            "CREATE TABLE IF NOT EXISTS apps (
                  bundle_id     TEXT PRIMARY KEY,
                  name          TEXT NOT NULL,
                  accent_argb   INTEGER,
@@ -969,15 +1017,13 @@ pub(crate) fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
                  value_json TEXT NOT NULL
              );
 
-             PRAGMA user_version = 1;
-             COMMIT;",
+             PRAGMA user_version = 1;",
         )?;
     }
 
     if current < 2 {
         conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS agent_audit (
+            "CREATE TABLE IF NOT EXISTS agent_audit (
                  seq          INTEGER PRIMARY KEY AUTOINCREMENT,
                  timestamp_ms INTEGER NOT NULL,
                  agent_name   TEXT NOT NULL,
@@ -986,15 +1032,13 @@ pub(crate) fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
                  detail       TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_agent_audit_ts ON agent_audit (timestamp_ms DESC);
-             PRAGMA user_version = 2;
-             COMMIT;",
+             PRAGMA user_version = 2;",
         )?;
     }
 
     if current < 3 {
         conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE TABLE IF NOT EXISTS sync_peers (
+            "CREATE TABLE IF NOT EXISTS sync_peers (
                  endpoint_id     TEXT PRIMARY KEY,
                  name            TEXT NOT NULL,
                  addrs_json      TEXT NOT NULL,
@@ -1013,48 +1057,38 @@ pub(crate) fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
                  last_hlc_device  TEXT NOT NULL
              );
 
-             PRAGMA user_version = 3;
-             COMMIT;",
+             PRAGMA user_version = 3;",
         )?;
     }
 
     if current < 4 {
         conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             CREATE INDEX IF NOT EXISTS idx_sync_ops_hlc
+            "CREATE INDEX IF NOT EXISTS idx_sync_ops_hlc
                  ON sync_ops (hlc_wall_ms DESC, hlc_counter DESC);
              CREATE INDEX IF NOT EXISTS idx_item_sync_state_hlc
                  ON item_sync_state (last_hlc_wall DESC, last_hlc_counter DESC);
              CREATE INDEX IF NOT EXISTS idx_items_content_hash
                  ON items (content_hash);
-             PRAGMA user_version = 4;
-             COMMIT;",
+             PRAGMA user_version = 4;",
         )?;
     }
 
     if current < 5 {
-        // `ADD COLUMN` cannot be repeated, and the app and CLI may open an old store together, so
-        // the version is read again once the write lock is held.
-        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
-        let locked: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if locked < 5 {
-            tx.execute_batch(
-                "ALTER TABLE sync_peers ADD COLUMN approved_at_ms INTEGER;
-                 ALTER TABLE sync_peers ADD COLUMN last_error TEXT;
-                 UPDATE sync_peers SET approved_at_ms = created_at_ms;
+        conn.execute_batch(
+            "ALTER TABLE sync_peers ADD COLUMN approved_at_ms INTEGER;
+             ALTER TABLE sync_peers ADD COLUMN last_error TEXT;
+             UPDATE sync_peers SET approved_at_ms = created_at_ms;
 
-                 CREATE TABLE fetched_files (
-                     item_id       TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
-                     entry_index   INTEGER NOT NULL,
-                     file_name     TEXT NOT NULL,
-                     byte_size     INTEGER NOT NULL,
-                     PRIMARY KEY (item_id, entry_index)
-                 ) WITHOUT ROWID;
+             CREATE TABLE fetched_files (
+                 item_id       TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                 entry_index   INTEGER NOT NULL,
+                 file_name     TEXT NOT NULL,
+                 byte_size     INTEGER NOT NULL,
+                 PRIMARY KEY (item_id, entry_index)
+             ) WITHOUT ROWID;
 
-                 PRAGMA user_version = 5;",
-            )?;
-        }
-        tx.commit()?;
+             PRAGMA user_version = 5;",
+        )?;
     }
     Ok(())
 }
