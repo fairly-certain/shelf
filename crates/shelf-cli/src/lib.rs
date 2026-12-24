@@ -4,4 +4,5 @@
 pub mod ipc;
 pub mod mcp;
 pub mod ops;
+pub mod sync_cmd;
 pub mod watch;

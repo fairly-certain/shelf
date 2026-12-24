@@ -58,6 +58,8 @@ pub(crate) struct ShelfState {
     pub(crate) accessibility_granted: bool,
     pub(crate) login_item_enabled: bool,
     pub(crate) ipc_listening: bool,
+    pub(crate) sync_peer_count: usize,
+    pub(crate) sync_active: bool,
     pub(crate) status_toast: Option<String>,
     pub(crate) worker: Option<ShelfWorker>,
     pub(crate) app_handle: Option<AppHandle<Self>>,
@@ -119,6 +121,8 @@ impl ShelfState {
             accessibility_granted: true,
             login_item_enabled: false,
             ipc_listening: true,
+            sync_peer_count: 0,
+            sync_active: false,
             status_toast: None,
             worker: None,
             app_handle: None,
@@ -295,12 +299,16 @@ impl ShelfState {
                     accessibility_granted,
                     login_item_enabled,
                     ipc_listening,
+                    sync_peer_count,
+                    sync_active,
                 } => {
                     self.stats = Some(stats);
                     self.agent_policy = agent_policy;
                     self.accessibility_granted = accessibility_granted;
                     self.login_item_enabled = login_item_enabled;
                     self.ipc_listening = ipc_listening;
+                    self.sync_peer_count = sync_peer_count;
+                    self.sync_active = sync_active;
                     changed = true;
                 }
                 WorkerEvent::FatalError(msg) => {

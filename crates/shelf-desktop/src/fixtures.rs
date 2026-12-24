@@ -136,6 +136,8 @@ pub(crate) fn scene_settings() -> ShelfState {
     state.settings_open = true;
     state.accessibility_granted = true;
     state.login_item_enabled = true;
+    state.sync_peer_count = 1;
+    state.sync_active = true;
     state
 }
 

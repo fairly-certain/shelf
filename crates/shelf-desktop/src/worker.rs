@@ -21,8 +21,10 @@ use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
     StoreStats, ingest_clipboard_items,
 };
+use shelf_sync::MAX_FETCH_BLOB_BYTES;
 
 use crate::model::FilterTab;
+use crate::sync_bridge::SyncBridge;
 
 /// Poll interval for draining `shelf.sock` (low latency for `shelf toggle`, < 0.01% idle CPU).
 const POLL_INTERVAL: Duration = Duration::from_millis(30);
@@ -113,6 +115,8 @@ pub(crate) enum WorkerEvent {
         accessibility_granted: bool,
         login_item_enabled: bool,
         ipc_listening: bool,
+        sync_peer_count: usize,
+        sync_active: bool,
     },
     /// Fatal worker initialisation error surfaced clearly in the UI.
     FatalError(String),
@@ -261,9 +265,12 @@ fn run_worker(
         .stats()
         .ok()
         .map(|s| (s.active_items, s.tombstoned_items));
+    let mut sync: Option<SyncBridge> = None;
+
+    reconcile_sync_runtime(&store, &data_dir, &device_id, &ev_tx, &waker, &mut sync);
 
     // Emit initial status & login-item state off the UI thread.
-    emit_status(&store, ipc_listening, &ev_tx, &waker);
+    emit_status(&store, ipc_listening, sync.is_some(), &ev_tx, &waker);
 
     loop {
         let wait = match paste_deadline_ms {
@@ -276,6 +283,9 @@ fn run_worker(
 
         match cmd_rx.recv_timeout(wait) {
             Ok(WorkerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
+                if let Some(mut sb) = sync.take() {
+                    sb.shutdown();
+                }
                 drop(store.trim_memory());
                 break;
             }
@@ -288,11 +298,13 @@ fn run_worker(
                 handle_command(
                     cmd,
                     &mut store,
+                    &data_dir,
                     ipc_listening,
                     &device_id,
                     &clock,
                     &ev_tx,
                     &waker,
+                    &mut sync,
                 );
             }
             Err(RecvTimeoutError::Timeout) => {
@@ -312,12 +324,22 @@ fn run_worker(
                         idle_ticks = 0;
                         let mut toggled = false;
                         let mut mutated = false;
+                        let mut sync_updated = false;
                         for ev in events {
-                            if matches!(ev, ShelfNotifyEvent::ToggleShelf) {
-                                toggled = true;
-                            } else {
-                                mutated = true;
+                            match ev {
+                                ShelfNotifyEvent::ToggleShelf => toggled = true,
+                                ShelfNotifyEvent::SyncUpdated => {
+                                    sync_updated = true;
+                                    mutated = true;
+                                }
+                                _ => mutated = true,
                             }
+                        }
+                        if sync_updated {
+                            reconcile_sync_runtime(
+                                &store, &data_dir, &device_id, &ev_tx, &waker, &mut sync,
+                            );
+                            emit_status(&store, ipc_listening, sync.is_some(), &ev_tx, &waker);
                         }
                         if toggled {
                             send_event(&ev_tx, &waker, WorkerEvent::ToggleRequested);
@@ -349,15 +371,65 @@ fn run_worker(
     }
 }
 
+fn reconcile_sync_runtime(
+    store: &ShelfStore,
+    data_dir: &std::path::Path,
+    device_id: &DeviceId,
+    ev_tx: &Sender<WorkerEvent>,
+    waker: &Arc<Mutex<Option<Waker>>>,
+    sync: &mut Option<SyncBridge>,
+) {
+    let active_peers = store.list_sync_peers(false).map_or(0, |list| list.len());
+    if active_peers > 0 && sync.is_none() {
+        let tx_cb = ev_tx.clone();
+        let waker_cb = Arc::clone(waker);
+        let on_mutation = Arc::new(move || {
+            send_event(&tx_cb, &waker_cb, WorkerEvent::StoreMutated);
+        });
+        match SyncBridge::start(data_dir.to_path_buf(), device_id.clone(), on_mutation) {
+            Ok(bridge) => {
+                *sync = Some(bridge);
+            }
+            Err(err) => {
+                eprintln!("shelf-desktop: could not start sync node ({err})");
+            }
+        }
+    } else if active_peers == 0
+        && let Some(mut bridge) = sync.take()
+    {
+        bridge.shutdown();
+    }
+}
+
+fn load_blob_or_lazy_fetch(
+    store: &ShelfStore,
+    sync: Option<&SyncBridge>,
+    hash: ContentHash,
+    max_bytes: u64,
+) -> Option<Vec<u8>> {
+    if let Ok(Some(bytes)) = store.blobs().get_blob(hash) {
+        return Some(bytes);
+    }
+    if let Some(sb) = sync
+        && sb.fetch_blob(hash, max_bytes)
+        && let Ok(Some(bytes)) = store.blobs().get_blob(hash)
+    {
+        return Some(bytes);
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_command(
     cmd: WorkerCommand,
     store: &mut ShelfStore,
+    data_dir: &std::path::Path,
     ipc_listening: bool,
     device_id: &DeviceId,
     clock: &dyn Clock,
     ev_tx: &Sender<WorkerEvent>,
-    waker: &Mutex<Option<Waker>>,
+    waker: &Arc<Mutex<Option<Waker>>>,
+    sync: &mut Option<SyncBridge>,
 ) {
     match cmd {
         WorkerCommand::Query {
@@ -443,6 +515,9 @@ fn handle_command(
                 clock,
                 &IngestOptions::default(),
             ) {
+                if let Some(ref sb) = *sync {
+                    sb.trigger_sync_now();
+                }
                 send_event(ev_tx, waker, WorkerEvent::StoreMutated);
             }
         }
@@ -460,7 +535,14 @@ fn handle_command(
                     .representations
                     .iter()
                     .find(|r| r.uti == "public.utf8-plain-text" || r.mime == "text/plain")
-                    .and_then(|r| store.blobs().get_blob(r.blob_hash).ok().flatten())
+                    .and_then(|r| {
+                        load_blob_or_lazy_fetch(
+                            store,
+                            sync.as_ref(),
+                            r.blob_hash,
+                            MAX_FETCH_BLOB_BYTES,
+                        )
+                    })
                     .unwrap_or_else(|| item.preview_text.as_bytes().to_vec());
                 reps.push(shelf_platform::ClipboardRepresentation {
                     uti: "public.utf8-plain-text".to_owned(),
@@ -471,7 +553,12 @@ fn handle_command(
                     if rep.uti == shelf_platform::SHELF_INTERNAL_UTI {
                         continue;
                     }
-                    if let Ok(Some(bytes)) = store.blobs().get_blob(rep.blob_hash) {
+                    if let Some(bytes) = load_blob_or_lazy_fetch(
+                        store,
+                        sync.as_ref(),
+                        rep.blob_hash,
+                        MAX_FETCH_BLOB_BYTES,
+                    ) {
                         reps.push(shelf_platform::ClipboardRepresentation {
                             uti: rep.uti.clone(),
                             bytes,
@@ -489,11 +576,17 @@ fn handle_command(
         }
         WorkerCommand::ToggleSaved { id, saved } => {
             if store.set_saved(id, saved, clock).is_ok() {
+                if let Some(ref sb) = *sync {
+                    sb.trigger_sync_now();
+                }
                 send_event(ev_tx, waker, WorkerEvent::StoreMutated);
             }
         }
         WorkerCommand::DeleteItem { id } => {
             if store.tombstone(id, clock).is_ok() {
+                if let Some(ref sb) = *sync {
+                    sb.trigger_sync_now();
+                }
                 send_event(ev_tx, waker, WorkerEvent::StoreMutated);
             }
         }
@@ -502,8 +595,8 @@ fn handle_command(
                 return;
             };
             if item.kind == ContentKind::Image {
-                // Prefer full raster image when reasonably sized (<= 8 MiB), else fall back to the
-                // pre-rendered WebP thumbnail so preview never spikes memory.
+                // Prefer full raster image when reasonably sized (<= 8 MiB), lazily pulling from
+                // paired peers if needed, else fall back to the pre-rendered WebP thumbnail.
                 let full_bytes = item
                     .representations
                     .iter()
@@ -513,7 +606,14 @@ fn handle_command(
                             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
                         ) && r.byte_size <= MAX_PREVIEW_IMAGE_BYTES
                     })
-                    .and_then(|r| store.blobs().get_blob(r.blob_hash).ok().flatten())
+                    .and_then(|r| {
+                        load_blob_or_lazy_fetch(
+                            store,
+                            sync.as_ref(),
+                            r.blob_hash,
+                            MAX_PREVIEW_IMAGE_BYTES,
+                        )
+                    })
                     .or_else(|| {
                         if let ItemDetails::Image(ref meta) = item.details {
                             meta.thumb_hash
@@ -549,18 +649,34 @@ fn handle_command(
                     )
                 })
                 .and_then(|r| {
-                    store
+                    let prefix = match store
                         .blobs()
                         .get_blob_prefix(r.blob_hash, MAX_PREVIEW_TEXT_BYTES)
                         .ok()
                         .flatten()
-                        .map(|(b, truncated)| {
-                            let mut text = shelf_store::ingest::decode_text(&r.uti, &b);
-                            if truncated {
-                                text.push_str("\n\n… (preview truncated at 64 KiB)");
+                    {
+                        Some(p) => Some(p),
+                        None => {
+                            if let Some(sb) = sync.as_ref()
+                                && sb.fetch_blob(r.blob_hash, MAX_FETCH_BLOB_BYTES)
+                            {
+                                store
+                                    .blobs()
+                                    .get_blob_prefix(r.blob_hash, MAX_PREVIEW_TEXT_BYTES)
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                None
                             }
-                            text
-                        })
+                        }
+                    };
+                    prefix.map(|(b, truncated)| {
+                        let mut text = shelf_store::ingest::decode_text(&r.uti, &b);
+                        if truncated {
+                            text.push_str("\n\n… (preview truncated at 64 KiB)");
+                        }
+                        text
+                    })
                 })
                 .unwrap_or(item.preview_text);
             send_event(
@@ -571,10 +687,11 @@ fn handle_command(
         }
         WorkerCommand::UpdateAgentPolicy(policy) => {
             drop(store.save_agent_policy(&policy));
-            emit_status(store, ipc_listening, ev_tx, waker);
+            emit_status(store, ipc_listening, sync.is_some(), ev_tx, waker);
         }
         WorkerCommand::RefreshStatus => {
-            emit_status(store, ipc_listening, ev_tx, waker);
+            reconcile_sync_runtime(store, data_dir, device_id, ev_tx, waker, sync);
+            emit_status(store, ipc_listening, sync.is_some(), ev_tx, waker);
         }
         WorkerCommand::TrimMemory => {
             drop(store.trim_memory());
@@ -586,6 +703,7 @@ fn handle_command(
 fn emit_status(
     store: &ShelfStore,
     ipc_listening: bool,
+    sync_active: bool,
     ev_tx: &Sender<WorkerEvent>,
     waker: &Mutex<Option<Waker>>,
 ) {
@@ -598,6 +716,7 @@ fn emit_status(
         rune::login_item::status(),
         rune::login_item::LoginItemStatus::Enabled
     );
+    let sync_peer_count = store.list_sync_peers(false).map_or(0, |list| list.len());
     send_event(
         ev_tx,
         waker,
@@ -607,6 +726,8 @@ fn emit_status(
             accessibility_granted,
             login_item_enabled,
             ipc_listening,
+            sync_peer_count,
+            sync_active,
         },
     );
 }

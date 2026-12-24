@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use shelf_cli::mcp::serve_stdio;
 use shelf_cli::ops::{CmdError, ShelfOps};
+use shelf_cli::sync_cmd::run_sync_command;
 use shelf_cli::watch::{WatchConfig, run_watch_loop};
 use shelf_core::{AgentAction, ParsedQuery, SystemClock, WireErrorCode};
 use shelf_platform::{ClipboardBackend, FakePlatform, PasteInjectorBackend};
@@ -112,11 +113,26 @@ fn run() -> Result<(), CmdError> {
         ));
     }
 
-    let device_id = DeviceId::new(if cfg!(target_os = "macos") {
-        "local:mac"
-    } else {
-        "local:linux"
+    let device_id = shelf_sync::device_id_for_data_dir(&data_dir).unwrap_or_else(|_| {
+        DeviceId::new(if cfg!(target_os = "macos") {
+            "local:mac"
+        } else {
+            "local:linux"
+        })
     });
+
+    // Fast path for `shelf sync now|fetch|serve|ticket`: avoids holding an extra unused SQLite
+    // connection alongside the sync node's own managed handle.
+    if cmd == "sync"
+        && matches!(
+            sub.first().map(String::as_str),
+            Some("now" | "fetch" | "serve" | "ticket")
+        )
+    {
+        let val = shelf_cli::sync_cmd::run_standalone_sync_command(&data_dir, &device_id, sub)?;
+        return write_json(&val);
+    }
+
     let mut store = ShelfStore::open(&StoreConfig::new(data_dir.clone()), device_id.clone())?;
     let (clipboard, injector): (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBackend>) =
         if use_fake_platform {
@@ -487,6 +503,10 @@ fn run() -> Result<(), CmdError> {
             let entries = ops.audit(limit)?;
             write_json(&entries)
         }
+        "sync" => {
+            let val = run_sync_command(ops.store, &ops.data_dir, &ops.device_id, sub)?;
+            write_json(&val)
+        }
         other => Err(CmdError::new(
             WireErrorCode::InvalidArgument,
             format!("unknown subcommand: {other} (run `shelf --help`)"),
@@ -591,5 +611,7 @@ COMMANDS:
   status                                    Store stats, Accessibility state, and active policy
   audit [--limit N]                         Recent agent read/write audit trail
   watch [--interval-ms 250]                 Run headless background clipboard capture daemon
+  sync <status|ticket|pair|unpair|peers|now|fetch|serve>
+                                            Sovereign E2EE P2P clipboard sync over Iroh
   mcp serve                                 Start stdio JSON-RPC 2.0 MCP server
 ";

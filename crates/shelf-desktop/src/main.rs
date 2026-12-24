@@ -10,6 +10,7 @@
 mod fixtures;
 mod model;
 mod state;
+mod sync_bridge;
 mod theme;
 mod ui;
 mod worker;
@@ -144,10 +145,12 @@ fn main() {
 
     let handle = app.handle();
     let data_dir = default_data_dir();
-    let device_id = DeviceId::new(if cfg!(target_os = "macos") {
-        "local:mac"
-    } else {
-        "local:linux"
+    let device_id = shelf_sync::device_id_for_data_dir(&data_dir).unwrap_or_else(|_| {
+        DeviceId::new(if cfg!(target_os = "macos") {
+            "local:mac"
+        } else {
+            "local:linux"
+        })
     });
     let worker = ShelfWorker::spawn(data_dir, device_id)
         .unwrap_or_else(|e| panic!("failed to spawn shelf-worker: {e}"));

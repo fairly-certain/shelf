@@ -692,6 +692,26 @@ fn settings_overlay(s: &ShelfState, p: Palette) -> El {
             "IPC: Shared with shelf watch"
         }
     );
+    let sync_line = if s.sync_peer_count == 0 {
+        "Sync: Local only (pair devices with `shelf sync pair`)".to_owned()
+    } else if s.sync_active {
+        let noun = if s.sync_peer_count == 1 {
+            "peer"
+        } else {
+            "peers"
+        };
+        format!(
+            "Sync: {} paired {noun} · Sovereign E2EE P2P active",
+            s.sync_peer_count
+        )
+    } else {
+        let noun = if s.sync_peer_count == 1 {
+            "peer"
+        } else {
+            "peers"
+        };
+        format!("Sync: {} paired {noun} · Starting…", s.sync_peer_count)
+    };
 
     el().key("settings-overlay")
         .w_full()
@@ -711,10 +731,10 @@ fn settings_overlay(s: &ShelfState, p: Palette) -> El {
         .child(
             col()
                 .key("settings-card")
-                .size(560.0, 264.0)
+                .size(560.0, 290.0)
                 .radius(14.0)
                 .padding(18.0)
-                .gap(10.0)
+                .gap(9.0)
                 .fill(p.modal_bg)
                 .border(1.0, p.card_border_selected)
                 .child(
@@ -742,6 +762,7 @@ fn settings_overlay(s: &ShelfState, p: Palette) -> El {
                 )
                 .child(sans(stats_line, 12.0, 400.0, p.text_secondary))
                 .child(sans(ax_line, 12.0, 400.0, p.text_secondary))
+                .child(sans(sync_line, 12.0, 400.0, p.text_secondary))
                 .child(toggle_row(
                     "Launch at Login",
                     s.login_item_enabled,

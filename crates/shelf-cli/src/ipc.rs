@@ -24,6 +24,7 @@ pub enum ShelfNotifyEvent {
     ItemSaved { item_id: ItemId, is_saved: bool },
     ItemDeleted { item_id: ItemId },
     ClipboardCopied { item_id: ItemId },
+    SyncUpdated,
     ToggleShelf,
 }
 

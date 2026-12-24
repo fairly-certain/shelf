@@ -385,7 +385,11 @@ impl ShelfOps<'_> {
         let Some(bytes) = self.store.blobs().get_blob(rep.blob_hash)? else {
             return Err(CmdError::new(
                 WireErrorCode::NotFound,
-                format!("blob {} missing on disk", rep.blob_hash),
+                format!(
+                    "blob {} not present locally (run `shelf sync fetch {}` if synced lazily from a peer)",
+                    rep.blob_hash,
+                    rep.blob_hash.to_hex()
+                ),
             ));
         };
 
