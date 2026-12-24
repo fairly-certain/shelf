@@ -84,6 +84,10 @@ pub enum PasteOutcome {
     /// Clipboard was populated, but OS Accessibility permission is not yet granted so the user
     /// can press `⌘V` manually.
     CopiedOnlyNoAccessibility,
+    /// The shortcut was posted while macOS secure keyboard input was on: a password field, or a
+    /// terminal with Secure Keyboard Entry. The paste may not have landed, so say so rather than
+    /// claim success.
+    PastedDuringSecureInput,
 }
 
 /// OS clipboard read/write contract.
@@ -145,6 +149,10 @@ pub trait PasteInjectorBackend: Send {
     fn has_accessibility_permission(&self) -> bool;
 
     /// Posts the OS paste shortcut (`⌘V` on macOS) or reports [`PasteOutcome::CopiedOnlyNoAccessibility`].
+    ///
+    /// It goes to whichever app has the keyboard, so check [`ActiveAppBackend::frontmost_pid`]
+    /// immediately before. On macOS call it from the main thread, which the keyboard layout lookup
+    /// requires.
     fn send_paste_shortcut(&self) -> Result<PasteOutcome, PlatformError>;
 }
 

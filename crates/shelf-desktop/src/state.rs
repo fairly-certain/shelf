@@ -269,6 +269,9 @@ impl ShelfState {
                             let outcome = send_paste_shortcut_on_main_thread();
                             self.status_toast = match outcome {
                                 Some(shelf_platform::PasteOutcome::Pasted) => None,
+                                Some(shelf_platform::PasteOutcome::PastedDuringSecureInput) => {
+                                    Some("Secure input is on. If nothing appeared, press ⌘V".into())
+                                }
                                 Some(shelf_platform::PasteOutcome::CopiedOnlyNoAccessibility) => {
                                     Some(
                                         "Copied to clipboard (grant Accessibility for auto-paste)"
