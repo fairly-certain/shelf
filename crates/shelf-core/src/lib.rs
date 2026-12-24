@@ -1,29 +1,23 @@
 //! Pure domain engine for Shelf: deterministic content classification, search query parsing,
-//! privacy filtering, and sync op-log merge rules.
+//! privacy filtering, clock abstraction, and CRDT/HLC sync op-log merge rules.
 
-use shelf_protocol::ContentKind;
+pub mod classify;
+pub mod clock;
+pub mod merge;
+pub mod privacy;
+pub mod query;
 
-/// Placeholder baseline classifier replaced in Phase 1 with full colour/URL/code/file recognisers.
+pub use classify::{ClassificationInput, ClassificationResult, classify, hash_bytes};
+pub use clock::{Clock, FakeClock, SystemClock};
+pub use merge::{MergeOutcome, apply_sync_op};
+pub use privacy::{CaptureDecision, PrivacyPolicy};
+pub use query::{ParsedQuery, QueryTerm};
+
+/// Convenience classifier for plain UTF-8 text snippets.
 #[must_use]
-pub fn classify_text_stub(text: &str) -> ContentKind {
-    let trimmed = text.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        ContentKind::Link
-    } else {
-        ContentKind::Text
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stub_classifies_http_links() {
-        assert_eq!(
-            classify_text_stub("https://fairlycertain.dev"),
-            ContentKind::Link
-        );
-        assert_eq!(classify_text_stub("hello world"), ContentKind::Text);
-    }
+pub fn classify_text(text: &str) -> ClassificationResult {
+    classify(&ClassificationInput {
+        plain_text: Some(text),
+        ..Default::default()
+    })
 }

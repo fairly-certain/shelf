@@ -1,35 +1,35 @@
-//! Local persistence engine for Shelf (Phase 1): SQLite WAL + FTS5 search index, content-addressed
-//! Zstd blob store, compact WebP thumbnail cache, and append-only `sync_ops` journal.
+//! Local persistence engine for Shelf: SQLite WAL + external-content FTS5 search index,
+//! content-addressed Zstd blob store, bounded WebP thumbnail cache, and append-only `sync_ops`
+//! journal for Phase 6 sovereign peer sync.
 
-use std::path::PathBuf;
+pub mod blobs;
+pub mod db;
+pub mod durable;
 
-/// Configuration for opening a local Shelf store directory.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoreConfig {
-    /// Root data directory containing `history.sqlite`, `blobs/`, and `thumbs/`.
-    pub root_dir: PathBuf,
-    /// SQLite page cache ceiling in KiB (negative `PRAGMA cache_size` value).
-    pub sqlite_cache_kib: u32,
-}
+use thiserror::Error;
 
-impl StoreConfig {
-    /// Constructs a store configuration with Shelf's default low-memory 4 MiB SQLite cache cap.
-    #[must_use]
-    pub const fn new(root_dir: PathBuf) -> Self {
-        Self {
-            root_dir,
-            sqlite_cache_kib: 4_096,
-        }
-    }
-}
+pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX};
+pub use db::{DedupeMode, SearchPage, ShelfStore, StoreConfig, StoreStats};
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_cache_cap_is_four_mebibytes() {
-        let cfg = StoreConfig::new(PathBuf::from("/tmp/shelf-test"));
-        assert_eq!(cfg.sqlite_cache_kib, 4_096);
-    }
+/// Errors produced by local SQLite, blob, or thumbnail operations.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// Filesystem I/O failure.
+    #[error("store I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    /// SQLite database error.
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    /// JSON serialization/deserialization error.
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    /// Protocol identifier parse error.
+    #[error("protocol error: {0}")]
+    Protocol(#[from] shelf_protocol::ProtocolError),
+    /// Zstd compression or decompression failure.
+    #[error("compression error: {0}")]
+    Compression(String),
+    /// Image decoding or WebP thumbnail encoding failure.
+    #[error("image error: {0}")]
+    Image(String),
 }

@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Pure domain logic for Shelf: content recognition, search parsing, privacy filter, and merge rules."
 
 [dependencies]
+blake3.workspace = true
 shelf-protocol.workspace = true
 
 [lints]

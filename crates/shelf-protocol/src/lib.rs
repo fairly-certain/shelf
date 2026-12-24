@@ -3,19 +3,262 @@
 //! Zero OS, UI, SQLite, or async runtime dependencies so macOS, Linux, iOS, Android, CLI tools,
 //! and headless tests share one identical type layer.
 
-use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::str::FromStr;
 
-/// Globally unique, time-ordered clipboard item identifier (UUIDv7 bytes).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+/// Parse errors for protocol identifiers and digests.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    /// Identifier or digest hex string had an invalid length or character.
+    #[error("invalid hex encoding for {kind}: expected {expected_len} hex chars")]
+    InvalidHex {
+        /// Human-readable type name.
+        kind: &'static str,
+        /// Expected hexadecimal character count.
+        expected_len: usize,
+    },
+    /// Unknown content kind string.
+    #[error("unknown content kind: {0}")]
+    UnknownContentKind(String),
+}
+
+/// Globally unique, time-ordered clipboard item identifier (RFC 9562 UUIDv7).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ItemId(pub [u8; 16]);
 
-/// Stable cryptographic device identifier for multi-device origin tracking and sync.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+impl ItemId {
+    /// Builds a UUIDv7 from a Unix timestamp in milliseconds and 10 random bytes.
+    #[must_use]
+    pub fn from_unix_ms(unix_ms: u64, rand_bytes: [u8; 10]) -> Self {
+        let mut bytes = [0u8; 16];
+        let ts = unix_ms.to_be_bytes();
+        bytes[0..6].copy_from_slice(&ts[2..8]);
+        bytes[6] = 0x70 | (rand_bytes[0] & 0x0f);
+        bytes[7] = rand_bytes[1];
+        bytes[8] = 0x80 | (rand_bytes[2] & 0x3f);
+        bytes[9..16].copy_from_slice(&rand_bytes[3..10]);
+        Self(bytes)
+    }
+
+    /// Extracts the 48-bit Unix millisecond timestamp encoded in this UUIDv7.
+    #[must_use]
+    pub fn timestamp_ms(&self) -> u64 {
+        let mut buf = [0u8; 8];
+        buf[2..8].copy_from_slice(&self.0[0..6]);
+        u64::from_be_bytes(buf)
+    }
+
+    /// Formats as a standard lowercase hyphenated UUID string.
+    #[must_use]
+    pub fn to_uuid_string(&self) -> String {
+        let b = &self.0;
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            b[0],
+            b[1],
+            b[2],
+            b[3],
+            b[4],
+            b[5],
+            b[6],
+            b[7],
+            b[8],
+            b[9],
+            b[10],
+            b[11],
+            b[12],
+            b[13],
+            b[14],
+            b[15]
+        )
+    }
+}
+
+impl fmt::Debug for ItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ItemId({})", self.to_uuid_string())
+    }
+}
+
+impl fmt::Display for ItemId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_uuid_string())
+    }
+}
+
+impl FromStr for ItemId {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let clean: String = s.chars().filter(|&c| c != '-').collect();
+        let bytes = decode_hex_array::<16>(&clean, "ItemId")?;
+        Ok(Self(bytes))
+    }
+}
+
+/// Stable cryptographic device identifier (e.g. `local:<uuid>`, `ed25519:<hex>`, `p256:<hex>`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct DeviceId(pub String);
 
-/// Content-addressed BLAKE3 digest for deduplicated blobs and thumbnails.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+impl DeviceId {
+    /// Creates a new device identifier.
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    /// Returns the string slice of this device identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// Hybrid Logical Clock timestamp for deterministic multi-device ordering and sync merge.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Hlc {
+    /// Monotonic wall-clock milliseconds since Unix epoch.
+    pub wall_ms: u64,
+    /// Tie-breaking logical counter within the same millisecond.
+    pub counter: u16,
+    /// Stable device identifier breaking concurrent ties deterministically.
+    pub device_id: DeviceId,
+}
+
+impl Hlc {
+    /// Creates a fresh clock starting at `wall_ms`.
+    #[must_use]
+    pub const fn new(wall_ms: u64, counter: u16, device_id: DeviceId) -> Self {
+        Self {
+            wall_ms,
+            counter,
+            device_id,
+        }
+    }
+
+    /// Advances the local clock for a new local event at `now_ms`.
+    #[must_use]
+    pub fn tick(&self, now_ms: u64) -> Self {
+        if now_ms > self.wall_ms {
+            Self {
+                wall_ms: now_ms,
+                counter: 0,
+                device_id: self.device_id.clone(),
+            }
+        } else {
+            Self {
+                wall_ms: self.wall_ms,
+                counter: self.counter.saturating_add(1),
+                device_id: self.device_id.clone(),
+            }
+        }
+    }
+
+    /// Merges a received remote HLC with the local clock at `now_ms`.
+    #[must_use]
+    pub fn merge(&self, now_ms: u64, remote: &Self) -> Self {
+        let max_wall = now_ms.max(self.wall_ms).max(remote.wall_ms);
+        let counter = if max_wall == self.wall_ms && max_wall == remote.wall_ms {
+            self.counter.max(remote.counter).saturating_add(1)
+        } else if max_wall == self.wall_ms {
+            self.counter.saturating_add(1)
+        } else if max_wall == remote.wall_ms {
+            remote.counter.saturating_add(1)
+        } else {
+            0
+        };
+        Self {
+            wall_ms: max_wall,
+            counter,
+            device_id: self.device_id.clone(),
+        }
+    }
+}
+
+/// Content-addressed BLAKE3 32-byte digest for deduplicated blobs, icons, and thumbnails.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct ContentHash(pub [u8; 32]);
+
+impl ContentHash {
+    /// Returns the 64-character lowercase hexadecimal digest.
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(64);
+        for byte in self.0 {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        out
+    }
+
+    /// Returns the 2-character shard prefix (`00`..`ff`) used for filesystem fan-out.
+    #[must_use]
+    pub fn shard_prefix(&self) -> String {
+        format!("{:02x}", self.0[0])
+    }
+}
+
+impl fmt::Debug for ContentHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "ContentHash({}..)", &self.to_hex()[..12])
+    }
+}
+
+impl fmt::Display for ContentHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl FromStr for ContentHash {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bytes = decode_hex_array::<32>(s.trim(), "ContentHash")?;
+        Ok(Self(bytes))
+    }
+}
+
+fn decode_hex_array<const N: usize>(
+    hex: &str,
+    kind: &'static str,
+) -> Result<[u8; N], ProtocolError> {
+    let expected_len = N * 2;
+    if hex.len() != expected_len {
+        return Err(ProtocolError::InvalidHex { kind, expected_len });
+    }
+    let raw = hex.as_bytes();
+    let mut out = [0u8; N];
+    for i in 0..N {
+        let hi = hex_nibble(raw[i * 2]).ok_or(ProtocolError::InvalidHex { kind, expected_len })?;
+        let lo =
+            hex_nibble(raw[i * 2 + 1]).ok_or(ProtocolError::InvalidHex { kind, expected_len })?;
+        out[i] = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+const fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
 
 /// High-level visual and semantic category recognised for a clipboard item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -35,13 +278,511 @@ pub enum ContentKind {
     Colour,
 }
 
+impl ContentKind {
+    /// Canonical lowercase storage tag for SQLite and search queries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Code => "code",
+            Self::Link => "link",
+            Self::Image => "image",
+            Self::File => "file",
+            Self::Colour => "colour",
+        }
+    }
+}
+
+impl fmt::Display for ContentKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ContentKind {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "text" | "txt" => Ok(Self::Text),
+            "code" | "snippet" => Ok(Self::Code),
+            "link" | "links" | "url" | "urls" => Ok(Self::Link),
+            "image" | "images" | "img" => Ok(Self::Image),
+            "file" | "files" => Ok(Self::File),
+            "colour" | "colours" | "color" | "colors" => Ok(Self::Colour),
+            other => Err(ProtocolError::UnknownContentKind(other.to_owned())),
+        }
+    }
+}
+
+/// Recognised programming, query, markup, or diagnostic language for code cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodeLanguage {
+    Rust,
+    TypeScript,
+    JavaScript,
+    Python,
+    Swift,
+    Go,
+    Sql,
+    Json,
+    Yaml,
+    Toml,
+    Shell,
+    Diff,
+    Html,
+    Css,
+    Markdown,
+    StackTrace,
+    Generic,
+}
+
+impl CodeLanguage {
+    /// Human-friendly badge label rendered on code cards.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Rust => "Rust",
+            Self::TypeScript => "TypeScript",
+            Self::JavaScript => "JavaScript",
+            Self::Python => "Python",
+            Self::Swift => "Swift",
+            Self::Go => "Go",
+            Self::Sql => "SQL",
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
+            Self::Shell => "Shell",
+            Self::Diff => "Diff",
+            Self::Html => "HTML",
+            Self::Css => "CSS",
+            Self::Markdown => "Markdown",
+            Self::StackTrace => "Trace",
+            Self::Generic => "Code",
+        }
+    }
+}
+
+/// Recognised image container format.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Tiff,
+    Heic,
+    Gif,
+    Bmp,
+    Svg,
+    Unknown,
+}
+
+impl ImageFormat {
+    /// Uppercase badge string for image cards.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WEBP",
+            Self::Tiff => "TIFF",
+            Self::Heic => "HEIC",
+            Self::Gif => "GIF",
+            Self::Bmp => "BMP",
+            Self::Svg => "SVG",
+            Self::Unknown => "IMG",
+        }
+    }
+}
+
+/// Lightweight structured token hint surfaced as a pill on plain-text cards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TokenHint {
+    Uuid,
+    Jwt,
+    Email,
+    IpAddress,
+    UnixTimestamp,
+    GitSha,
+    FilePath,
+}
+
+/// Parsed sRGB + alpha colour metadata with perceptual contrast and format conversions.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColourMeta {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+    /// Original copied string (e.g. `#364962` or `oklch(0.65 0.15 240)`).
+    pub original: String,
+}
+
+impl ColourMeta {
+    /// Formats as `#RRGGBB` (opaque) or `#RRGGBBAA` (translucent).
+    #[must_use]
+    pub fn to_hex(&self) -> String {
+        if self.a == 255 {
+            format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
+        } else {
+            format!("#{:02X}{:02X}{:02X}{:02X}", self.r, self.g, self.b, self.a)
+        }
+    }
+
+    /// Formats as CSS `rgb(r, g, b)` or `rgba(r, g, b, a)`.
+    #[must_use]
+    pub fn to_rgb_css(&self) -> String {
+        if self.a == 255 {
+            format!("rgb({}, {}, {})", self.r, self.g, self.b)
+        } else {
+            let alpha = f64::from(self.a) / 255.0;
+            format!("rgba({}, {}, {}, {:.2})", self.r, self.g, self.b, alpha)
+        }
+    }
+
+    /// Formats as CSS `hsl(h, s%, l%)`.
+    #[must_use]
+    pub fn to_hsl_css(&self) -> String {
+        let r = f64::from(self.r) / 255.0;
+        let g = f64::from(self.g) / 255.0;
+        let b = f64::from(self.b) / 255.0;
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let l = (max + min) / 2.0;
+        let delta = max - min;
+        let (h, s) = if delta.abs() < 1e-9 {
+            (0.0, 0.0)
+        } else {
+            let s = delta / (1.0 - (2.0 * l - 1.0).abs());
+            let mut h = if (max - r).abs() < 1e-9 {
+                ((g - b) / delta) % 6.0
+            } else if (max - g).abs() < 1e-9 {
+                (b - r) / delta + 2.0
+            } else {
+                (r - g) / delta + 4.0
+            };
+            h *= 60.0;
+            if h < 0.0 {
+                h += 360.0;
+            }
+            (h, s)
+        };
+        if self.a == 255 {
+            format!("hsl({:.0}, {:.0}%, {:.0}%)", h, s * 100.0, l * 100.0)
+        } else {
+            let alpha = f64::from(self.a) / 255.0;
+            format!(
+                "hsla({:.0}, {:.0}%, {:.0}%, {:.2})",
+                h,
+                s * 100.0,
+                l * 100.0,
+                alpha
+            )
+        }
+    }
+
+    /// Formats as CSS `oklch(L C H)` using Björn Ottosson's Oklab transform.
+    #[must_use]
+    pub fn to_oklch_css(&self) -> String {
+        let lr = srgb_to_linear(f64::from(self.r) / 255.0);
+        let lg = srgb_to_linear(f64::from(self.g) / 255.0);
+        let lb = srgb_to_linear(f64::from(self.b) / 255.0);
+
+        let l = (0.412_221_470_8 * lr + 0.536_332_536_3 * lg + 0.051_445_992_9 * lb).cbrt();
+        let m = (0.211_903_498_2 * lr + 0.680_699_545_1 * lg + 0.107_396_956_6 * lb).cbrt();
+        let s = (0.088_302_461_9 * lr + 0.281_718_837_6 * lg + 0.629_978_700_5 * lb).cbrt();
+
+        let ok_l = 0.210_454_255_3 * l + 0.793_617_785_0 * m - 0.004_072_046_8 * s;
+        let ok_a = 1.977_998_495_1 * l - 2.428_592_205_0 * m + 0.450_593_709_9 * s;
+        let ok_b = 0.025_904_037_1 * l + 0.782_771_766_2 * m - 0.808_675_766_0 * s;
+
+        let c = ok_a.hypot(ok_b);
+        let mut h = ok_b.atan2(ok_a).to_degrees();
+        if h < 0.0 {
+            h += 360.0;
+        }
+        if c < 1e-4 {
+            h = 0.0;
+        }
+
+        if self.a == 255 {
+            format!("oklch({ok_l:.3} {c:.3} {h:.1})")
+        } else {
+            let alpha = f64::from(self.a) / 255.0;
+            format!("oklch({ok_l:.3} {c:.3} {h:.1} / {alpha:.2})")
+        }
+    }
+
+    /// Returns `true` when dark foreground text provides better WCAG contrast on this swatch.
+    #[must_use]
+    pub fn is_light(&self) -> bool {
+        let lr = srgb_to_linear(f64::from(self.r) / 255.0);
+        let lg = srgb_to_linear(f64::from(self.g) / 255.0);
+        let lb = srgb_to_linear(f64::from(self.b) / 255.0);
+        let luminance = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+        luminance > 0.32
+    }
+}
+
+fn srgb_to_linear(c: f64) -> f64 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Metadata extracted for code and structured text cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeMeta {
+    pub language: CodeLanguage,
+    pub line_count: u32,
+    pub char_count: u32,
+}
+
+/// Metadata extracted for URL / deep-link cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkMeta {
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub path_preview: String,
+    pub title: Option<String>,
+}
+
+/// Metadata extracted for image cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageMeta {
+    pub width: u32,
+    pub height: u32,
+    pub format: ImageFormat,
+    pub byte_size: u64,
+    pub thumb_hash: Option<ContentHash>,
+}
+
+/// Single local filesystem path copied onto the pasteboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEntry {
+    pub path: String,
+    pub file_name: String,
+    pub extension: Option<String>,
+    pub is_dir: bool,
+    pub byte_size: Option<u64>,
+}
+
+/// Metadata extracted for single or multi-file copy cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMeta {
+    pub entries: Vec<FileEntry>,
+    pub thumb_hash: Option<ContentHash>,
+}
+
+/// Metadata extracted for plain/rich text cards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextMeta {
+    pub char_count: u32,
+    pub word_count: u32,
+    pub line_count: u32,
+    pub token_hint: Option<TokenHint>,
+}
+
+/// Structured type-specific metadata stored alongside every `ClipItem`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ItemDetails {
+    Text(TextMeta),
+    Code(CodeMeta),
+    Link(LinkMeta),
+    Image(ImageMeta),
+    File(FileMeta),
+    Colour(ColourMeta),
+}
+
+impl ItemDetails {
+    /// Returns the matching top-level [`ContentKind`].
+    #[must_use]
+    pub const fn kind(&self) -> ContentKind {
+        match self {
+            Self::Text(_) => ContentKind::Text,
+            Self::Code(_) => ContentKind::Code,
+            Self::Link(_) => ContentKind::Link,
+            Self::Image(_) => ContentKind::Image,
+            Self::File(_) => ContentKind::File,
+            Self::Colour(_) => ContentKind::Colour,
+        }
+    }
+}
+
+/// Single pasteboard representation stored in the content-addressed blob store.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepresentationMeta {
+    /// Apple UTI (e.g. `public.utf8-plain-text`, `public.png`, `public.file-url`).
+    pub uti: String,
+    /// Standard MIME type (e.g. `text/plain`, `image/png`, `text/uri-list`).
+    pub mime: String,
+    /// BLAKE3 digest pointing to the Zstd blob in `blobs/` (or lazy remote peer blob).
+    pub blob_hash: ContentHash,
+    /// Uncompressed payload size in bytes.
+    pub byte_size: u64,
+}
+
+/// Source application captured alongside a clipboard entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceAppMeta {
+    pub bundle_id: String,
+    pub name: String,
+    /// Optional ARGB header tint matching Paste's quick colour-coded visual scan.
+    pub accent_argb: Option<u32>,
+    /// Optional content-addressed PNG/WebP icon hash.
+    pub icon_hash: Option<ContentHash>,
+}
+
+/// Canonical persisted clipboard item shared across local store, UI, migrator, and sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipItem {
+    pub id: ItemId,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub origin_device: DeviceId,
+    pub kind: ContentKind,
+    pub details: ItemDetails,
+    pub title: Option<String>,
+    /// Bounded snippet shown directly on the card (no disk blob read needed while scrolling).
+    pub preview_text: String,
+    /// Normalised searchable body indexed into FTS5.
+    pub search_text: String,
+    /// Canonical BLAKE3 hash used for deduplication and sync identity.
+    pub content_hash: ContentHash,
+    pub source_app: Option<SourceAppMeta>,
+    pub representations: Vec<RepresentationMeta>,
+    /// Simple v1 Saved / Starred flag (`⌘S`).
+    pub is_saved: bool,
+    /// True for sensitive/device-bound items that must never leave this device during sync.
+    pub is_local_only: bool,
+    /// Soft-delete tombstone timestamp (Unix ms) for sync propagation and clean undo.
+    pub deleted_at_ms: Option<u64>,
+}
+
+/// Append-only mutation recorded in `sync_ops` for Phase 6 sovereign E2EE peer sync.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncOp {
+    pub op_id: ItemId,
+    pub hlc: Hlc,
+    pub item_id: ItemId,
+    pub kind: SyncOpKind,
+}
+
+/// Typed journal payload for [`SyncOp`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum SyncOpKind {
+    InsertItem { item: Box<ClipItem> },
+    TombstoneItem { deleted_at_ms: u64 },
+    SetSaved { is_saved: bool },
+    SetTitle { title: Option<String> },
+}
+
+/// Lazy bulk blob announcement sent over peer sync (Phase 6/7) before transferring large images.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobOffer {
+    pub item_id: ItemId,
+    pub blob_hash: ContentHash,
+    pub mime: String,
+    pub byte_size: u64,
+    pub thumb_hash: Option<ContentHash>,
+}
+
+/// Peer request to fetch a lazily offered blob on demand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobRequest {
+    pub blob_hash: ContentHash,
+    pub max_bytes: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn content_kind_equality_is_reflexive() {
-        assert_eq!(ContentKind::Colour, ContentKind::Colour);
-        assert_ne!(ContentKind::Code, ContentKind::Text);
+    fn item_id_uuidv7_round_trips_timestamp_and_string() {
+        let ts = 1_766_586_000_123u64;
+        let id = ItemId::from_unix_ms(ts, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(id.timestamp_ms(), ts);
+        assert_eq!(id.0[6] >> 4, 7);
+        assert_eq!(id.0[8] >> 6, 2);
+
+        let formatted = id.to_string();
+        assert_eq!(formatted.len(), 36);
+        let parsed: ItemId = formatted.parse().unwrap();
+        assert_eq!(parsed, id);
+    }
+
+    #[test]
+    fn content_hash_hex_and_shard_round_trip() {
+        let mut raw = [0u8; 32];
+        raw[0] = 0xab;
+        raw[31] = 0x0f;
+        let hash = ContentHash(raw);
+        assert_eq!(hash.shard_prefix(), "ab");
+        let parsed: ContentHash = hash.to_hex().parse().unwrap();
+        assert_eq!(parsed, hash);
+    }
+
+    #[test]
+    fn hlc_advances_monotonically_on_tick_and_merge() {
+        let a = DeviceId::new("dev-a");
+        let b = DeviceId::new("dev-b");
+        let c1 = Hlc::new(1000, 0, a);
+        let c2 = c1.tick(999);
+        assert_eq!(c2.wall_ms, 1000);
+        assert_eq!(c2.counter, 1);
+
+        let remote = Hlc::new(1000, 5, b);
+        let merged = c2.merge(1000, &remote);
+        assert_eq!(merged.wall_ms, 1000);
+        assert_eq!(merged.counter, 6);
+        assert!(merged > remote);
+        assert!(merged > c2);
+    }
+
+    #[test]
+    fn colour_conversions_and_contrast_are_accurate() {
+        let white = ColourMeta {
+            r: 255,
+            g: 255,
+            b: 255,
+            a: 255,
+            original: "#ffffff".into(),
+        };
+        assert_eq!(white.to_hex(), "#FFFFFF");
+        assert_eq!(white.to_rgb_css(), "rgb(255, 255, 255)");
+        assert_eq!(white.to_hsl_css(), "hsl(0, 0%, 100%)");
+        assert_eq!(white.to_oklch_css(), "oklch(1.000 0.000 0.0)");
+        assert!(white.is_light());
+
+        let navy = ColourMeta {
+            r: 15,
+            g: 23,
+            b: 42,
+            a: 255,
+            original: "#0f172a".into(),
+        };
+        assert!(!navy.is_light());
+    }
+
+    #[test]
+    fn sync_op_json_round_trip() {
+        let op = SyncOp {
+            op_id: ItemId::from_unix_ms(1_700_000_000_000, [9; 10]),
+            hlc: Hlc::new(1_700_000_000_000, 0, DeviceId::new("mac-1")),
+            item_id: ItemId::from_unix_ms(1_700_000_000_000, [1; 10]),
+            kind: SyncOpKind::SetSaved { is_saved: true },
+        };
+        let encoded = serde_json::to_string(&op).unwrap();
+        let decoded: SyncOp = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, op);
     }
 }

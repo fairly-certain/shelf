@@ -1,7 +1,7 @@
 //! Shelf desktop application shell powered by Anomaly Rune.
 
 use rune::{AppSpec, Color, Cx, El, col, el, row, text, tok};
-use shelf_core::classify_text_stub;
+use shelf_core::classify_text;
 use shelf_protocol::ContentKind;
 
 #[derive(Debug)]
@@ -13,7 +13,7 @@ struct ShelfState {
 fn init() -> ShelfState {
     ShelfState {
         query: String::new(),
-        sample_kind: classify_text_stub("https://fairlycertain.dev"),
+        sample_kind: classify_text("https://fairlycertain.dev").kind,
     }
 }
 
