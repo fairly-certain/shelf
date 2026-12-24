@@ -76,12 +76,17 @@ pub(crate) fn is_plain_text(mime: &str) -> bool {
 
 /// Chooses which of the `offered` types to read, as `(type to ask for, UTI to store)`.
 pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)> {
+    // Rune will not ask for a type with a space in its name (`text/html; charset=utf-8`), so
+    // another spelling goes first.
     let find = |mime: &str| {
-        offered.iter().find(|o| {
-            o.split(';')
-                .next()
-                .is_some_and(|base| base.trim().eq_ignore_ascii_case(mime))
-        })
+        offered
+            .iter()
+            .filter(|o| {
+                o.split(';')
+                    .next()
+                    .is_some_and(|base| base.trim().eq_ignore_ascii_case(mime))
+            })
+            .min_by_key(|o| o.contains(' '))
     };
     let mut wanted: Vec<(String, &'static str)> = Vec::new();
     if let Some(uris) = find(MIME_URI_LIST) {
@@ -193,6 +198,12 @@ mod tests {
             assert!(is_concealed(marker), "{marker}");
         }
         assert!(!is_concealed("text/plain"));
+    }
+
+    #[test]
+    fn a_type_name_with_a_space_gives_way_to_one_without() {
+        let html = formats_to_read(&offered(&["text/html; charset=utf-8", "text/html"]));
+        assert_eq!(html, [("text/html".to_owned(), "public.html")]);
     }
 
     #[test]
