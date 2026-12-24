@@ -1,4 +1,4 @@
-//! Parent side of a clipboard read: starts the helper, enforces the time budget, and assembles what
+//! Parent side of the helper. For a clipboard read: starts it, enforces the time budget, and assembles what
 //! came back into a [`ClipboardSnapshot`] that accounts for every type.
 
 use std::io::BufReader;
@@ -8,7 +8,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::PlatformError;
-use crate::macos::helper::{can_serve, helper_args};
+use crate::macos::helper::{can_serve, draw_args, read_args};
+use crate::macos::icon::IconOf;
 use crate::macos::wire::{Board, Frame, read_frame};
 use crate::traits::{
     ClipboardRepresentation, ClipboardSnapshot, MissingReason, MissingRepresentation,
@@ -165,7 +166,8 @@ pub(super) fn read(
             let slot = p.first_unread()?;
             Some((p.board.change_count, slot))
         });
-        let helper = Helper::start(name, resume.unwrap_or((0, 0)))?;
+        let (count, slot) = resume.unwrap_or((0, 0));
+        let helper = Helper::start(&read_args(name, count, slot))?;
         let end = helper.run(&mut partial, budget.per_type, deadline, change_count);
         drop(helper);
 
@@ -210,6 +212,22 @@ pub(super) fn read(
     }
 }
 
+/// Has a helper draw `icon`. `None` if this program cannot start one, or it takes too long.
+pub(super) fn drawn_icon(icon: IconOf<'_>) -> Option<Vec<u8>> {
+    if !can_serve() {
+        return None;
+    }
+    let helper = Helper::start(&draw_args(icon)).ok()?;
+    match helper
+        .frames
+        .as_ref()?
+        .recv_timeout(Budget::DEFAULT.per_type)
+    {
+        Ok(Frame::Data(_, png)) => Some(png),
+        _ => None,
+    }
+}
+
 /// A running helper process and the thread draining its pipe. Killed and reaped on drop.
 struct Helper {
     child: Child,
@@ -222,9 +240,9 @@ impl Helper {
         clippy::disallowed_methods,
         reason = "home(process): one bounded clipboard helper, killed, reaped and joined on drop"
     )]
-    fn start(name: &str, (count, slot): (i64, usize)) -> Result<Self, PlatformError> {
+    fn start(args: &[String]) -> Result<Self, PlatformError> {
         let mut child = Command::new(std::env::current_exe()?)
-            .args(helper_args(name, count, slot))
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

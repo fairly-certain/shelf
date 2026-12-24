@@ -1,10 +1,15 @@
-//! The clipboard helper: this same executable, started for one read and then gone.
+//! The helper: this same executable, started to read the clipboard once or draw one icon, and then
+//! gone.
 //!
 //! Reading a type can block for two minutes when the app that copied it is stuck, and
 //! `NSPasteboard` cannot be read from a second thread: every caller in a process shares one
 //! instance whose type cache is not locked. Two threads reading while a third writes crashed in
 //! each of three ten-second runs on macOS 27.3. A process has its own instance, does all its AppKit
 //! work on its own main thread, and can be killed.
+//!
+//! Icons are drawn here for the same reason. Apple lists `NSImage` and `NSGraphicsContext` as not
+//! thread safe, with one image cache shared by all threads, and Shelf needs icons on background
+//! threads while the window's own drawing goes on. A lock around our drawing would not cover that.
 
 #![allow(unsafe_code)]
 
@@ -20,14 +25,16 @@ use rune_objc::runtime::{BOOL, NSInteger, from_objc_bool};
 use rune_objc::{msg_send, sel};
 
 use crate::macos::clipboard::pasteboard_named;
+use crate::macos::icon::{IconOf, draw};
 use crate::macos::wire::{Board, Frame, write_frame};
 use crate::macos::workspace::frontmost_running_app;
 use crate::traits::{
     MAX_REPRESENTATION_BYTES, MissingReason, SHELF_INTERNAL_UTI, is_concealed_uti,
 };
 
-/// First argument that turns a process into the helper.
-const HELPER_ARG: &str = "--shelf-read-pasteboard";
+/// First argument that turns a process into the helper, by job.
+const READ_ARG: &str = "--shelf-read-pasteboard";
+const DRAW_ARG: &str = "--shelf-draw-icon";
 
 /// Waits before looking again at an empty clipboard, or at a type with no data yet. An app clears
 /// the clipboard first and writes second, and only the clear moves the change count.
@@ -43,7 +50,7 @@ const MAX_ATTEMPTS: usize = 5;
 const ACCESS_ASK: NSInteger = 1;
 const ACCESS_ALWAYS_DENY: NSInteger = 3;
 
-/// Whether this executable checks for [`HELPER_ARG`] at startup. If it does not, starting it again
+/// Whether this executable checks for a helper argument at startup. If it does not, starting it again
 /// would start the whole program rather than the helper.
 static CAN_SERVE: AtomicBool = AtomicBool::new(false);
 
@@ -53,37 +60,49 @@ pub(super) fn can_serve() -> bool {
 
 /// Arguments for a helper reading pasteboard `name`, skipping the first `resume_slot` types if the
 /// change count is still `resume_count`.
-pub(super) fn helper_args(name: &str, resume_count: i64, resume_slot: usize) -> [String; 4] {
-    [
-        HELPER_ARG.to_owned(),
+pub(super) fn read_args(name: &str, resume_count: i64, resume_slot: usize) -> Vec<String> {
+    vec![
+        READ_ARG.to_owned(),
         name.to_owned(),
         resume_count.to_string(),
         resume_slot.to_string(),
     ]
 }
 
+/// Arguments for a helper drawing `icon`.
+pub(super) fn draw_args(icon: IconOf<'_>) -> Vec<String> {
+    let (kind, of) = match icon {
+        IconOf::App(pid) => ("app", pid.to_string()),
+        IconOf::File(path) => ("file", path.to_owned()),
+    };
+    vec![DRAW_ARG.to_owned(), kind.to_owned(), of]
+}
+
 /// See [`crate::run_helper_if_requested`].
 pub(crate) fn run_if_requested() {
     let mut args = std::env::args_os().skip(1);
-    if args.next().is_none_or(|arg| arg != HELPER_ARG) {
-        CAN_SERVE.store(true, Ordering::Relaxed);
-        return;
-    }
     let mut next = || args.next().map(OsString::into_string).and_then(Result::ok);
-    let request = (|| {
-        Some((
-            next()?,
-            next()?.parse::<i64>().ok()?,
-            next()?.parse::<u32>().ok()?,
-        ))
-    })();
-    let served = request.is_some_and(|(name, count, slot)| {
-        autoreleasepool(|| {
-            pasteboard_named(&name)
-                .is_some_and(|pb| serve(&pb, (count, slot), &mut io::stdout().lock()).is_ok())
-        })
-    });
-    std::process::exit(i32::from(!served));
+    let out = &mut io::stdout().lock();
+    let served = match next().as_deref() {
+        Some(READ_ARG) => autoreleasepool(|| {
+            let pb = pasteboard_named(&next()?)?;
+            let resume = (next()?.parse().ok()?, next()?.parse().ok()?);
+            serve(&pb, resume, out).ok()
+        }),
+        Some(DRAW_ARG) => autoreleasepool(|| {
+            let (kind, of) = (next()?, next()?);
+            let png = match kind.as_str() {
+                "app" => draw(IconOf::App(of.parse().ok()?)),
+                _ => draw(IconOf::File(&of)),
+            }?;
+            write_frame(out, &Frame::Data(0, png)).ok()
+        }),
+        _ => {
+            CAN_SERVE.store(true, Ordering::Relaxed);
+            return;
+        }
+    };
+    std::process::exit(i32::from(served.is_none()));
 }
 
 /// A listing of the clipboard, holding the live items so their bytes can be asked for.
