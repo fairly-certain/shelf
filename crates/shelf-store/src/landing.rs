@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, Transaction};
 
 use crate::StoreError;
-use crate::blobs::StagedFile;
+use crate::blobs::{BlobStore, StagedFile};
 use crate::durable::write_all_atomic;
 use crate::erase::is_referenced;
 
@@ -43,7 +43,7 @@ impl<'a> Landing<'a> {
     /// Writes the planned files that a clip or an app now refers to, with one flush for all of them.
     /// They reach the drive before the rows are committed, so a crash can leave a file without a
     /// row but never a row without its file.
-    pub(crate) fn write(&mut self, conn: &Connection) -> Result<(), StoreError> {
+    pub(crate) fn write(&mut self, conn: &Connection, blobs: &BlobStore) -> Result<(), StoreError> {
         let mut files: Vec<(&Path, &[u8])> = Vec::new();
         for file in &self.wanted {
             if is_referenced(conn, file.hash, file.role)? {
@@ -55,7 +55,7 @@ impl<'a> Landing<'a> {
         }
         let new = files.iter().filter(|(path, _)| !path.exists());
         self.written.extend(new.map(|(path, _)| path.to_path_buf()));
-        write_all_atomic(&files)?;
+        write_all_atomic(&files, Some(blobs.unfinished_dir()))?;
         Ok(())
     }
 

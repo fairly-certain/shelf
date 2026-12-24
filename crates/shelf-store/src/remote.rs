@@ -67,7 +67,7 @@ impl ShelfStore {
                     .extend(missing.into_iter().map(|rep| (op.item_id, rep)));
             }
         }
-        landing.write(&tx)?;
+        landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
         // The ops are applied. What could not go yet stays queued, and every sync comes by here.
         drop(self.finish_erasing());

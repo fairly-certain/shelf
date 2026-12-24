@@ -211,6 +211,11 @@ impl ShelfStore {
             });
         }
         schema::upgrade(&mut conn, &blobs)?;
+        if blobs.has_unfinished()
+            && let Ok(_lock) = conn.transaction()
+        {
+            drop(blobs.clear_unfinished());
+        }
 
         Ok(Self {
             conn,
@@ -242,7 +247,7 @@ impl ShelfStore {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut landing = Landing::plan(&tx, icon)?;
         upsert_app_in_conn(&tx, app, updated_at_ms)?;
-        landing.write(&tx)?;
+        landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)
     }
 
@@ -282,7 +287,7 @@ impl ShelfStore {
                 set_saved_in_tx(&tx, &self.device_id, id, true, clock)?;
             }
         }
-        landing.write(&tx)?;
+        landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
         Ok((id, deduplicated))
     }
@@ -316,7 +321,7 @@ impl ShelfStore {
                 inserted += 1;
             }
         }
-        landing.write(&tx)?;
+        landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
         Ok((inserted, deduped))
     }
@@ -760,7 +765,7 @@ impl ShelfStore {
             params![serde_json::to_string(details)?, title, preview_text, seq],
         )?;
         add_refs(&tx, seq, &[], Some(details))?;
-        landing.write(&tx)?;
+        landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
         Ok(true)
     }

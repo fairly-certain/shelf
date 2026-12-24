@@ -10,11 +10,11 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Atomically writes `bytes` to `target` through a sibling temp file, a flush and a rename.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_all_atomic(&[(target, bytes)])
+    write_all_atomic(&[(target, bytes)], None)
 }
 
 /// Atomically writes several files and returns once all of them, and their directory entries, have
-/// reached the drive.
+/// reached the drive. Until then they are in `temp_dir`, or beside their targets without one.
 ///
 /// macOS separates handing bytes to the drive (`fsync`) from emptying the drive's own cache
 /// (`F_FULLFSYNC`, about 4 ms). The slow one covers everything handed over before it, so it runs
@@ -23,7 +23,10 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
     clippy::disallowed_methods,
     reason = "home(files): durable atomic write implementation"
 )]
-pub fn write_all_atomic(files: &[(&Path, &[u8])]) -> io::Result<()> {
+pub(crate) fn write_all_atomic(
+    files: &[(&Path, &[u8])],
+    temp_dir: Option<&Path>,
+) -> io::Result<()> {
     let mut temps: Vec<(PathBuf, File)> = Vec::with_capacity(files.len());
     let result = (|| -> io::Result<()> {
         let mut dirs: BTreeSet<&Path> = BTreeSet::new();
@@ -35,7 +38,7 @@ pub fn write_all_atomic(files: &[(&Path, &[u8])]) -> io::Result<()> {
                 }
                 dirs.insert(parent);
             }
-            let tmp = temp_path(target);
+            let tmp = temp_path(target, temp_dir);
             let mut file = File::create(&tmp)?;
             let written = file.write_all(bytes);
             temps.push((tmp, file));
@@ -68,12 +71,16 @@ fn named_parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|p| !p.as_os_str().is_empty())
 }
 
-fn temp_path(target: &Path) -> PathBuf {
+fn temp_path(target: &Path, temp_dir: Option<&Path>) -> PathBuf {
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("blob");
-    target.with_file_name(format!(".{name}.{pid}.{seq}.tmp"))
+    let name = format!(".{name}.{pid}.{seq}.tmp");
+    match temp_dir {
+        Some(dir) => dir.join(name),
+        None => target.with_file_name(name),
+    }
 }

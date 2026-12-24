@@ -358,6 +358,60 @@ fn the_log_is_emptied_even_when_the_file_cannot_be_rewritten() {
     assert_eq!(done, EraseReport::default());
 }
 
+fn too_big_to_write_at_once() -> Vec<u8> {
+    let mut noise = vec![0; 60 * 1024 * 1024];
+    blake3::Hasher::new().finalize_xof().fill(&mut noise);
+    [CANARY.as_bytes(), &noise].concat()
+}
+
+const DOOMED_DIR: &str = "SHELF_TEST_DOOMED_DIR";
+
+/// Does nothing by itself: the next test runs it in a process of its own and kills that.
+#[test]
+fn doomed_capture() {
+    if let Ok(dir) = std::env::var(DOOMED_DIR) {
+        let mut store = open(Path::new(&dir), "mac");
+        let formats = [vec![rep("public.data", too_big_to_write_at_once())]];
+        capture(&mut store, &formats, None, &FakeClock::new(1));
+    }
+}
+
+#[test]
+#[expect(clippy::disallowed_methods, reason = "a real process to kill")]
+fn a_capture_killed_half_way_leaves_nothing_an_erase_misses() {
+    let clock = FakeClock::new(1_766_586_000_000);
+    for restarted in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), "mac");
+        let mut doomed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::erase::doomed_capture"])
+            .env(DOOMED_DIR, dir.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let half_written = || {
+            let mut files = files_under(dir.path()).into_iter();
+            files.any(|path| fs::metadata(path).is_ok_and(|meta| meta.len() > 1_000_000))
+        };
+        while !half_written() {
+            assert!(doomed.try_wait().unwrap().is_none(), "it finished first");
+        }
+        doomed.kill().unwrap();
+        doomed.wait().unwrap();
+        assert_eq!(files_containing(dir.path(), &[CANARY.into()]).len(), 1);
+
+        if restarted {
+            // It was never a clip, so nobody can ask for it to be erased.
+            drop(open(dir.path(), "mac"));
+        } else {
+            let formats = [vec![rep("public.data", too_big_to_write_at_once())]];
+            let item = capture(&mut store, &formats, None, &clock);
+            erase(&mut store, item.id, &clock);
+        }
+        assert_clean(dir.path(), &[CANARY.into()]);
+    }
+}
+
 /// The trigger stands in for another process whose erase commits while this one is emptying the
 /// log. That process may be killed before it can clean up, so its request must stay queued.
 #[test]

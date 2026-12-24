@@ -2,7 +2,7 @@
 //! (`thumbs/<2>/<62>.webp`).
 
 use std::fs::{self, File};
-use std::io::{Cursor, Read};
+use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use image::ImageFormat as ImgCrateFormat;
@@ -50,6 +50,7 @@ impl StagedFile {
 pub struct BlobStore {
     blobs_dir: PathBuf,
     thumbs_dir: PathBuf,
+    unfinished_dir: PathBuf,
 }
 
 impl BlobStore {
@@ -58,11 +59,55 @@ impl BlobStore {
         let blobs_dir = root_dir.join("blobs");
         let thumbs_dir = root_dir.join("thumbs");
         fs::create_dir_all(&blobs_dir)?;
+        let unfinished_dir = root_dir.join("unfinished");
         fs::create_dir_all(&thumbs_dir)?;
+        fs::create_dir_all(&unfinished_dir)?;
         Ok(Self {
             blobs_dir,
             thumbs_dir,
+            unfinished_dir,
         })
+    }
+
+    /// Where a file is until all of it is written. Only the holder of the database's write lock has
+    /// files here, so whatever that holder finds was left by a process that was killed.
+    pub(crate) fn unfinished_dir(&self) -> &Path {
+        &self.unfinished_dir
+    }
+
+    pub(crate) fn has_unfinished(&self) -> bool {
+        fs::read_dir(&self.unfinished_dir).is_ok_and(|mut files| files.next().is_some())
+    }
+
+    /// Removes what killed processes left. Call it with the write lock held.
+    pub(crate) fn clear_unfinished(&self) -> io::Result<()> {
+        for file in fs::read_dir(&self.unfinished_dir)? {
+            fs::remove_file(file?.path())?;
+        }
+        Ok(())
+    }
+
+    /// Removes what older versions left when they were killed: they wrote beside the finished files
+    /// and without the lock, so one that is still running may own the newest.
+    pub(crate) fn clear_unfinished_by_older_versions(&self) {
+        let shards = [&self.blobs_dir, &self.thumbs_dir]
+            .into_iter()
+            .filter_map(|dir| fs::read_dir(dir).ok())
+            .flat_map(Iterator::flatten);
+        for file in shards
+            .filter_map(|shard| fs::read_dir(shard.path()).ok())
+            .flat_map(Iterator::flatten)
+        {
+            let name = file.file_name();
+            let name = name.to_string_lossy();
+            let is_old = || {
+                let modified = file.metadata().and_then(|meta| meta.modified());
+                modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() > 60))
+            };
+            if name.starts_with('.') && name.ends_with(".tmp") && is_old() {
+                drop(fs::remove_file(file.path()));
+            }
+        }
     }
 
     /// Returns the sharded filesystem path for a raw compressed blob.

@@ -132,8 +132,12 @@ impl ShelfStore {
 
         // Capture writes its files and its row under this same lock, so a file cannot be removed
         // just as a new clip starts to need it.
-        let mut stuck = None;
         let tx = self.conn.transaction()?;
+        let mut stuck = self
+            .blobs
+            .clear_unfinished()
+            .map_err(|err| StoreError::from(err).into())
+            .err();
         for (kind, target) in &queue {
             let removed = match kind.as_str() {
                 "blob" => remove_unneeded(&tx, &self.blobs, target, ROLE_BLOB),

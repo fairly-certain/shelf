@@ -45,6 +45,7 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         if user_version(&tx)? < SCHEMA_VERSION {
             migrate_schema(&tx)?;
             apply_step_6(&tx, blobs)?;
+            blobs.clear_unfinished_by_older_versions();
         }
         tx.commit()?;
     } else if has_unadopted_rows(conn)? {
@@ -794,6 +795,27 @@ mod tests {
             .unwrap();
         let there = other.get_item(ids[0]).unwrap();
         assert!(there.is_some_and(|item| item.is_saved));
+    }
+
+    #[test]
+    fn files_an_old_version_left_half_written_go_with_the_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 60);
+        let shard = dir.path().join("blobs").join("ab");
+        let old = shard.join(".abcd.zst.7.0.tmp");
+        let new = shard.join(".abce.zst.7.1.tmp");
+        for path in [&old, &new] {
+            crate::durable::write_atomic(path, CANARY.as_bytes()).unwrap();
+        }
+        std::fs::File::open(&old)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let store = open(dir.path());
+        assert!(!old.exists());
+        // Another process may be at work on this one.
+        assert!(new.exists());
+        assert!(store.blobs().has_blob(hash_bytes(b"https://page/50")));
     }
 
     #[test]
