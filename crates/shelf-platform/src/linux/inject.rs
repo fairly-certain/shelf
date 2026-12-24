@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use rune_notify::{Identity, Notification};
+
 use crate::linux::process::{command_exists, run_status};
 use crate::linux::session::{is_gnome, is_wayland};
 use crate::{PasteInjectorBackend, PasteOutcome, PlatformError};
@@ -49,12 +51,26 @@ impl PasteInjectorBackend for LinuxPasteInjector {
     fn send_paste_shortcut(&self) -> Result<PasteOutcome, PlatformError> {
         let pasted =
             detect_tool().is_some_and(|(tool, args)| run_status(tool, args, INJECT_TIMEOUT));
-        Ok(if pasted {
-            PasteOutcome::Pasted
-        } else {
-            PasteOutcome::CopiedOnlyNoAccessibility
-        })
+        if pasted {
+            return Ok(PasteOutcome::Pasted);
+        }
+        say_press_paste();
+        Ok(PasteOutcome::CopiedOnlyNoAccessibility)
     }
+}
+
+/// Says so on the desktop. The shelf has closed by now, so a message in its window is not seen.
+fn say_press_paste() {
+    rune_notify::register(&Identity::new("dev.fairlycertain.shelf", "Shelf")).ok();
+    // `post` drops messages until the notification service has answered once, and never waits for
+    // it. `permission` calls back when it has.
+    rune_notify::permission(|_| {
+        rune_notify::post(
+            &Notification::new("paste", "Copied")
+                .body("Press Ctrl+V to paste.")
+                .expires_after(Duration::from_secs(3)),
+        );
+    });
 }
 
 #[cfg(test)]

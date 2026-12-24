@@ -14,6 +14,7 @@ thiserror.workspace = true
 rune-objc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+rune-notify.workspace = true
 rune-transfer.workspace = true
 rune-x11.workspace = true
 

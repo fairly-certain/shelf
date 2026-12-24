@@ -223,6 +223,7 @@ BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Config
 <busconfig>
   <type>session</type>
   <listen>unix:path={path}</listen>
+  <servicedir>{services}</servicedir>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/>
@@ -391,7 +392,13 @@ def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
         (tmp / "config/glib-2.0/settings/keyfile").write_text(
             "[org/gnome/shell]\nwelcome-dialog-last-shown-version='999'\n"
         )
-        (tmp / "bus.conf").write_text(BUS_CONFIG.format(path=tmp / "run/bus"))
+        # Of the real session's services only GNOME's notifications are let in.
+        (tmp / "services").mkdir()
+        notifications = Path("/usr/share/dbus-1/services/org.gnome.Shell.Notifications.service")
+        shutil.copy(notifications, tmp / "services")
+        (tmp / "bus.conf").write_text(
+            BUS_CONFIG.format(path=tmp / "run/bus", services=tmp / "services")
+        )
         keep = ("PATH", "LANG", "USER", "LOGNAME", "LD_LIBRARY_PATH")
         env = {k: v for k, v in os.environ.items() if k in keep} | {
             "HOME": str(tmp / "home"),
@@ -412,7 +419,9 @@ def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
         try:
             started.append(
                 subprocess.Popen(
-                    ["dbus-daemon", "--nofork", "--config-file", str(tmp / "bus.conf")], env=env
+                    ["dbus-daemon", "--nofork", "--config-file", str(tmp / "bus.conf")],
+                    env=env,
+                    stderr=subprocess.DEVNULL,
                 )
             )
             wait_until((tmp / "run/bus").exists)
@@ -537,8 +546,21 @@ def run_gnome_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
             gnome.cli("copy", clips[-1]["id"])
         gnome.cli("toggle")
         time.sleep(1.5)
+        heard = gnome.tmp / "notifications.log"
+        with heard.open("wb") as out:
+            address = gnome.env["DBUS_SESSION_BUS_ADDRESS"]
+            monitor = subprocess.Popen(
+                ["stdbuf", "-oL", "dbus-monitor", "--address", address, "member='Notify'"],
+                env=gnome.env,
+                stdout=out,
+            )
+        time.sleep(0.5)
         gnome.press(KEY_ENTER)
-        time.sleep(1.5)
+        checks["says_to_press_ctrl_v"] = bool(
+            wait_until(lambda: "Press Ctrl+V to paste." in heard.read_text())
+        )
+        monitor.terminate()
+        monitor.wait(5)
         checks["return_in_the_shelf_copies"] = (
             gnome.paste() == b"something else"
             and "application/x-shelf-internal" in gnome.offered()
