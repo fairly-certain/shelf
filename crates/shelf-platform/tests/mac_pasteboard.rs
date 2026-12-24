@@ -71,6 +71,10 @@ mod mac {
                 "marked_copies_are_never_asked",
                 marked_copies_are_never_asked,
             ),
+            (
+                "a_private_window_gives_nothing_away",
+                a_private_window_gives_nothing_away,
+            ),
             ("oversized_type_is_reported", oversized_type_is_reported),
             (
                 "changing_board_is_never_mixed",
@@ -269,6 +273,31 @@ mod mac {
         let app = SourceApp::start(&board, "lazy");
         assert_eq!(read_in_background(&board).items, [vec![rep(TEXT, "lazy")]]);
         assert_eq!(app.stop(), format!("asked {TEXT}\n"));
+    }
+
+    /// What Chromium's `ClipboardMac` does for an Incognito window: no marker, only a time to live.
+    fn a_private_window_gives_nothing_away() {
+        const PAGE: &str = "org.chromium.source-url";
+        for is_private in [false, true] {
+            let board = MacClipboard::unique().unwrap();
+            let pb = open(&board);
+            pb.clear_contents();
+            if is_private {
+                // SAFETY: `+dateWithTimeIntervalSinceNow:` takes a double and returns a date.
+                let date: *mut AnyObject =
+                    unsafe { msg_send![class!(NSDate), dateWithTimeIntervalSinceNow: 300.0f64] };
+                // SAFETY: Chromium and WebKit pass this private setter a date in the same way.
+                let _: () = unsafe { msg_send![pb.as_objc_ptr(), _setExpirationDate: date] };
+            }
+            for (uti, content) in [(TEXT, "x"), (PAGE, "https://a.ie/?token=1")] {
+                let (content, uti) = (NSString::from_str(content), NSString::from_str(uti));
+                assert!(pb.set_string_for_type(&content, &uti));
+            }
+            let snap = read_in_background(&board);
+            assert_eq!(snap.is_concealed, is_private);
+            let bytes = snap.items.iter().flatten().map(|rep| rep.bytes.len());
+            assert_eq!(bytes.sum::<usize>() > 0, !is_private);
+        }
     }
 
     fn oversized_type_is_reported() {

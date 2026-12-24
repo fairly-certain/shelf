@@ -123,6 +123,7 @@ impl Listing {
         let mut board = Board {
             change_count: i64::try_from(pb.change_count()).unwrap_or(0),
             is_denied: access_behavior(pb) == ACCESS_ALWAYS_DENY,
+            is_concealed: is_kept_from_history(pb),
             ..Board::default()
         };
         let mut slots = Vec::new();
@@ -258,6 +259,21 @@ fn send_slot(
         write_frame(out, &frame)?;
         Ok(frame != Frame::Missing(slot, MissingReason::NotProvided))
     })
+}
+
+/// Whether the app asked for this copy to stay out of clipboard histories. Chromium does for
+/// Incognito windows and Safari for private ones, both by giving the copy a few minutes to live, and
+/// neither adds a marker. macOS 26 and later say so; before that there is no way to tell.
+fn is_kept_from_history(pb: &NSPasteboard) -> bool {
+    // SAFETY: `respondsToSelector:` is an `NSObject` method taking a selector.
+    let known: BOOL =
+        unsafe { msg_send![pb.as_objc_ptr(), respondsToSelector: sel!(_shouldExcludeFromHistory)] };
+    if !from_objc_bool(known) {
+        return false;
+    }
+    // SAFETY: Checked above that `pb` responds; the getter takes nothing and returns a `BOOL`.
+    let kept: BOOL = unsafe { msg_send![pb.as_objc_ptr(), _shouldExcludeFromHistory] };
+    from_objc_bool(kept)
 }
 
 /// `-[NSPasteboard accessBehavior]`, or 0 (default) before macOS 15.4.
