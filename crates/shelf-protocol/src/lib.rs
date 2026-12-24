@@ -618,6 +618,16 @@ impl ItemDetails {
             Self::Colour(_) => ContentKind::Colour,
         }
     }
+
+    /// Digest of the preview picture kept in `thumbs/`, for images and files that have one.
+    #[must_use]
+    pub const fn thumb_hash(&self) -> Option<ContentHash> {
+        match self {
+            Self::Image(meta) => meta.thumb_hash,
+            Self::File(meta) => meta.thumb_hash,
+            _ => None,
+        }
+    }
 }
 
 /// Single pasteboard representation stored in the content-addressed blob store.
@@ -665,12 +675,17 @@ pub struct ClipItem {
     /// Canonical BLAKE3 hash used for deduplication and sync identity.
     pub content_hash: ContentHash,
     pub source_app: Option<SourceAppMeta>,
+    /// Address of the page the clip was copied from, when the browser recorded one. Provenance
+    /// only: it never decides what kind of clip this is.
+    #[serde(default)]
+    pub source_url: Option<String>,
     pub representations: Vec<RepresentationMeta>,
     /// Simple v1 Saved / Starred flag (`⌘S`).
     pub is_saved: bool,
     /// True for sensitive/device-bound items that must never leave this device during sync.
     pub is_local_only: bool,
-    /// Soft-delete tombstone timestamp (Unix ms) for sync propagation and clean undo.
+    /// When the clip was hidden by a delete that can still be undone (Unix ms). An erased clip has
+    /// no `ClipItem` at all.
     pub deleted_at_ms: Option<u64>,
 }
 

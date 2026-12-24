@@ -7,21 +7,25 @@ use shelf_protocol::{ClipItem, Hlc, SyncOp, SyncOpKind};
 pub enum MergeOutcome {
     /// Item was inserted or updated with the resulting state.
     Updated(Box<ClipItem>),
+    /// Item must be erased for good. Any device's delete is final, so this holds whatever else has
+    /// happened to the clip and in whatever order.
+    Erased,
     /// Operation was older than or superseded by current state (no-op).
     Ignored,
 }
 
-/// Applies a [`SyncOp`] deterministically using HLC ordering (last-writer-wins per op timestamp,
-/// with tombstones preventing stale resurrects).
+/// Applies a [`SyncOp`] deterministically: a tombstone always erases, and anything else is
+/// last-writer-wins by HLC. The store remembers erased IDs, so it never offers a clip that is gone.
+///
+/// Starring and titling leave `updated_at_ms` alone: it means "last used" and decides the order.
 #[must_use]
 pub fn apply_sync_op(
     current: Option<&ClipItem>,
     current_hlc: Option<&Hlc>,
     op: &SyncOp,
 ) -> MergeOutcome {
-    if let Some(existing_hlc) = current_hlc
-        && &op.hlc <= existing_hlc
-    {
+    let is_delete = matches!(op.kind, SyncOpKind::TombstoneItem { .. });
+    if !is_delete && current_hlc.is_some_and(|existing| &op.hlc <= existing) {
         return MergeOutcome::Ignored;
     }
 
@@ -30,31 +34,18 @@ pub fn apply_sync_op(
             if item.is_local_only || item.id != op.item_id {
                 return MergeOutcome::Ignored;
             }
-            if let Some(existing) = current
-                && existing.deleted_at_ms.is_some()
-                && current_hlc.is_none()
-                && existing.updated_at_ms >= item.updated_at_ms
-            {
-                return MergeOutcome::Ignored;
-            }
-            MergeOutcome::Updated(item.clone())
+            let mut next = item.clone();
+            // Hidden here and waiting for undo to run out: news from elsewhere must not show it.
+            next.deleted_at_ms = current.and_then(|existing| existing.deleted_at_ms);
+            MergeOutcome::Updated(next)
         }
-        SyncOpKind::TombstoneItem { deleted_at_ms } => {
-            let Some(existing) = current else {
-                return MergeOutcome::Ignored;
-            };
-            let mut next = existing.clone();
-            next.deleted_at_ms = Some(*deleted_at_ms);
-            next.updated_at_ms = next.updated_at_ms.max(*deleted_at_ms);
-            MergeOutcome::Updated(Box::new(next))
-        }
+        SyncOpKind::TombstoneItem { .. } => MergeOutcome::Erased,
         SyncOpKind::SetSaved { is_saved } => {
             let Some(existing) = current else {
                 return MergeOutcome::Ignored;
             };
             let mut next = existing.clone();
             next.is_saved = *is_saved;
-            next.updated_at_ms = next.updated_at_ms.max(op.hlc.wall_ms);
             MergeOutcome::Updated(Box::new(next))
         }
         SyncOpKind::SetTitle { title } => {
@@ -63,7 +54,6 @@ pub fn apply_sync_op(
             };
             let mut next = existing.clone();
             next.title.clone_from(title);
-            next.updated_at_ms = next.updated_at_ms.max(op.hlc.wall_ms);
             MergeOutcome::Updated(Box::new(next))
         }
     }
@@ -92,6 +82,7 @@ mod tests {
             search_text: "hello".into(),
             content_hash: ContentHash([7u8; 32]),
             source_app: None,
+            source_url: None,
             representations: Vec::new(),
             is_saved: false,
             is_local_only: false,
@@ -127,6 +118,18 @@ mod tests {
         assert_eq!(
             apply_sync_op(Some(&saved), Some(&hlc_new), &stale_op),
             MergeOutcome::Ignored
+        );
+
+        // A delete made before the star still wins, so both devices end up the same.
+        let stale_delete = SyncOp {
+            kind: SyncOpKind::TombstoneItem {
+                deleted_at_ms: 1500,
+            },
+            ..stale_op
+        };
+        assert_eq!(
+            apply_sync_op(Some(&saved), Some(&hlc_new), &stale_delete),
+            MergeOutcome::Erased
         );
     }
 

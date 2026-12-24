@@ -16,7 +16,7 @@ pub use classify::{ClassificationInput, ClassificationResult, classify, hash_byt
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use merge::{MergeOutcome, apply_sync_op};
 pub use privacy::{CaptureDecision, PrivacyPolicy};
-pub use query::{ParsedQuery, QueryTerm};
+pub use query::{LocalTime, ParsedQuery, QueryTerm};
 
 /// Convenience classifier for plain UTF-8 text snippets.
 #[must_use]
