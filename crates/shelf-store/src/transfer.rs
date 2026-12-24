@@ -28,7 +28,7 @@ const FILES_DIR: &str = "files";
 /// Longest file name we create, below the 255-byte limit of APFS and ext4.
 const MAX_FILE_NAME_BYTES: usize = 240;
 /// Origin written by the Paste importer and by captures made before devices had their own keys.
-const LEGACY_ORIGIN: &str = if cfg!(target_os = "macos") {
+pub(crate) const LEGACY_ORIGIN: &str = if cfg!(target_os = "macos") {
     "local:mac"
 } else {
     "local:linux"

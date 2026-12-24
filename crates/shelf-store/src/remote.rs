@@ -15,6 +15,7 @@ use crate::db::{
 use crate::erase::{erase_in_tx, is_erased, remember_tombstone};
 use crate::landing::{self, Landing};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_ref, has_ref};
+use crate::transfer::LEGACY_ORIGIN;
 use crate::{BlobStore, StoreError};
 
 /// How far ahead another device's logical clock may run. It never decides where a clip is shown, only
@@ -118,7 +119,11 @@ fn apply_in_tx(
         // What was captured here is already here. Paths in a clip that says otherwise would be taken
         // for files on this machine.
         SyncOpKind::InsertItem { item }
-            if item.is_local_only || item.id != op.item_id || item.origin_device == *own_device =>
+            if item.is_local_only
+                || item.id != op.item_id
+                || item.origin_device == *own_device
+                || (item.origin_device.as_str() == LEGACY_ORIGIN
+                    && op.hlc.device_id == *own_device) =>
         {
             return Ok(false);
         }
@@ -177,6 +182,10 @@ fn apply_in_tx(
             item.updated_at_ms = marks.used_ms;
             item.created_at_ms = item.created_at_ms.min(marks.used_ms);
             item.deleted_at_ms = None;
+            // Every machine used to go by the same name, so say which one this was.
+            if item.origin_device.as_str() == LEGACY_ORIGIN {
+                item.origin_device = op.hlc.device_id.clone();
+            }
             // The icon is not here until its bytes are.
             if let Some(app) = &mut item.source_app {
                 app.icon_hash = None;

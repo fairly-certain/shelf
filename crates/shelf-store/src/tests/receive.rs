@@ -3,6 +3,7 @@
 use std::path::Path;
 
 use super::{capture, erase, files_containing, files_under, open, png, rep, text, write};
+use crate::transfer::LEGACY_ORIGIN;
 use crate::{
     ContentPart, DedupeMode, Grant, Partial, PartialAccess, ShelfStore, StagedFile, StoreError,
     Unavailable,
@@ -209,6 +210,36 @@ fn a_copy_for_an_agent_is_made_only_while_the_clip_is_live() {
     assert_eq!(store.while_kept(item.id, || 7).unwrap(), None);
     // The lock was given back.
     capture(&mut store, &[vec![text("next")]], None, &clock);
+}
+
+/// Paths in a file clip lead to files on the machine it was copied on, and to nothing on any other.
+#[test]
+fn a_peer_cannot_pass_a_path_off_as_a_file_copied_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let private = dir.path().join("private");
+    write(&private, "key stuff");
+    let url = format!("file://{}", private.display());
+    let real = capture(
+        &mut store,
+        &[vec![rep("public.file-url", url)]],
+        None,
+        &clock,
+    );
+    assert_eq!(store.local_file_paths(&real), [private]);
+
+    for (id, origin) in [(1, "mac"), (2, LEGACY_ORIGIN), (3, "other")] {
+        let mut op = announce(&real, id, &clock);
+        if let SyncOpKind::InsertItem { item } = &mut op.1.kind {
+            item.origin_device = DeviceId::new(origin);
+        }
+        receive(&mut store, &op, &[], &clock);
+        let item = store.get_item(op.1.item_id).unwrap();
+        assert_eq!(item.is_some(), origin != "mac");
+        let paths = item.map(|item| store.local_file_paths(&item));
+        assert!(paths.unwrap_or_default().is_empty(), "{origin}");
+    }
 }
 
 #[test]
