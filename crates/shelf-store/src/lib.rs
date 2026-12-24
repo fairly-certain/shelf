@@ -5,28 +5,54 @@
 pub mod blobs;
 pub mod db;
 pub mod durable;
+mod erase;
 pub mod ingest;
+mod schema;
+mod search;
+#[cfg(test)]
+mod tests;
+pub mod transfer;
 
 use thiserror::Error;
 
 pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX};
 pub use db::{
-    DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, SearchPage, ShelfStore, StoreConfig,
+    DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig,
     StoreStats, SyncPeerRecord, default_data_dir,
 };
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };
+pub use search::{SearchCursor, SearchPage};
+pub use transfer::{
+    ContentPart, ContentSource, Grant, MissingPart, Partial, Received, Unavailable,
+};
 
 /// Errors produced by local SQLite, blob, or thumbnail operations.
 #[derive(Debug, Error)]
 pub enum StoreError {
+    /// Another process held the database for longer than the busy timeout. Nothing was changed.
+    #[error("Shelf's history is busy in another process, so nothing was changed")]
+    Busy,
+    /// The disk has no room left. Nothing was changed.
+    #[error("the disk is full, so nothing was changed")]
+    DiskFull,
+    /// The database was written by a newer Shelf than this one.
+    #[error(
+        "Shelf's history was written by a newer version (schema {found}, this one knows {known})"
+    )]
+    NewerSchema {
+        /// Schema revision found on disk.
+        found: i64,
+        /// Newest schema revision this build understands.
+        known: i64,
+    },
     /// Filesystem I/O failure.
     #[error("store I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(#[source] std::io::Error),
     /// SQLite database error.
     #[error("sqlite error: {0}")]
-    Sqlite(#[from] rusqlite::Error),
+    Sqlite(#[source] rusqlite::Error),
     /// JSON serialization/deserialization error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
@@ -39,4 +65,25 @@ pub enum StoreError {
     /// Image decoding or WebP thumbnail encoding failure.
     #[error("image error: {0}")]
     Image(String),
+}
+
+impl From<std::io::Error> for StoreError {
+    fn from(err: std::io::Error) -> Self {
+        match err.kind() {
+            std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => Self::DiskFull,
+            _ => Self::Io(err),
+        }
+    }
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(err: rusqlite::Error) -> Self {
+        match err.sqlite_error_code() {
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked) => {
+                Self::Busy
+            }
+            Some(rusqlite::ErrorCode::DiskFull) => Self::DiskFull,
+            _ => Self::Sqlite(err),
+        }
+    }
 }

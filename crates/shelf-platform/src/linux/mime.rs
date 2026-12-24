@@ -1,154 +1,200 @@
-//! Bidirectional MIME <-> Apple UTI mapping and `text/uri-list` parsing for Linux clipboards.
+//! MIME types on Linux clipboards, the Apple UTIs Shelf stores them under, and `text/uri-list`.
 
 use crate::SHELF_INTERNAL_UTI;
 
-/// Linux MIME type stamped alongside Shelf internal clipboard writes when supported.
+/// Offered beside every clip Shelf writes, so no Shelf process records it again.
 pub(crate) const SHELF_INTERNAL_MIME: &str = "application/x-shelf-internal";
 
 /// Canonical concealed UTI used by `shelf-core` privacy filtering.
 pub(crate) const CONCEALED_UTI: &str = "org.nspasteboard.ConcealedType";
 
-/// Returns `true` when `mime` marks sensitive/password-manager clipboard data on Linux
-/// (KDE/Wayland `x-kde-passwordManagerHint`, 1Password/Bitwarden/KeePassXC hints).
-#[must_use]
-pub(crate) fn is_concealed_mime(mime: &str) -> bool {
-    let lower = mime.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "x-kde-passwordmanagerhint"
-            | "application/x-nspasteboard-concealed"
-            | "org.nspasteboard.concealedtype"
-            | "application/x-keepass-secret"
-    )
+pub(crate) const MIME_TEXT: &str = "text/plain;charset=utf-8";
+pub(crate) const MIME_URI_LIST: &str = "text/uri-list";
+/// How Files (Nautilus), Caja and Nemo mark copied files.
+pub(crate) const MIME_GNOME_FILES: &str = "x-special/gnome-copied-files";
+
+pub(crate) const UTI_TEXT: &str = "public.utf8-plain-text";
+pub(crate) const UTI_FILE: &str = "public.file-url";
+pub(crate) const UTI_URL: &str = "public.url";
+
+/// Encodings of one picture, best first. Apps offer the same picture in many of them, so only the
+/// first one offered is read.
+const PICTURES: &[(&str, &str)] = &[
+    ("image/png", "public.png"),
+    ("image/jpeg", "public.jpeg"),
+    ("image/jpg", "public.jpeg"),
+    ("image/webp", "org.webmproject.webp"),
+    ("image/gif", "com.compuserve.gif"),
+    ("image/tiff", "public.tiff"),
+    ("image/bmp", "com.microsoft.bmp"),
+];
+
+/// Formats that say something the others do not. Each one offered is read.
+const DOCUMENTS: &[(&str, &str)] = &[
+    ("text/html", "public.html"),
+    ("text/rtf", "public.rtf"),
+    ("application/rtf", "public.rtf"),
+    ("image/svg+xml", "public.svg-image"),
+];
+
+/// Whether `mime` marks a password manager's copy (`x-kde-passwordManagerHint` and friends).
+pub(crate) fn is_concealed(mime: &str) -> bool {
+    [
+        "x-kde-passwordManagerHint",
+        "application/x-nspasteboard-concealed",
+        "org.nspasteboard.ConcealedType",
+        "application/x-keepass-secret",
+    ]
+    .iter()
+    .any(|marker| mime.trim().eq_ignore_ascii_case(marker))
 }
 
-/// Maps a Linux clipboard MIME type (or X11 target atom) to Shelf's canonical UTI.
-#[must_use]
-pub(crate) fn mime_to_uti(mime: &str) -> Option<&'static str> {
-    let raw = mime.trim();
-    if raw.eq_ignore_ascii_case(SHELF_INTERNAL_MIME) || raw == SHELF_INTERNAL_UTI {
-        return Some(SHELF_INTERNAL_UTI);
+/// Whether `mime` marks a clip that Shelf itself wrote.
+pub(crate) fn is_internal(mime: &str) -> bool {
+    mime.eq_ignore_ascii_case(SHELF_INTERNAL_MIME) || mime == SHELF_INTERNAL_UTI
+}
+
+fn is_plain_text(mime: &str) -> bool {
+    if matches!(mime, "UTF8_STRING" | "STRING" | "TEXT") {
+        return true;
     }
-    if is_concealed_mime(raw) {
-        return Some(CONCEALED_UTI);
+    let mut parts = mime.split(';').map(str::trim);
+    parts
+        .next()
+        .is_some_and(|base| base.eq_ignore_ascii_case("text/plain"))
+        && parts.all(|param| match param.split_once('=') {
+            Some((key, value)) if key.trim().eq_ignore_ascii_case("charset") => {
+                value.trim_matches('"').eq_ignore_ascii_case("utf-8")
+            }
+            _ => true,
+        })
+}
+
+/// Chooses which of the `offered` types to read, as `(type to ask for, UTI to store)`.
+pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)> {
+    let find = |mime: &str| {
+        offered.iter().find(|o| {
+            o.split(';')
+                .next()
+                .is_some_and(|base| base.trim().eq_ignore_ascii_case(mime))
+        })
+    };
+    let mut wanted: Vec<(String, &'static str)> = Vec::new();
+    if let Some(uris) = find(MIME_URI_LIST) {
+        wanted.push((uris.clone(), UTI_FILE));
     }
-    let base = raw.split(';').next().unwrap_or(raw).trim();
-    match base {
-        "UTF8_STRING" | "STRING" | "TEXT" | "text/plain" => Some("public.utf8-plain-text"),
-        "text/html" => Some("public.html"),
-        "text/rtf" | "application/rtf" => Some("public.rtf"),
-        "text/uri-list" | "x-special/gnome-copied-files" => Some("public.file-url"),
-        "image/png" => Some("public.png"),
-        "image/jpeg" | "image/jpg" => Some("public.jpeg"),
-        "image/webp" => Some("org.webmproject.webp"),
-        "image/gif" => Some("com.compuserve.gif"),
-        "image/tiff" => Some("public.tiff"),
-        "image/bmp" => Some("com.microsoft.bmp"),
-        "image/svg+xml" => Some("public.svg-image"),
+    if let Some((mime, uti)) = PICTURES.iter().find_map(|&(m, uti)| Some((find(m)?, uti))) {
+        wanted.push((mime.clone(), uti));
+    }
+    if offered.iter().any(|mime| is_plain_text(mime)) {
+        wanted.push((MIME_TEXT.to_owned(), UTI_TEXT));
+    }
+    for &(mime, uti) in DOCUMENTS {
+        if let Some(mime) = find(mime)
+            && !wanted.iter().any(|&(_, seen)| seen == uti)
+        {
+            wanted.push((mime.clone(), uti));
+        }
+    }
+    wanted
+}
+
+/// The type Linux apps know a stored UTI by. `None` for formats that only mean something on
+/// macOS, and for files, links and plain text, which are assembled separately.
+pub(crate) fn mime_for_uti(uti: &str) -> Option<&str> {
+    let known = PICTURES
+        .iter()
+        .chain(DOCUMENTS)
+        .find(|&&(_, known)| known == uti)
+        .map(|&(mime, _)| mime);
+    known.or_else(|| match uti {
+        "public.webp" => Some("image/webp"),
+        "public.heic" | "public.heif" => Some("image/heic"),
+        "public.json" => Some("application/json"),
+        // A clip first copied on Linux may be stored under its MIME type.
+        _ if uti.contains('/') && !is_concealed(uti) && !is_internal(uti) => Some(uti),
         _ => None,
-    }
+    })
 }
 
-/// Maps a canonical Shelf UTI to a Linux clipboard MIME type for write-back.
-#[must_use]
-pub(crate) fn uti_to_mime(uti: &str) -> &'static str {
-    match uti {
-        "public.html" => "text/html",
-        "public.rtf" => "text/rtf",
-        "public.file-url" => "text/uri-list",
-        "public.png" => "image/png",
-        "public.jpeg" => "image/jpeg",
-        "org.webmproject.webp" => "image/webp",
-        "com.compuserve.gif" => "image/gif",
-        "public.tiff" => "image/tiff",
-        "com.microsoft.bmp" => "image/bmp",
-        "public.svg-image" => "image/svg+xml",
-        _ => "text/plain;charset=utf-8",
-    }
-}
-
-/// Priority ranking for selecting which advertised MIME types to read (lower = higher priority).
-#[must_use]
-pub(crate) fn mime_read_priority(mime: &str) -> Option<u8> {
-    let base = mime.split(';').next().unwrap_or(mime).trim();
-    match base {
-        "image/png" => Some(0),
-        "image/jpeg" | "image/jpg" => Some(1),
-        "image/webp" => Some(2),
-        "image/gif" => Some(3),
-        "image/svg+xml" => Some(4),
-        "image/tiff" => Some(5),
-        "image/bmp" => Some(6),
-        "text/uri-list" => Some(10),
-        "text/plain" if mime.to_ascii_lowercase().contains("utf-8") => Some(20),
-        "UTF8_STRING" => Some(21),
-        "text/plain" => Some(22),
-        "text/html" => Some(30),
-        "text/rtf" | "application/rtf" => Some(31),
-        _ => None,
-    }
-}
-
-/// Priority ranking when picking the single primary representation to write to Linux clipboards.
-#[must_use]
-pub(crate) fn uti_write_priority(uti: &str) -> u8 {
-    match uti {
-        "public.png" => 0,
-        "public.jpeg" => 1,
-        "org.webmproject.webp" => 2,
-        "com.compuserve.gif" => 3,
-        "public.svg-image" => 4,
-        "public.file-url" => 5,
-        "public.utf8-plain-text" | "public.plain-text" | "public.text" => 6,
-        "public.url" => 7,
-        "public.html" => 8,
-        "public.rtf" => 9,
-        _ => 20,
-    }
-}
-
-/// Parses RFC 2483 `text/uri-list` payload into individual `file://` URIs (ignoring `#` comments).
-#[must_use]
+/// The entries of a `text/uri-list` (RFC 2483), without comments.
 pub(crate) fn parse_uri_list(bytes: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(bytes);
-    text.lines()
+    String::from_utf8_lossy(bytes)
+        .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(ToOwned::to_owned)
         .collect()
 }
 
+/// The local path in a `file://` address, for apps that paste files as text.
+pub(crate) fn path_from_file_url(url: &str) -> Option<String> {
+    let rest = url.strip_prefix("file://")?;
+    let path = rest.get(rest.find('/')?..)?.as_bytes();
+    let mut out = Vec::with_capacity(path.len());
+    let mut i = 0;
+    while i < path.len() {
+        let escaped = (path[i] == b'%')
+            .then(|| path.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|hex| std::str::from_utf8(hex).ok())
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+        out.push(escaped.unwrap_or(path[i]));
+        i += if escaped.is_some() { 3 } else { 1 };
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn maps_common_linux_mimes_to_canonical_utis() {
-        assert_eq!(
-            mime_to_uti("text/plain;charset=utf-8"),
-            Some("public.utf8-plain-text")
-        );
-        assert_eq!(mime_to_uti("UTF8_STRING"), Some("public.utf8-plain-text"));
-        assert_eq!(mime_to_uti("image/png"), Some("public.png"));
-        assert_eq!(mime_to_uti("text/uri-list"), Some("public.file-url"));
-        assert_eq!(
-            mime_to_uti("x-kde-passwordManagerHint"),
-            Some(CONCEALED_UTI)
-        );
-        assert!(is_concealed_mime("x-kde-passwordManagerHint"));
+    fn offered(types: &[&str]) -> Vec<String> {
+        types.iter().map(|t| (*t).to_owned()).collect()
     }
 
     #[test]
-    fn parses_uri_list_ignoring_comments_and_blank_lines() {
-        let raw =
-            b"# copied files\r\nfile:///home/user/report.pdf\r\n\r\nfile:///home/user/img.png\r\n";
-        let uris = parse_uri_list(raw);
+    fn reads_one_picture_encoding_and_every_text_form() {
+        let picked = formats_to_read(&offered(&[
+            "image/bmp",
+            "image/png",
+            "image/tiff",
+            "text/html",
+            "text/rtf",
+            "UTF8_STRING",
+            "text/plain",
+            "application/x-private",
+        ]));
+        let utis: Vec<_> = picked.iter().map(|&(_, uti)| uti).collect();
+        assert_eq!(utis, ["public.png", UTI_TEXT, "public.html", "public.rtf"]);
+    }
+
+    #[test]
+    fn text_in_another_charset_is_not_utf8_text() {
+        assert!(formats_to_read(&offered(&["text/plain;charset=utf-16"])).is_empty());
         assert_eq!(
-            uris,
-            vec![
-                "file:///home/user/report.pdf".to_owned(),
-                "file:///home/user/img.png".to_owned(),
-            ]
+            formats_to_read(&offered(&["text/plain; charset=\"UTF-8\""])).len(),
+            1
         );
+    }
+
+    #[test]
+    fn mac_only_formats_have_no_linux_type() {
+        assert_eq!(mime_for_uti("org.chromium.source-url"), None);
+        assert_eq!(mime_for_uti("com.apple.webarchive"), None);
+        assert_eq!(mime_for_uti("public.html"), Some("text/html"));
+    }
+
+    #[test]
+    fn file_urls_decode_to_paths() {
+        assert_eq!(
+            path_from_file_url("file:///tmp/a%20b/%C3%A9.txt").as_deref(),
+            Some("/tmp/a b/é.txt")
+        );
+        assert_eq!(
+            path_from_file_url("file://host/tmp/100%").as_deref(),
+            Some("/tmp/100%")
+        );
+        assert_eq!(path_from_file_url("https://example.com"), None);
     }
 }

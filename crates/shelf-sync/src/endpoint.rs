@@ -18,8 +18,9 @@ use rustls::crypto::aws_lc_rs::{self, kx_group};
 
 use crate::SyncError;
 
-/// ALPN for Shelf's peer-to-peer E2EE clipboard sync protocol.
-pub const ALPN_SHELF_SYNC_V1: &[u8] = b"shelf-sync/1";
+/// ALPN for Shelf's peer-to-peer E2EE clipboard sync protocol. Versions are told apart in `Hello`, so
+/// that a peer on another one hears why.
+pub const ALPN_SHELF_SYNC: &[u8] = b"shelf-sync/1";
 
 /// Application error code closing connections from unpaired or revoked endpoints.
 pub const APP_ERR_UNAUTHORIZED: VarInt = VarInt::from_u32(403);
@@ -191,7 +192,7 @@ pub async fn bind_sovereign_endpoint(opts: EndpointOptions) -> Result<Endpoint, 
         .crypto_provider(pq_crypto_provider())
         .relay_mode(relay_mode)
         .transport_config(transport.build())
-        .alpns(vec![ALPN_SHELF_SYNC_V1.to_vec()])
+        .alpns(vec![ALPN_SHELF_SYNC.to_vec()])
         .secret_key(opts.secret_key);
 
     if !opts.bind_addrs.is_empty() {

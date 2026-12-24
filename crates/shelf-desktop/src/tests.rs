@@ -208,8 +208,8 @@ impl Rig {
     }
 
     fn clipboard_text(&self) -> String {
-        let snap = self.desk.read_snapshot().unwrap();
-        let rep = snap.items.iter().flatten().find(|r| r.uti == TEXT);
+        let items = self.desk.clipboard_items();
+        let rep = items.iter().flatten().find(|r| r.uti == TEXT);
         rep.map_or_else(String::new, |r| String::from_utf8(r.bytes.clone()).unwrap())
     }
 
@@ -339,15 +339,12 @@ fn paste_keys_are_not_sent_to_the_wrong_app() {
     let mut rig = other.open_shelf();
     rig.press(Key::Enter);
     // Another app takes the front as the panel closes.
-    rig.desk.simulate_user_copy(
-        Vec::new(),
-        Some(ActiveAppInfo {
-            bundle_id: "com.example.other".to_owned(),
-            name: "Other".to_owned(),
-            pid: EDITOR + 1,
-            icon_png: None,
-        }),
-    );
+    rig.desk.set_frontmost_app(Some(ActiveAppInfo {
+        bundle_id: "com.example.other".to_owned(),
+        name: "Other".to_owned(),
+        pid: EDITOR + 1,
+        icon_png: None,
+    }));
     rig.until("the clip is on the clipboard", |r| {
         r.clipboard_text() == "charlie"
     });
@@ -449,12 +446,17 @@ fn a_deleted_clip_comes_back_to_its_place_and_is_erased_only_after_the_window() 
     assert_eq!(rig.selected(), Some(bravo));
 
     rig.key(Key::Backspace, cmd);
-    let ops = |r: &Rig| r.other.store.sync_ops_since(0, 100).unwrap().len();
-    let before = ops(&rig);
+    let told = |r: &Rig| {
+        let ops = r.other.store.sync_ops_since(0, 100).unwrap();
+        ops.iter().any(|(_, op)| {
+            op.item_id == bravo
+                && matches!(op.kind, shelf_protocol::SyncOpKind::TombstoneItem { .. })
+        })
+    };
     rig.settle();
-    assert_eq!(ops(&rig), before, "nothing is sent while it can be undone");
+    assert!(!told(&rig), "nothing is sent while it can be undone");
     rig.other.clock.advance(12_000);
-    rig.until("the deletion is recorded", |r| ops(r) == before + 1);
+    rig.until("it is erased and the deletion recorded", |r| told(r));
     rig.command('z');
     rig.settle();
     assert_eq!(rig.order(), [charlie, alpha], "too late");
@@ -687,18 +689,128 @@ fn a_second_return_during_a_long_fetch_cancels_it() {
 }
 
 #[test]
-fn a_clip_wanted_while_its_device_was_off_is_fetched_when_it_is_back() {
+fn a_clip_asked_for_while_its_device_is_off_waits_until_return_or_delete_ends_it() {
     let mut remote = Remote::new();
     remote.ask();
     remote.answer(FetchState::Offline);
-    assert!(matches!(
-        remote.whereabouts(),
-        Whereabouts::Offline { wanted: true, .. }
-    ));
-    remote.rig.rt.update(|s, tx| {
-        s.on_event(WorkerEvent::PeerSeen, tx);
+    assert!(matches!(remote.whereabouts(), Whereabouts::Offline(_)));
+    remote.rig.other.clock.advance(600);
+    remote.rig.press(Key::Enter);
+    assert!(matches!(remote.whereabouts(), Whereabouts::Away(_)));
+    remote.answer(FetchState::Offline);
+    assert!(
+        matches!(remote.whereabouts(), Whereabouts::Away(_)),
+        "a late answer does not start it waiting again"
+    );
+}
+
+#[test]
+fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
+    let mut other = Elsewhere::new();
+    let path = other.dir.path().join("a report.txt");
+    let id = other.copy(&[&[(
+        "public.file-url",
+        format!("file://{}", path.display()).as_bytes(),
+    )]]);
+    let mut item = other.item(id);
+    // The same clip as another device would describe it.
+    let mut far = Elsewhere::new();
+    item.origin_device = DeviceId::new("linux:0123456789abcdef");
+    let shelf_protocol::ItemDetails::File(ref mut files) = item.details else {
+        panic!("not a file clip: {item:?}")
+    };
+    files.entries[0].path = "/home/ana/a report.txt".to_owned();
+    for rep in &item.representations {
+        let bytes = other
+            .store
+            .blobs()
+            .get_blob(rep.blob_hash)
+            .unwrap()
+            .unwrap();
+        far.store.blobs().put_blob(&bytes).unwrap();
+    }
+    let op = shelf_protocol::SyncOp {
+        op_id: ItemId::from_unix_ms(1, [9; 10]),
+        hlc: shelf_protocol::Hlc {
+            wall_ms: item.updated_at_ms,
+            counter: 0,
+            device_id: item.origin_device.clone(),
+        },
+        item_id: id,
+        kind: shelf_protocol::SyncOpKind::InsertItem {
+            item: Box::new(item),
+        },
+    };
+    let clock = far.clock.clone();
+    far.store.apply_remote_sync_op(&op, clock.as_ref()).unwrap();
+
+    let asked = |far: &Elsewhere| {
+        let worker = far.worker();
+        worker.send(WorkerCommand::PreparePaste {
+            id,
+            plain_only: false,
+        });
+        for _ in 0..500 {
+            std::thread::park_timeout(Duration::from_millis(4));
+            for ev in worker.drain_events() {
+                if let WorkerEvent::Paste { answer, .. } = ev {
+                    return answer;
+                }
+            }
+        }
+        panic!("no answer")
+    };
+    assert_eq!(asked(&far), PasteAnswer::NotHere, "only the path is here");
+
+    let part = shelf_store::ContentPart::File(0);
+    let mut partial = shelf_store::Partial::open(far.store.partial_path(id, part))
+        .unwrap()
+        .unwrap();
+    partial.append(b"the report").unwrap();
+    let received = partial.finish(part).unwrap();
+    assert!(far.store.publish(id, &received).unwrap());
+    let landed = far.store.local_file_paths(&far.item(id));
+    let PasteAnswer::Ready(items) = asked(&far) else {
+        panic!("still not here")
+    };
+    let url = String::from_utf8(items[0][0].bytes.clone()).unwrap();
+    assert_eq!(items[0][0].uti, "public.file-url");
+    assert!(url.ends_with("a%20report.txt"), "{url}");
+    assert_eq!(landed.len(), 1);
+    assert!(!url.contains("/home/ana"), "{url}");
+}
+
+#[test]
+fn a_waiting_device_is_let_in_only_by_a_person() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let peer = shelf_store::SyncPeerRecord {
+        endpoint_id: "ab".repeat(32),
+        name: "MacBook".to_owned(),
+        addrs: Vec::new(),
+        relay_url: None,
+        last_pulled_seq: 0,
+        last_pushed_seq: 0,
+        last_seen_ms: None,
+        created_at_ms: 1,
+        revoked: false,
+        approved_at_ms: None,
+        last_error: None,
+    };
+    let clock = rig.other.clock.clone();
+    let ask = |rig: &Rig| rig.other.store.request_peer(&peer, "agent", clock.as_ref());
+    ask(&rig).unwrap();
+    rig.announce_change();
+    rig.until("the request shows", |r| r.rt.find("pairing").is_some());
+    let code = rig.rt.state.pairing[0].code.clone();
+    let said = format!("{:?}", rig.rt.accessibility_json());
+    assert!(said.contains(&code), "the code is on screen");
+
+    rig.rt.click("refuse");
+    rig.until("it is forgotten", |r| {
+        r.other.store.list_pending_peers().unwrap().is_empty()
     });
-    assert!(matches!(remote.whereabouts(), Whereabouts::Coming { .. }));
+    assert!(rig.other.store.list_sync_peers(false).unwrap().is_empty());
 }
 
 #[test]

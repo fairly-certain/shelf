@@ -9,8 +9,11 @@ use rune::{
     OverlayPlacement, TextEdit, Tx, Waker,
 };
 use shelf_core::{AgentPolicy, Clock, SystemClock};
-use shelf_platform::FakePlatform;
+use shelf_platform::{FakePlatform, PasteOutcome};
 use shelf_protocol::{ContentHash, ContentKind, FetchState, ItemId};
+
+use shelf_store::SearchCursor;
+use shelf_sync::PairingRequest;
 
 use crate::away::{Away, Whereabouts};
 use crate::desktop::Desktop;
@@ -20,7 +23,7 @@ use crate::notice::{Notice, UNDO_WINDOW_MS};
 use crate::pictures::Pictures;
 use crate::theme::{NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
 use crate::worker::{
-    PasteAnswer, PendingPeer, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
+    PasteAnswer, Peer, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
 };
 
 /// Decoded thumbnails held at once, unless more than this are on screen.
@@ -121,7 +124,7 @@ pub(crate) struct ShelfState {
     pub(crate) agent_policy: AgentPolicy,
     pub(crate) accessibility_granted: bool,
     pub(crate) login_item_enabled: bool,
-    pub(crate) peers: Vec<String>,
+    pub(crate) peers: Vec<Peer>,
     pub(crate) sync_active: bool,
     pub(crate) notice: Option<Notice>,
     pub(crate) worker: Option<ShelfWorker>,
@@ -137,11 +140,10 @@ pub(crate) struct ShelfState {
     deleted: Vec<Deleted>,
     /// The latest word on each fetch that has not finished.
     fetches: HashMap<ItemId, FetchState>,
-    /// Clips the person asked for. Tried again when their device is back.
-    wanted: HashSet<ItemId>,
+
     /// Return was pressed on a clip that is not here: which, plain or not, and when.
     paste_on_arrival: Option<(ItemId, bool, u64)>,
-    pub(crate) pairing: Vec<PendingPeer>,
+    pub(crate) pairing: Vec<PairingRequest>,
     shown_at_ms: u64,
     last_toggle_ms: u64,
     /// ⌘ is held, so cards show the number that pastes them.
@@ -205,7 +207,7 @@ impl ShelfState {
             paste: None,
             deleted: Vec::new(),
             fetches: HashMap::new(),
-            wanted: HashSet::new(),
+
             paste_on_arrival: None,
             pairing: Vec::new(),
             shown_at_ms: 0,
@@ -286,14 +288,16 @@ impl ShelfState {
                 generation,
                 reading,
                 rows,
-                complete,
-                total_active,
+                next,
+                total,
             } => {
                 if generation != self.readings.generation {
                     return false;
                 }
-                self.total_active = total_active;
-                self.on_results(reading, rows, complete, tx);
+                if let Some(total) = total {
+                    self.total_active = total;
+                }
+                self.on_results(reading, rows, next, tx);
                 true
             }
             WorkerEvent::Cards(cards) => {
@@ -370,10 +374,7 @@ impl ShelfState {
                 self.on_fetch(id, state, tx);
                 true
             }
-            WorkerEvent::PeerSeen => {
-                self.fetch_what_was_wanted();
-                false
-            }
+
             WorkerEvent::FatalError(message) => {
                 self.say(Notice::Fatal(message));
                 true
@@ -387,13 +388,13 @@ impl ShelfState {
         &mut self,
         reading: Reading,
         rows: Vec<crate::model::Row>,
-        complete: bool,
+        next: Option<SearchCursor>,
         tx: &mut Tx,
     ) {
         self.now_ms = self.clock.now_unix_ms();
         match reading {
             Reading::New => {
-                self.list.replace(rows, complete);
+                self.list.replace(rows, next);
                 self.readings.awaiting = false;
                 if !self.chose || self.list.selected().is_none() {
                     self.list.select_first();
@@ -403,11 +404,11 @@ impl ShelfState {
             }
             Reading::Again => {
                 self.readings.refreshing = false;
-                self.list.refresh(rows, complete);
+                self.list.refresh(rows, next);
             }
             Reading::More => {
                 self.readings.loading_more = false;
-                self.list.append(rows, complete);
+                self.list.append(rows, next);
             }
         }
         if self.readings.stale {
@@ -472,7 +473,8 @@ impl ShelfState {
 
     fn load_more(&mut self, how_many: usize) {
         let r = &mut self.readings;
-        if self.list.is_complete() || self.list.is_empty() || r.loading_more || r.awaiting {
+        let from = self.list.next_page();
+        if from.is_none() || r.loading_more || r.refreshing || r.awaiting {
             return;
         }
         let Some(search) = r.searched.clone() else {
@@ -480,17 +482,13 @@ impl ShelfState {
         };
         r.loading_more = true;
         let generation = r.generation;
-        let start = self.list.len();
-        let detail = if how_many == PAGE {
-            start..start + PAGE
-        } else {
-            0..0
-        };
+        let detail = if how_many == PAGE { 0..PAGE } else { 0..0 };
         self.send(WorkerCommand::Query {
             generation,
             search,
             reading: Reading::More,
-            span: start..start.saturating_add(how_many),
+            from,
+            count: how_many,
             detail,
         });
     }
@@ -517,7 +515,8 @@ impl ShelfState {
             generation: self.readings.generation,
             search,
             reading: Reading::New,
-            span: 0..PAGE,
+            from: None,
+            count: PAGE,
             detail: 0..PAGE,
         });
     }
@@ -566,7 +565,8 @@ impl ShelfState {
             generation: self.readings.generation,
             search,
             reading: Reading::Again,
-            span: 0..self.list.len() + PAGE,
+            from: None,
+            count: self.list.len() + PAGE,
             detail: self.list.window(&self.on_screen),
         });
     }
@@ -613,7 +613,7 @@ impl ShelfState {
     }
 
     fn select_last(&mut self, tx: &mut Tx) {
-        self.readings.seeking_end = !self.list.is_complete();
+        self.readings.seeking_end = self.list.next_page().is_some();
         if self.readings.seeking_end {
             self.load_more(usize::MAX / 2);
         } else if self
@@ -675,7 +675,7 @@ impl ShelfState {
             Whereabouts::Away(Away { device: None, .. }) => {
                 return self.say(Notice::NothingToPaste);
             }
-            Whereabouts::Coming { .. } => {
+            Whereabouts::Coming { .. } | Whereabouts::Offline(_) => {
                 let just_asked = self
                     .paste_on_arrival
                     .is_some_and(|(wanted, _, at)| wanted == id && self.is_prompt(at));
@@ -687,10 +687,10 @@ impl ShelfState {
             Whereabouts::Gone(_) | Whereabouts::Changed(_) => {
                 return self.say(Notice::CannotFetch);
             }
-            Whereabouts::Away(_) | Whereabouts::Offline { .. } | Whereabouts::Failed(_) => {
+            Whereabouts::Away(_) | Whereabouts::Failed(_) => {
                 self.dismiss_notice();
                 self.paste_on_arrival = Some((id, plain_only, self.clock.now_unix_ms()));
-                self.wanted.insert(id);
+
                 return self.fetch(id);
             }
         }
@@ -756,8 +756,16 @@ impl ShelfState {
         let left = waited || !self.has_focus;
         if left && (target_in_front || !may_press_keys) {
             self.paste = None;
-            if !(may_press_keys && self.desktop.press_paste()) {
-                self.show_notice_bar(Notice::MayNotPressKeys, tx);
+            match self.desktop.press_paste() {
+                Some(PasteOutcome::Pasted) => {}
+                Some(PasteOutcome::PastedDuringSecureInput) => {
+                    self.show_notice_bar(Notice::SecureInput, tx);
+                }
+                // The Linux backend has already said this with a desktop notification.
+                Some(PasteOutcome::CopiedOnlyNoAccessibility) if cfg!(target_os = "linux") => {}
+                Some(PasteOutcome::CopiedOnlyNoAccessibility) | None => {
+                    self.show_notice_bar(Notice::MayNotPressKeys, tx);
+                }
             }
         } else if checks_left == 0 {
             self.paste = None;
@@ -779,7 +787,6 @@ impl ShelfState {
         Whereabouts::of(
             self.list.card(id).and_then(|c| c.away.as_ref()),
             self.fetches.get(&id),
-            self.wanted.contains(&id),
         )
     }
 
@@ -799,29 +806,15 @@ impl ShelfState {
     }
 
     fn cancel_fetch(&mut self, id: ItemId) {
-        self.wanted.remove(&id);
         self.fetches.remove(&id);
         self.paste_on_arrival = None;
         self.send(WorkerCommand::CancelFetch { id });
-    }
-
-    fn fetch_what_was_wanted(&mut self) {
-        let waiting: Vec<ItemId> = self
-            .wanted
-            .iter()
-            .copied()
-            .filter(|id| matches!(self.fetches.get(id), Some(FetchState::Offline)))
-            .collect();
-        for id in waiting {
-            self.fetch(id);
-        }
     }
 
     fn on_fetch(&mut self, id: ItemId, state: FetchState, tx: &mut Tx) {
         match state {
             FetchState::Done => {
                 self.fetches.remove(&id);
-                self.wanted.remove(&id);
                 self.list.edit_card(id, |card| card.away = None);
                 self.read_afresh();
                 self.on_arrival(id, tx);
@@ -830,12 +823,9 @@ impl ShelfState {
                 self.fetches.remove(&id);
             }
             // The person cancelled, and this was already on its way.
-            FetchState::Fetching { .. } if !self.fetches.contains_key(&id) => {}
-            FetchState::Fetching { .. } | FetchState::Offline => {
-                self.fetches.insert(id, state);
-            }
-            FetchState::Gone | FetchState::Changed | FetchState::Failed { .. } => {
-                self.wanted.remove(&id);
+            FetchState::Fetching { .. } | FetchState::Offline
+                if !self.fetches.contains_key(&id) => {}
+            state => {
                 self.fetches.insert(id, state);
             }
         }
@@ -890,6 +880,9 @@ impl ShelfState {
         let Some(slot) = self.list.remove(id) else {
             return;
         };
+        if self.fetches.contains_key(&id) {
+            self.cancel_fetch(id);
+        }
         let now = self.clock.now_unix_ms();
         self.deleted.retain(|d| d.until_ms > now);
         self.deleted.push(Deleted {
@@ -1089,7 +1082,6 @@ impl ShelfState {
         }
         tx.focus("search-input", false);
         self.start_search();
-        self.fetch_what_was_wanted();
         self.send(WorkerCommand::RefreshStatus);
     }
 

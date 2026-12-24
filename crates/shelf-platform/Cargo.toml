@@ -7,14 +7,28 @@ license.workspace = true
 publish.workspace = true
 description = "Portable OS traits and target-gated native platform adapters (macOS, Linux, fake) for Shelf."
 
+# Runs its own `main`: AppKit needs the real main thread, and the clipboard helper and the lazy
+# source apps in these tests are this same executable started again.
+[[test]]
+name = "mac_pasteboard"
+harness = false
+
 [dependencies]
 thiserror.workspace = true
+
+[dev-dependencies]
+shelf-core.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rune-objc.workspace = true
 
-# `shelf-platform` is the single workspace crate permitted to isolate OS FFI under `macos/` (and
-# future `linux/`). Every `unsafe` block must carry a `// SAFETY:` justification.
+[target.'cfg(target_os = "linux")'.dependencies]
+rune-notify.workspace = true
+rune-transfer.workspace = true
+rune-x11.workspace = true
+
+# `shelf-platform` is the single workspace crate permitted to isolate OS FFI under `macos/`
+# and `linux/`. Every `unsafe` block must carry a `// SAFETY:` justification.
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"

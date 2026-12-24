@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Automated Linux smoke QA for Shelf (`shelf-desktop` Rune headless scenes + `shelf` CLI/MCP).
 
+Where GNOME Shell is installed it also starts a private headless one, with its own buses, runtime
+folder, home and Shelf data, and checks what only a real Mutter can show: that a hidden Shelf hears
+copies made in native Wayland apps. It never touches the desktop you are using.
+
 Run directly on a Linux machine (or inside a Somewhere Boat sandbox):
     python3 scripts/qa-linux-smoke.py \
         --desktop-bin target/debug/shelf-desktop \
@@ -13,10 +17,15 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+import zlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -209,7 +218,373 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
         }
 
 
+BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path={path}</listen>
+  <servicedir>{services}</servicedir>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/>
+  </policy>
+</busconfig>
+"""
+KEY_ESCAPE, KEY_ENTER, KEY_C = 1, 28, 46
+SECRET = "qa-secret-never-stored"
+COPY_APP_FLAG = "--gnome-copy-app"
+
+
+def wait_until(ready: Callable[[], Any], seconds: float = 6.0) -> Any:
+    """Returns the first truthy `ready()`, or its last value once time is up."""
+    deadline = time.monotonic() + seconds
+    while not (value := ready()) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return value
+
+
+def run_copy_app(spec: str) -> None:
+    """A native Wayland GTK app that offers `spec` (`[[mime, file], ...]`) when a key is pressed."""
+    import gi
+
+    gi.require_version("Gdk", "4.0")
+    gi.require_version("Gtk", "4.0")
+    from gi.repository import Gdk, GLib, Gtk
+
+    formats = [(mime, Path(file).read_bytes()) for mime, file in json.loads(spec)]
+
+    def activate(app: Any) -> None:
+        window = Gtk.ApplicationWindow(application=app, default_width=400, default_height=300)
+
+        def copy(*_: Any) -> None:
+            providers = [
+                Gdk.ContentProvider.new_for_bytes(mime, GLib.Bytes.new(data))
+                for mime, data in formats
+            ]
+            window.get_clipboard().set_content(Gdk.ContentProvider.new_union(providers))
+            print("copied", flush=True)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", copy)
+        window.add_controller(keys)
+        window.connect(
+            "notify::is-active",
+            lambda w, _: print("focused" if w.is_active() else "blurred", flush=True),
+        )
+        window.present()
+
+    app = Gtk.Application()
+    app.connect("activate", activate)
+    app.run([])
+
+
+class Gnome:
+    """A private headless GNOME Shell with a virtual keyboard, and Shelf running hidden in it."""
+
+    def __init__(self, tmp: Path, env: dict[str, str], desktop_bin: Path, cli_bin: Path) -> None:
+        from gi.repository import Gio, GLib
+
+        self.tmp, self.env = tmp, env
+        self.desktop_bin, self.cli_bin = desktop_bin.resolve(), cli_bin.resolve()
+        self.data_dir = Path(env["SHELF_DATA_DIR"])
+        self._glib = GLib
+        self._bus = Gio.DBusConnection.new_for_address_sync(
+            env["DBUS_SESSION_BUS_ADDRESS"],
+            Gio.DBusConnectionFlags.AUTHENTICATION_CLIENT
+            | Gio.DBusConnectionFlags.MESSAGE_BUS_CONNECTION,
+            None,
+            None,
+        )
+        root = "/org/gnome/Mutter/RemoteDesktop"
+        self._session = self._call(root, "org.gnome.Mutter.RemoteDesktop", "CreateSession")[0]
+        self._call(self._session, "org.gnome.Mutter.RemoteDesktop.Session", "Start")
+        # GNOME starts in its overview, which keeps the keyboard until Escape.
+        self.press(KEY_ESCAPE)
+        time.sleep(1)
+
+    def _call(self, path: str, interface: str, method: str, args: Any = None) -> Any:
+        return self._bus.call_sync(
+            "org.gnome.Mutter.RemoteDesktop", path, interface, method, args, None, 0, 5000, None
+        ).unpack()
+
+    def press(self, key: int) -> None:
+        for down in (True, False):
+            self._call(
+                self._session,
+                "org.gnome.Mutter.RemoteDesktop.Session",
+                "NotifyKeyboardKeycode",
+                self._glib.Variant("(ub)", (key, down)),
+            )
+
+    def cli(self, *args: str) -> Any:
+        out = subprocess.run(
+            [self.cli_bin, *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        if out.returncode != 0:
+            raise RuntimeError(f"shelf {args[0]}: {out.stderr.strip()}")
+        return json.loads(out.stdout) if out.stdout.strip() else {}
+
+    def clips(self) -> list[dict[str, Any]]:
+        return self.cli("list", "--json")["items"]
+
+    def new_clip(self, before: int) -> dict[str, Any] | None:
+        """The newest clip once there are more than `before`."""
+        clips = wait_until(lambda: c if len(c := self.clips()) > before else None)
+        return clips[0] if clips else None
+
+    def offered(self) -> list[str]:
+        return self.paste("--list-types").decode().splitlines()
+
+    def paste(self, *args: str) -> bytes:
+        """What a native Wayland app would get from the clipboard."""
+        return subprocess.run(
+            ["wl-paste", "--no-newline", *args], env=self.env, capture_output=True, timeout=20, check=False
+        ).stdout
+
+    @contextmanager
+    def copy_app(self, **formats: tuple[str, bytes]) -> Iterator[list[str]]:
+        """Copies `formats` in a native app, yields its log, then closes it."""
+        spec = []
+        for name, (mime, data) in formats.items():
+            (self.tmp / name).write_bytes(data)
+            spec.append([mime, str(self.tmp / name)])
+        log = self.tmp / "copy-app.log"
+        with log.open("w") as out:
+            app = subprocess.Popen(
+                [sys.executable, __file__, COPY_APP_FLAG, json.dumps(spec)],
+                env=self.env | {"GTK_A11Y": "none"},
+                stdout=out,
+                stderr=subprocess.STDOUT,
+            )
+        try:
+            if not wait_until(lambda: "focused" in log.read_text()):
+                raise RuntimeError(f"copy app never got focus: {log.read_text()}")
+            self.press(KEY_C)
+            if not wait_until(lambda: "copied" in log.read_text()):
+                raise RuntimeError(f"copy app did not copy: {log.read_text()}")
+            time.sleep(0.5)
+            events: list[str] = []
+            yield events
+            events += log.read_text().split()
+        finally:
+            app.terminate()
+            app.wait(5)
+        time.sleep(0.5)
+
+    def start_shelf(self, *args: str) -> subprocess.Popen[bytes]:
+        with (self.tmp / "shelf.log").open("ab") as log:
+            return subprocess.Popen(
+                [self.desktop_bin, *args], env=self.env, stdout=log, stderr=log
+            )
+
+
+@contextmanager
+def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
+    with tempfile.TemporaryDirectory(prefix="shelf-gnome-", ignore_cleanup_errors=True) as name:
+        tmp = Path(name)
+        for folder in ("run", "home", "config/glib-2.0/settings", "data", "cache"):
+            (tmp / folder).mkdir(parents=True, mode=0o700)
+        (tmp / "config/glib-2.0/settings/keyfile").write_text(
+            "[org/gnome/shell]\nwelcome-dialog-last-shown-version='999'\n"
+        )
+        # Of the real session's services only GNOME's notifications are let in.
+        (tmp / "services").mkdir()
+        notifications = Path("/usr/share/dbus-1/services/org.gnome.Shell.Notifications.service")
+        shutil.copy(notifications, tmp / "services")
+        (tmp / "bus.conf").write_text(
+            BUS_CONFIG.format(path=tmp / "run/bus", services=tmp / "services")
+        )
+        keep = ("PATH", "LANG", "USER", "LOGNAME", "LD_LIBRARY_PATH")
+        env = {k: v for k, v in os.environ.items() if k in keep} | {
+            "HOME": str(tmp / "home"),
+            "XDG_RUNTIME_DIR": str(tmp / "run"),
+            "XDG_CONFIG_HOME": str(tmp / "config"),
+            "XDG_DATA_HOME": str(tmp / "data"),
+            "XDG_CACHE_HOME": str(tmp / "cache"),
+            "XDG_CURRENT_DESKTOP": "GNOME",
+            "XDG_SESSION_TYPE": "wayland",
+            "GSETTINGS_BACKEND": "keyfile",
+            "SHELF_DATA_DIR": str(tmp / "shelf"),
+            # One private bus stands in for both, so nothing reaches logind, GDM or the real session.
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp}/run/bus",
+            "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={tmp}/run/bus",
+        }
+        log = tmp / "gnome-shell.log"
+        started: list[subprocess.Popen[bytes]] = []
+        try:
+            started.append(
+                subprocess.Popen(
+                    ["dbus-daemon", "--nofork", "--config-file", str(tmp / "bus.conf")],
+                    env=env,
+                    stderr=subprocess.DEVNULL,
+                )
+            )
+            wait_until((tmp / "run/bus").exists)
+            with log.open("wb") as out:
+                started.append(
+                    subprocess.Popen(
+                        ["gnome-shell", "--headless", "--wayland"]
+                        + ["--wayland-display=shelf-qa", "--virtual-monitor=1600x900"],
+                        env=env,
+                        stdout=out,
+                        stderr=out,
+                    )
+                )
+            if not wait_until(lambda: "GNOME Shell started" in log.read_text(errors="replace"), 30):
+                raise RuntimeError(f"GNOME Shell did not start: {log.read_text()[-2000:]}")
+            display = re.search(r"public X11 display (:\d+)", log.read_text(errors="replace"))
+            if not display:
+                raise RuntimeError("GNOME Shell started without Xwayland")
+            env["WAYLAND_DISPLAY"] = "shelf-qa"
+            env["DISPLAY"] = display[1]
+            env["XAUTHORITY"] = str(next((tmp / "run").glob(".mutter-Xwaylandauth.*")))
+            gnome = Gnome(tmp, env, desktop_bin, cli_bin)
+            started.append(gnome.start_shelf("--hidden"))
+            if not wait_until((tmp / "shelf/shelf.sock").exists, 20):
+                raise RuntimeError(f"Shelf did not start: {(tmp / 'shelf.log').read_text()}")
+            time.sleep(1.5)
+            yield gnome
+        finally:
+            for process in reversed(started):
+                process.terminate()
+                try:
+                    process.wait(5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+
+
+def noise_png(side: int) -> bytes:
+    """A picture that does not compress, so it crosses X11 in many pieces."""
+
+    def chunk(kind: bytes, body: bytes) -> bytes:
+        crc = zlib.crc32(kind + body).to_bytes(4, "big")
+        return len(body).to_bytes(4, "big") + kind + body + crc
+
+    size = side.to_bytes(4, "big")
+    rows = b"".join(b"\0" + os.urandom(side * 3) for _ in range(side))
+    header = size + size + bytes((8, 2, 0, 0, 0))
+    data = chunk(b"IHDR", header) + chunk(b"IDAT", zlib.compress(rows, 0)) + chunk(b"IEND", b"")
+    return PNG_MAGIC + data
+
+
+def run_gnome_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
+    if shutil.which("gnome-shell") is None:
+        return {"skipped": True, "reason": "gnome-shell is not installed", "passed": True}
+    checks: dict[str, bool] = {}
+    text = "text/plain;charset=utf-8"
+    with private_gnome(desktop_bin, cli_bin) as gnome:
+        quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "env": gnome.env}
+        subprocess.run(["wl-copy", "from a wayland app"], check=True, timeout=20, **quiet)
+        clip = gnome.new_clip(0)
+        checks["hears_wayland_copy_while_hidden"] = (
+            clip is not None and clip["preview_text"] == "from a wayland app"
+        )
+
+        before = len(gnome.clips())
+        subprocess.run(
+            ["xclip", "-selection", "clipboard"], input=b"from an x11 app", timeout=20, **quiet
+        )
+        clip = gnome.new_clip(before)
+        checks["hears_x11_copy_while_hidden"] = (
+            clip is not None and clip["preview_text"] == "from an x11 app"
+        )
+
+        before = len(gnome.clips())
+        rich = {"html": ("text/html", b"<b>rich</b>"), "text": (text, b"rich")}
+        with gnome.copy_app(**rich) as events:
+            clip = gnome.new_clip(before)
+        checks["never_takes_focus_to_read"] = events.count("blurred") == 0
+        checks["closing_the_app_adds_no_second_clip"] = len(gnome.clips()) == before + 1
+
+        if clip:
+            gnome.cli("copy", clip["id"])
+        checks["cli_copy_offers_every_format"] = (
+            {"text/html", text} <= set(gnome.offered())
+            and gnome.paste("--type", "text/html") == b"<b>rich</b>"
+        )
+        checks["own_copies_are_not_recorded"] = len(gnome.clips()) == before + 1
+
+        before = len(gnome.clips())
+        hint = ("x-kde-passwordManagerHint", b"secret")
+        with gnome.copy_app(text=(text, SECRET.encode()), hint=hint):
+            pass
+        stored = [f for f in gnome.data_dir.rglob("*") if f.is_file()]
+        checks["passwords_are_never_stored"] = len(gnome.clips()) == before and not any(
+            SECRET.encode() in f.read_bytes() for f in stored
+        )
+
+        before = len(gnome.clips())
+        files = b"file:///tmp/a%20b\r\nfile:///tmp/c\r\nfile:///tmp/d\r\n"
+        with gnome.copy_app(files=("text/uri-list", files)):
+            clip = gnome.new_clip(before)
+        if clip:
+            gnome.cli("copy", clip["id"])
+        checks["three_files_in_three_files_out"] = (
+            gnome.paste("--type", "text/uri-list") == files
+            and gnome.paste("--type", "x-special/gnome-copied-files")
+            == b"copy\nfile:///tmp/a%20b\nfile:///tmp/c\nfile:///tmp/d"
+        )
+
+        before = len(gnome.clips())
+        picture = noise_png(2600)
+        with gnome.copy_app(picture=("image/png", picture)):
+            clip = gnome.new_clip(before)
+        out = gnome.tmp / "picture-out.png"
+        if clip:
+            gnome.cli("get", clip["id"], "--out", str(out))
+        checks["a_20_mb_picture_arrives_whole"] = out.is_file() and out.read_bytes() == picture
+
+        # Return in the shelf puts the newest clip on the clipboard, served by the app itself.
+        subprocess.run(["wl-copy", "something else"], check=True, timeout=20, **quiet)
+        gnome.new_clip(before + 1)
+        if clips := gnome.clips():
+            gnome.cli("copy", clips[-1]["id"])
+        gnome.cli("toggle")
+        time.sleep(1.5)
+        heard = gnome.tmp / "notifications.log"
+        with heard.open("wb") as out:
+            address = gnome.env["DBUS_SESSION_BUS_ADDRESS"]
+            monitor = subprocess.Popen(
+                ["stdbuf", "-oL", "dbus-monitor", "--address", address, "member='Notify'"],
+                env=gnome.env,
+                stdout=out,
+            )
+        time.sleep(0.5)
+        gnome.press(KEY_ENTER)
+        checks["says_to_press_ctrl_v"] = bool(
+            wait_until(lambda: "Press Ctrl+V to paste." in heard.read_text())
+        )
+        monitor.terminate()
+        monitor.wait(5)
+        checks["return_in_the_shelf_copies"] = (
+            gnome.paste() == b"something else"
+            and "application/x-shelf-internal" in gnome.offered()
+        )
+
+        second = gnome.start_shelf("--hidden")
+        checks["a_second_launch_hands_over_and_exits"] = (
+            wait_until(lambda: second.poll() is not None, 10) and second.returncode == 0
+        )
+        if second.poll() is None:
+            second.kill()
+        log = (gnome.tmp / "shelf.log").read_text(errors="replace")
+    return {
+        "skipped": False,
+        "passed": all(checks.values()),
+        "checks": checks,
+        "shelf_log_tail": log.splitlines()[-8:],
+    }
+
+
 def main() -> int:
+    if sys.argv[1:2] == [COPY_APP_FLAG]:
+        run_copy_app(sys.argv[2])
+        return 0
     parser = argparse.ArgumentParser(description="Shelf Linux headless UI + CLI/MCP smoke QA.")
     parser.add_argument("--desktop-bin", required=True, type=Path)
     parser.add_argument("--cli-bin", required=True, type=Path)
@@ -222,14 +597,20 @@ def main() -> int:
         for scene, theme, filename in SCENES
     ]
     cli_result = run_cli_and_mcp_smoke(args.cli_bin)
+    gnome_result = run_gnome_checks(args.desktop_bin, args.cli_bin)
 
-    all_passed = all(r["passed"] for r in scene_results) and bool(cli_result["passed"])
+    all_passed = (
+        all(r["passed"] for r in scene_results)
+        and bool(cli_result["passed"])
+        and bool(gnome_result["passed"])
+    )
     summary = {
         "passed": all_passed,
         "scenes_passed": sum(1 for r in scene_results if r["passed"]),
         "scenes_total": len(scene_results),
         "scenes": scene_results,
         "cli_mcp": cli_result,
+        "gnome": gnome_result,
     }
     summary_path = args.out / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")

@@ -1,34 +1,27 @@
-//! Native Linux platform adapters (`wl-clipboard` / `xclip`, Wayland/X11 workspace inspection,
-//! `wtype` / `xdotool` / `ydotool` paste injection, and `xrandr` display geometry).
+//! Native Linux adapters: the clipboard through Rune, windows and monitors through X11 or
+//! Hyprland's socket, and paste injection through an installed tool.
 
 pub mod clipboard;
 pub mod display;
+mod holder;
 pub mod inject;
-pub mod mime;
-pub(crate) mod process;
+mod mime;
+mod process;
+mod session;
 pub mod workspace;
+mod x11;
 
 pub use clipboard::LinuxClipboard;
 pub use display::LinuxDisplayGeometry;
 pub use inject::LinuxPasteInjector;
+pub use session::begin;
 pub use workspace::LinuxWorkspace;
 
 /// Convenience bundle combining all Linux native platform adapters.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct LinuxPlatform {
     pub clipboard: LinuxClipboard,
     pub workspace: LinuxWorkspace,
     pub injector: LinuxPasteInjector,
     pub display: LinuxDisplayGeometry,
-}
-
-impl Default for LinuxPlatform {
-    fn default() -> Self {
-        Self {
-            clipboard: LinuxClipboard::new(),
-            workspace: LinuxWorkspace,
-            injector: LinuxPasteInjector,
-            display: LinuxDisplayGeometry,
-        }
-    }
 }

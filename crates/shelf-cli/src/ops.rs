@@ -237,7 +237,9 @@ impl ShelfOps<'_> {
                 );
                 Ok(Some(ItemSummary::from_item(&item)))
             }
-            IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy => Ok(None),
+            IngestOutcome::Empty
+            | IngestOutcome::Unreadable { .. }
+            | IngestOutcome::SkippedByPrivacy => Ok(None),
         }
     }
 
@@ -303,7 +305,7 @@ impl ShelfOps<'_> {
         ));
         let items: Vec<ItemSummary> = page.items.iter().map(ItemSummary::from_item).collect();
         Ok(ListResult {
-            total_active: page.total_active,
+            total_active: self.store.count_items(Some(&policy))?,
             count: items.len(),
             items,
         })
@@ -386,9 +388,8 @@ impl ShelfOps<'_> {
             return Err(CmdError::new(
                 WireErrorCode::NotFound,
                 format!(
-                    "blob {} not present locally (run `shelf sync fetch {}` if synced lazily from a peer)",
-                    rep.blob_hash,
-                    rep.blob_hash.to_hex()
+                    "the content is on another machine (run `shelf sync fetch {}` to bring it here)",
+                    item.id
                 ),
             ));
         };
@@ -526,7 +527,10 @@ impl ShelfOps<'_> {
             },
         )?;
 
-        let IngestOutcome::Stored { item, deduplicated } = outcome else {
+        let IngestOutcome::Stored {
+            item, deduplicated, ..
+        } = outcome
+        else {
             return Err(CmdError::new(
                 WireErrorCode::InvalidArgument,
                 "payload could not be stored",
@@ -673,7 +677,7 @@ impl ShelfOps<'_> {
             ));
         }
         let item = self.resolve_item(target, &policy)?;
-        let _ = self.store.tombstone(item.id, self.clock)?;
+        let _ = self.store.erase_item(item.id, self.clock)?;
         drop(self.store.record_agent_audit(
             &self.agent_name,
             AgentAction::Delete,

@@ -132,7 +132,7 @@ fn notice_line(notice: &Notice, look: &Look) -> El {
 }
 
 /// A device asking to share this history.
-fn pairing_line(peer: &crate::worker::PendingPeer, look: &Look) -> El {
+fn pairing_line(peer: &shelf_sync::PairingRequest, look: &Look) -> El {
     let answer = |key: &str, label: &str, color, allow| {
         word_button(key, label, color, look)
             .label(format!("{label} {}", peer.name))

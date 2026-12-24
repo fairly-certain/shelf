@@ -9,6 +9,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use shelf_protocol::ItemId;
+use shelf_store::SearchCursor;
 
 use crate::model::{CardItem, CodeSpans, Row, SharedSpans};
 use crate::theme::CardWidth;
@@ -64,8 +65,8 @@ pub(crate) struct ResultList {
     selected: Option<ItemId>,
     /// Where the selection was when its clip disappeared, so an arrow key carries on from there.
     resume_at: usize,
-    /// The last clip has been loaded.
-    complete: bool,
+    /// Where the next page starts. `None` once the last clip has been loaded.
+    next: Option<SearchCursor>,
     /// Kept through a refresh even when the store no longer lists them (unstarred under "Saved").
     held: HashSet<ItemId>,
     /// Changes when an ID or its place changes. Lets the strip skip rereading 23,000 keys.
@@ -85,8 +86,8 @@ impl ResultList {
         self.slots.is_empty()
     }
 
-    pub(crate) const fn is_complete(&self) -> bool {
-        self.complete
+    pub(crate) const fn next_page(&self) -> Option<SearchCursor> {
+        self.next
     }
 
     pub(crate) const fn order_version(&self) -> u64 {
@@ -172,7 +173,7 @@ impl ResultList {
     }
 
     /// Starts over with the results of a new search.
-    pub(crate) fn replace(&mut self, rows: Vec<Row>, complete: bool) {
+    pub(crate) fn replace(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) {
         let keep = self.selected;
         let mut old: HashMap<ItemId, Slot> = self.slots.drain(..).map(|s| (s.id, s)).collect();
         self.slots = rows
@@ -188,7 +189,7 @@ impl ResultList {
                 None => Slot::from_row(row),
             })
             .collect();
-        self.complete = complete;
+        self.next = next;
         self.held.clear();
         self.order_version += 1;
         self.selected = keep.filter(|id| self.contains(*id));
@@ -196,7 +197,7 @@ impl ResultList {
 
     /// Takes in a fresh reading of the same search. Clips already listed keep their places, new
     /// ones go where their time puts them, and ones that are gone leave.
-    pub(crate) fn refresh(&mut self, rows: Vec<Row>, complete: bool) {
+    pub(crate) fn refresh(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) {
         let at = self.selected_index();
         let asked = rows.len();
         let mut fresh: HashMap<ItemId, Row> = HashMap::with_capacity(asked);
@@ -208,7 +209,7 @@ impl ResultList {
         let known: HashSet<ItemId> = self.slots.iter().map(|s| s.id).collect();
         let arrivals: Vec<ItemId> = order.into_iter().filter(|id| !known.contains(id)).collect();
         // A reading that stops short of the end can push old clips off its bottom.
-        let missing_means_gone = complete || arrivals.len() < PAGE;
+        let missing_means_gone = next.is_none() || arrivals.len() < PAGE;
 
         let before = self.slots.len();
         let held = &self.held;
@@ -228,7 +229,7 @@ impl ResultList {
                 self.insert(Slot::from_row(row));
             }
         }
-        self.complete = complete;
+        self.next = next;
         if removed || !arrivals.is_empty() {
             self.order_version += 1;
         }
@@ -236,7 +237,7 @@ impl ResultList {
     }
 
     /// Adds the next page.
-    pub(crate) fn append(&mut self, rows: Vec<Row>, complete: bool) {
+    pub(crate) fn append(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) {
         let mut arriving: HashSet<ItemId> = rows.iter().map(|r| r.id).collect();
         for slot in &self.slots {
             arriving.remove(&slot.id);
@@ -246,7 +247,7 @@ impl ResultList {
                 .filter(|r| arriving.contains(&r.id))
                 .map(Slot::from_row),
         );
-        self.complete = complete;
+        self.next = next;
     }
 
     /// Fills in cards that were let go earlier.
@@ -290,7 +291,6 @@ impl ResultList {
         if self.slots.len() > PAGE {
             self.slots.truncate(PAGE);
             self.slots.shrink_to_fit();
-            self.complete = false;
             self.order_version += 1;
         }
         self.select_first();
@@ -338,6 +338,37 @@ impl ResultList {
 mod tests {
     use super::*;
 
+    /// Says there is another page. Only a store can make one.
+    fn more() -> Option<SearchCursor> {
+        use shelf_core::{ParsedQuery, PrivacyPolicy, SystemClock};
+        use shelf_store::{
+            IngestOptions, RawRepresentation, ShelfStore, StoreConfig, ingest_clipboard_items,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let device = shelf_protocol::DeviceId::new("local:test");
+        let config = StoreConfig::new(dir.path().into());
+        let mut store = ShelfStore::open(&config, device.clone()).unwrap();
+        for text in ["one", "two"] {
+            let rep = RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: text.as_bytes().to_vec(),
+            };
+            ingest_clipboard_items(
+                &mut store,
+                &[vec![rep]],
+                None,
+                &PrivacyPolicy::default(),
+                &device,
+                &SystemClock,
+                &IngestOptions::default(),
+            )
+            .unwrap();
+        }
+        let next = store.search(&ParsedQuery::default(), 1, 0).unwrap().next;
+        assert!(next.is_some());
+        next
+    }
+
     fn id(n: u8) -> ItemId {
         ItemId::from_unix_ms(u64::from(n), [n; 10])
     }
@@ -365,33 +396,33 @@ mod tests {
     #[test]
     fn a_clip_that_vanishes_leaves_nothing_selected_and_arrows_resume_from_its_place() {
         let mut list = ResultList::default();
-        list.replace(rows([5, 4, 3, 2, 1]), true);
+        list.replace(rows([5, 4, 3, 2, 1]), None);
         list.select(id(3));
-        list.refresh(rows([5, 4, 2, 1]), true);
+        list.refresh(rows([5, 4, 2, 1]), None);
         assert_eq!(list.selected(), None);
         assert_eq!(list.step(1), Some(id(2)));
 
         list.select(id(4));
-        list.refresh(rows([5, 2, 1]), true);
+        list.refresh(rows([5, 2, 1]), None);
         assert_eq!(list.step(-1), Some(id(5)));
     }
 
     #[test]
     fn a_refresh_keeps_places_and_files_arrivals_by_time() {
         let mut list = ResultList::default();
-        list.replace(rows([9, 7, 5, 3]), false);
+        list.replace(rows([9, 7, 5, 3]), more());
         // 3 was starred, so the store now lists it first. 8 and 10 are new. 7 is gone.
         let mut fresh = rows([3, 10, 9, 8, 5]);
         fresh[0].recency_ms = 99;
-        list.refresh(fresh, false);
+        list.refresh(fresh, more());
         assert_eq!(ids(&list), [10, 9, 8, 5, 3].map(id));
     }
 
     #[test]
     fn a_full_page_of_arrivals_does_not_drop_clips_pushed_off_the_bottom() {
         let mut list = ResultList::default();
-        list.replace(rows([2, 1]), false);
-        list.refresh(rows((3..3 + PAGE as u8).rev()), false);
+        list.replace(rows([2, 1]), more());
+        list.refresh(rows((3..3 + PAGE as u8).rev()), more());
         assert!(list.contains(id(1)) && list.contains(id(2)));
         assert_eq!(list.len(), PAGE + 2);
     }
@@ -399,9 +430,9 @@ mod tests {
     #[test]
     fn pages_overlap_without_repeating_a_clip() {
         let mut list = ResultList::default();
-        list.replace(rows([5, 4, 3]), false);
-        list.append(rows([3, 2, 1]), true);
+        list.replace(rows([5, 4, 3]), more());
+        list.append(rows([3, 2, 1]), None);
         assert_eq!(ids(&list), [5, 4, 3, 2, 1].map(id));
-        assert!(list.is_complete());
+        assert!(list.next_page().is_none());
     }
 }

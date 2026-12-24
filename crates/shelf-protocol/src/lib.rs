@@ -203,12 +203,6 @@ impl ContentHash {
         }
         out
     }
-
-    /// Returns the 2-character shard prefix (`00`..`ff`) used for filesystem fan-out.
-    #[must_use]
-    pub fn shard_prefix(&self) -> String {
-        format!("{:02x}", self.0[0])
-    }
 }
 
 impl fmt::Debug for ContentHash {
@@ -618,6 +612,16 @@ impl ItemDetails {
             Self::Colour(_) => ContentKind::Colour,
         }
     }
+
+    /// Digest of the preview picture kept in `thumbs/`, for images and files that have one.
+    #[must_use]
+    pub const fn thumb_hash(&self) -> Option<ContentHash> {
+        match self {
+            Self::Image(meta) => meta.thumb_hash,
+            Self::File(meta) => meta.thumb_hash,
+            _ => None,
+        }
+    }
 }
 
 /// Single pasteboard representation stored in the content-addressed blob store.
@@ -665,12 +669,17 @@ pub struct ClipItem {
     /// Canonical BLAKE3 hash used for deduplication and sync identity.
     pub content_hash: ContentHash,
     pub source_app: Option<SourceAppMeta>,
+    /// Address of the page the clip was copied from, when the browser recorded one. Provenance
+    /// only: it never decides what kind of clip this is.
+    #[serde(default)]
+    pub source_url: Option<String>,
     pub representations: Vec<RepresentationMeta>,
     /// Simple v1 Saved / Starred flag (`⌘S`).
     pub is_saved: bool,
     /// True for sensitive/device-bound items that must never leave this device during sync.
     pub is_local_only: bool,
-    /// Soft-delete tombstone timestamp (Unix ms) for sync propagation and clean undo.
+    /// When the clip was hidden by a delete that can still be undone (Unix ms). An erased clip has
+    /// no `ClipItem` at all.
     pub deleted_at_ms: Option<u64>,
 }
 
@@ -727,23 +736,6 @@ pub enum SyncOpKind {
     SetTitle { title: Option<String> },
 }
 
-/// Lazy bulk blob announcement sent over peer sync (Phase 6/7) before transferring large images.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobOffer {
-    pub item_id: ItemId,
-    pub blob_hash: ContentHash,
-    pub mime: String,
-    pub byte_size: u64,
-    pub thumb_hash: Option<ContentHash>,
-}
-
-/// Peer request to fetch a lazily offered blob on demand.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobRequest {
-    pub blob_hash: ContentHash,
-    pub max_bytes: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,12 +755,11 @@ mod tests {
     }
 
     #[test]
-    fn content_hash_hex_and_shard_round_trip() {
+    fn content_hash_hex_round_trips() {
         let mut raw = [0u8; 32];
         raw[0] = 0xab;
         raw[31] = 0x0f;
         let hash = ContentHash(raw);
-        assert_eq!(hash.shard_prefix(), "ab");
         let parsed: ContentHash = hash.to_hex().parse().unwrap();
         assert_eq!(parsed, hash);
     }

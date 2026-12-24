@@ -26,6 +26,9 @@ pub(crate) enum Notice {
     PasteYourself,
     /// The clip is on the clipboard, but the system has not allowed Shelf to press keys.
     MayNotPressKeys,
+    /// The keys were pressed while a password field, or a terminal guarding its input, may have
+    /// swallowed them.
+    SecureInput,
     ClipboardRefused,
     /// The clip was erased between choosing it and pasting it.
     ClipIsGone,
@@ -47,6 +50,9 @@ impl Notice {
             Self::Deleted => format!("Deleted. {UNDO_KEYS} brings it back."),
             Self::PasteYourself | Self::MayNotPressKeys => {
                 format!("Copied. Press {PASTE_KEYS} to paste.")
+            }
+            Self::SecureInput => {
+                format!("Pasted while secure input is on. If nothing appeared, press {PASTE_KEYS}.")
             }
             Self::ClipboardRefused => {
                 "Not pasted. The clipboard did not accept this clip.".to_owned()

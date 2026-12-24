@@ -9,11 +9,13 @@ use shelf_core::{
     CaptureDecision, ClassificationInput, Clock, PrivacyPolicy, classify, hash_bytes,
 };
 use shelf_protocol::{
-    ClipItem, ContentHash, ContentKind, DeviceId, ItemDetails, ItemId, RepresentationMeta,
+    ClipItem, ContentKind, DeviceId, FileEntry, ItemDetails, ItemId, RepresentationMeta,
     SourceAppMeta,
 };
 
-use crate::{BlobStore, DedupeMode, ShelfStore, StoreError};
+use crate::blobs::StagedFile;
+use crate::schema::{SOURCE_URL_UTI, source_url_from_bytes};
+use crate::{BlobStore, ShelfStore, StoreError};
 
 /// Compact square dimension for cached source-app icons (`64×64` WebP).
 const APP_ICON_EDGE_PX: u32 = 64;
@@ -44,16 +46,22 @@ pub struct IngestOptions {
     pub bypass_privacy_policy: bool,
 }
 
-/// Outcome returned by [`ingest_clipboard_items`].
+/// What became of a capture. Anything that went wrong instead is a [`StoreError`], and then nothing
+/// was stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestOutcome {
     /// Stored as a new item or bumped an existing identical item.
     Stored {
         item: Box<ClipItem>,
         deduplicated: bool,
+        /// Formats the source app offered but gave no bytes for. The rest was stored.
+        unreadable: Vec<String>,
     },
-    /// Ignored because the payload was empty.
+    /// The clipboard held nothing, or only markers that carry no content.
     Empty,
+    /// The clipboard offered these formats and gave no bytes for any of them, so there was nothing
+    /// to store. The source app may have been too slow, or may have quit.
+    Unreadable { utis: Vec<String> },
     /// Skipped by [`PrivacyPolicy`] (concealed UTI or ignored password manager).
     SkippedByPrivacy,
 }
@@ -94,12 +102,20 @@ pub fn ingest_clipboard_items(
     let mut image_bytes: Option<Vec<u8>> = None;
     let mut image_hint: Option<String> = None;
     let mut image_prio: u8 = 0;
+    let mut html: Option<String> = None;
+    let mut source_url: Option<String> = None;
     let mut representations: Vec<RepresentationMeta> = Vec::new();
+    let mut files: Vec<StagedFile> = Vec::new();
+    let mut unreadable: Vec<String> = Vec::new();
     let mut hash_inputs: Vec<u8> = Vec::new();
 
     for (item_index, pb_item) in (0u32..).zip(pasteboard_items) {
         for rep in pb_item {
-            if rep.bytes.is_empty() || should_skip_live_uti(&rep.uti) {
+            if should_skip_live_uti(&rep.uti) {
+                continue;
+            }
+            if rep.bytes.is_empty() {
+                unreadable.push(rep.uti.clone());
                 continue;
             }
             if plain_text.is_none()
@@ -117,9 +133,14 @@ pub fn ingest_clipboard_items(
                     plain_text = Some(decoded);
                 }
             }
-            if explicit_url.is_none()
-                && matches!(rep.uti.as_str(), "public.url" | "org.chromium.source-url")
-            {
+            // The page a clip came from says nothing about what the clip is.
+            if source_url.is_none() && rep.uti == SOURCE_URL_UTI {
+                source_url = source_url_from_bytes(&rep.bytes);
+            }
+            if html.is_none() && rep.uti == "public.html" {
+                html = Some(String::from_utf8_lossy(&rep.bytes).into_owned());
+            }
+            if explicit_url.is_none() && rep.uti == "public.url" {
                 let u = String::from_utf8_lossy(&rep.bytes).trim().to_owned();
                 if !u.is_empty() {
                     explicit_url = Some(u);
@@ -139,7 +160,9 @@ pub fn ingest_clipboard_items(
                 image_prio = prio;
             }
 
-            let blob_hash = store.blobs().put_blob(&rep.bytes)?;
+            let staged = store.blobs().stage_blob(&rep.bytes)?;
+            let blob_hash = staged.hash;
+            files.push(staged);
             hash_inputs.extend_from_slice(&blob_hash.0);
             representations.push(RepresentationMeta {
                 uti: rep.uti.clone(),
@@ -152,7 +175,16 @@ pub fn ingest_clipboard_items(
     }
 
     if representations.is_empty() {
-        return Ok(IngestOutcome::Empty);
+        return Ok(if unreadable.is_empty() {
+            IngestOutcome::Empty
+        } else {
+            IngestOutcome::Unreadable { utis: unreadable }
+        });
+    }
+    if plain_text.as_deref().is_none_or(|t| t.trim().is_empty())
+        && let Some(html) = html
+    {
+        plain_text = Some(html_to_text(&html));
     }
 
     let mut cls = classify(&ClassificationInput {
@@ -164,12 +196,28 @@ pub fn ingest_clipboard_items(
         image_hint: image_hint.as_deref(),
     });
 
+    // What each file looked like when it was copied, so a later fetch can tell an edited one.
+    if let ItemDetails::File(meta) = &mut cls.details {
+        for entry in &mut meta.entries {
+            if let Ok(found) = std::fs::metadata(&entry.path) {
+                entry.is_dir = found.is_dir();
+                entry.byte_size = found.is_file().then_some(found.len());
+                entry.modified_at_ms = found
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|since| u64::try_from(since.as_millis()).ok());
+            }
+        }
+    }
+
     if cls.kind == ContentKind::Image
         && let Some(raw_img) = image_bytes.as_deref()
-        && let Ok((thumb_hash, orig_w, orig_h)) = store.blobs().generate_image_thumb(raw_img)
+        && let Ok((thumb, orig_w, orig_h)) = store.blobs().stage_image_thumb(raw_img)
         && let ItemDetails::Image(meta) = &mut cls.details
     {
-        meta.thumb_hash = Some(thumb_hash);
+        meta.thumb_hash = Some(thumb.hash);
+        files.push(thumb);
         if meta.width == 0 {
             meta.width = orig_w;
         }
@@ -183,12 +231,28 @@ pub fn ingest_clipboard_items(
         }
     }
 
+    if let ItemDetails::File(meta) = &mut cls.details {
+        for entry in &mut meta.entries {
+            record_file_version(entry);
+            // The same path with new contents is a new thing to have copied.
+            if let Some(modified) = entry.modified_at_ms {
+                hash_inputs.extend_from_slice(&entry.byte_size.unwrap_or(0).to_be_bytes());
+                hash_inputs.extend_from_slice(&modified.to_be_bytes());
+            }
+        }
+    }
+
     let app_meta = source_app.map(|app| {
         let icon_hash = app
             .icon_png
             .as_deref()
             .filter(|b| !b.is_empty())
-            .and_then(|png| encode_app_icon(png, store.blobs()).ok());
+            .and_then(|png| encode_app_icon(png, store.blobs()).ok())
+            .map(|icon| {
+                let hash = icon.hash;
+                files.push(icon);
+                hash
+            });
         SourceAppMeta {
             bundle_id: app.bundle_id.clone(),
             name: app.name.clone(),
@@ -216,23 +280,77 @@ pub fn ingest_clipboard_items(
         search_text: cls.search_text,
         content_hash,
         source_app: app_meta,
+        source_url,
         representations,
         is_saved: options.mark_saved,
         is_local_only,
         deleted_at_ms: None,
     };
 
-    let (stored_id, deduplicated) =
-        store.insert_item(&candidate, DedupeMode::BumpExisting, clock)?;
-    if options.mark_saved && deduplicated {
-        let _ = store.set_saved(stored_id, true, clock)?;
-    }
+    let (stored_id, deduplicated) = store.insert_capture(&candidate, &files, clock)?;
     let stored = store.get_item(stored_id)?.unwrap_or(candidate);
 
     Ok(IngestOutcome::Stored {
         item: Box::new(stored),
         deduplicated,
+        unreadable,
     })
+}
+
+/// Notes a copied file's size and modified time as they are now, so a later fetch from another
+/// device can tell "unchanged" from "edited since". A file that cannot be read keeps neither.
+fn record_file_version(entry: &mut FileEntry) {
+    let Ok(meta) = std::fs::metadata(&entry.path) else {
+        return;
+    };
+    entry.is_dir = meta.is_dir();
+    entry.byte_size = meta.is_file().then_some(meta.len());
+    entry.modified_at_ms = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| u64::try_from(d.as_millis()).ok());
+}
+
+/// The readable words of an HTML clip that came without a plain text version.
+fn html_to_text(html: &str) -> String {
+    // Lowercasing ASCII only keeps every byte offset, so one position indexes both.
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut pos = 0;
+    while let Some(start) = html[pos..].find('<').map(|i| pos + i) {
+        out.push_str(&html[pos..start]);
+        let tag = &lower[start + 1..];
+        let name = tag
+            .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '/' | '!' | '-'))
+            .next()
+            .unwrap_or("");
+        let end = match name {
+            n if n.starts_with("!--") => "-->",
+            "style" => "</style>",
+            "script" => "</script>",
+            _ => ">",
+        };
+        pos = tag
+            .find(end)
+            .map_or(html.len(), |i| start + 1 + i + end.len());
+        let inline = matches!(
+            name.trim_start_matches('/'),
+            "a" | "b" | "i" | "u" | "em" | "strong" | "span" | "code" | "font" | "mark"
+        );
+        if !inline && !out.ends_with(['\n', ' ']) {
+            out.push('\n');
+        }
+    }
+    out.push_str(&html[pos..]);
+    out.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+        .trim()
+        .to_owned()
 }
 
 fn should_skip_live_uti(uti: &str) -> bool {
@@ -242,7 +360,6 @@ fn should_skip_live_uti(uti: &str) -> bool {
             | "com.wiheads.paste"
             | "com.raycast.RestoredType"
             | "org.chromium.internal.source-rfh-token"
-            | "org.chromium.web-custom-data"
             | "org.nspasteboard.source"
     )
 }
@@ -350,7 +467,7 @@ const fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn encode_app_icon(raw_icon: &[u8], blobs: &BlobStore) -> Result<ContentHash, StoreError> {
+fn encode_app_icon(raw_icon: &[u8], blobs: &BlobStore) -> Result<StagedFile, StoreError> {
     let decoded =
         image::load_from_memory(raw_icon).map_err(|e| StoreError::Image(e.to_string()))?;
     let resized = if decoded.width() > APP_ICON_EDGE_PX || decoded.height() > APP_ICON_EDGE_PX {
@@ -362,5 +479,5 @@ fn encode_app_icon(raw_icon: &[u8], blobs: &BlobStore) -> Result<ContentHash, St
     resized
         .write_to(&mut buf, ImgCrateFormat::WebP)
         .map_err(|e| StoreError::Image(e.to_string()))?;
-    blobs.put_thumb_bytes(&buf.into_inner())
+    Ok(blobs.stage_thumb(buf.into_inner()))
 }

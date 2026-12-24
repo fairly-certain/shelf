@@ -10,7 +10,8 @@ pub(crate) struct Desktop {
     clipboard: Box<dyn ClipboardBackend>,
     apps: Box<dyn ActiveAppBackend>,
     keys: Box<dyn PasteInjectorBackend>,
-    /// Whether the system says which app is in front. Wayland does not.
+    /// Whether no answer about the front app means Shelf itself is in front. On Linux it means
+    /// nobody can tell: Wayland does not say.
     pub(crate) knows_front_app: bool,
 }
 
@@ -37,7 +38,7 @@ impl Desktop {
             clipboard: Box::new(shelf_platform::LinuxClipboard::new()),
             apps: Box::new(shelf_platform::LinuxWorkspace),
             keys: Box::new(shelf_platform::LinuxPasteInjector),
-            knows_front_app: std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()),
+            knows_front_app: false,
         }
     }
 
@@ -82,7 +83,8 @@ impl Desktop {
         self.keys.has_accessibility_permission()
     }
 
-    pub(crate) fn press_paste(&self) -> bool {
-        matches!(self.keys.send_paste_shortcut(), Ok(PasteOutcome::Pasted))
+    /// Presses them. On Linux, not being allowed to raises the system's own notification.
+    pub(crate) fn press_paste(&self) -> Option<PasteOutcome> {
+        self.keys.send_paste_shortcut().ok()
     }
 }

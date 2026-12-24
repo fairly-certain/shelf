@@ -50,13 +50,13 @@ ensure_linux_build_deps() {
   local pm="" hint=""
   if command -v apt-get >/dev/null 2>&1; then
     pm="apt"
-    hint="sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev wl-clipboard xclip"
+    hint="sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev"
   elif command -v dnf >/dev/null 2>&1; then
     pm="dnf"
-    hint="sudo dnf install -y pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel wl-clipboard xclip"
+    hint="sudo dnf install -y pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel"
   elif command -v pacman >/dev/null 2>&1; then
     pm="pacman"
-    hint="sudo pacman -S --needed --noconfirm pkgconf libxkbcommon wayland libx11 wl-clipboard xclip"
+    hint="sudo pacman -S --needed --noconfirm pkgconf libxkbcommon wayland libx11"
   else
     echo "Warning: missing Linux build libraries (pkg-config, xkbcommon, wayland, x11)." >&2
     return 0
@@ -81,17 +81,17 @@ ensure_linux_build_deps() {
     fi
   }
 
-  echo "Installing Linux build and clipboard dependencies..."
+  echo "Installing Linux build dependencies..."
   case "$pm" in
     apt)
       run_root apt-get update &&
-        run_root apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev wl-clipboard xclip || true
+        run_root apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev || true
       ;;
     dnf)
-      run_root dnf install -y pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel wl-clipboard xclip || true
+      run_root dnf install -y pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel || true
       ;;
     pacman)
-      run_root pacman -S --needed --noconfirm pkgconf libxkbcommon wayland libx11 wl-clipboard xclip || true
+      run_root pacman -S --needed --noconfirm pkgconf libxkbcommon wayland libx11 || true
       ;;
   esac
 }
@@ -150,10 +150,8 @@ install -m 0755 "$CLI_BIN" "$tmp_cli"
 mv -f -- "$tmp_cli" "$BIN_DIR/shelf"
 
 # Install the desktop binary into `~/.local/share/shelf/shelf-desktop` behind a tiny wrapper at
-# `~/.local/bin/shelf-desktop` that:
-# 1. Guards against `/opt/amdgpu` libdrm shadowing system Mesa on Ubuntu hosts.
-# 2. Selects XWayland (`WINIT_UNIX_BACKEND=x11`) on GNOME sessions when DISPLAY is active so Shelf
-#    can dock flush to the bottom edge of the monitor and skip the taskbar cleanly.
+# `~/.local/bin/shelf-desktop` that keeps `/opt/amdgpu` libdrm from shadowing system Mesa on Ubuntu
+# hosts. Shelf itself chooses between Wayland and X11 (`shelf_platform::linux::begin`).
 SYSTEM_LIB="/usr/lib/x86_64-linux-gnu"
 LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/shelf"
 mkdir -p "$LIB_DIR"
@@ -169,13 +167,6 @@ cat >"$tmp_wrap" <<EOF
 set -euo pipefail
 if [[ -d /opt/amdgpu && -f "${SYSTEM_LIB}/libdrm_amdgpu.so.1" ]]; then
   export LD_LIBRARY_PATH="${SYSTEM_LIB}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
-fi
-if [[ -z "\${WINIT_UNIX_BACKEND:-}" && -n "\${DISPLAY:-}" ]]; then
-  case "\${XDG_CURRENT_DESKTOP:-}" in
-    *GNOME*|*gnome*)
-      export WINIT_UNIX_BACKEND=x11
-      ;;
-  esac
 fi
 exec "${LIB_DIR}/shelf-desktop" "\$@"
 EOF

@@ -36,6 +36,8 @@ use crate::state::{MIN_WIDTH, ShelfState};
 use crate::theme::{DEFAULT_WIDTH, PANEL_RADIUS, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
 
+const APP_ID: &str = "dev.fairlycertain.shelf";
+
 fn spec() -> AppSpec<ShelfState> {
     let mut spec = AppSpec::new(
         "Shelf",
@@ -66,6 +68,12 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
             "Toggle Shelf clipboard history",
             ShelfState::toggle_shelf,
         )
+        .on_open_args(|s: &mut ShelfState, launch, tx| {
+            // A second launch lands here instead of running: show the shelf, as the first would.
+            if !s.is_open() && !launch.args.iter().any(|arg| arg == "--hidden") {
+                s.toggle_shelf(tx);
+            }
+        })
         .on_clipboard_change(|s: &mut ShelfState, _tx| s.capture_clipboard_on_main_thread())
         .on_key_capture(ShelfState::handle_key_capture)
         .on_modifiers(ui::on_modifiers)
@@ -78,9 +86,18 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
 }
 
 fn main() {
+    shelf_platform::run_helper_if_requested();
+    #[cfg(target_os = "linux")]
+    shelf_platform::linux::begin();
+    rune::set_app_id(APP_ID);
+
     let mut spec = spec();
     if rune::is_headless() {
         app(spec).run();
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !rune::single_instance(APP_ID) {
         return;
     }
 

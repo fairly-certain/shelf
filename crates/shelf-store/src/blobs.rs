@@ -12,11 +12,22 @@ use shelf_protocol::ContentHash;
 
 use crate::StoreError;
 use crate::durable::write_atomic;
+use crate::schema::{ROLE_BLOB, ROLE_THUMB};
 
 /// Maximum width or height in pixels for generated card thumbnails.
 pub const MAX_THUMB_EDGE_PX: u32 = 480;
 /// Zstd compression level balancing speed (~400 MB/s) and ratio.
 const ZSTD_LEVEL: i32 = 3;
+
+/// A blob or thumbnail ready to write, held back so one capture can flush all its files together.
+#[derive(Debug)]
+pub(crate) struct StagedFile {
+    pub(crate) hash: ContentHash,
+    /// [`ROLE_BLOB`] or [`ROLE_THUMB`].
+    pub(crate) role: i64,
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: Vec<u8>,
+}
 
 /// On-disk content-addressed storage for heavy pasteboard payloads and card thumbnails.
 #[derive(Debug, Clone)]
@@ -54,15 +65,33 @@ impl BlobStore {
 
     /// Deduplicates, Zstd-compresses, and atomically persists `raw` bytes.
     pub fn put_blob(&self, raw: &[u8]) -> Result<ContentHash, StoreError> {
+        let staged = self.stage_blob(raw)?;
+        write_unless_present(&staged)?;
+        Ok(staged.hash)
+    }
+
+    /// Hashes and compresses `raw` without touching the disk.
+    pub(crate) fn stage_blob(&self, raw: &[u8]) -> Result<StagedFile, StoreError> {
         let hash = hash_bytes(raw);
-        let path = self.blob_path(hash);
-        if path.exists() {
-            return Ok(hash);
-        }
-        let compressed = zstd::bulk::compress(raw, ZSTD_LEVEL)
+        let bytes = zstd::bulk::compress(raw, ZSTD_LEVEL)
             .map_err(|e| StoreError::Compression(e.to_string()))?;
-        write_atomic(&path, &compressed)?;
-        Ok(hash)
+        Ok(StagedFile {
+            hash,
+            role: ROLE_BLOB,
+            path: self.blob_path(hash),
+            bytes,
+        })
+    }
+
+    /// Names WebP bytes by their hash without touching the disk.
+    pub(crate) fn stage_thumb(&self, webp: Vec<u8>) -> StagedFile {
+        let hash = hash_bytes(&webp);
+        StagedFile {
+            hash,
+            role: ROLE_THUMB,
+            path: self.thumb_path(hash),
+            bytes: webp,
+        }
     }
 
     /// Reads and Zstd-decompresses the blob identified by `hash`.
@@ -116,12 +145,9 @@ impl BlobStore {
     /// Stores raw pre-encoded WebP thumbnail bytes directly (e.g. for app icons or pre-rendered
     /// thumbnails).
     pub fn put_thumb_bytes(&self, webp_bytes: &[u8]) -> Result<ContentHash, StoreError> {
-        let hash = hash_bytes(webp_bytes);
-        let path = self.thumb_path(hash);
-        if !path.exists() {
-            write_atomic(&path, webp_bytes)?;
-        }
-        Ok(hash)
+        let staged = self.stage_thumb(webp_bytes.to_vec());
+        write_unless_present(&staged)?;
+        Ok(staged.hash)
     }
 
     /// Decodes a raster image (PNG, JPEG, WebP, GIF, TIFF, BMP), resizes it cleanly so its longest
@@ -132,6 +158,16 @@ impl BlobStore {
         &self,
         raw_image: &[u8],
     ) -> Result<(ContentHash, u32, u32), StoreError> {
+        let (staged, orig_w, orig_h) = self.stage_image_thumb(raw_image)?;
+        write_unless_present(&staged)?;
+        Ok((staged.hash, orig_w, orig_h))
+    }
+
+    /// [`Self::generate_image_thumb`] without touching the disk.
+    pub(crate) fn stage_image_thumb(
+        &self,
+        raw_image: &[u8],
+    ) -> Result<(StagedFile, u32, u32), StoreError> {
         let decoded =
             image::load_from_memory(raw_image).map_err(|e| StoreError::Image(e.to_string()))?;
         let orig_w = decoded.width();
@@ -147,9 +183,7 @@ impl BlobStore {
         resized
             .write_to(&mut buf, ImgCrateFormat::WebP)
             .map_err(|e| StoreError::Image(e.to_string()))?;
-        let webp_bytes = buf.into_inner();
-        let hash = self.put_thumb_bytes(&webp_bytes)?;
-        Ok((hash, orig_w, orig_h))
+        Ok((self.stage_thumb(buf.into_inner()), orig_w, orig_h))
     }
 
     /// Reads raw WebP thumbnail bytes from `thumbs/` if present.
@@ -160,6 +194,16 @@ impl BlobStore {
         }
         Ok(Some(fs::read(&path)?))
     }
+}
+
+/// Writes `staged` unless the same bytes are already there. The contents are compared because a
+/// power cut during an earlier capture can leave a damaged file under the right name.
+fn write_unless_present(staged: &StagedFile) -> Result<(), StoreError> {
+    if fs::read(&staged.path).is_ok_and(|existing| existing == staged.bytes) {
+        return Ok(());
+    }
+    write_atomic(&staged.path, &staged.bytes)?;
+    Ok(())
 }
 
 #[cfg(test)]

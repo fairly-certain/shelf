@@ -83,11 +83,19 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
 }
 
 fn peers(s: &ShelfState) -> String {
-    match (s.peers.is_empty(), s.sync_active) {
-        (true, _) => "No other computer".to_owned(),
-        (false, true) => s.peers.join(", "),
-        (false, false) => format!("{}, but sharing did not start", s.peers.join(", ")),
+    if s.peers.is_empty() {
+        return "No other computer".to_owned();
     }
+    let each: Vec<String> = s
+        .peers
+        .iter()
+        .map(|peer| match &peer.trouble {
+            Some(trouble) => format!("{}: {trouble}", peer.name),
+            None if s.sync_active => peer.name.clone(),
+            None => format!("{}, but sharing did not start", peer.name),
+        })
+        .collect();
+    each.join(", ")
 }
 
 /// Whether Shelf may press the paste keys. Only the system can change it, so this is not a switch.
@@ -102,7 +110,11 @@ fn pasting(s: &ShelfState, look: &Look) -> El {
             .label("Allow pasting straight into apps")
             .on_press(ShelfState::open_accessibility_settings)
     } else {
-        words("Needs wtype or xdotool", look.body(), p.secondary)
+        words(
+            "No. Shelf copies, you press Ctrl+V",
+            look.body(),
+            p.secondary,
+        )
     };
     line("direct-paste", "Paste straight into apps", now, look)
 }

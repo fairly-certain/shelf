@@ -227,8 +227,7 @@ fn dispatch_tool(ops: &mut ShelfOps<'_>, name: &str, args: &Value) -> Result<Val
                     .get("saved_only")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
-                terms: Vec::new(),
-                excluded_terms: Vec::new(),
+                ..Default::default()
             };
             let res = ops.search(&q, limit, offset, AgentAction::List, None)?;
             to_json_value(&res)

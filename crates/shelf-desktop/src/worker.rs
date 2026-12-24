@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -22,9 +22,11 @@ use shelf_protocol::{
     RepresentationMeta,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
-    ingest_clipboard_items,
+    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor, ShelfStore,
+    StoreConfig, ingest_clipboard_items,
 };
+
+use shelf_sync::{PairingRequest, pending_pairings};
 
 use crate::away::Away;
 use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code};
@@ -39,6 +41,8 @@ const WATCH_STORE_MS: u64 = 1_000;
 const IDLE_TRIM_MS: u64 = 60_000;
 /// Grace after the undo window, so a last-moment ⌘Z always wins.
 const ERASE_GRACE_MS: u64 = 1_000;
+/// Who the audit log says decided a pairing.
+const PAIRING_ACTOR: &str = "person";
 /// Clips read from the store at a time when more than a page is wanted. Bounds memory.
 const READ_CHUNK: usize = 500;
 /// Maximum decompressed text bytes read for quick preview.
@@ -54,14 +58,14 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    fn parse(&self) -> ParsedQuery {
-        let mut parsed = ParsedQuery::parse(&self.text);
+    fn parse(&self, store: &ShelfStore, clock: &dyn Clock) -> Option<ParsedQuery> {
+        let mut parsed = store.parse_query(&self.text, clock).ok()?;
         if self.filter == FilterTab::Saved {
             parsed.saved_only = true;
         } else if parsed.kind.is_none() {
             parsed.kind = self.filter.content_kind();
         }
-        parsed
+        Some(parsed)
     }
 }
 
@@ -88,12 +92,14 @@ pub(crate) enum Timer {
 /// Requests sent from the UI thread to the background [`ShelfWorker`].
 #[derive(Debug)]
 pub(crate) enum WorkerCommand {
-    /// Read clips `span` of `search`, newest first, building cards for those in `detail`.
+    /// Read `count` clips of `search`, newest first, from the top or from where an earlier
+    /// reading ended. Builds cards for those in `detail`, counted from the start of this reading.
     Query {
         generation: u64,
         search: Search,
         reading: Reading,
-        span: Range<usize>,
+        from: Option<SearchCursor>,
+        count: usize,
         detail: Range<usize>,
     },
     /// Build cards that were let go earlier.
@@ -133,12 +139,12 @@ pub(crate) enum WorkerCommand {
     Shutdown,
 }
 
-/// A device that wants to share this history. The person compares `code` with the one it shows.
+/// A device clips are shared with.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingPeer {
-    pub(crate) endpoint_id: String,
+pub(crate) struct Peer {
     pub(crate) name: String,
-    pub(crate) code: String,
+    /// What a person has to do before sharing works again.
+    pub(crate) trouble: Option<String>,
 }
 
 /// A clip's content, or why there is none. A preview or label is never offered as content.
@@ -160,9 +166,10 @@ pub(crate) enum WorkerEvent {
         generation: u64,
         reading: Reading,
         rows: Vec<Row>,
-        /// The oldest matching clip is included.
-        complete: bool,
-        total_active: u64,
+        /// Where the next page starts. `None` when the oldest matching clip is included.
+        next: Option<SearchCursor>,
+        /// How many clips there are, when it was worth counting.
+        total: Option<u64>,
     },
     Cards(Vec<CardItem>),
     /// Encoded pictures. `None` means the store does not have it.
@@ -172,8 +179,7 @@ pub(crate) enum WorkerEvent {
     },
     /// Clips changed for a reason other than a command from the UI.
     StoreMutated,
-    /// Another device was just heard from, so what it had out of reach may be fetched now.
-    PeerSeen,
+
     /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`),
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
     ToggleRequested {
@@ -200,10 +206,9 @@ pub(crate) enum WorkerEvent {
         agent_policy: AgentPolicy,
         accessibility_granted: bool,
         login_item_enabled: bool,
-        /// Names of the devices clips are shared with.
-        peers: Vec<String>,
+        peers: Vec<Peer>,
         sync_active: bool,
-        pairing: Vec<PendingPeer>,
+        pairing: Vec<PairingRequest>,
     },
     /// Progress or outcome of pulling a large clip from another device.
     FetchUpdate {
@@ -352,8 +357,8 @@ struct Worker {
     sync: Option<SyncBridge>,
     highlighter: Highlighter,
     timers: Vec<(u64, Timer)>,
-    /// Hidden clips and when each stops being recoverable.
-    erasures: Vec<(u64, ItemId)>,
+    /// When each hidden clip stops being recoverable.
+    erase_at: Vec<u64>,
     next_socket_check: u64,
     next_store_check: u64,
     trim_at: Option<u64>,
@@ -396,11 +401,13 @@ impl Worker {
             sync: None,
             highlighter: Highlighter::new(),
             timers: Vec::new(),
-            erasures: Vec::new(),
+            erase_at: Vec::new(),
             next_socket_check: 0,
             next_store_check: 0,
             trim_at: None,
         };
+        // Clips deleted just before the app last quit can no longer be brought back.
+        worker.erase_hidden(worker.clock.now_unix_ms());
         worker.reconcile_sync();
         worker.emit_status();
         Some(worker)
@@ -445,7 +452,7 @@ impl Worker {
         self.timers
             .iter()
             .map(|(at, _)| *at)
-            .chain(self.erasures.iter().map(|(at, _)| *at))
+            .chain(self.erase_at.iter().copied())
             .chain(self.trim_at)
             .fold(watch, u64::min)
     }
@@ -464,18 +471,10 @@ impl Worker {
             self.out.send(WorkerEvent::Due(timer));
         }
 
-        let mut expired = Vec::new();
-        self.erasures.retain(|(at, id)| {
-            let is_due = *at <= now;
-            if is_due {
-                expired.push(*id);
-            }
-            !is_due
-        });
-        for id in expired {
-            if self.store.erase_item(id, self.clock.as_ref()).is_ok() {
-                self.sync_soon();
-            }
+        let waiting = self.erase_at.len();
+        self.erase_at.retain(|at| *at > now);
+        if self.erase_at.len() < waiting {
+            self.erase_hidden(now.saturating_sub(UNDO_WINDOW_MS + ERASE_GRACE_MS));
         }
 
         if self.trim_at.is_some_and(|at| at <= now) {
@@ -530,18 +529,24 @@ impl Worker {
                 generation,
                 search,
                 reading,
-                span,
+                from,
+                count,
                 detail,
             } => {
-                if let Some((rows, complete, total_active)) = self.read(&search, span, &detail) {
-                    self.out.send(WorkerEvent::Results {
-                        generation,
-                        reading,
-                        rows,
-                        complete,
-                        total_active,
-                    });
-                }
+                let Some((rows, next)) = self.read(&search, from, count, &detail) else {
+                    return;
+                };
+                // Only an empty search box shows the number.
+                let total = (search.text.is_empty() && reading != Reading::More)
+                    .then(|| self.store.count_items(None).ok())
+                    .flatten();
+                self.out.send(WorkerEvent::Results {
+                    generation,
+                    reading,
+                    rows,
+                    next,
+                    total,
+                });
             }
             WorkerCommand::LoadCards { ids } => {
                 let mut cards = Vec::with_capacity(ids.len());
@@ -584,11 +589,10 @@ impl Worker {
             WorkerCommand::DeleteItem { id } => {
                 if matches!(self.store.hide_item(id, self.clock.as_ref()), Ok(true)) {
                     let at = self.clock.now_unix_ms() + UNDO_WINDOW_MS + ERASE_GRACE_MS;
-                    self.erasures.push((at, id));
+                    self.erase_at.push(at);
                 }
             }
             WorkerCommand::RestoreItem { id } => {
-                self.erasures.retain(|(_, pending)| *pending != id);
                 drop(self.store.restore_item(id));
             }
             WorkerCommand::StartFetch { id } => match &self.sync {
@@ -622,33 +626,49 @@ impl Worker {
         }
     }
 
-    /// Reads `span` in chunks, so asking for all of history never holds all of it at once.
+    /// Reads in chunks, so asking for all of history never holds all of it at once.
     fn read(
         &mut self,
         search: &Search,
-        span: Range<usize>,
+        from: Option<SearchCursor>,
+        count: usize,
         detail: &Range<usize>,
-    ) -> Option<(Vec<Row>, bool, u64)> {
-        let parsed = search.parse();
+    ) -> Option<(Vec<Row>, Option<SearchCursor>)> {
+        let parsed = search.parse(&self.store, self.clock.as_ref())?;
         let mut rows = Vec::new();
-        let mut at = span.start;
+        let mut next = from;
         loop {
-            let want = READ_CHUNK.min(span.end.saturating_sub(at));
-            let page = self.store.search(&parsed, want, at).ok()?;
-            let got = page.items.len();
-            for (index, item) in (at..).zip(&page.items) {
+            let want = READ_CHUNK.min(count.saturating_sub(rows.len()));
+            let page = match next {
+                Some(cursor) => self.store.search_after(&parsed, want, cursor),
+                None => self.store.search(&parsed, want, 0),
+            }
+            .ok()?;
+            for item in &page.items {
+                let wanted = detail.contains(&rows.len());
                 rows.push(Row {
                     id: item.id,
                     recency_ms: item.updated_at_ms,
                     width: card_width(item),
-                    card: detail.contains(&index).then(|| Box::new(self.card(item))),
+                    card: wanted.then(|| Box::new(self.card(item))),
                 });
             }
-            at += got;
-            if got < want || at >= span.end {
+            next = page.next;
+            if next.is_none() || rows.len() >= count {
                 self.highlighter.shrink_idle();
-                return Some((rows, got < want, page.total_active));
+                return Some((rows, next));
             }
+        }
+    }
+
+    fn erase_hidden(&mut self, cutoff_ms: u64) {
+        match self
+            .store
+            .erase_hidden_older_than(cutoff_ms, self.clock.as_ref())
+        {
+            Ok(0) => {}
+            Ok(_) => self.sync_soon(),
+            Err(err) => eprintln!("shelf-desktop: could not finish erasing ({err})"),
         }
     }
 
@@ -675,25 +695,17 @@ impl Worker {
             .map(|p| p.name.clone())
     }
 
-    /// Devices waiting for a person to say yes.
-    ///
-    /// Connects to `ShelfStore::list_pending_peers` once pairing has a pending state. Until then
-    /// nothing can be waiting.
-    #[expect(
-        clippy::unused_self,
-        reason = "reads the store once pending peers exist"
-    )]
-    fn pending_peers(&self) -> Vec<PendingPeer> {
-        Vec::new()
-    }
-
-    /// Connects to `ShelfStore::{approve_peer, reject_peer}`, like [`Self::pending_peers`].
-    #[expect(
-        clippy::unused_self,
-        reason = "writes the store once pending peers exist"
-    )]
+    /// The person answered a device asking to be paired.
     fn answer_pairing(&self, endpoint_id: &str, allow: bool) {
-        eprintln!("shelf-desktop: pairing answer for {endpoint_id}: {allow}");
+        let clock = self.clock.as_ref();
+        let answered = if allow {
+            self.store.approve_peer(endpoint_id, PAIRING_ACTOR, clock)
+        } else {
+            self.store.reject_peer(endpoint_id, PAIRING_ACTOR, clock)
+        };
+        if let Err(err) = answered {
+            eprintln!("shelf-desktop: could not record the pairing answer ({err})");
+        }
     }
 
     fn ingest(&mut self, snap: ClipboardSnapshot) {
@@ -767,6 +779,16 @@ impl Worker {
         }
         if self.store.item_presence(&item) != ItemPresence::Here {
             return PasteAnswer::NotHere;
+        }
+        let here = self.store.local_file_paths(&item);
+        if let ItemDetails::File(meta) = &item.details
+            && !here.is_empty()
+            && !here
+                .iter()
+                .eq(meta.entries.iter().map(|e| Path::new(&e.path)))
+        {
+            // Copied on another device and fetched. Its own paths mean nothing on this one.
+            return PasteAnswer::Ready(here.iter().map(|path| fetched_file(path)).collect());
         }
         let mut items = Vec::with_capacity(by_item.len());
         for reps in by_item.values() {
@@ -856,10 +878,7 @@ impl Worker {
         let peers = self.store.list_sync_peers(false).map_or(0, |l| l.len());
         if peers > 0 && self.sync.is_none() {
             let changed = self.out.clone();
-            let on_mutation = Arc::new(move || {
-                changed.send(WorkerEvent::PeerSeen);
-                changed.send(WorkerEvent::StoreMutated);
-            });
+            let on_mutation = Arc::new(move || changed.send(WorkerEvent::StoreMutated));
             let fetched = self.out.clone();
             let on_fetch =
                 Arc::new(move |id, state| fetched.send(WorkerEvent::FetchUpdate { id, state }));
@@ -888,9 +907,15 @@ impl Worker {
                 rune::login_item::status(),
                 rune::login_item::LoginItemStatus::Enabled
             ),
-            peers: peers.into_iter().map(|p| p.name).collect(),
+            peers: peers
+                .into_iter()
+                .map(|p| Peer {
+                    name: p.name,
+                    trouble: p.last_error,
+                })
+                .collect(),
             sync_active: self.sync.is_some(),
-            pairing: self.pending_peers(),
+            pairing: pending_pairings(&self.store, &self.data_dir).unwrap_or_default(),
         });
     }
 }
@@ -922,6 +947,29 @@ fn plain_text_of<'a>(
         .filter_map(|rep| Some((TEXT.iter().position(|uti| *uti == rep.uti)?, rep)))
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, rep)| rep)
+}
+
+/// One pasteboard item for a file that was fetched from another device.
+fn fetched_file(path: &Path) -> Vec<ClipboardRepresentation> {
+    let mut url = "file://".to_owned();
+    for byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(byte) {
+            url.push(char::from(*byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    vec![
+        ClipboardRepresentation {
+            uti: "public.file-url".to_owned(),
+            bytes: url.into_bytes(),
+        },
+        ClipboardRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: name.into_owned().into_bytes(),
+        },
+    ]
 }
 
 fn counts(store: &ShelfStore) -> Option<(u64, u64)> {

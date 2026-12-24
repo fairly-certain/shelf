@@ -1,5 +1,6 @@
-//! Sovereign P2P E2EE sync CLI handlers (`shelf sync status|ticket|pair|unpair|peers|now|fetch|serve`).
+//! Sovereign P2P E2EE sync CLI handlers (`shelf sync <subcommand>`).
 
+use std::io::{BufRead, IsTerminal};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::str::FromStr;
@@ -7,12 +8,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Serialize;
-use shelf_core::{Clock, SystemClock, WireErrorCode};
-use shelf_protocol::{ContentHash, DeviceId};
+use shelf_core::{SystemClock, WireErrorCode};
+use shelf_protocol::{DeviceId, FetchState, ItemId};
 use shelf_store::{ShelfStore, SyncPeerRecord};
 use shelf_sync::{
-    DEFAULT_SYNC_PORT, MAX_FETCH_BLOB_BYTES, PairingTicket, PeerSyncReport, RelayPolicy, SyncNode,
-    SyncNodeConfig, default_device_label, detect_direct_addrs, load_or_create_secret_key,
+    DEFAULT_SYNC_PORT, FetchCallback, PairingRequest, PairingTicket, PeerSyncReport, RelayPolicy,
+    SyncNode, SyncNodeConfig, code_matches, default_device_label, detect_direct_addrs,
+    load_or_create_secret_key, pairing_code, pending_pairings, request_pairing,
 };
 
 use crate::ipc::{ShelfNotifyEvent, notify_listener};
@@ -27,8 +29,17 @@ pub struct SyncStatusOutput {
     pub advertised_addrs: Vec<String>,
     pub latest_sync_seq: i64,
     pub active_peers: usize,
+    pub pending_peers: usize,
     pub revoked_peers: usize,
-    pub peers: Vec<SyncPeerRecord>,
+    pub peers: Vec<PeerOutput>,
+}
+
+/// A peer together with the code both machines show for it.
+#[derive(Debug, Serialize)]
+pub struct PeerOutput {
+    #[serde(flatten)]
+    pub peer: SyncPeerRecord,
+    pub code: String,
 }
 
 /// Structured JSON output of `shelf sync ticket`.
@@ -52,7 +63,7 @@ pub fn run_standalone_sync_command(
     let Some(subcmd) = args.first().map(String::as_str) else {
         return Err(CmdError::new(
             WireErrorCode::InvalidArgument,
-            "usage: shelf sync <status|ticket|pair|unpair|peers|now|fetch|serve>",
+            "usage: shelf sync <status|ticket|pair|pending|approve|reject|unpair|peers|now|fetch|serve>",
         ));
     };
     let rest = &args[1..];
@@ -78,7 +89,7 @@ pub fn run_sync_command(
     let Some(subcmd) = args.first().map(String::as_str) else {
         return Err(CmdError::new(
             WireErrorCode::InvalidArgument,
-            "usage: shelf sync <status|ticket|pair|unpair|peers|now|fetch|serve>",
+            "usage: shelf sync <status|ticket|pair|pending|approve|reject|unpair|peers|now|fetch|serve>",
         ));
     };
     let rest = &args[1..];
@@ -87,8 +98,18 @@ pub fn run_sync_command(
         "status" => sync_status(store, data_dir),
         "ticket" => sync_ticket(data_dir, rest),
         "pair" => sync_pair(store, data_dir, rest),
+        "pending" => to_json(&pending_pairings(store, data_dir).map_err(internal)?),
+        "approve" => {
+            let stdin = std::io::stdin();
+            if stdin.is_terminal() && std::io::stderr().is_terminal() {
+                sync_approve(store, data_dir, rest, Some(&mut stdin.lock()))
+            } else {
+                sync_approve(store, data_dir, rest, None)
+            }
+        }
+        "reject" => sync_reject(store, data_dir, rest),
         "unpair" => sync_unpair(store, data_dir, rest),
-        "peers" => sync_peers(store, rest),
+        "peers" => sync_peers(store, data_dir, rest),
         "now" => sync_now(data_dir, device_id, rest),
         "fetch" => sync_fetch(data_dir, device_id, rest),
         "serve" => sync_serve(data_dir, device_id, rest),
@@ -99,14 +120,34 @@ pub fn run_sync_command(
     }
 }
 
+fn internal(err: impl std::fmt::Display) -> CmdError {
+    CmdError::new(WireErrorCode::Internal, err.to_string())
+}
+
+fn to_json(value: &impl Serialize) -> Result<serde_json::Value, CmdError> {
+    serde_json::to_value(value).map_err(internal)
+}
+
+/// Who asked, for the audit log.
+fn actor() -> String {
+    std::env::var("SHELF_AGENT").unwrap_or_else(|_| "cli".to_owned())
+}
+
+fn with_code(peer: SyncPeerRecord, own_id: &str) -> PeerOutput {
+    PeerOutput {
+        code: pairing_code(own_id, &peer.endpoint_id),
+        peer,
+    }
+}
+
 fn sync_status(store: &ShelfStore, data_dir: &Path) -> Result<serde_json::Value, CmdError> {
-    let key = load_or_create_secret_key(data_dir)
-        .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
+    let key = load_or_create_secret_key(data_dir).map_err(internal)?;
+    let own_id = key.public().to_string();
     let all_peers = store.list_sync_peers(true)?;
-    let active_peers = all_peers.iter().filter(|p| !p.revoked).count();
-    let revoked_peers = all_peers.len() - active_peers;
+    let active_peers = all_peers.iter().filter(|p| p.is_active()).count();
+    let revoked_peers = all_peers.iter().filter(|p| p.revoked).count();
+    let pending_peers = all_peers.len() - active_peers - revoked_peers;
     let out = SyncStatusOutput {
-        endpoint_id: key.public().to_string(),
         device_name: default_device_label(),
         default_port: DEFAULT_SYNC_PORT,
         advertised_addrs: detect_direct_addrs(DEFAULT_SYNC_PORT)
@@ -115,8 +156,13 @@ fn sync_status(store: &ShelfStore, data_dir: &Path) -> Result<serde_json::Value,
             .collect(),
         latest_sync_seq: store.latest_sync_seq()?,
         active_peers,
+        pending_peers,
         revoked_peers,
-        peers: all_peers,
+        peers: all_peers
+            .into_iter()
+            .map(|peer| with_code(peer, &own_id))
+            .collect(),
+        endpoint_id: own_id,
     };
     serde_json::to_value(&out).map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))
 }
@@ -257,35 +303,104 @@ fn sync_pair(
     })?;
     let ticket = PairingTicket::parse_uri(&raw_uri)
         .map_err(|e| CmdError::new(WireErrorCode::InvalidArgument, e.to_string()))?;
-    let my_key = load_or_create_secret_key(data_dir)
-        .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
-    if ticket.endpoint_id == my_key.public() {
+    let own_id = load_or_create_secret_key(data_dir)
+        .map_err(internal)?
+        .public();
+    let peer = request_pairing(
+        store,
+        own_id,
+        &ticket,
+        name_override.as_deref(),
+        &actor(),
+        &SystemClock,
+    )
+    .map_err(|e| CmdError::new(WireErrorCode::InvalidArgument, e.to_string()))?;
+    let _ = notify_listener(data_dir, &ShelfNotifyEvent::SyncUpdated);
+    let approved = peer.is_active();
+    let mut out = to_json(&with_code(peer, &own_id.to_string()))?;
+    if let Some(fields) = out.as_object_mut() {
+        let next = if approved {
+            "Already approved. Its name and addresses were updated."
+        } else {
+            "Nothing is shared yet. A person must approve this in Shelf, or by running \
+             `shelf sync approve` in a terminal, on both machines."
+        };
+        fields.insert("approved".to_owned(), approved.into());
+        fields.insert("next".to_owned(), next.into());
+    }
+    Ok(out)
+}
+
+/// Approves a waiting pairing once a person has typed the code the other machine shows. `terminal`
+/// is `None` when nobody is there to type.
+fn sync_approve(
+    store: &ShelfStore,
+    data_dir: &Path,
+    args: &[String],
+    terminal: Option<&mut dyn BufRead>,
+) -> Result<serde_json::Value, CmdError> {
+    let Some(terminal) = terminal else {
         return Err(CmdError::new(
-            WireErrorCode::InvalidArgument,
-            "cannot pair a device with itself",
+            WireErrorCode::PolicyDenied,
+            "a person has to approve a pairing: use the Shelf app, or run this in a terminal",
+        ));
+    };
+    let request = one_pending(store, data_dir, args)?;
+    eprintln!(
+        "Pair with \"{}\" ({})?\nEvery clip you copy will be sent to it.\n\
+         Type the code the other machine shows (`shelf sync peers --all` there):",
+        printable(&request.name),
+        request.addrs.join(", ")
+    );
+    let mut typed = String::new();
+    terminal.read_line(&mut typed).map_err(internal)?;
+    if !code_matches(&typed, &request.code) {
+        return Err(CmdError::new(
+            WireErrorCode::PolicyDenied,
+            "that is not the code for this pairing. Nothing was approved",
         ));
     }
-
-    let name = name_override
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&ticket.name)
-        .to_owned();
-    let record = SyncPeerRecord {
-        endpoint_id: ticket.endpoint_id.to_string(),
-        name,
-        addrs: ticket.addrs.iter().map(ToString::to_string).collect(),
-        relay_url: ticket.relay_url,
-        last_pulled_seq: 0,
-        last_pushed_seq: 0,
-        last_seen_ms: None,
-        created_at_ms: SystemClock.now_unix_ms(),
-        revoked: false,
-    };
-    store.upsert_sync_peer(&record)?;
+    let approved = store.approve_peer(&request.endpoint_id, "person (terminal)", &SystemClock)?;
     let _ = notify_listener(data_dir, &ShelfNotifyEvent::SyncUpdated);
-    serde_json::to_value(&record).map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))
+    Ok(serde_json::json!({ "endpoint_id": request.endpoint_id, "approved": approved }))
+}
+
+fn sync_reject(
+    store: &ShelfStore,
+    data_dir: &Path,
+    args: &[String],
+) -> Result<serde_json::Value, CmdError> {
+    let request = one_pending(store, data_dir, args)?;
+    let rejected = store.reject_peer(&request.endpoint_id, &actor(), &SystemClock)?;
+    let _ = notify_listener(data_dir, &ShelfNotifyEvent::SyncUpdated);
+    Ok(serde_json::json!({ "endpoint_id": request.endpoint_id, "rejected": rejected }))
+}
+
+/// The request named by its endpoint in `args`, or the only one waiting.
+fn one_pending(
+    store: &ShelfStore,
+    data_dir: &Path,
+    args: &[String],
+) -> Result<PairingRequest, CmdError> {
+    let wanted = args.iter().find(|arg| !arg.starts_with('-'));
+    let mut waiting = pending_pairings(store, data_dir).map_err(internal)?;
+    waiting.retain(|request| wanted.is_none_or(|id| *id == request.endpoint_id));
+    match (waiting.pop(), waiting.is_empty()) {
+        (Some(only), true) => Ok(only),
+        (None, _) => Err(CmdError::new(
+            WireErrorCode::NotFound,
+            "no such pairing request is waiting (see `shelf sync pending`)",
+        )),
+        (Some(_), false) => Err(CmdError::new(
+            WireErrorCode::InvalidArgument,
+            "several requests are waiting: name one by its endpoint_id (see `shelf sync pending`)",
+        )),
+    }
+}
+
+/// A ticket's name comes from the other machine, so keep it from drawing over the prompt.
+fn printable(name: &str) -> String {
+    name.chars().filter(|c| !c.is_control()).collect()
 }
 
 fn sync_unpair(
@@ -299,7 +414,7 @@ fn sync_unpair(
             "usage: shelf sync unpair <endpoint_id>",
         )
     })?;
-    let revoked = store.revoke_sync_peer(endpoint_id)?;
+    let revoked = store.revoke_sync_peer(endpoint_id, &actor(), &SystemClock)?;
     let _ = notify_listener(data_dir, &ShelfNotifyEvent::SyncUpdated);
     Ok(serde_json::json!({
         "endpoint_id": endpoint_id,
@@ -307,10 +422,22 @@ fn sync_unpair(
     }))
 }
 
-fn sync_peers(store: &ShelfStore, args: &[String]) -> Result<serde_json::Value, CmdError> {
-    let include_revoked = args.iter().any(|a| a == "--all");
-    let peers = store.list_sync_peers(include_revoked)?;
-    serde_json::to_value(&peers).map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))
+fn sync_peers(
+    store: &ShelfStore,
+    data_dir: &Path,
+    args: &[String],
+) -> Result<serde_json::Value, CmdError> {
+    let include_all = args.iter().any(|a| a == "--all");
+    let own_id = load_or_create_secret_key(data_dir)
+        .map_err(internal)?
+        .public()
+        .to_string();
+    let peers: Vec<PeerOutput> = store
+        .list_sync_peers(include_all)?
+        .into_iter()
+        .map(|peer| with_code(peer, &own_id))
+        .collect();
+    to_json(&peers)
 }
 
 fn sync_now(
@@ -376,68 +503,36 @@ fn sync_fetch(
     device_id: &DeviceId,
     args: &[String],
 ) -> Result<serde_json::Value, CmdError> {
-    let mut hash_hex: Option<String> = None;
-    let mut max_bytes: u64 = MAX_FETCH_BLOB_BYTES;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--max-bytes" => {
-                i += 1;
-                let raw = args.get(i).ok_or_else(|| {
-                    CmdError::new(
-                        WireErrorCode::InvalidArgument,
-                        "--max-bytes requires an integer",
-                    )
-                })?;
-                max_bytes = raw.parse::<u64>().map_err(|_| {
-                    CmdError::new(
-                        WireErrorCode::InvalidArgument,
-                        format!("invalid --max-bytes: {raw}"),
-                    )
-                })?;
-            }
-            "--json" => {}
-            pos if !pos.starts_with('-') && hash_hex.is_none() => {
-                hash_hex = Some(pos.to_owned());
-            }
-            other => {
-                return Err(CmdError::new(
-                    WireErrorCode::InvalidArgument,
-                    format!("unknown sync fetch flag: {other}"),
-                ));
-            }
+    let id = match args.iter().filter(|a| *a != "--json").collect::<Vec<_>>()[..] {
+        [raw] => ItemId::from_str(raw)
+            .map_err(|e| CmdError::new(WireErrorCode::InvalidArgument, e.to_string()))?,
+        _ => {
+            return Err(CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "usage: shelf sync fetch <item-id>",
+            ));
         }
-        i += 1;
-    }
-    let hex = hash_hex.ok_or_else(|| {
-        CmdError::new(
-            WireErrorCode::InvalidArgument,
-            "usage: shelf sync fetch <blake3_hex>",
-        )
-    })?;
-    let hash = ContentHash::from_str(&hex)
-        .map_err(|e| CmdError::new(WireErrorCode::InvalidArgument, e.to_string()))?;
+    };
 
     let rt = build_sync_runtime()?;
-    let fetched = rt.block_on(async {
+    let state = rt.block_on(async {
         let mut cfg = SyncNodeConfig::desktop(data_dir.to_path_buf(), device_id.clone());
         cfg.port = 0;
         cfg.sync_interval = None;
-        let node = SyncNode::start(cfg)
-            .await
-            .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
-        let res = node
-            .fetch_missing_blob(hash, max_bytes)
-            .await
-            .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()));
+        let node = SyncNode::start(cfg).await.map_err(internal)?;
+        let ignore: FetchCallback = Arc::new(|_, _| {});
+        let state = node.fetch_item(id, &ignore).await;
         node.shutdown().await;
-        res
+        Ok::<FetchState, CmdError>(state)
     })?;
-
-    Ok(serde_json::json!({
-        "hash": hash.to_hex(),
-        "fetched": fetched,
-    }))
+    if state == FetchState::Done {
+        let _ = notify_listener(data_dir, &ShelfNotifyEvent::SyncUpdated);
+    }
+    let mut out = to_json(&state)?;
+    if let Some(fields) = out.as_object_mut() {
+        fields.insert("item_id".to_owned(), id.to_string().into());
+    }
+    Ok(out)
 }
 
 fn sync_serve(
@@ -542,4 +637,53 @@ fn build_sync_runtime() -> Result<tokio::runtime::Runtime, CmdError> {
         .enable_all()
         .build()
         .map_err(|e| CmdError::new(WireErrorCode::Internal, format!("sync runtime error: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shelf_store::StoreConfig;
+
+    #[test]
+    fn a_pairing_is_approved_only_by_typing_the_code_in_a_terminal() {
+        let (here, there) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let device = DeviceId::new("mac-test");
+        let store =
+            ShelfStore::open(&StoreConfig::new(here.path().to_path_buf()), device.clone()).unwrap();
+        let run = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(ToString::to_string).collect();
+            run_sync_command(&store, here.path(), &device, &args)
+        };
+        let ticket = sync_ticket(
+            there.path(),
+            &["--addr".to_owned(), "127.0.0.1:9".to_owned()],
+        )
+        .unwrap();
+
+        let made = run(&["pair", ticket["ticket"].as_str().unwrap()]).unwrap();
+        assert_eq!(made["approved"], false);
+        assert!(store.list_sync_peers(false).unwrap().is_empty());
+        let waiting = run(&["pending"]).unwrap();
+        let code = waiting[0]["code"].as_str().unwrap().to_owned();
+        assert_eq!(made["code"], code);
+
+        let approve = |typed: Option<&str>| {
+            let mut typed = typed.map(str::as_bytes);
+            let terminal = typed.as_mut().map(|t| t as &mut dyn BufRead);
+            sync_approve(&store, here.path(), &[], terminal)
+        };
+        for refused in [None, Some(""), Some("0000-0000-0000\n")] {
+            assert_eq!(
+                approve(refused).unwrap_err().code,
+                WireErrorCode::PolicyDenied
+            );
+            assert!(store.list_sync_peers(false).unwrap().is_empty());
+        }
+        assert_eq!(
+            approve(Some(&format!("{code}\n"))).unwrap()["approved"],
+            true
+        );
+        assert_eq!(store.list_sync_peers(false).unwrap().len(), 1);
+        assert_eq!(run(&["status"]).unwrap()["active_peers"], 1);
+    }
 }

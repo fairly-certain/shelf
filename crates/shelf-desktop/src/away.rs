@@ -22,18 +22,15 @@ pub(crate) enum Whereabouts<'a> {
         received_bytes: u64,
         total_bytes: u64,
     },
-    Offline {
-        away: &'a Away,
-        /// The person asked for it, so it is fetched when the device is back.
-        wanted: bool,
-    },
+    /// Asked for, and fetched as soon as the device is back.
+    Offline(&'a Away),
     Gone(&'a Away),
     Changed(&'a Away),
     Failed(&'a str),
 }
 
 impl<'a> Whereabouts<'a> {
-    pub(crate) fn of(away: Option<&'a Away>, fetch: Option<&'a FetchState>, wanted: bool) -> Self {
+    pub(crate) fn of(away: Option<&'a Away>, fetch: Option<&'a FetchState>) -> Self {
         let Some(away) = away else {
             return Self::Here;
         };
@@ -45,7 +42,7 @@ impl<'a> Whereabouts<'a> {
                 received_bytes: *received_bytes,
                 total_bytes: *total_bytes,
             },
-            Some(FetchState::Offline) => Self::Offline { away, wanted },
+            Some(FetchState::Offline) => Self::Offline(away),
             Some(FetchState::Gone) => Self::Gone(away),
             Some(FetchState::Changed) => Self::Changed(away),
             Some(FetchState::Failed { message }) => Self::Failed(message),
@@ -82,14 +79,7 @@ impl<'a> Whereabouts<'a> {
                 received_bytes,
                 total_bytes,
             } => format_progress(received_bytes, total_bytes),
-            Self::Offline { away, wanted } => {
-                let device = on(away);
-                if wanted {
-                    format!("{device} is offline. Will fetch when it is back")
-                } else {
-                    format!("{device} is offline")
-                }
-            }
+            Self::Offline(away) => format!("{} is offline, waiting", on(away)),
             Self::Gone(away) => format!("No longer on {}", on(away)),
             Self::Changed(away) => format!("Edited on {} since", on(away)),
             Self::Failed(message) => message.to_owned(),
@@ -107,29 +97,24 @@ mod tests {
             device: Some("MacBook".to_owned()),
             missing_bytes: 42 * 1024 * 1024,
         };
-        let say = |fetch: Option<FetchState>, wanted| {
-            Whereabouts::of(Some(&away), fetch.as_ref(), wanted)
-                .line()
-                .unwrap()
+        let say = |fetch: Option<FetchState>| {
+            Whereabouts::of(Some(&away), fetch.as_ref()).line().unwrap()
         };
-        assert_eq!(say(None, false), "On MacBook, 42 MB");
-        assert_eq!(say(Some(FetchState::Cancelled), false), "On MacBook, 42 MB");
+        assert_eq!(say(None), "On MacBook, 42 MB");
+        assert_eq!(say(Some(FetchState::Cancelled)), "On MacBook, 42 MB");
         assert_eq!(
-            say(
-                Some(FetchState::Fetching {
-                    received_bytes: 18 * 1024 * 1024,
-                    total_bytes: 42 * 1024 * 1024
-                }),
-                false
-            ),
+            say(Some(FetchState::Fetching {
+                received_bytes: 18 * 1024 * 1024,
+                total_bytes: 42 * 1024 * 1024
+            }),),
             "18 of 42 MB"
         );
-        assert_eq!(say(Some(FetchState::Offline), false), "MacBook is offline");
-        assert_eq!(say(Some(FetchState::Gone), false), "No longer on MacBook");
         assert_eq!(
-            say(Some(FetchState::Changed), false),
-            "Edited on MacBook since"
+            say(Some(FetchState::Offline)),
+            "MacBook is offline, waiting"
         );
-        assert_eq!(Whereabouts::of(None, None, false).line(), None);
+        assert_eq!(say(Some(FetchState::Gone)), "No longer on MacBook");
+        assert_eq!(say(Some(FetchState::Changed)), "Edited on MacBook since");
+        assert_eq!(Whereabouts::of(None, None).line(), None);
     }
 }

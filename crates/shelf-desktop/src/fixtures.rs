@@ -11,11 +11,13 @@ use shelf_protocol::{
     ItemId, SourceAppMeta,
 };
 
+use shelf_sync::PairingRequest;
+
 use crate::away::Away;
 use crate::model::{CardItem, Row, card_width};
 use crate::notice::Notice;
 use crate::state::{Panel, ShelfState};
-use crate::worker::PendingPeer;
+use crate::worker::Peer;
 
 const FIXTURE_NOW_MS: u64 = 1_766_586_000_000;
 
@@ -57,7 +59,7 @@ fn show(state: &mut ShelfState, cards: Vec<ClipItem>) {
             card: Some(Box::new(CardItem::from_clip(item, None, &mut hl))),
         })
         .collect();
-    state.list.replace(rows, true);
+    state.list.replace(rows, None);
     state.list.select_first();
     state.now_ms = FIXTURE_NOW_MS;
 }
@@ -177,7 +179,10 @@ pub(crate) fn scene_settings() -> ShelfState {
     state.settings_open = true;
     state.accessibility_granted = true;
     state.login_item_enabled = true;
-    state.peers = vec!["MacBook".to_owned()];
+    state.peers = vec![Peer {
+        name: "MacBook".to_owned(),
+        trouble: None,
+    }];
     state.sync_active = true;
     state
 }
@@ -355,10 +360,12 @@ fn scene_away(fetch: Option<FetchState>) -> ShelfState {
 #[must_use]
 fn scene_pairing() -> ShelfState {
     let mut state = scene_default();
-    state.pairing.push(PendingPeer {
+    state.pairing.push(PairingRequest {
         endpoint_id: "f1x7u2e".to_owned(),
         name: "MacBook".to_owned(),
-        code: "482 913".to_owned(),
+        addrs: Vec::new(),
+        code: "K7QX-M2RD".to_owned(),
+        requested_at_ms: FIXTURE_NOW_MS,
     });
     state
 }
@@ -386,6 +393,7 @@ fn make_fixture_card(
         search_text: cls.search_text,
         content_hash: hash_bytes(text.as_bytes()),
         source_app,
+        source_url: None,
         representations: Vec::new(),
         is_saved,
         is_local_only: false,
@@ -416,6 +424,7 @@ fn make_link_card(seq: u8, ts: u64, url: &str, title: &str) -> ClipItem {
             accent_argb: Some(0xFF4F_46E5),
             icon_hash: None,
         }),
+        source_url: None,
         representations: Vec::new(),
         is_saved: false,
         is_local_only: false,
@@ -445,6 +454,7 @@ fn make_file_card(seq: u8, ts: u64, paths: &[String]) -> ClipItem {
             accent_argb: Some(0xFF0E_A5E9),
             icon_hash: None,
         }),
+        source_url: None,
         representations: Vec::new(),
         is_saved: false,
         is_local_only: false,
@@ -476,6 +486,7 @@ fn make_image_card(seq: u8, ts: u64, thumb_hash: ContentHash) -> ClipItem {
             accent_argb: Some(0xFFF4_3F5E),
             icon_hash: None,
         }),
+        source_url: None,
         representations: Vec::new(),
         is_saved: true,
         is_local_only: false,

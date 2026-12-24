@@ -6,7 +6,6 @@ const IGNORED_UTIS: &[&str] = &[
     "com.wiheads.paste",
     "com.raycast.RestoredType",
     "org.chromium.internal.source-rfh-token",
-    "org.chromium.web-custom-data",
     "org.nspasteboard.source",
 ];
 
@@ -73,12 +72,6 @@ pub fn image_uti_priority(uti: &str) -> u8 {
         "com.apple.uikit.image" => 1,
         _ => 0,
     }
-}
-
-/// Returns `true` if the UTI carries a raster image representation.
-#[must_use]
-pub fn is_image_uti(uti: &str) -> bool {
-    image_uti_priority(uti) > 0
 }
 
 /// Decodes a `public.utf8-plain-text` / `public.utf16-*` / MacRoman byte slice into UTF-8 text.

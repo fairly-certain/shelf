@@ -1,0 +1,113 @@
+//! Shared helpers: everything goes in through real capture.
+
+mod capture;
+mod erase;
+mod search;
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use crate::{
+    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
+    StoreError, ingest_clipboard_items,
+};
+use shelf_core::{Clock, PrivacyPolicy};
+use shelf_protocol::{ClipItem, DeviceId};
+
+pub(crate) fn open(dir: &Path, device: &str) -> ShelfStore {
+    ShelfStore::open(&StoreConfig::new(dir.to_path_buf()), DeviceId::new(device)).unwrap()
+}
+
+pub(crate) fn rep(uti: &str, bytes: impl AsRef<[u8]>) -> RawRepresentation {
+    RawRepresentation {
+        uti: uti.to_owned(),
+        bytes: bytes.as_ref().to_vec(),
+    }
+}
+
+pub(crate) fn text(body: &str) -> RawRepresentation {
+    rep("public.utf8-plain-text", body)
+}
+
+/// A small PNG whose pixels depend on `seed`.
+pub(crate) fn png(seed: u32) -> Vec<u8> {
+    let img = image::ImageBuffer::from_fn(40, 30, |x, y| {
+        let v = seed.wrapping_mul(2_654_435_761) ^ (x * 7919 + y * 104_729);
+        image::Rgba([v as u8, (v >> 8) as u8, (v >> 16) as u8, 255])
+    });
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, image::ImageFormat::Png).unwrap();
+    out.into_inner()
+}
+
+pub(crate) fn try_capture(
+    store: &mut ShelfStore,
+    items: &[Vec<RawRepresentation>],
+    app: Option<&IngestSourceApp>,
+    clock: &dyn Clock,
+    options: &IngestOptions,
+) -> Result<IngestOutcome, StoreError> {
+    ingest_clipboard_items(
+        store,
+        items,
+        app,
+        &PrivacyPolicy::default(),
+        &DeviceId::new("mac"),
+        clock,
+        options,
+    )
+}
+
+pub(crate) fn capture(
+    store: &mut ShelfStore,
+    items: &[Vec<RawRepresentation>],
+    app: Option<&IngestSourceApp>,
+    clock: &dyn Clock,
+) -> ClipItem {
+    match try_capture(store, items, app, clock, &IngestOptions::default()).unwrap() {
+        IngestOutcome::Stored { item, .. } => *item,
+        other => panic!("not stored: {other:?}"),
+    }
+}
+
+pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// Every file under `dir` holding any of `needles`, as stored or once decompressed.
+pub(crate) fn files_containing(dir: &Path, needles: &[Vec<u8>]) -> Vec<PathBuf> {
+    files_under(dir)
+        .into_iter()
+        .filter(|path| {
+            let raw = std::fs::read(path).unwrap();
+            let plain = zstd::stream::decode_all(raw.as_slice()).unwrap_or_default();
+            needles.iter().any(|needle| {
+                [&raw, &plain]
+                    .iter()
+                    .any(|hay| hay.windows(needle.len()).any(|w| w == needle.as_slice()))
+            })
+        })
+        .collect()
+}
+
+/// Writes a file the way something other than the store would.
+pub(crate) fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) {
+    crate::durable::write_atomic(path.as_ref(), bytes.as_ref()).unwrap();
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(files): tests move files behind the store's back"
+)]
+pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) {
+    std::fs::rename(from, to).unwrap();
+}
