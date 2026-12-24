@@ -12,7 +12,8 @@ use iroh::endpoint::{Connection, RecvStream, SendStream, VarInt};
 use serde::{Deserialize, Serialize};
 use shelf_core::{Clock, SystemClock, hash_bytes};
 use shelf_protocol::{
-    BlobRequest, ClipItem, ContentHash, DeviceId, ItemDetails, SyncOp, SyncOpKind,
+    BlobRequest, ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, SyncOp,
+    SyncOpKind,
 };
 use shelf_store::{ShelfStore, SyncPeerRecord};
 
@@ -32,6 +33,9 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Optional callback invoked when remote sync ops mutate local SQLite state (e.g. ping `shelf.sock`).
 pub type MutationCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Receives progress and the final outcome of [`crate::SyncNode::fetch_item`].
+pub type FetchCallback = Arc<dyn Fn(ItemId, FetchState) + Send + Sync>;
 
 /// Shared runtime context for sync handlers and outbound peer jobs.
 ///

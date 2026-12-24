@@ -188,6 +188,7 @@ fn classify_files(paths: &[String]) -> ClassificationResult {
                 extension,
                 is_dir: raw.ends_with('/'),
                 byte_size: None,
+                modified_at_ms: None,
             }
         })
         .collect();

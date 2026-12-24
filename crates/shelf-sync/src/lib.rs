@@ -18,7 +18,7 @@ pub mod ticket;
 pub mod wire;
 
 pub use endpoint::{ALPN_SHELF_SYNC_V1, EndpointOptions, RelayPolicy, is_public_n0_domain};
-pub use engine::{MutationCallback, PeerSyncReport, SyncContext};
+pub use engine::{FetchCallback, MutationCallback, PeerSyncReport, SyncContext};
 pub use error::SyncError;
 pub use identity::{
     DEFAULT_SYNC_PORT, SYNC_IDENTITY_FILENAME, default_device_label, detect_direct_addrs,
@@ -74,6 +74,7 @@ mod tests {
                 mime: "text/plain".into(),
                 blob_hash,
                 byte_size: text.len() as u64,
+                item_index: 0,
             }],
             is_saved: false,
             is_local_only,
@@ -177,13 +178,15 @@ mod tests {
                 title: Some("PNG · 2880×1800".into()),
                 preview_text: "PNG · 2880×1800".into(),
                 search_text: "screenshot highres diagram".into(),
-                content_hash: large_hash,
+                // Real captures hash every representation together, so this never equals a blob hash.
+                content_hash: hash_bytes(&large_hash.0),
                 source_app: None,
                 representations: vec![RepresentationMeta {
                     uti: "public.png".into(),
                     mime: "image/png".into(),
                     blob_hash: large_hash,
                     byte_size: large_png.len() as u64,
+                    item_index: 0,
                 }],
                 is_saved: true,
                 is_local_only: false,

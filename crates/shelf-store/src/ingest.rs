@@ -146,6 +146,7 @@ pub fn ingest_clipboard_items(
                 mime: uti_to_mime(&rep.uti).to_owned(),
                 blob_hash,
                 byte_size: u64::try_from(rep.bytes.len()).unwrap_or(u64::MAX),
+                item_index: 0,
             });
         }
     }

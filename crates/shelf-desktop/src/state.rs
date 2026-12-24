@@ -333,6 +333,9 @@ impl ShelfState {
                     self.sync_active = sync_active;
                     changed = true;
                 }
+                WorkerEvent::FetchUpdate { id: _, state: _ } => {
+                    changed = true;
+                }
                 WorkerEvent::FatalError(msg) => {
                     self.status_toast = Some(msg);
                     changed = true;

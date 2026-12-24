@@ -11,8 +11,8 @@ use shelf_core::{
     apply_sync_op,
 };
 use shelf_protocol::{
-    ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
-    SourceAppMeta, SyncOp, SyncOpKind,
+    ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, ItemPresence,
+    RepresentationMeta, SourceAppMeta, SyncOp, SyncOpKind,
 };
 
 use crate::StoreError;
@@ -676,24 +676,63 @@ impl ShelfStore {
     /// Returns `true` if `hash` is referenced by at least one active, non-local-only item (defence
     /// in depth so `FetchBlob` never serves blobs belonging to `is_local_only` or tombstoned rows).
     pub fn is_blob_shareable(&self, hash: ContentHash) -> Result<bool, StoreError> {
-        let hex = hash.to_hex();
+        // `representations_json` stores hashes as JSON byte arrays (`ContentHash` is
+        // `serde(transparent)`), so compare against that encoding rather than hex.
+        let as_json = serde_json::to_string(&hash)?;
         let found: i64 = self.conn.query_row(
             "SELECT EXISTS(
-                 SELECT 1 FROM items
+                 SELECT 1 FROM items, json_each(items.representations_json) AS rep
                  WHERE is_local_only = 0
                    AND deleted_at_ms IS NULL
-                   AND (
-                       content_hash = ?1
-                       OR EXISTS (
-                           SELECT 1 FROM json_each(representations_json)
-                           WHERE json_extract(value, '$.blob_hash') = ?1
-                       )
-                   )
+                   AND json_extract(rep.value, '$.blob_hash') = json(?1)
              )",
-            params![hex],
+            params![as_json],
             |r| r.get(0),
         )?;
         Ok(found != 0)
+    }
+
+    /// Whether `item`'s full content is on this device or still on the one that captured it.
+    #[must_use]
+    pub fn item_presence(&self, item: &ClipItem) -> ItemPresence {
+        let missing: Vec<u64> = item
+            .representations
+            .iter()
+            .filter(|rep| !self.blobs.has_blob(rep.blob_hash))
+            .map(|rep| rep.byte_size)
+            .collect();
+        if missing.is_empty() {
+            ItemPresence::Here
+        } else {
+            ItemPresence::Remote {
+                missing_bytes: missing.iter().sum(),
+            }
+        }
+    }
+
+    /// Hides an item at once while keeping everything needed to bring it back with
+    /// [`Self::restore_item`]. Nothing is sent to other devices until [`Self::erase_item`].
+    pub fn hide_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE items SET deleted_at_ms = ?1 WHERE id = ?2 AND deleted_at_ms IS NULL",
+            params![to_i64(clock.now_unix_ms()), id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Brings back an item hidden by [`Self::hide_item`] and not yet erased.
+    pub fn restore_item(&mut self, id: ItemId) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE items SET deleted_at_ms = NULL WHERE id = ?1 AND deleted_at_ms IS NOT NULL",
+            params![id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Permanently removes an item, hidden or not, and records the deletion for other devices.
+    pub fn erase_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
+        self.restore_item(id)?;
+        self.tombstone(id, clock)
     }
 
     /// Reconciles a single remote [`SyncOp`] into local SQLite state using deterministic HLC

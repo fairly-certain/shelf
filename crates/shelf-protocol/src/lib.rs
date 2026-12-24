@@ -571,6 +571,10 @@ pub struct FileEntry {
     pub extension: Option<String>,
     pub is_dir: bool,
     pub byte_size: Option<u64>,
+    /// Last-modified time (Unix ms) observed at the moment of copying, so a later fetch from
+    /// another device can tell "unchanged" from "edited since".
+    #[serde(default)]
+    pub modified_at_ms: Option<u64>,
 }
 
 /// Metadata extracted for single or multi-file copy cards.
@@ -627,6 +631,10 @@ pub struct RepresentationMeta {
     pub blob_hash: ContentHash,
     /// Uncompressed payload size in bytes.
     pub byte_size: u64,
+    /// Index of the pasteboard item this representation belonged to, so a multi-item copy (three
+    /// files in Finder) is written back as three items rather than flattened into one.
+    #[serde(default)]
+    pub item_index: u32,
 }
 
 /// Source application captured alongside a clipboard entry.
@@ -664,6 +672,40 @@ pub struct ClipItem {
     pub is_local_only: bool,
     /// Soft-delete tombstone timestamp (Unix ms) for sync propagation and clean undo.
     pub deleted_at_ms: Option<u64>,
+}
+
+/// Whether the full content of a clip is on this device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "presence", rename_all = "snake_case")]
+pub enum ItemPresence {
+    /// Every representation (and, for file clips, every copied file) can be pasted now.
+    Here,
+    /// Only metadata and a thumbnail are here. `missing_bytes` is what a fetch would transfer, or
+    /// `0` when the size was not recorded.
+    Remote { missing_bytes: u64 },
+}
+
+/// Progress or outcome of pulling a clip's full content from the device that has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum FetchState {
+    /// Bytes are arriving. `total_bytes` is `0` until the peer has answered.
+    Fetching {
+        received_bytes: u64,
+        total_bytes: u64,
+    },
+    /// Everything arrived and was verified. The clip can be pasted.
+    Done,
+    /// The device that has it did not answer. Trying again later may work.
+    Offline,
+    /// The device answered and no longer has it (deleted, moved, or erased).
+    Gone,
+    /// The original file still exists but was edited after it was copied.
+    Changed,
+    /// The user cancelled.
+    Cancelled,
+    /// Anything else, with a message fit to show a person.
+    Failed { message: String },
 }
 
 /// Append-only mutation recorded in `sync_ops` for Phase 6 sovereign E2EE peer sync.

@@ -102,6 +102,18 @@ pub trait ClipboardBackend: Send {
         mark_internal: bool,
     ) -> Result<i64, PlatformError>;
 
+    /// Replaces the OS clipboard with several pasteboard items, keeping each item's
+    /// representations together (three copied files stay three files).
+    ///
+    /// Backends whose clipboard has no notion of items flatten them in order.
+    fn write_items(
+        &self,
+        items: &[Vec<ClipboardRepresentation>],
+        mark_internal: bool,
+    ) -> Result<i64, PlatformError> {
+        self.write_representations(&items.concat(), mark_internal)
+    }
+
     /// Fast path to write plain UTF-8 text to the OS clipboard.
     fn write_plain_text(&self, text: &str, mark_internal: bool) -> Result<i64, PlatformError> {
         let rep = ClipboardRepresentation {
@@ -116,6 +128,12 @@ pub trait ClipboardBackend: Send {
 pub trait ActiveAppBackend: Send {
     /// Returns metadata for the frontmost application if available.
     fn frontmost_app(&self) -> Option<ActiveAppInfo>;
+
+    /// Process ID of the frontmost application, without its name or icon. Called on the hotkey and
+    /// paste paths, so implementations must not touch icons.
+    fn frontmost_pid(&self) -> Option<i32> {
+        self.frontmost_app().map(|app| app.pid)
+    }
 
     /// Restores OS focus to `pid` (used after dismissing Shelf before posting `⌘V`).
     fn activate_pid(&self, pid: i32) -> Result<(), PlatformError>;

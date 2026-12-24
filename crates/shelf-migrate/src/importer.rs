@@ -468,6 +468,7 @@ fn build_clip_item(
                 mime: uti_to_mime(uti).to_owned(),
                 blob_hash,
                 byte_size: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+                item_index: 0,
             });
         }
     }

@@ -4,13 +4,14 @@
 //! CPU overhead strictly zero for local-only installations. Coalesces rapid `SyncNow` nudges, runs
 //! `FetchBlob` concurrently without blocking `Shutdown`, and joins cleanly on `Drop`.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use shelf_protocol::{ContentHash, DeviceId};
-use shelf_sync::{MutationCallback, SyncNode, SyncNodeConfig};
+use shelf_protocol::{ContentHash, DeviceId, FetchState, ItemId};
+use shelf_sync::{FetchCallback, MutationCallback, SyncNode, SyncNodeConfig};
 use tokio::sync::{Notify, mpsc as async_mpsc, watch};
 
 const BLOB_FETCH_WAIT_TIMEOUT: Duration = Duration::from_millis(2_500);
@@ -22,6 +23,8 @@ enum SyncRequest {
         max_bytes: u64,
         reply: mpsc::Sender<bool>,
     },
+    StartFetch(ItemId),
+    CancelFetch(ItemId),
     Shutdown,
 }
 
@@ -51,6 +54,7 @@ impl SyncBridge {
         data_dir: PathBuf,
         device_id: DeviceId,
         on_remote_mutation: MutationCallback,
+        on_fetch_update: FetchCallback,
     ) -> Result<Self, String> {
         let (tx, rx) = async_mpsc::unbounded_channel::<SyncRequest>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
@@ -58,7 +62,14 @@ impl SyncBridge {
         let handle = std::thread::Builder::new()
             .name("shelf-sync".into())
             .spawn(move || {
-                run_sync_thread(data_dir, device_id, on_remote_mutation, rx, ready_tx);
+                run_sync_thread(
+                    data_dir,
+                    device_id,
+                    on_remote_mutation,
+                    on_fetch_update,
+                    rx,
+                    ready_tx,
+                );
             })
             .map_err(|e| format!("failed to spawn shelf-sync thread: {e}"))?;
 
@@ -83,6 +94,17 @@ impl SyncBridge {
     /// away instead of waiting for the next periodic tick.
     pub(crate) fn trigger_sync_now(&self) {
         drop(self.tx.send(SyncRequest::SyncNow));
+    }
+
+    /// Starts pulling everything `id` is missing. Returns at once; progress and the outcome arrive
+    /// through the [`FetchCallback`]. Asking again while a fetch is running does nothing.
+    pub(crate) fn start_fetch(&self, id: ItemId) {
+        drop(self.tx.send(SyncRequest::StartFetch(id)));
+    }
+
+    /// Cancels a running fetch. Its callback receives [`FetchState::Cancelled`].
+    pub(crate) fn cancel_fetch(&self, id: ItemId) {
+        drop(self.tx.send(SyncRequest::CancelFetch(id)));
     }
 
     /// Synchronously requests a missing full-resolution blob from paired peers (called only on
@@ -125,6 +147,7 @@ fn run_sync_thread(
     data_dir: PathBuf,
     device_id: DeviceId,
     on_remote_mutation: MutationCallback,
+    on_fetch_update: FetchCallback,
     mut rx: async_mpsc::UnboundedReceiver<SyncRequest>,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
@@ -175,6 +198,8 @@ fn run_sync_thread(
             }
         });
 
+        let mut fetches: HashMap<ItemId, tokio::task::JoinHandle<()>> = HashMap::new();
+
         while let Some(req) = rx.recv().await {
             match req {
                 SyncRequest::SyncNow => {
@@ -197,8 +222,29 @@ fn run_sync_thread(
                         let _sent = reply.send(ok).is_ok();
                     });
                 }
+                SyncRequest::StartFetch(id) => {
+                    fetches.retain(|_, task| !task.is_finished());
+                    let node_fetch = Arc::clone(&node);
+                    let on_update = Arc::clone(&on_fetch_update);
+                    fetches.entry(id).or_insert_with(|| {
+                        tokio::spawn(async move {
+                            let _final = node_fetch.fetch_item(id, &on_update).await;
+                        })
+                    });
+                }
+                SyncRequest::CancelFetch(id) => {
+                    if let Some(task) = fetches.remove(&id)
+                        && !task.is_finished()
+                    {
+                        task.abort();
+                        on_fetch_update(id, FetchState::Cancelled);
+                    }
+                }
                 SyncRequest::Shutdown => break,
             }
+        }
+        for (_, task) in fetches {
+            task.abort();
         }
 
         let _stopped = stop_tx.send(true).is_ok();

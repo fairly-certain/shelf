@@ -16,7 +16,9 @@ use rune::Waker;
 use shelf_cli::ipc::{IpcListener, ShelfNotifyEvent};
 use shelf_core::{AgentPolicy, Clock, ParsedQuery, SystemClock};
 use shelf_platform::{ClipboardSnapshot, PasteInjectorBackend};
-use shelf_protocol::{ClipItem, ContentHash, ContentKind, DeviceId, ItemDetails, ItemId};
+use shelf_protocol::{
+    ClipItem, ContentHash, ContentKind, DeviceId, FetchState, ItemDetails, ItemId,
+};
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
     StoreStats, ingest_clipboard_items,
@@ -69,6 +71,18 @@ pub(crate) enum WorkerCommand {
     ToggleSaved { id: ItemId, saved: bool },
     /// Soft-delete (tombstone) `id`.
     DeleteItem { id: ItemId },
+    /// Pull a large clip that is still on another device (progress via [`WorkerEvent::FetchUpdate`]).
+    #[expect(
+        dead_code,
+        reason = "contract for the large-item states; the UI wires it next"
+    )]
+    StartFetch { id: ItemId },
+    /// Stop pulling `id`.
+    #[expect(
+        dead_code,
+        reason = "contract for the large-item states; the UI wires it next"
+    )]
+    CancelFetch { id: ItemId },
     /// Load bounded text or image bytes for the `Space` quick preview panel.
     LoadFullPreview { id: ItemId },
     /// Persist updated [`AgentPolicy`] into `settings`.
@@ -119,6 +133,12 @@ pub(crate) enum WorkerEvent {
         sync_peer_count: usize,
         sync_active: bool,
     },
+    /// Progress or outcome of pulling a large clip from another device.
+    #[expect(
+        dead_code,
+        reason = "contract for the large-item states; the UI wires it next"
+    )]
+    FetchUpdate { id: ItemId, state: FetchState },
     /// Fatal worker initialisation error surfaced clearly in the UI.
     FatalError(String),
 }
@@ -399,7 +419,21 @@ fn reconcile_sync_runtime(
         let on_mutation = Arc::new(move || {
             send_event(&tx_cb, &waker_cb, WorkerEvent::StoreMutated);
         });
-        match SyncBridge::start(data_dir.to_path_buf(), device_id.clone(), on_mutation) {
+        let tx_fetch = ev_tx.clone();
+        let waker_fetch = Arc::clone(waker);
+        let on_fetch = Arc::new(move |id, state| {
+            send_event(
+                &tx_fetch,
+                &waker_fetch,
+                WorkerEvent::FetchUpdate { id, state },
+            );
+        });
+        match SyncBridge::start(
+            data_dir.to_path_buf(),
+            device_id.clone(),
+            on_mutation,
+            on_fetch,
+        ) {
             Ok(bridge) => {
                 *sync = Some(bridge);
             }
@@ -601,6 +635,22 @@ fn handle_command(
                     sb.trigger_sync_now();
                 }
                 send_event(ev_tx, waker, WorkerEvent::StoreMutated);
+            }
+        }
+        WorkerCommand::StartFetch { id } => match sync.as_ref() {
+            Some(sb) => sb.start_fetch(id),
+            None => send_event(
+                ev_tx,
+                waker,
+                WorkerEvent::FetchUpdate {
+                    id,
+                    state: FetchState::Offline,
+                },
+            ),
+        },
+        WorkerCommand::CancelFetch { id } => {
+            if let Some(sb) = sync.as_ref() {
+                sb.cancel_fetch(id);
             }
         }
         WorkerCommand::LoadFullPreview { id } => {

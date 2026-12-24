@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use iroh::{Endpoint, EndpointId};
 use shelf_core::{Clock, SystemClock};
-use shelf_protocol::{ContentHash, DeviceId};
+use shelf_protocol::{ContentHash, DeviceId, FetchState, ItemId, RepresentationMeta};
 use shelf_store::{ShelfStore, StoreConfig, SyncPeerRecord};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
@@ -16,7 +16,7 @@ use tokio::task::JoinHandle;
 use crate::SyncError;
 use crate::endpoint::{EndpointOptions, RelayPolicy, bind_sovereign_endpoint};
 use crate::engine::{
-    MutationCallback, PeerSyncReport, SyncContext, fetch_blob_from_peer,
+    FetchCallback, MutationCallback, PeerSyncReport, SyncContext, fetch_blob_from_peer,
     handle_incoming_connection, sync_with_peer,
 };
 use crate::identity::{
@@ -397,6 +397,64 @@ impl SyncNode {
             }
         }
         Ok(false)
+    }
+
+    /// Pulls everything `id` is missing from whichever paired device has it, reporting progress
+    /// through `on_update` and returning the final state. Dropping the future cancels the transfer
+    /// and keeps any bytes already received.
+    pub async fn fetch_item(&self, id: ItemId, on_update: &FetchCallback) -> FetchState {
+        let missing = self
+            .ctx
+            .with_store(move |store| {
+                Ok(store.get_item(id)?.map(|item| {
+                    item.representations
+                        .into_iter()
+                        .filter(|rep| !store.blobs().has_blob(rep.blob_hash))
+                        .collect::<Vec<_>>()
+                }))
+            })
+            .await;
+        let state = match missing {
+            Ok(None) => FetchState::Gone,
+            Ok(Some(reps)) => self.fetch_representations(id, &reps, on_update).await,
+            Err(err) => FetchState::Failed {
+                message: err.to_string(),
+            },
+        };
+        on_update(id, state.clone());
+        state
+    }
+
+    async fn fetch_representations(
+        &self,
+        id: ItemId,
+        reps: &[RepresentationMeta],
+        on_update: &FetchCallback,
+    ) -> FetchState {
+        let total_bytes = reps.iter().map(|rep| rep.byte_size).sum();
+        let mut received_bytes = 0;
+        for rep in reps {
+            on_update(
+                id,
+                FetchState::Fetching {
+                    received_bytes,
+                    total_bytes,
+                },
+            );
+            match self
+                .fetch_missing_blob(rep.blob_hash, MAX_FETCH_BLOB_BYTES)
+                .await
+            {
+                Ok(true) => received_bytes += rep.byte_size,
+                Ok(false) => return FetchState::Offline,
+                Err(err) => {
+                    return FetchState::Failed {
+                        message: err.to_string(),
+                    };
+                }
+            }
+        }
+        FetchState::Done
     }
 
     /// Stops background accept/reconcile tasks and closes the Iroh endpoint cleanly.
