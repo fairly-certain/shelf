@@ -1,10 +1,12 @@
 //! Same-user `0600` local Unix domain socket notification bus (`shelf.sock`).
 //!
 //! CLI and MCP writes succeed standalone against SQLite WAL even when `Shelf.app` is closed, and
-//! send a best-effort non-blocking notification over `shelf.sock` so a running visual shelf refreshes
+//! send a best-effort notification over `shelf.sock` so a running visual shelf refreshes
 //! in `< 1 ms`.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::fs::{self, File, TryLockError};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -76,7 +78,12 @@ pub fn notify_listener(data_dir: &Path, event: &ShelfNotifyEvent) -> bool {
         return false;
     };
     line.push('\n');
-    stream.write_all(line.as_bytes()).is_ok()
+    let sent =
+        stream.write_all(line.as_bytes()).is_ok() && stream.shutdown(Shutdown::Write).is_ok();
+    // The listener asks who is calling, and macOS cannot say once the caller has gone. So stay
+    // until it hangs up.
+    drop(stream.read(&mut [0]));
+    sent
 }
 
 /// Same-user `0600` Unix socket at `<data_dir>/shelf.sock`, removed on drop.
@@ -84,28 +91,45 @@ pub fn notify_listener(data_dir: &Path, event: &ShelfNotifyEvent) -> bool {
 pub struct IpcListener {
     listener: UnixListener,
     path: PathBuf,
+    /// Which socket at `path` is this one.
+    socket: (u64, u64),
+    /// The data folder, locked for as long as this listener exists. The system lets go of the lock
+    /// when a process dies, so a socket found while holding it belongs to nobody.
+    _lock: File,
+}
+
+fn identity(path: &Path) -> std::io::Result<(u64, u64)> {
+    fs::symlink_metadata(path).map(|m| (m.dev(), m.ino()))
 }
 
 impl IpcListener {
-    /// Binds a fresh `0600` Unix socket inside a `0700` data directory at `<data_dir>/shelf.sock`.
-    /// Refuses to unlink a socket that has an active live listener.
+    /// Binds a fresh `0600` Unix socket inside a `0700` data directory at `<data_dir>/shelf.sock`,
+    /// replacing one left by a crash. Fails with `AddrInUse` while another listener is running.
     pub fn bind(data_dir: &Path) -> std::io::Result<Self> {
-        std::fs::create_dir_all(data_dir)?;
-        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700))?;
+        fs::create_dir_all(data_dir)?;
+        fs::set_permissions(data_dir, fs::Permissions::from_mode(0o700))?;
+        let lock = File::open(data_dir)?;
+        lock.try_lock().map_err(|e| match e {
+            TryLockError::WouldBlock => std::io::Error::new(
+                ErrorKind::AddrInUse,
+                "another Shelf listener is already active on shelf.sock",
+            ),
+            TryLockError::Error(e) => e,
+        })?;
         let path = socket_path(data_dir);
-        if path.exists() {
-            if UnixStream::connect(&path).is_ok() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AddrInUse,
-                    "another Shelf listener is already active on shelf.sock",
-                ));
-            }
-            drop(std::fs::remove_file(&path));
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => {}
         }
         let listener = UnixListener::bind(&path)?;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, path })
+        Ok(Self {
+            listener,
+            socket: identity(&path)?,
+            path,
+            _lock: lock,
+        })
     }
 
     /// Starts a thread that sleeps in the kernel until a client writes, and calls `on_event` on
@@ -113,8 +137,8 @@ impl IpcListener {
     /// removes the socket.
     ///
     /// Clients are read side by side, so one that connects and says nothing delays nobody. Each
-    /// gets [`CLIENT_DEADLINE`] and [`MAX_IPC_CONNECTION_BYTES`], and must be the user who owns the
-    /// socket. `on_event` should hand the event over and return, since the next one waits for it.
+    /// gets [`CLIENT_DEADLINE`] and [`MAX_IPC_CONNECTION_BYTES`], and must be the user this
+    /// process runs as. `on_event` should hand the event over and return, since the next one waits for it.
     #[expect(
         clippy::disallowed_methods,
         reason = "home(process): IpcThread owns this thread and joins it on drop"
@@ -142,14 +166,14 @@ impl IpcListener {
         mut on_event: impl FnMut(ShelfNotifyEvent),
         mut stopped: oneshot::Receiver<()>,
     ) {
-        let (Ok(owner), Ok(listener)) = (
-            std::fs::metadata(&self.path).map(|m| m.uid()),
-            self.listener
-                .try_clone()
-                .and_then(tokio::net::UnixListener::from_std),
-        ) else {
+        let Ok(listener) = self
+            .listener
+            .try_clone()
+            .and_then(tokio::net::UnixListener::from_std)
+        else {
             return;
         };
+        let user = rustix::process::geteuid().as_raw();
         let (events, mut arrived) = mpsc::channel(MAX_CLIENTS);
         let mut clients = JoinSet::new();
         loop {
@@ -159,9 +183,7 @@ impl IpcListener {
                 Some(_) = clients.join_next() => {}
                 accepted = listener.accept(), if clients.len() < MAX_CLIENTS => match accepted {
                     Ok((client, _)) => {
-                        // The 0600 socket in a 0700 folder already keeps other users out. A
-                        // client that has written and gone can no longer be asked who it was.
-                        if client.peer_cred().map_or(true, |peer| peer.uid() == owner) {
+                        if client.peer_cred().is_ok_and(|peer| peer.uid() == user) {
                             let events = events.clone();
                             clients.spawn(async move {
                                 drop(timeout(CLIENT_DEADLINE, read_client(client, events)).await);
@@ -213,7 +235,9 @@ async fn read_client(client: tokio::net::UnixStream, events: mpsc::Sender<ShelfN
 
 impl Drop for IpcListener {
     fn drop(&mut self) {
-        drop(std::fs::remove_file(&self.path));
+        if identity(&self.path).is_ok_and(|there| there == self.socket) {
+            drop(fs::remove_file(&self.path));
+        }
     }
 }
 
@@ -266,6 +290,51 @@ mod tests {
     }
 
     #[test]
+    fn one_of_many_starting_at_once_gets_the_socket_and_keeps_it() {
+        for _ in 0..50 {
+            let dir = tempfile::tempdir().unwrap();
+            // What a crash leaves behind: a socket nobody is listening on.
+            drop(UnixListener::bind(socket_path(dir.path())).unwrap());
+            let start = std::sync::Barrier::new(8);
+            let bound: Vec<IpcListener> = std::thread::scope(|threads| {
+                let starting: Vec<_> = (0..8)
+                    .map(|_| {
+                        threads.spawn(|| {
+                            start.wait();
+                            IpcListener::bind(dir.path())
+                        })
+                    })
+                    .collect();
+                starting
+                    .into_iter()
+                    .filter_map(|thread| thread.join().unwrap().ok())
+                    .collect()
+            });
+            assert_eq!(bound.len(), 1);
+            // Its socket is the one at the path, not one that another start has since removed.
+            let _client = UnixStream::connect(socket_path(dir.path())).unwrap();
+            assert!(bound[0].listener.accept().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_listener_leaves_a_socket_that_is_no_longer_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = IpcListener::bind(dir.path()).unwrap();
+        fs::remove_file(socket_path(dir.path())).unwrap();
+        // Still running, so nobody else may start, even with its socket gone.
+        assert_eq!(
+            IpcListener::bind(dir.path()).unwrap_err().kind(),
+            ErrorKind::AddrInUse
+        );
+        let other = UnixListener::bind(socket_path(dir.path())).unwrap();
+        drop(first);
+        assert!(UnixStream::connect(socket_path(dir.path())).is_ok());
+        drop(other);
+        assert!(IpcListener::bind(dir.path()).is_ok());
+    }
+
+    #[test]
     fn a_silent_client_delays_nobody_and_dropping_the_thread_stops_it() {
         let dir = tempfile::tempdir().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -273,7 +342,7 @@ mod tests {
             .unwrap()
             .spawn(move |event| tx.send(event).unwrap())
             .unwrap();
-        let mode = std::fs::metadata(socket_path(dir.path())).unwrap().mode();
+        let mode = fs::metadata(socket_path(dir.path())).unwrap().mode();
         assert_eq!(mode & 0o777, 0o600);
 
         let stuck: Vec<UnixStream> = (0..10)
