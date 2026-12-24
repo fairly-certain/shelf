@@ -386,6 +386,12 @@ fn without_permission_the_clip_is_copied_and_shelf_says_so_after_closing() {
     });
     rig.lose_focus();
     rig.turn();
+    assert_eq!(rig.desk.paste_count(), 0);
+    if cfg!(target_os = "linux") {
+        // The Linux backend says it with a desktop notification. Twice would be once too often.
+        assert_eq!(rig.rt.state.panel, Panel::Hidden);
+        return;
+    }
     assert_eq!(rig.rt.state.notice, Some(Notice::MayNotPressKeys));
     assert_eq!(rig.rt.state.panel, Panel::NoticeBar);
     let seen = format!("{:?}", rig.rt.accessibility_json());
@@ -1017,6 +1023,12 @@ fn shelf_says_when_a_copy_was_too_large_to_keep_and_leaves_secrets_alone() {
     rig.desk
         .simulate_partial_copy(vec![vec![rep(TEXT, b"a caption")]], vec![missing], None);
     rig.hear_copy();
+    if !cfg!(target_os = "macos") {
+        // A window shown now could take the keyboard, so it is said at the next open.
+        rig.settle();
+        assert_eq!(rig.rt.state.panel, Panel::Hidden);
+        rig.toggle();
+    }
     rig.until("Shelf says so", |r| {
         matches!(r.rt.state.notice, Some(Notice::NotKept(_)))
     });

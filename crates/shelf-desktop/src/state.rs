@@ -774,7 +774,6 @@ impl ShelfState {
             Whereabouts::Away(_) | Whereabouts::Failed(_) => {
                 self.dismiss_notice();
                 self.paste_on_arrival = Some((id, plain_only, self.clock.now_unix_ms()));
-
                 return self.fetch(id);
             }
         }
@@ -851,7 +850,13 @@ impl ShelfState {
         let left = waited || !self.has_focus;
         if left && (target_in_front || !may_press_keys) {
             self.paste = None;
-            match self.desktop.press_paste() {
+            // Without permission nothing is pressed. On Linux asking anyway is what tells the person.
+            let outcome = if may_press_keys || cfg!(target_os = "linux") {
+                self.desktop.press_paste()
+            } else {
+                None
+            };
+            match outcome {
                 Some(PasteOutcome::Pasted) => {}
                 Some(PasteOutcome::PastedDuringSecureInput) => {
                     self.show_notice_bar(Notice::SecureInput, tx);
