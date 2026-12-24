@@ -93,6 +93,10 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
 /// Holds `data_dir` for this app until the file is dropped or the process dies. Fails only while
 /// another app holds it: not being able to tell is no reason to keep no copies at all.
 #[cfg(any(target_os = "macos", test))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(files): an empty file that is only ever locked"
+)]
 fn only_app(data_dir: &std::path::Path) -> Result<Option<std::fs::File>, AlreadyRunning> {
     drop(std::fs::create_dir_all(data_dir));
     let file = std::fs::File::create(data_dir.join("app.lock")).ok();
