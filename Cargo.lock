@@ -3641,12 +3641,14 @@ dependencies = [
  "rune",
  "rune-highlights",
  "rune-theme-opencode",
+ "serde_json",
  "shelf-cli",
  "shelf-core",
  "shelf-platform",
  "shelf-protocol",
  "shelf-store",
  "shelf-sync",
+ "tempfile",
  "tokio",
 ]
 

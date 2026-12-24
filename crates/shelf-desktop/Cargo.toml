@@ -11,6 +11,7 @@ description = "Native Anomaly Rune clipboard shelf UI for macOS and Linux."
 rune.workspace = true
 rune-highlights.workspace = true
 rune-theme-opencode.workspace = true
+serde_json.workspace = true
 shelf-cli.workspace = true
 shelf-core.workspace = true
 shelf-platform.workspace = true
@@ -18,6 +19,9 @@ shelf-protocol.workspace = true
 shelf-store.workspace = true
 shelf-sync.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -70,6 +70,9 @@ check: pins path-deps scripts-test fmt clippy test
 # Speed, one area at a time. The rules are at the top of scripts/climb.py.
 #   make climb AREA=search                    this build against the baseline
 #   make climb AREA=search OLD=dir NEW=dir    two builds, taking turns
+#   make climb AREA=open TIMINGS=file         what the running app stamped: open step search-box
+#                                             paste capture-in-app scroll
+#   make climb AREA=idle PID=n                wake-ups or footprint of a running app
 #   make climb-log AREA=search WHY="..."      log an attempt that was thrown away
 #   make climb-keep AREA=search WHY="..."     log it as kept and move the baseline
 AREA ?= search
@@ -78,8 +81,13 @@ NEW ?= target/release
 climb-build:
 	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-climb -p shelf-cli
 
+ifneq ($(TIMINGS)$(PID),)
+climb:
+	python3 scripts/climb.py desktop "$(AREA)" $(if $(TIMINGS),--timings "$(TIMINGS)") $(if $(PID),--pid "$(PID)")
+else
 climb: $(if $(filter target/release,$(NEW)),climb-build)
 	python3 scripts/climb.py run "$(AREA)" --set "$(SET)" --new "$(NEW)" $(if $(OLD),--old "$(OLD)")
+endif
 
 climb-log:
 	python3 scripts/climb.py log "$(AREA)" thrown "$(WHY)"

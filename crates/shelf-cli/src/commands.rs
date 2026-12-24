@@ -1,5 +1,6 @@
 //! Runs a parsed command and says what happened, the same way for the CLI and MCP.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
@@ -85,6 +86,7 @@ pub fn run(ops: &mut ShelfOps<'_>, command: &Command, args: &Args) -> Result<Rep
                 format!("deleted {id}\n"),
             )
         }
+        "status" if args.switch("timings") => timings(&ops.data_dir),
         "status" => {
             let status = ops.status()?;
             Reply::new(&status, status_text(&status))
@@ -322,6 +324,38 @@ fn size(bytes: usize) -> String {
         1_000..1_000_000 => format!("{} KB", bytes / 1_000),
         _ => format!("{}.{} MB", bytes / 1_000_000, bytes % 1_000_000 / 100_000),
     }
+}
+
+/// What the app wrote about its own waits. Durations only.
+fn timings(data_dir: &Path) -> Result<Reply, CmdError> {
+    let file = data_dir.join("timings.json");
+    let internal = |e: String| CmdError::new(WireErrorCode::Internal, e);
+    let text = std::fs::read_to_string(&file).map_err(|_| {
+        CmdError::new(
+            WireErrorCode::NotFound,
+            "no timings yet: the app writes them while it rests",
+        )
+    })?;
+    let all: BTreeMap<String, Vec<f64>> =
+        serde_json::from_str(&text).map_err(|e| internal(e.to_string()))?;
+    let mut lines = String::from("wait        times   median ms     p99 ms\n");
+    for (name, took) in &all {
+        let mut took = took.clone();
+        took.sort_by(f64::total_cmp);
+        // The smallest one that this share of them do not exceed.
+        let at = |percent: usize| {
+            let rank = (took.len() * percent).div_ceil(100).max(1);
+            took.get(rank - 1)
+                .map_or_else(|| "-".to_owned(), |ms| format!("{ms:.1}"))
+        };
+        lines.push_str(&format!(
+            "{name:10} {:6} {:>11} {:>10}\n",
+            took.len(),
+            at(50),
+            at(99)
+        ));
+    }
+    Reply::new(&all, lines)
 }
 
 fn status_text(status: &StatusResult) -> String {

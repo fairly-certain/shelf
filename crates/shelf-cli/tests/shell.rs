@@ -147,3 +147,19 @@ fn fifty_puts_at_once_all_land_and_none_twice() {
     assert_eq!(all_at_once(&|_| "the same clip".to_owned()).len(), 1);
     assert_eq!(sh.count(), 51);
 }
+
+#[test]
+fn timings_say_how_long_the_app_made_a_person_wait() {
+    let sh = Shell::new();
+    assert_eq!(sh.run(&["status", "--timings"]).status.code(), Some(3));
+    let took: Vec<f64> = (1..=100).map(f64::from).collect();
+    let text = serde_json::json!({ "open": took, "paste": [] }).to_string();
+    sh.file("store/timings.json", text.as_bytes());
+    let said = sh.ok(&["status", "--timings"], b"");
+    let open: Vec<&str> = said.lines().nth(1).unwrap().split_whitespace().collect();
+    assert_eq!(open, ["open", "100", "50.0", "99.0"]);
+    let paste: Vec<&str> = said.lines().nth(2).unwrap().split_whitespace().collect();
+    assert_eq!(paste, ["paste", "0", "-", "-"]);
+    let json = sh.json(&["status", "--timings", "--json"]);
+    assert_eq!(json["open"].as_array().unwrap().len(), 100);
+}

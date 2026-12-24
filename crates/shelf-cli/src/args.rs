@@ -315,7 +315,12 @@ pub const COMMANDS: &[Command] = &[
         about: "Where the data is, how many clips, and what agents may do",
         tool: Some("Where the data is, how many clips, and what agents may do."),
         read_only: true,
-        params: &[],
+        params: &[param(
+            "timings",
+            Accepts::Switch,
+            Surface::Cli,
+            "how long opening, stepping and pasting took in the app",
+        )],
     },
     Command {
         name: "audit",

@@ -12,6 +12,11 @@ mod model;
 mod state;
 mod sync_bridge;
 mod theme;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the call sites land with the F0 interface work")
+)]
+mod timings;
 mod ui;
 mod worker;
 

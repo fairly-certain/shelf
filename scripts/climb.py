@@ -2,6 +2,7 @@
 """Measure one area of Shelf, compare builds, and keep the log.
 
     climb.py run AREA [--old DIR] [--new DIR] [--set tuning|held-out] [--rounds N]
+    climb.py desktop AREA [--timings FILE] [--pid N]
     climb.py log AREA kept|thrown "why"     add the last run to perf/climb.jsonl
     climb.py keep AREA "why"                log it as kept and make it the new baseline
 
@@ -35,7 +36,19 @@ BASELINE_BUILD = WORK / "baseline"
 LOG = ROOT / "perf" / "climb.jsonl"
 SECONDS = 50.0
 """A run stops starting rounds here, so all of it stays under a minute."""
-DESKTOP_AREAS = ("open", "step", "scroll", "paste", "idle", "footprint")
+DESKTOP_AIMS = {
+    # The app stamps these itself: crates/shelf-desktop/src/timings.rs.
+    "open": 20.0,
+    "step": 10.0,
+    "search-box": 10.0,
+    "paste": 10.0,
+    "capture-in-app": 10.0,
+    "scroll": None,
+    # These are read from outside, from the running process.
+    "idle": 5.0,
+    "footprint": 45.0,
+}
+STAMPED_AS = {"search-box": "search", "capture-in-app": "capture"}
 
 
 # --- numbers -----------------------------------------------------------------------------------
@@ -231,8 +244,89 @@ def show(result: dict) -> None:
         if "verdict" in new:
             line += f"  {new['change']:+.1%} (±{new['band']:.1%}) {new['verdict']}"
         print(line)
+    if result["load"][1] > (os.cpu_count() or 1) / 4:
+        print("The machine was busy: trust an alternating comparison, not these times.")
     if any(m["verdict"] == "WORSE" for m in result["metrics"].values() if "verdict" in m):
         print("Something got worse: see WORSE above.")
+
+
+def wakeups(pid: int) -> int:
+    """Times the process has woken since it started."""
+    if sys.platform == "darwin":
+        out = call("top", "-l", "1", "-pid", pid, "-stats", "pid,idlew")
+        return int(out.split()[-1].rstrip("+-"))
+    total = 0
+    for task in pathlib.Path(f"/proc/{pid}/task").iterdir():
+        for line in (task / "status").read_text().splitlines():
+            if line.startswith("voluntary_ctxt_switches"):
+                total += int(line.split()[1])
+    return total
+
+
+def footprint(pid: int) -> float:
+    if sys.platform == "darwin":
+        out = call("/usr/bin/footprint", "-f", "bytes", pid)
+        return float(out.split("Footprint: ")[1].split()[0]) / 1024 / 1024
+    rollup = pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()
+    return sum(int(x.split()[1]) for x in rollup if x.startswith(("Anonymous:", "Swap:"))) / 1024
+
+
+def desktop(args: argparse.Namespace) -> None:
+    """An app area: what the running app stamped, or what the system says about its process."""
+    loads = [os.getloadavg()[0]]
+    if args.area in ("idle", "footprint"):
+        if not args.pid:
+            raise SystemExit("give --pid of a Shelf that has been hidden for a while")
+        samples = []
+        for _ in range(5):
+            if args.area == "footprint":
+                samples.append(footprint(args.pid))
+                time.sleep(1)
+            else:
+                before, start = wakeups(args.pid), time.monotonic()
+                time.sleep(6)
+                gone = time.monotonic() - start
+                samples.append((wakeups(args.pid) - before) / gone)
+        unit = "MB" if args.area == "footprint" else "a second"
+    else:
+        if not args.timings:
+            raise SystemExit("give --timings, the app's timings.json")
+        samples = read_json(pathlib.Path(args.timings)).get(STAMPED_AS.get(args.area, args.area))
+        if not samples:
+            raise SystemExit(f"the app has stamped no {args.area} yet")
+        unit = "ms"
+    loads.append(os.getloadavg()[0])
+    # Neighbouring stamps share whatever was going on, so tens of them make a round.
+    size = max(1, len(samples) // 10)
+    rounds = [samples[i : i + size] for i in range(0, len(samples) - size + 1, size)]
+    metric = {
+        "unit": unit,
+        "aim": DESKTOP_AIMS[args.area],
+        "higher_is_better": False,
+        **summary(rounds, False),
+    }
+    saved = read_json(baseline_file()).get(args.area)
+    if saved:
+        metric |= verdict(saved["metrics"][args.area], metric, False, False)
+    finish(args.area, "real use", {args.area: metric}, loads, len(rounds), 0,
+           f"saved numbers from {saved['date']}" if saved else None)  # fmt: skip
+
+
+def finish(area, which, metrics, loads, rounds, checked, compared_with) -> None:
+    result = {
+        "date": datetime.date.today().isoformat(),
+        "commit": commit(),
+        "machine": machine(),
+        "area": area,
+        "set": which,
+        "rounds": rounds,
+        "load": [round(min(loads), 1), round(max(loads), 1)],
+        "answers_checked": checked,
+        "compared_with": compared_with,
+        "metrics": metrics,
+    }
+    save_last(result)
+    show(result)
 
 
 def run(args: argparse.Namespace) -> None:
@@ -257,20 +351,8 @@ def run(args: argparse.Namespace) -> None:
         if name in old:
             metric |= verdict(old[name], metric, metric["higher_is_better"], bool(old_build))
             metric["old_median"], metric["old_p99"] = old[name]["median"], old[name]["p99"]
-    result = {
-        "date": datetime.date.today().isoformat(),
-        "commit": commit(),
-        "machine": machine(),
-        "area": args.area,
-        "set": args.set,
-        "rounds": len(rounds[-1]),
-        "load": [round(min(loads), 1), round(max(loads), 1)],
-        "answers_checked": sum(one["answers_checked"] for side in rounds for one in side),
-        "compared_with": compared_with,
-        "metrics": new,
-    }
-    save_last(result)
-    show(result)
+    checked = sum(one["answers_checked"] for side in rounds for one in side)
+    finish(args.area, args.set, new, loads, len(rounds[-1]), checked, compared_with)
 
 
 def last_file(area: str) -> pathlib.Path:
@@ -334,7 +416,7 @@ def keep(area: str, why: str, new: str) -> None:
     }
     baseline_file().write_text(json.dumps(all_areas, indent=1, sort_keys=True) + "\n")
     build = pathlib.Path(new)
-    if area not in DESKTOP_AREAS and (build / "shelf-climb").exists():
+    if area not in DESKTOP_AIMS and (build / "shelf-climb").exists():
         place = BASELINE_BUILD / area
         place.mkdir(parents=True, exist_ok=True)
         for name in ("shelf-climb", "shelf"):
@@ -379,6 +461,10 @@ def main() -> None:
     one.add_argument("--new", default=release)
     one.add_argument("--set", default="tuning", choices=["tuning", "held-out"])
     one.add_argument("--rounds", type=int, default=20)
+    one = does.add_parser("desktop")
+    one.add_argument("area", choices=list(DESKTOP_AIMS))
+    one.add_argument("--timings")
+    one.add_argument("--pid", type=int)
     for name in ("log", "keep"):
         one = does.add_parser(name)
         one.add_argument("area")
@@ -390,6 +476,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.do == "run":
         run(args)
+    elif args.do == "desktop":
+        desktop(args)
     elif args.do == "log":
         write_log(args.area, args.outcome == "kept", args.why)
     else:
