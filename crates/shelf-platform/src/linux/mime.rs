@@ -108,6 +108,24 @@ pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)>
     wanted
 }
 
+/// The type GNOME asks for, to keep after the app that `offered` it has closed. It keeps one: text if
+/// there is any, or else a picture.
+pub(crate) fn kept_type(offered: &[String]) -> Option<&String> {
+    let text = |name: &&String| is_plain_text(name);
+    offered
+        .iter()
+        .find(|name| *name == "UTF8_STRING")
+        .or_else(|| offered.iter().find(|name| *name == MIME_TEXT))
+        .or_else(|| offered.iter().find(text))
+        .or_else(|| {
+            let kept = ["svg+xml", "png", "webp", "jpeg", "gif", "bmp", "tiff"];
+            kept.iter().find_map(|kind| {
+                let is_kept = |name: &&String| name.strip_prefix("image/") == Some(kind);
+                offered.iter().find(is_kept)
+            })
+        })
+}
+
 /// The type Linux apps know a stored UTI by. `None` for formats that only mean something on
 /// macOS, and for files, links and plain text, which are assembled separately.
 pub(crate) fn mime_for_uti(uti: &str) -> Option<&str> {

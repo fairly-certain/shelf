@@ -3656,6 +3656,7 @@ dependencies = [
 name = "shelf-platform"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "rune-notify",
  "rune-objc",
  "rune-transfer",
