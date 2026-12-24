@@ -13,7 +13,7 @@ use rune_objc::app_kit::{
 use rune_objc::cf::NSString;
 use rune_objc::core_graphics::{CGColorSpace, CGContext, CGImage, CGImageAlphaInfo};
 use rune_objc::foundation::{NSData, NSDictionary};
-use rune_objc::retained::Retained;
+use rune_objc::retained::{Retained, autoreleasepool};
 use rune_objc::runtime::{AnyObject, NO, NSPoint, NSRect, NSSize, NSUInteger};
 use rune_objc::{class, msg_send};
 
@@ -40,19 +40,18 @@ pub(super) enum IconOf<'a> {
     File(&'a str),
 }
 
-/// PNG icon for `app`, drawn by the helper on first sight and then kept for the life of the
+/// PNG icon for the running app `pid`, drawn by the helper on first sight and then kept for the life of the
 /// process. Safe to call from any thread.
-pub(super) fn app_icon_png(app: &NSRunningApplication, bundle_id: &str) -> Option<Vec<u8>> {
-    let path = app
-        .bundle_url()
-        .and_then(|url| url.path())
-        .map(|p| p.to_string_utf8())
-        .unwrap_or_default();
+pub(super) fn app_icon_png(pid: i32, bundle_id: &str) -> Option<Vec<u8>> {
+    let path = autoreleasepool(|| {
+        let app = NSRunningApplication::with_process_identifier(pid)?;
+        Some(app.bundle_url()?.path()?.to_string_utf8())
+    })?;
     let key = (bundle_id.to_owned(), path);
     if let Some(known) = lock_icons().get(&key) {
         return Some(known.clone());
     }
-    let png = drawn_icon(IconOf::App(app.process_identifier()))?;
+    let png = drawn_icon(IconOf::App(pid))?;
     lock_icons().insert(key, png.clone());
     Some(png)
 }

@@ -11,8 +11,9 @@ use crate::PlatformError;
 use crate::macos::helper::{MAX_ATTEMPTS, can_serve, draw_args, read_args};
 use crate::macos::icon::IconOf;
 use crate::macos::wire::{Board, Frame, read_frame};
+use crate::macos::workspace::app_info_for_pid;
 use crate::traits::{
-    ClipboardRepresentation, ClipboardSnapshot, MissingReason, MissingRepresentation,
+    ActiveAppInfo, ClipboardRepresentation, ClipboardSnapshot, MissingReason, MissingRepresentation,
 };
 
 /// How long to wait for a source app.
@@ -38,7 +39,8 @@ const SUPERSEDED_CHECK: Duration = Duration::from_millis(250);
 #[derive(Debug)]
 struct Partial {
     board: Board,
-    front_pid: i32,
+    /// The app in front, looked up at once because it may quit before its content has arrived.
+    source_app: Option<ActiveAppInfo>,
     /// One entry per slot, `None` until it is accounted for.
     slots: Vec<Option<Result<Vec<u8>, MissingReason>>>,
     current: Option<usize>,
@@ -60,7 +62,7 @@ impl Partial {
         });
         Self {
             board,
-            front_pid,
+            source_app: app_info_for_pid(front_pid),
             slots,
             current: None,
         }
@@ -93,8 +95,7 @@ impl Partial {
         }
     }
 
-    /// The finished snapshot and the process ID of the app that was in front.
-    fn into_snapshot(self) -> (ClipboardSnapshot, i32) {
+    fn into_snapshot(self) -> ClipboardSnapshot {
         let mut slots = self.slots.into_iter();
         let mut items = Vec::with_capacity(self.board.layout.len());
         let mut missing = Vec::new();
@@ -117,15 +118,14 @@ impl Partial {
             }
             items.push(reps);
         }
-        let snapshot = ClipboardSnapshot {
+        ClipboardSnapshot {
             change_count: self.board.change_count,
             items,
             missing,
-            source_app: None,
+            source_app: self.source_app,
             is_internal: self.board.is_internal,
             is_concealed: self.board.is_concealed,
-        };
-        (snapshot, self.front_pid)
+        }
     }
 }
 
@@ -141,7 +141,7 @@ enum RunEnd {
     Unstable,
 }
 
-/// Reads pasteboard `name`. Returns the snapshot without its source app, and that app's process ID.
+/// Reads pasteboard `name`. The source app has no icon yet.
 ///
 /// `change_count` reads the live counter, which is the one `NSPasteboard` call made here outside
 /// the helper. Rune's clipboard watcher already makes it from a background thread.
@@ -153,7 +153,7 @@ pub(super) fn read(
     name: &str,
     budget: Budget,
     change_count: &dyn Fn() -> Option<i64>,
-) -> Result<(ClipboardSnapshot, i32), PlatformError> {
+) -> Result<ClipboardSnapshot, PlatformError> {
     if !can_serve() {
         return Err(PlatformError::Unavailable(
             "this program must call shelf_platform::run_helper_if_requested() first in main".into(),
@@ -345,5 +345,22 @@ impl Drop for Helper {
         if let Some(reader) = self.reader.take() {
             drop(reader.join());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::macos::workspace::MacWorkspace;
+    use crate::traits::ActiveAppBackend;
+
+    /// An ignored app may quit while its content is on the way, and must still be ignored.
+    #[test]
+    fn the_source_app_is_looked_up_before_the_content_arrives() {
+        let front = MacWorkspace.frontmost_pid().expect("no app is in front");
+        let read = Partial::new(Board::default(), front);
+        let app = read.into_snapshot().source_app.expect("no source app");
+        assert_eq!(app.pid, front);
+        assert!(!app.bundle_id.is_empty());
     }
 }

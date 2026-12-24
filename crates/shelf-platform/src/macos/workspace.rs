@@ -25,8 +25,12 @@ const NS_APPLICATION_ACTIVATE_DEFAULT: NSUInteger = 0;
 pub struct MacWorkspace;
 
 impl ActiveAppBackend for MacWorkspace {
+    /// Starts a helper process to draw the icon of an app not seen before, which takes about
+    /// 70 ms. Use [`Self::frontmost_pid`] where someone is waiting.
     fn frontmost_app(&self) -> Option<ActiveAppInfo> {
-        autoreleasepool(|| app_info(&*frontmost_running_app()?))
+        let mut app = autoreleasepool(|| app_info(&*frontmost_running_app()?))?;
+        app.icon_png = app_icon_png(app.pid, &app.bundle_id);
+        Some(app)
     }
 
     fn frontmost_pid(&self) -> Option<i32> {
@@ -79,7 +83,7 @@ pub(super) fn frontmost_running_app() -> Option<Retained<NSRunningApplication>> 
     unsafe { Retained::retain_raw(raw) }
 }
 
-/// Name, bundle ID and cached icon for the running app `pid`. `NSRunningApplication` is documented
+/// Name and bundle ID, without an icon, of the running app `pid`. `NSRunningApplication` is documented
 /// as thread safe, and an app's name and bundle do not change while it runs.
 pub(super) fn app_info_for_pid(pid: i32) -> Option<ActiveAppInfo> {
     autoreleasepool(|| app_info(&*NSRunningApplication::with_process_identifier(pid)?))
@@ -97,12 +101,11 @@ fn app_info(app: &NSRunningApplication) -> Option<ActiveAppInfo> {
         .map(|s| s.to_string_utf8())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| bundle_id.clone());
-    let icon_png = app_icon_png(app, &bundle_id);
     Some(ActiveAppInfo {
         bundle_id,
         name,
         pid: app.process_identifier(),
-        icon_png,
+        icon_png: None,
     })
 }
 

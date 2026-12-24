@@ -12,8 +12,8 @@ use rune_objc::{class, msg_send};
 use std::time::Duration;
 
 use crate::PlatformError;
+use crate::macos::icon::app_icon_png;
 use crate::macos::snapshot::{self, Budget};
-use crate::macos::workspace::app_info_for_pid;
 use crate::traits::{
     ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot, SHELF_INTERNAL_UTI,
     split_repeated_types,
@@ -192,10 +192,13 @@ impl ClipboardBackend for MacClipboard {
     }
 
     fn read_snapshot(&self) -> Result<ClipboardSnapshot, PlatformError> {
-        let (mut snapshot, front_pid) =
+        let mut snapshot =
             snapshot::read(&self.name()?, self.budget, &|| self.change_count().ok())?;
-        if matches!(self.target, PasteboardTarget::General) {
-            snapshot.source_app = app_info_for_pid(front_pid);
+        snapshot
+            .source_app
+            .take_if(|_| matches!(self.target, PasteboardTarget::Unique(_)));
+        if let Some(app) = &mut snapshot.source_app {
+            app.icon_png = app_icon_png(app.pid, &app.bundle_id);
         }
         Ok(snapshot)
     }
