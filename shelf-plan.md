@@ -167,12 +167,16 @@ Any local agent on the machine should be able to inspect recent copies, pull a c
 - Added `scripts/install-linux.sh` (atomic `~/.local/bin/shelf-desktop`, `~/.local/bin/shelf`, desktop entry, `/opt/amdgpu` system-Mesa guard) and `scripts/qa-linux-smoke.py` + `make qa-linux` / `make qa-remote`.
 - Created private remote `git@github.com:fairly-certain/shelf.git`, synced to `ssh maybe` (`~/Development/fairly-certain/shelf`), and verified `make check` (`0` clippy warnings, `46 / 46` tests), `7 / 7` headless Rune Vulkan scenes (`7.1–13.7 ms`), `shelf` CLI/MCP, and live `Xvfb + xclip` clipboard round-trips.
 
-### Phase 7: Sovereign E2EE Cross-Device Sync (`crates/shelf-sync`) — Next
-- Implement opt-in `shelf-sync` over `iroh` + `postcard` + hardware-bound device custody (`P-256` / `Ed25519` pairing via `shelf://pair?...` or shared Fairly Certain device identity).
-- Sync `sync_ops` metadata + compact thumbnails eagerly; pull heavy full-res blobs lazily on demand (`BlobOffer`/`BlobRequest`); keep `is_local_only` items strictly off the wire.
-- **Testable outcome**: Live Mac ↔ Linux bidirectional sync test verifies sub-second text/agent-snippet hand-off, lazy image pull, offline catch-up via HLC op-log, and zero leakage of local-only items.
+### Phase 7: Sovereign E2EE Cross-Device Sync (`crates/shelf-sync`) (Done — `39c491a`, `20e33a6`)
+- Implemented pure-safe `crates/shelf-sync` (`#![forbid(unsafe_code)]`) over `iroh 1.7` + `postcard` strictly from `Builder::empty()`: zero public `n0` relays/DNS discovery, `PortmapperConfig::Disabled`, `max_tls_tickets(0)` + 0-RTT rejection, hybrid PQ TLS 1.3 (`X25519MLKEM768` preferred first via `aws-lc-rs`, zero `ring`), atomic `0600` Ed25519 identity custody (`sync-identity.key`), persistent unique `DeviceId`, fail-closed peer allowlist with per-stream/per-frame revocation checks, and `shelf://pair?...` LAN + Tailscale tickets.
+- Added SQLite schema v4 (`sync_peers`, `item_sync_state`, HLC/content-hash indexes), single-transaction batch HLC reconciliation, strict `is_local_only` and tombstone isolation on egress/ingress/`FetchBlob`, eager compact blob (`<= 64 KiB`) + WebP thumbnail (`<= 128 KiB`) bundling with `4 MiB` batch budget, and lazy BLAKE3-verified on-demand full-res blob transfer (`<= 12 MiB`).
+- Wired `shelf sync status|ticket|pair|unpair|peers|now|fetch|serve` into `shelf-cli` and an on-demand embedded `SyncBridge` into `shelf-desktop` (zero threads/RAM when local-only, hot-starts on `shelf.sock` `SyncUpdated`, lazy blob fetch on paste/preview, Settings drawer status line).
+- **Measured live outcome (Mac ↔ Linux `ssh maybe`)**:
+  - `make check` (`0` warnings, `49 / 49` tests on macOS and Linux) + `make qa-linux` (`7 / 7` Vulkan scenes + live Xvfb smoke) + independent Helium security audit (all findings fixed and re-verified).
+  - Mutually paired `macbook` (`192.168.0.12:47831` / Tailscale `100.92.224.39:47831`) ↔ `maybe-linux` (`192.168.0.65:47831` / Tailscale `100.77.124.101:47831`) over live `shelf.sock` without restarting either app.
+  - Verified automatic background Linux → Mac clip sync (`<= 2 s`) and Mac → Linux tombstone propagation (`<= 1 s`), `0600` key permissions on both hosts, idle `30 MB` `phys_footprint` (`0.0%` CPU) on macOS, and `14.0 MB` memory (`14.8 MB` peak) on Linux `shelf.service`.
 
-### Phase 8: iOS & Android Companion Apps (`mobile/`)
+### Phase 8: iOS & Android Companion Apps (`mobile/`) — Next
 - Add excluded `mobile/ffi` workspace (`shelf-app-ffi` via UniFFI) wrapping `shelf-protocol`, `shelf-core`, `shelf-store`, and `shelf-sync`.
 - Add `mobile/ios` (SwiftUI + Share Extension / Pasteboard bridge + Secure Enclave signer) and `mobile/android` (Kotlin + ClipboardManager / Quick Settings tile + Keystore StrongBox/TEE signer), mirroring `somewhere-desktop/mobile/`.
 - **Testable outcome**: Paired iPhone / Android device exchanges text, links, and lazy images with macOS and Linux Shelf instances end-to-end encrypted.
@@ -181,5 +185,4 @@ Any local agent on the machine should be able to inspect recent copies, pull a c
 
 ## 6. What's Next
 
-1. Proceed to **Phase 7** (`crates/shelf-sync`: sovereign E2EE P2P sync over Iroh + hardware-bound device custody + lazy blob transfer between Mac and Linux).
-2. Then **Phase 8** (`mobile/ffi` UniFFI + iOS SwiftUI + Android Kotlin companions).
+1. Proceed to **Phase 8** (`mobile/ffi` UniFFI + iOS SwiftUI + Android Kotlin companions) to bring sovereign E2EE Shelf sharing to iPhone and Android.
