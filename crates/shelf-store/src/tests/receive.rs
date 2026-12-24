@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use super::{capture, files_containing, files_under, open, png, rep, text, write};
+use super::{capture, erase, files_containing, files_under, open, png, rep, text, write};
 use crate::{
     ContentPart, Grant, Partial, PartialAccess, ShelfStore, StagedFile, StoreError, Unavailable,
 };
@@ -70,7 +70,7 @@ fn naming_content_gives_a_peer_no_hold_on_it() {
     receive(&mut store, &named, &[], &clock);
     assert!(!granted(&store, named.1.item_id, hash));
 
-    assert!(store.erase_item(own.id, &clock).unwrap());
+    erase(&mut store, own.id, &clock);
     assert!(!store.blobs().has_blob(hash));
     assert_clean(dir.path());
     assert_eq!(files_under(&dir.path().join("thumbs")), [] as [&Path; 0]);
@@ -79,7 +79,7 @@ fn naming_content_gives_a_peer_no_hold_on_it() {
     let content = [store.blobs().stage_blob(CANARY.as_bytes()).unwrap()];
     receive(&mut store, &named, &content, &clock);
     assert!(granted(&store, named.1.item_id, hash));
-    assert!(store.erase_item(named.1.item_id, &clock).unwrap());
+    erase(&mut store, named.1.item_id, &clock);
     assert!(!store.blobs().has_blob(hash));
 }
 
@@ -144,7 +144,7 @@ fn content_and_clip_arrive_together_or_not_at_all() {
     assert_eq!(done.unwrap().still_missing, []);
 
     // Erased meanwhile, and the same batch comes again: nothing is written back.
-    assert!(store.erase_item(item.id, &clock).unwrap());
+    erase(&mut store, item.id, &clock);
     let again = store.apply_remote_sync_ops_batch(&ops, &content, &clock);
     assert_eq!(again.unwrap().still_missing, []);
     assert_eq!(files_under(&dirs[1].path().join("blobs")), [] as [&Path; 0]);
@@ -164,13 +164,13 @@ fn a_transfer_that_loses_its_clip_leaves_nothing() {
         let last = other.sync_ops_since(0, 100).unwrap().pop().unwrap();
         receive(&mut store, &last, &[], &clock);
         let part = ContentPart::Blob(item.representations[0].blob_hash);
-        let erase = |store: &mut ShelfStore, at| {
+        let erase_at = |store: &mut ShelfStore, at| {
             if stage == at {
-                assert!(store.erase_item(item.id, &clock).unwrap());
+                erase(store, item.id, &clock);
             }
         };
 
-        erase(&mut store, 0);
+        erase_at(&mut store, 0);
         if stage == 0 {
             let access = store.open_partial(item.id, part).unwrap();
             assert!(matches!(access, PartialAccess::Gone));
@@ -179,14 +179,14 @@ fn a_transfer_that_loses_its_clip_leaves_nothing() {
         }
         let mut partial = open_partial(&store, item.id, part);
         partial.append(body.as_bytes()).unwrap();
-        erase(&mut store, 1);
+        erase_at(&mut store, 1);
         let received = partial.finish().unwrap();
         if stage == 1 {
             assert_clean(dirs[1].path());
         }
-        erase(&mut store, 2);
+        erase_at(&mut store, 2);
         assert_eq!(store.publish(item.id, &received).unwrap(), stage == 3);
-        erase(&mut store, 3);
+        erase_at(&mut store, 3);
         assert_clean(dirs[1].path());
         assert_eq!(
             files_under(&dirs[1].path().join("partial")),
@@ -204,7 +204,7 @@ fn a_copy_for_an_agent_is_made_only_while_the_clip_is_live() {
     assert_eq!(store.while_kept(item.id, || 7).unwrap(), Some(7));
     store.hide_item(item.id, &clock).unwrap();
     assert_eq!(store.while_kept(item.id, || 7).unwrap(), None);
-    store.erase_item(item.id, &clock).unwrap();
+    erase(&mut store, item.id, &clock);
     assert_eq!(store.while_kept(item.id, || 7).unwrap(), None);
     // The lock was given back.
     capture(&mut store, &[vec![text("next")]], None, &clock);

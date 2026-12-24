@@ -22,6 +22,7 @@ pub use db::{
     DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig,
     StoreStats, SyncPeerRecord, default_data_dir,
 };
+pub use erase::{EraseReport, Unfinished};
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };

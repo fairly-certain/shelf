@@ -274,7 +274,7 @@ impl ShelfStore {
         Ok(match opened.transpose()? {
             None => PartialAccess::Gone,
             Some(None) => PartialAccess::Busy,
-            Some(Some(partial)) => PartialAccess::Open(UnreadPartial(partial)),
+            Some(Some(partial)) => PartialAccess::Open(Box::new(UnreadPartial(partial))),
         })
     }
 
@@ -598,7 +598,7 @@ impl ContentSource {
 /// What [`ShelfStore::open_partial`] found.
 #[derive(Debug)]
 pub enum PartialAccess {
-    Open(UnreadPartial),
+    Open(Box<UnreadPartial>),
     /// Another transfer of the same piece has it.
     Busy,
     /// The clip was deleted here.

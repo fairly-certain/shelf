@@ -4,6 +4,7 @@
 //! entries, its journal entries and every file no other clip needs are gone. The database half commits first together with a list of the files to remove, so a
 //! crash in between finishes the job later instead of forgetting it.
 
+use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -14,6 +15,7 @@ use shelf_core::Clock;
 use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
 
 use crate::StoreError;
+use crate::blobs::BlobStore;
 use crate::db::{ShelfStore, append_sync_op, to_i64};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB};
 
@@ -39,21 +41,19 @@ impl ShelfStore {
     }
 
     /// Removes an item for good, hidden or not, and records the deletion for other devices.
-    ///
-    /// Returns `false` when there is no such item. An error after the item is already gone means
-    /// some of its files are still on disk; [`Self::erase_hidden_older_than`] tries again.
-    pub fn erase_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
-        Ok(self.erase_items(&[id], clock)? > 0)
+    /// [`EraseReport::erased`] is `0` when there is no such item. An error means nothing was erased.
+    pub fn erase_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<EraseReport, StoreError> {
+        self.erase_items(&[id], clock)
     }
 
     /// Erases every item hidden at or before `cutoff_ms`, and finishes any erase that was cut
     /// short. Call it when the app starts, for clips whose undo window ended with the app closed,
-    /// and on a timer after that. Returns how many items were erased.
+    /// and on a timer after that, sooner when [`EraseReport::unfinished`] says something is left.
     pub fn erase_hidden_older_than(
         &mut self,
         cutoff_ms: u64,
         clock: &dyn Clock,
-    ) -> Result<u64, StoreError> {
+    ) -> Result<EraseReport, StoreError> {
         let ids: Vec<String> = self
             .conn
             .prepare_cached(
@@ -68,7 +68,11 @@ impl ShelfStore {
         self.erase_items(&ids, clock)
     }
 
-    fn erase_items(&mut self, ids: &[ItemId], clock: &dyn Clock) -> Result<u64, StoreError> {
+    fn erase_items(
+        &mut self,
+        ids: &[ItemId],
+        clock: &dyn Clock,
+    ) -> Result<EraseReport, StoreError> {
         let mut erased = 0;
         if !ids.is_empty() {
             let now = clock.now_unix_ms();
@@ -91,74 +95,132 @@ impl ShelfStore {
             }
             tx.commit()?;
         }
-        self.finish_erasing()?;
-        Ok(erased)
+        Ok(EraseReport {
+            erased,
+            unfinished: self.finish_erasing(),
+        })
     }
 
-    /// Removes the files of erased clips and the old database pages that held their text.
-    pub(crate) fn finish_erasing(&mut self) -> Result<(), StoreError> {
-        let pending: Vec<(String, String)> = self
+    /// Removes the files of erased clips and the old database pages that held their text. Whatever
+    /// could not be removed stays queued for the next call.
+    pub(crate) fn finish_erasing(&mut self) -> Option<Unfinished> {
+        match self.work_through_queue() {
+            Ok(unfinished) => unfinished,
+            Err(StoreError::Busy) => Some(Unfinished::InUse),
+            Err(err) => Some(Unfinished::Failed(err.to_string())),
+        }
+    }
+
+    fn work_through_queue(&mut self) -> Result<Option<Unfinished>, StoreError> {
+        let queue: Vec<(String, String)> = self
             .conn
             .prepare_cached("SELECT kind, target FROM pending_erase")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
-        if pending.is_empty() {
-            return Ok(());
+        if queue.is_empty() {
+            return Ok(None);
         }
 
         // Capture writes its files and its row under this same lock, so a file cannot be removed
         // just as a new clip starts to need it.
+        let mut stuck = None;
         let tx = self.conn.transaction()?;
-        for (kind, target) in &pending {
-            match kind.as_str() {
-                "blob" => {
-                    let hash = ContentHash::from_str(target)?;
-                    if !is_referenced(&tx, hash, ROLE_BLOB)? {
-                        gone(fs::remove_file(self.blobs.blob_path(hash)))?;
-                    }
-                }
-                "thumb" => {
-                    let hash = ContentHash::from_str(target)?;
-                    if !is_referenced(&tx, hash, ROLE_THUMB)? {
-                        gone(fs::remove_file(self.blobs.thumb_path(hash)))?;
-                    }
-                }
+        for (kind, target) in &queue {
+            let removed = match kind.as_str() {
+                "blob" => remove_unneeded(&tx, &self.blobs, target, ROLE_BLOB),
+                "thumb" => remove_unneeded(&tx, &self.blobs, target, ROLE_THUMB),
                 "files" => {
                     let root = self.db_path.parent().unwrap_or_else(|| Path::new("."));
-                    remove_named_after(root, target)?;
+                    remove_named_after(root, target).map_err(StoreError::from)
                 }
                 _ => continue,
+            };
+            match removed {
+                Ok(()) => forget(&tx, kind, target)?,
+                // One file that cannot go must not keep the rest.
+                Err(err) => stuck = Some(Unfinished::Failed(err.to_string())),
             }
-            tx.prepare_cached("DELETE FROM pending_erase WHERE kind = ?1 AND target = ?2")?
-                .execute(params![kind, target])?;
         }
         tx.commit()?;
 
-        match self.scrub_pages(pending.iter().any(|(kind, _)| kind == "vacuum")) {
-            Ok(true) => {
-                self.conn.execute(
-                    "DELETE FROM pending_erase WHERE kind IN ('pages', 'vacuum')",
-                    [],
-                )?;
-                Ok(())
+        // The one-time rewrite of the whole file after an upgrade. The log is emptied whether or
+        // not this works.
+        let mut done = Vec::new();
+        if queue.iter().any(|(kind, _)| kind == "vacuum") {
+            match self.conn.execute_batch("VACUUM") {
+                Ok(()) => done.push("vacuum"),
+                Err(err) => stuck = Some(Unfinished::Failed(StoreError::from(err).to_string())),
             }
-            // Someone is reading. The request stays recorded for the next call.
-            Ok(false) | Err(StoreError::Busy) => Ok(()),
-            Err(err) => Err(err),
         }
+        // The write-ahead log still holds the pages as they were before the erase.
+        let in_use: bool =
+            self.conn
+                .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if in_use {
+            // Another connection is still reading them.
+            return Ok(Some(stuck.unwrap_or(Unfinished::InUse)));
+        }
+        done.push("pages");
+        // Only what was queued before the log was emptied. Another process may have erased since.
+        for (kind, target) in &queue {
+            if done.contains(&kind.as_str()) {
+                forget(&self.conn, kind, target)?;
+            }
+        }
+        Ok(stuck)
     }
+}
 
-    /// Empties the write-ahead log, which still holds the pages as they were before the erase.
-    /// Returns `false` if another connection was in the way.
-    fn scrub_pages(&self, vacuum: bool) -> Result<bool, StoreError> {
-        if vacuum {
-            self.conn.execute_batch("VACUUM")?;
+/// What an erase did.
+#[must_use = "`unfinished` says whether the content is really gone"]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EraseReport {
+    /// Clips erased. They are gone from every list and search, and other devices will be told.
+    pub erased: u64,
+    /// Why traces of erased clips, from this call or an earlier one, are still on disk. They stay
+    /// queued: call [`ShelfStore::erase_hidden_older_than`] again until this is `None`.
+    pub unfinished: Option<Unfinished>,
+}
+
+/// Why an erase has not finished cleaning up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Unfinished {
+    /// Another Shelf process was reading the history. Trying again in a moment is enough.
+    InUse,
+    /// The disk refused, with a reason fit to show a person.
+    Failed(String),
+}
+
+impl fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InUse => f.write_str("another Shelf process is reading the history"),
+            Self::Failed(reason) => f.write_str(reason),
         }
-        let busy: i64 = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        Ok(busy == 0)
     }
+}
+
+fn forget(conn: &Connection, kind: &str, target: &str) -> Result<(), StoreError> {
+    conn.prepare_cached("DELETE FROM pending_erase WHERE kind = ?1 AND target = ?2")?
+        .execute(params![kind, target])?;
+    Ok(())
+}
+
+fn remove_unneeded(
+    tx: &Transaction<'_>,
+    blobs: &BlobStore,
+    hash: &str,
+    role: i64,
+) -> Result<(), StoreError> {
+    let hash = ContentHash::from_str(hash)?;
+    if !is_referenced(tx, hash, role)? {
+        gone(fs::remove_file(if role == ROLE_BLOB {
+            blobs.blob_path(hash)
+        } else {
+            blobs.thumb_path(hash)
+        }))?;
+    }
+    Ok(())
 }
 
 impl ShelfStore {
@@ -210,7 +272,7 @@ pub(crate) fn erase_in_tx(
          FROM blob_refs WHERE item_seq = ?1",
     )?
     .execute(params![seq])?;
-    tx.prepare_cached("INSERT OR IGNORE INTO pending_erase VALUES ('files', ?1), ('pages', '')")?
+    tx.prepare_cached("INSERT OR IGNORE INTO pending_erase VALUES ('files', ?1), ('pages', ?1)")?
         .execute(params![id_str])?;
     tx.prepare_cached("DELETE FROM blob_refs WHERE item_seq = ?1")?
         .execute(params![seq])?;

@@ -430,7 +430,13 @@ async fn deleting_or_editing_at_the_source_mid_way_stops_the_transfer() {
     let (watch, _, at) = watcher(0.2);
     let (state, ()) = tokio::join!(linux.node.fetch_item(deleted, &watch), async {
         at.notified().await;
-        assert!(mac.store().erase_item(deleted, &SystemClock).unwrap());
+        assert_eq!(
+            mac.store()
+                .erase_item(deleted, &SystemClock)
+                .unwrap()
+                .erased,
+            1
+        );
     });
     assert_eq!(state, FetchState::Gone);
     assert_eq!(linux.partial_bytes(), 0, "neither can ever be completed");
@@ -562,7 +568,7 @@ async fn gone_from_one_device_is_not_gone_while_another_is_away() {
     linux.sync().await;
     // The phone holds the clip too, but away. The mac deleted it, and answers.
     phone.node.shutdown().await;
-    assert!(mac.store().erase_item(id, &SystemClock).unwrap());
+    assert_eq!(mac.store().erase_item(id, &SystemClock).unwrap().erased, 1);
     assert_eq!(linux.fetch(id).await, FetchState::Offline);
 
     linux
@@ -578,7 +584,13 @@ async fn gone_from_one_device_is_not_gone_while_another_is_away() {
 async fn deletes_cross_and_deleted_content_does_not() {
     let (mac, linux) = paired().await;
     let never_sent = mac.copy_text("deleted before linux ever synced");
-    assert!(mac.store().erase_item(never_sent, &SystemClock).unwrap());
+    assert_eq!(
+        mac.store()
+            .erase_item(never_sent, &SystemClock)
+            .unwrap()
+            .erased,
+        1
+    );
     let undone = mac.copy_text("deleted, then undone");
     let both = mac.copy_text("deleted after both have it");
     assert!(mac.store().hide_item(undone, &SystemClock).unwrap());
@@ -595,7 +607,10 @@ async fn deletes_cross_and_deleted_content_does_not() {
     assert!(linux.store().get_item(both).unwrap().is_some());
 
     // Deleted on the machine that received it: the one that made it hears about it.
-    assert!(linux.store().erase_item(both, &SystemClock).unwrap());
+    assert_eq!(
+        linux.store().erase_item(both, &SystemClock).unwrap().erased,
+        1
+    );
     linux.sync().await;
     assert_eq!(mac.store().get_item(both).unwrap(), None);
     let text = hash_bytes(b"deleted after both have it");
@@ -620,7 +635,7 @@ async fn deleting_a_clip_removes_the_file_that_was_fetched_for_it() {
     assert_eq!(linux.fetch(id).await, FetchState::Done);
     let copy = linux.fetched(id, 0, "report.pdf");
     assert!(copy.exists());
-    assert!(mac.store().erase_item(id, &SystemClock).unwrap());
+    assert_eq!(mac.store().erase_item(id, &SystemClock).unwrap().erased, 1);
     linux.sync().await;
     assert!(!copy.exists());
     assert!(path.exists(), "never the original");

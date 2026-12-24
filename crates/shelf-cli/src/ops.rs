@@ -14,7 +14,7 @@ use shelf_protocol::{
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreStats,
-    ingest::decode_text, ingest_clipboard_items,
+    Unfinished, ingest::decode_text, ingest_clipboard_items,
 };
 
 use crate::content::resolve_type;
@@ -578,21 +578,22 @@ impl ShelfOps<'_> {
         self.summary(&updated)
     }
 
-    /// Erases an item, and any export of it. Returns its ID.
-    pub fn delete(&mut self, target: &str) -> Result<String, CmdError> {
+    /// Erases an item, and any export of it. Returns its ID, and why traces of it are still on disk
+    /// if some are.
+    pub fn delete(&mut self, target: &str) -> Result<(String, Option<Unfinished>), CmdError> {
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
             return Err(denied("agents may not delete clips (Shelf settings)"));
         }
         let item = self.resolve_item(target, &policy)?;
-        let _ = self.store.erase_item(item.id, self.clock)?;
+        let report = self.store.erase_item(item.id, self.clock)?;
         files::sweep_exports(self.store, &self.data_dir, self.clock.now_unix_ms());
         self.record(AgentAction::Delete, Some(item.id), None);
         let _ = notify_listener(
             &self.data_dir,
             &ShelfNotifyEvent::ItemDeleted { item_id: item.id },
         );
-        Ok(item.id.to_string())
+        Ok((item.id.to_string(), report.unfinished))
     }
 
     /// Returns store health, Accessibility status, live clipboard generation, and active policy.

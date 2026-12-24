@@ -9,11 +9,11 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
-    StoreError, ingest_clipboard_items,
+    EraseReport, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore,
+    StoreConfig, StoreError, ingest_clipboard_items,
 };
 use shelf_core::{Clock, PrivacyPolicy};
-use shelf_protocol::{ClipItem, DeviceId, SyncOp, SyncOpKind};
+use shelf_protocol::{ClipItem, DeviceId, ItemId, SyncOp, SyncOpKind};
 
 pub(crate) fn open(dir: &Path, device: &str) -> ShelfStore {
     ShelfStore::open(&StoreConfig::new(dir.to_path_buf()), DeviceId::new(device)).unwrap()
@@ -69,6 +69,15 @@ pub(crate) fn capture(
         IngestOutcome::Stored { item, .. } => *item,
         other => panic!("not stored: {other:?}"),
     }
+}
+
+/// Erases a clip and expects nothing to be left over.
+pub(crate) fn erase(store: &mut ShelfStore, id: ItemId, clock: &dyn Clock) {
+    let done = EraseReport {
+        erased: 1,
+        unfinished: None,
+    };
+    assert_eq!(store.erase_item(id, clock).unwrap(), done);
 }
 
 /// Sends everything after `cursor`, with its blobs and thumbnails, as the sync engine does.

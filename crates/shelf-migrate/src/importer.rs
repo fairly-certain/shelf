@@ -844,7 +844,7 @@ mod tests {
         // An imported clip that was erased does not come back with the next import, and neither do
         // its files.
         let id = imgs.items[0].id;
-        assert!(store.erase_item(id, &clock).unwrap());
+        assert_eq!(store.erase_item(id, &clock).unwrap().erased, 1);
         let left = |name: &str| dir_size_bytes(&dst.path().join(name));
         let kept = (left("blobs"), left("thumbs"));
         let report3 = migrate_paste_backup(&cfg, &clock).unwrap();

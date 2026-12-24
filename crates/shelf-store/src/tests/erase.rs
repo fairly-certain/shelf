@@ -4,11 +4,14 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
+use std::time::Duration;
 
 use super::{
-    capture, files_containing, files_under, open, png, rename, rep, send, text, try_capture, write,
+    capture, erase, files_containing, files_under, open, png, rename, rep, send, text, try_capture,
+    write,
 };
-use crate::{IngestOptions, IngestSourceApp, ShelfStore};
+use crate::schema::BUSY_WAIT;
+use crate::{EraseReport, IngestOptions, IngestSourceApp, ShelfStore, Unfinished};
 use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery};
 use shelf_protocol::{ClipItem, ItemId, SyncOpKind};
 
@@ -133,8 +136,8 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
 
     for id in [words.id, image.id] {
         assert!(a.hide_item(id, &clock).unwrap());
-        assert!(a.erase_item(id, &clock).unwrap());
-        assert!(!a.erase_item(id, &clock).unwrap());
+        erase(&mut a, id, &clock);
+        assert_eq!(a.erase_item(id, &clock).unwrap().erased, 0);
         assert_eq!(a.get_item(id).unwrap(), None);
     }
     assert_clean(dir_a.path(), &traces);
@@ -174,7 +177,7 @@ fn a_delete_that_overtakes_its_clip_keeps_it_out() {
     let mut a = open(dir_a.path(), "mac");
     let (words, _) = plant(&mut a, &clock, &png(1));
     let insert = a.sync_ops_since(0, 1).unwrap().remove(0);
-    a.erase_item(words.id, &clock).unwrap();
+    erase(&mut a, words.id, &clock);
     let delete = a.sync_ops_since(0, 10).unwrap().pop().unwrap();
     assert!(matches!(delete.1.kind, SyncOpKind::TombstoneItem { .. }));
 
@@ -209,9 +212,9 @@ fn a_file_two_clips_share_goes_with_the_last_of_them() {
     let shared = plain.representations[0].blob_hash;
     assert_eq!(rich.representations[0].blob_hash, shared);
 
-    store.erase_item(plain.id, &clock).unwrap();
+    erase(&mut store, plain.id, &clock);
     assert!(store.blobs().has_blob(shared));
-    store.erase_item(rich.id, &clock).unwrap();
+    erase(&mut store, rich.id, &clock);
     assert!(!store.blobs().has_blob(shared));
     assert_clean(dir.path(), &[CANARY.into()]);
 }
@@ -242,13 +245,9 @@ fn hiding_can_be_undone_silently_and_is_finished_after_a_restart() {
     let hidden_at = clock.now_unix_ms();
     drop(store);
     let mut store = open(dir.path(), "mac");
-    assert_eq!(
-        store
-            .erase_hidden_older_than(hidden_at - 1, &clock)
-            .unwrap(),
-        0
-    );
-    assert_eq!(store.erase_hidden_older_than(hidden_at, &clock).unwrap(), 1);
+    let mut erased_until = |ms| store.erase_hidden_older_than(ms, &clock).unwrap().erased;
+    assert_eq!(erased_until(hidden_at - 1), 0);
+    assert_eq!(erased_until(hidden_at), 1);
     assert_eq!(store.get_item(words.id).unwrap(), None);
     let last = store
         .sync_ops_since(sent_before, 10)
@@ -260,25 +259,142 @@ fn hiding_can_be_undone_silently_and_is_finished_after_a_restart() {
     assert!(matches!(last.kind, SyncOpKind::TombstoneItem { .. }));
 }
 
+fn queue(store: &ShelfStore) -> Vec<(String, String)> {
+    store
+        .conn
+        .prepare("SELECT kind, target FROM pending_erase")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
 #[test]
-fn an_erase_that_could_not_remove_a_file_is_finished_later() {
+fn an_erase_says_when_a_file_stays_and_removes_the_rest_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let blob = store
+        .blobs()
+        .blob_path(shelf_core::hash_bytes(CANARY.as_bytes()));
+    let outside = tempfile::tempdir().unwrap();
+    let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
+    rename(&blob, outside.path().join("aside"));
+    fs::create_dir(&blob).unwrap();
+
+    let report = store.erase_item(item.id, &clock).unwrap();
+    assert!(matches!(report.unfinished, Some(Unfinished::Failed(_))));
+    // The text is gone from the database and its log all the same.
+    assert_clean(dir.path(), &[CANARY.into()]);
+    let hash = item.representations[0].blob_hash.to_hex();
+    assert_eq!(queue(&store), [("blob".to_owned(), hash)]);
+
+    fs::remove_dir(&blob).unwrap();
+    rename(outside.path().join("aside"), &blob);
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert!(!blob.exists());
+}
+
+#[test]
+fn an_erase_says_when_someone_is_still_reading_and_finishes_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let reader = open(dir.path(), "mac");
+    store.conn.busy_timeout(Duration::from_millis(50)).unwrap();
+    capture(&mut store, &[vec![text("something to read")]], None, &clock);
+    let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
+    reader.conn.execute_batch("BEGIN").unwrap();
+    assert_eq!(reader.count_items(None).unwrap(), 2);
+
+    let report = store.erase_item(item.id, &clock).unwrap();
+    assert_eq!(report.erased, 1);
+    assert_eq!(report.unfinished, Some(Unfinished::InUse));
+    assert_eq!(store.get_item(item.id).unwrap(), None);
+    let again = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(again.unfinished, Some(Unfinished::InUse));
+
+    reader.conn.execute_batch("COMMIT").unwrap();
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert_eq!(queue(&store), []);
+    assert_clean(dir.path(), &[CANARY.into()]);
+}
+
+#[test]
+fn the_log_is_emptied_even_when_the_file_cannot_be_rewritten() {
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::new(1_766_586_000_000);
     let mut store = open(dir.path(), "mac");
     let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
-    let blob = store.blobs().blob_path(item.representations[0].blob_hash);
-    let aside = dir.path().join("aside");
-    rename(&blob, &aside);
-    fs::create_dir(&blob).unwrap();
-
-    assert!(store.erase_item(item.id, &clock).is_err());
-    assert_eq!(store.get_item(item.id).unwrap(), None);
-
-    fs::remove_dir(&blob).unwrap();
-    rename(&aside, &blob);
-    store.erase_hidden_older_than(0, &clock).unwrap();
-    assert!(!blob.exists());
+    store
+        .conn
+        .execute("INSERT INTO pending_erase VALUES ('vacuum', '')", [])
+        .unwrap();
+    // `VACUUM` attaches a database of its own, and SQLite allows ten.
+    for i in 0..10 {
+        let attach = format!("ATTACH ':memory:' AS extra{i}");
+        store.conn.execute_batch(&attach).unwrap();
+    }
+    let report = store.erase_item(item.id, &clock).unwrap();
+    assert!(matches!(report.unfinished, Some(Unfinished::Failed(_))));
     assert_clean(dir.path(), &[CANARY.into()]);
+    assert_eq!(queue(&store), [("vacuum".to_owned(), String::new())]);
+    for i in 0..10 {
+        let detach = format!("DETACH extra{i}");
+        store.conn.execute_batch(&detach).unwrap();
+    }
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+}
+
+/// The trigger stands in for another process whose erase commits while this one is emptying the
+/// log. That process may be killed before it can clean up, so its request must stay queued.
+#[test]
+fn finishing_one_erase_does_not_forget_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER other AFTER DELETE ON pending_erase WHEN old.kind = 'files' BEGIN
+                 INSERT INTO pending_erase VALUES ('pages', 'another clip');
+             END",
+        )
+        .unwrap();
+    erase(&mut store, item.id, &clock);
+    let other = ("pages".to_owned(), "another clip".to_owned());
+    assert_eq!(queue(&store), [other]);
+}
+
+/// The rewrite after an upgrade holds the write lock for longer than a write normally waits.
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the test outlasts the ordinary busy timeout"
+)]
+fn nothing_fails_while_the_file_is_rewritten() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let rewriting = open(dir.path(), "mac");
+    rewriting
+        .conn
+        .execute_batch("INSERT INTO pending_erase VALUES ('vacuum', ''); BEGIN IMMEDIATE")
+        .unwrap();
+    std::thread::scope(|scope| {
+        let capture = scope.spawn(|| {
+            let mut store = open(dir.path(), "mac");
+            capture(&mut store, &[vec![text("copied meanwhile")]], None, &clock);
+        });
+        std::thread::sleep(BUSY_WAIT + Duration::from_secs(1));
+        assert!(!capture.is_finished());
+        rewriting.conn.execute_batch("COMMIT").unwrap();
+    });
+    assert_eq!(rewriting.count_items(None).unwrap(), 1);
 }
 
 /// Many clips of many sizes, starred and copied again so that SQLite moves them between pages.
@@ -309,7 +425,7 @@ fn no_page_keeps_an_old_copy_of_an_erased_clip() {
     }
     let mut kept: BTreeSet<Vec<u8>> = (0..300).map(|i| body(i).0.into_bytes()).collect();
     for i in (0..300).filter(|i| i % 2 == 0 || i % 5 == 0) {
-        store.erase_item(ids[i], &clock).unwrap();
+        erase(&mut store, ids[i], &clock);
         kept.remove(body(i).0.as_bytes());
     }
     // The index drops the letters a word shares with the one before, so look for the endings.

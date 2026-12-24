@@ -18,6 +18,8 @@ use crate::db::migrate_schema;
 pub(crate) const SCHEMA_VERSION: i64 = 6;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
+/// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
+/// a large history each takes longer than [`BUSY_WAIT`], and a capture that gave up would be lost.
 const UPGRADE_WAIT: Duration = Duration::from_secs(120);
 /// `blob_refs.role` for a representation in `blobs/`.
 pub(crate) const ROLE_BLOB: i64 = 0;
@@ -44,14 +46,21 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
             apply_step_6(&tx, blobs)?;
         }
         tx.commit()?;
-        conn.busy_timeout(BUSY_WAIT)?;
-        return Ok(());
-    }
-    if has_unadopted_rows(conn)? {
+    } else if has_unadopted_rows(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         adopt_rows(&tx, blobs)?;
         tx.commit()?;
     }
+    let rewrite_ahead: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_erase WHERE kind = 'vacuum')",
+        [],
+        |r| r.get(0),
+    )?;
+    conn.busy_timeout(if rewrite_ahead {
+        UPGRADE_WAIT
+    } else {
+        BUSY_WAIT
+    })?;
     Ok(())
 }
 
@@ -554,9 +563,8 @@ mod tests {
         };
         assert!(readable());
         let mut store = open(dir.path());
-        store
-            .erase_hidden_older_than(1_000, &FakeClock::new(1_000))
-            .unwrap();
+        let report = store.erase_hidden_older_than(1_000, &FakeClock::new(1_000));
+        assert_eq!(report.unwrap().unfinished, None);
         assert!(!readable());
         assert_eq!(store.count_items(None).unwrap(), 299);
         check_index(&store.conn);

@@ -1612,7 +1612,7 @@ mod tests {
 
         // Erasing takes the item's own ops out of the journal and leaves only the deletion.
         clock.advance(1_000);
-        assert!(store.erase_item(id1, &clock).unwrap());
+        assert_eq!(store.erase_item(id1, &clock).unwrap().erased, 1);
         let after_delete = store.search(&ParsedQuery::parse("fairly"), 20, 0).unwrap();
         assert!(after_delete.items.is_empty());
         let ops = store.sync_ops_since(0, 50).unwrap();
@@ -1720,7 +1720,7 @@ mod tests {
 
         // Tombstone propagates cleanly.
         clock.advance(1_000);
-        assert!(store_a.erase_item(id, &clock).unwrap());
+        assert_eq!(store_a.erase_item(id, &clock).unwrap().erased, 1);
         let tomb_ops = store_a
             .sync_ops_for_peer_since(ops_from_a[0].0, None, 100)
             .unwrap();

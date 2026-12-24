@@ -71,7 +71,7 @@ impl ShelfStore {
         for (_, op) in ops {
             self.hlc = self.hlc.merge(now, &op.hlc);
         }
-        // The ops are applied. Files that could not go yet stay queued for the timer to retry.
+        // The ops are applied. What could not go yet stays queued, and every sync comes by here.
         drop(self.finish_erasing());
         Ok(outcome)
     }
