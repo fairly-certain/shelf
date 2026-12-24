@@ -713,7 +713,7 @@ impl ShelfOps<'_> {
         if let Ok(id) = ItemId::from_str(&digits) {
             return Ok(id);
         }
-        let found = self.store.ids_starting_with(&digits, 5)?;
+        let found = find(self.store, &digits, 5)?;
         match found.as_slice() {
             [] => Err(not_found(format!("no clip {given}"))),
             [id] => Ok(*id),
@@ -755,7 +755,9 @@ fn is_latest(target: &str) -> bool {
 }
 
 fn type_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
-    names.map(type_name).collect::<Vec<_>>().join(", ")
+    let mut names: Vec<&str> = names.map(type_name).collect();
+    names.dedup();
+    names.join(", ")
 }
 
 fn invalid(message: impl Into<String>) -> CmdError {

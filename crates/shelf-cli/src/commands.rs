@@ -289,16 +289,18 @@ fn label(item: &ItemSummary) -> String {
             || "(empty)".to_owned(),
             |rep| {
                 let bytes = usize::try_from(rep.byte_size).unwrap_or(usize::MAX);
-                format!("({}, {})", rep.uti, size(bytes))
+                format!("({}, {})", one_line(&rep.uti), size(bytes))
             },
         ),
     }
 }
 
-/// Clip text comes from anywhere, so control characters are dropped as well as line breaks.
+/// Clip text comes from anywhere, so control characters are dropped as well as line breaks, and
+/// so is what would hide or reorder the rest.
 fn one_line(text: &str) -> String {
     let mut out = String::new();
-    let words = text
+    let shown: String = text.chars().filter(|c| !is_trick(*c)).collect();
+    let words = shown
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty());
     let mut room = PREVIEW_CHARS;
@@ -317,6 +319,25 @@ fn one_line(text: &str) -> String {
         room -= length;
     }
     out
+}
+
+/// Characters nobody can see that hide text or turn its direction round. The two joiners are
+/// not among them: emoji, Persian and several Indian scripts need those.
+fn is_trick(c: char) -> bool {
+    matches!(
+        c,
+        '\u{ad}'
+            | '\u{61c}'
+            | '\u{180e}'
+            | '\u{200b}'
+            | '\u{200e}'
+            | '\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}'
+    )
 }
 
 fn age(then: u64, now: u64) -> String {
@@ -376,6 +397,9 @@ mod tests {
     fn previews_are_one_short_line_without_control_characters() {
         assert_eq!(one_line("a\n\tb  c"), "a b c");
         assert_eq!(one_line("\u{1b}[31mred\u{7}"), "[31mred");
+        // These reorder or hide text. Joiners stay, because emoji and Persian need them.
+        assert_eq!(one_line("a\u{202e}b\u{200b}c\u{e0041} \u{feff}"), "abc");
+        assert_eq!(one_line("👩\u{200d}💻"), "👩\u{200d}💻");
         let long = one_line(&"x".repeat(500));
         assert_eq!(long.chars().count(), PREVIEW_CHARS + 1);
         assert_eq!(
