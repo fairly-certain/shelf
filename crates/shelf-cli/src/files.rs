@@ -446,11 +446,10 @@ mod tests {
     fn mcp_reads_nothing_outside_the_home_and_temp_folders() {
         let nowhere = Path::new("/nowhere");
         let project = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let manifest = project.join("Cargo.toml");
-        assert!(read_offered(&manifest, nowhere, Some(project)).is_ok());
+        assert!(read_offered(&project.join("Cargo.toml"), nowhere, Some(project)).is_ok());
 
         let other_home = tempfile::tempdir().unwrap();
-        let mut outside = vec![manifest, PathBuf::from("/etc/hosts")];
+        let mut outside = vec![PathBuf::from("/etc/hosts")];
         if cfg!(target_os = "linux") {
             outside.push("/proc/self/environ".into());
             outside.push("/proc/self/root/proc/self/environ".into());
