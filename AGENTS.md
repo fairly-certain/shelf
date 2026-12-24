@@ -10,6 +10,7 @@
 - `shelf-core`: deterministic content recogniser, search query parser, dedup, secret filter, and op-log merge rules. Depends only on `shelf-protocol`. `#![forbid(unsafe_code)]`.
 - `shelf-store`: SQLite WAL + FTS5 + content-addressed Zstd blob store + WebP thumbnail cache + `sync_ops` journal. Depends on `shelf-protocol` and `shelf-core`. `#![forbid(unsafe_code)]`.
 - `shelf-platform`: portable OS traits + deterministic `fake` backend + target-gated OS adapters (`macos`, future `linux`). The only workspace crate permitted to contain `unsafe` FFI (`undocumented_unsafe_blocks = "deny"`).
+- `shelf-cli`: agent-first `shelf` CLI + `shelf mcp serve` stdio MCP server (Phase 4). Zero Rune/GUI deps, `#![forbid(unsafe_code)]`, bounded inline outputs, and explicit `AgentPolicy` privacy boundaries.
 - `shelf-migrate`: read-only importer for Setapp Paste backups/live stores. Never mutates source DBs.
 - `shelf-desktop`: Anomaly Rune native UI binary. `#![forbid(unsafe_code)]`. Never imports `tokio` or `iroh` directly into the default v1 graph.
 

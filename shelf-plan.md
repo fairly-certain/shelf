@@ -1,37 +1,33 @@
 # Shelf Architecture & Implementation Plan
 
 **Suite owner:** Fairly Certain (`fairly-certain/shelf`)
-**First target:** macOS native bottom-edge clipboard shelf replacing Setapp Paste (`7.0.4`)
+**First target:** macOS native bottom-edge clipboard shelf + agent-first CLI/MCP replacing Setapp Paste (`7.0.4`)
 **Long-term scope:** Linux desktop shelf + sovereign E2EE cross-device clipboard sharing across macOS, Linux, iOS, and Android (no central cloud account required).
 
 ---
 
-## 1. Baseline Audit & Verified Paste Backup
+## 1. Baseline Audit & Verified Paste Migration
 
-Paste (`com.wiheads.paste-setapp`, version `7.0.4`) was audited and backed up online on `2026-12-24`:
+Paste (`com.wiheads.paste-setapp`, version `7.0.4`) was audited, backed up, uninstalled (`~2.4 GB` disk and `~252 MB` RAM reclaimed), and migrated into `~/Library/Application Support/dev.fairlycertain.shelf` on `2026-12-24`:
 
-| Metric | Observed Paste.app | Shelf Target |
-|---|---|---|
-| Live memory (RSS) | **~252 MB** (`251,920 KB`) | **< 20 MB idle / < 45 MB open** |
-| Disk footprint | **~2.35 GB** (`1.13 GB` SQLite + `1.22 GB` external blobs) | **~300–500 MB** (deduped Zstd blobs + compact WebP thumbs) |
-| Search latency (23k items) | Noticeable Core Data lag | **< 5 ms** (SQLite FTS5 + warm metadata ring) |
-| Open latency | Slow wake | **< 16 ms** (single Metal frame) |
-| Telemetry / CloudKit | PostHog, CloudKit, 65k `ACHANGE` rows (even with Sync off) | **Zero telemetry, zero third-party cloud** |
+| Metric | Old Paste.app | Migrated Shelf (Measured) | Target |
+|---|---|---|---|
+| SQLite database size | `1,129 MB` | **`52.6 MB`** (`21.5×` smaller) | `< 80 MB` |
+| Total disk footprint | `2.49 GB` | **`1.35 GB`** (`1.07 GB` lossless PNG originals kept) | Compact CAS |
+| Open shelf / newest 50 | Core Data lag | **`0.029 ms` p50** (`0.035 ms` p99) | `< 1 ms` |
+| FTS5 search (23k items) | Noticeable lag | **`0.18–3.59 ms` p50** (`4.18 ms` p99 on 3,965 hits) | `< 5 ms` |
+| Live memory (RSS) | `~252 MB` | Measured in Phase 5 | `< 20 MB` idle / `< 45 MB` open |
+| Telemetry / CloudKit | PostHog, CloudKit, 65k `ACHANGE` rows | **Zero telemetry, zero third-party cloud** | Zero |
 
-### Verified Backup (`~/Backups/paste-setapp-2026-12-24`)
-- Final pre-uninstall consistent SQLite online snapshot (`PRAGMA integrity_check == ok`, SHA-256 `789ced49...`, Paste uninstalled and `~2.4 GB` reclaimed on `2026-12-24`).
-- **23,095 items** (`2025-12-24` to `2026-12-24`): text/code (`ZRAWTYPE=5`), links (`4`, whose SQLite previews alone took `936 MB`), images (`1`), files (`3`), colours (`2`), and misc (`0`).
-- **113 source applications** (`ZAPPLICATIONENTITY`: bundle ID, name, accent colour, PNG icon).
-- **1,433 external blob references**, `0` missing (`1,720` files copied, `1.36 GB`).
-- **100% of all 23,096 payload rows decoded cleanly** (`12,768` raw deflate + JSON, `4,985` Apple LZFSE + binary plist, `4,691` binary plist, `650` JSON, `2` raw deflate + other, `0` unknowns).
-- Preferences backed up (`com.wiheads.paste-setapp.plist`): toggle `⌘⇧B`, ignored apps `com.apple.Passwords` + `com.apple.keychainaccess`, menu bar icon off, sound effects off, bottom frame `1800 × 332 pt`.
-- **v1 scope decision:** Skip multi-folder pinboards in v1; ship a simple **Saved / Starred** toggle (`⌘S`) and `Saved` filter chip while keeping the schema extensible.
+### Verified Backup (`~/Backups/paste-setapp-2026-12-24`) & Migrated Store
+- **23,095 / 23,095** active items migrated with `0` decode errors, `PRAGMA integrity_check == ok`, `0` missing blobs across `37,792` deduplicated Zstd blobs, `113` source apps with compact `64×64` WebP icons, and `2,167 / 2,167` raster images with `<= 480 px` WebP thumbnails (`+ 1` inline SVG).
+- **v1 UI scope decision:** Skip multi-folder pinboards in v1; ship a simple **Saved / Starred** toggle (`⌘S`) and `Saved` filter chip while keeping the schema extensible.
 
 ---
 
 ## 2. Suite-Aligned Layered Architecture
 
-Shelf follows the exact crate-layering, pin-hygiene, and key-custody principles used across `somewhere`, `somewhere-desktop`, `plugged-in`, and `plugged-in-desktop`.
+Shelf follows the exact crate-layering, pin-hygiene, agent-first CLI/MCP, and key-custody principles used across `somewhere`, `somewhere-desktop`, `plugged-in`, and `plugged-in-desktop`.
 
 ```mermaid
 flowchart TD
@@ -40,15 +36,20 @@ flowchart TD
     DESKTOP --> PLAT["shelf-platform (OS traits + fake + macOS / Linux adapters)"]
     DESKTOP --> PROTO["shelf-protocol (ItemId, DeviceId, Hlc, ContentHash, SyncOp, BlobOffer)"]
 
+    CLI["shelf-cli (`shelf` CLI + `shelf mcp serve` stdio MCP)"] --> STORE
+    CLI --> PLAT
+    CLI --> CORE
+    CLI --> PROTO
+
     MIG["shelf-migrate (read-only Paste.app importer CLI)"] --> STORE
     MIG --> CORE
     MIG --> PROTO
 
-    SYNC["shelf-sync (Phase 6: sovereign Iroh P2P E2EE sync, opt-in feature)"] --> STORE
+    SYNC["shelf-sync (Phase 7: sovereign Iroh P2P E2EE sync, opt-in feature)"] --> STORE
     SYNC --> CORE
     SYNC --> PROTO
 
-    MOBILE["mobile/ffi (Phase 7: UniFFI for iOS SwiftUI + Android Kotlin, separate workspace)"] --> SYNC
+    MOBILE["mobile/ffi (Phase 8: UniFFI for iOS SwiftUI + Android Kotlin, separate workspace)"] --> SYNC
     MOBILE --> STORE
     MOBILE --> CORE
     MOBILE --> PROTO
@@ -64,90 +65,129 @@ flowchart TD
 
 1. **`shelf-protocol` (leaf crate, zero OS/UI/SQLite/async deps, `#![forbid(unsafe_code)]`)**
    - Every item gets a globally unique **UUIDv7 `ItemId`**, **`DeviceId`**, **Hybrid Logical Clock (`Hlc`)**, and **BLAKE3 `ContentHash`** from Day 1.
-   - Defines `ContentKind`, `RepresentationMeta`, `SourceAppMeta`, `SyncOp` (insert, delete/tombstone, star/save, edit title), and lazy bulk transfer frames (`BlobOffer` / `BlobRequest` / `BlobChunk` mirroring `plugged-in`'s lazy clipboard model).
-   - Shared verbatim by macOS, Linux, iOS, Android, CLI, and sync without schema rewrites later.
+   - Defines `ContentKind`, `ItemDetails`, `RepresentationMeta`, `SourceAppMeta`, `SyncOp` (insert, tombstone, set saved, set title), and lazy bulk transfer frames (`BlobOffer` / `BlobRequest`).
 2. **`shelf-core` (pure domain logic, `#![forbid(unsafe_code)]`)**
-   - Deterministic content recogniser: colours (`#hex`, `rgb()`, `hsl()`, `oklch()`), URLs, files, images/SVG, code & structured formats (Rust, TS/JS, Python, Swift, SQL, JSON, YAML, TOML, Shell, Diff, HTML/CSS, Markdown, stack traces), plus quick-token detectors (UUID, JWT, IP, email, Unix timestamp).
-   - Search query parser (`app:arc`, `type:image`, `is:saved`, prefix/substring/fuzzy ranking).
-   - Privacy filter (ignored bundle IDs + `org.nspasteboard.ConcealedType` / `TransientType` / `AutoGeneratedType`).
-   - Deterministic op-log merge & tombstone conflict resolution for future multi-device sync.
+   - Deterministic content recogniser: colours (`#hex`, `0xhex`, `rgb()`, `hsl()`, `oklch()`), URLs, files, images/SVG, 16 code/structured languages, and plain-text token hints.
+   - Search query parser (`app:`, `type:`, `is:saved`, `-term`, `"phrase"`, safe FTS5 compiler).
+   - Privacy filter (ignored bundle IDs + `org.nspasteboard.ConcealedType` / `TransientType` / `AutoGeneratedType`) + agent access policy.
+   - Deterministic HLC op-log merge rules for future multi-device sync.
 3. **`shelf-store` (SQLite WAL + FTS5 + CAS blobs + WebP thumbs, `#![forbid(unsafe_code)]`)**
-   - `history.sqlite` holds lightweight searchable metadata + FTS5 index (`cache_size = -4000`, bounded `mmap_size`, ~15–30 MB for 23k items).
-   - Heavy payloads (images, RTF, HTML) live outside SQLite in a deduplicated Zstd content-addressed store (`blobs/ab/cdef...zst`).
-   - Pre-sized WebP card thumbnails (`thumbs/<hash>.webp`, max `480 px`) prevent decoding full 4K screenshots on scroll.
-   - Append-only `sync_ops` table records local mutations (`Insert`, `Tombstone`, `SetSaved`) from Day 1 so enabling Phase 6 P2P sync requires zero database rebuild.
+   - `history.sqlite` holds searchable metadata + external-content FTS5 (`cache_size = -4096`, `32 MiB` bounded mmap).
+   - Heavy payloads live outside SQLite in a deduplicated Zstd content-addressed store (`blobs/ab/cdef...zst`).
+   - Compact WebP thumbnails (`thumbs/<hash>.webp`, `<= 480 px`) prevent decoding 4K screenshots during scrolling.
+   - Append-only `sync_ops` table records local mutations from Day 1 so enabling Phase 7 P2P sync requires zero DB rebuild.
+   - Lightweight `agent_audit` table (Phase 4) records agent reads/writes for visibility and accountability.
 4. **`shelf-platform` (OS traits + isolated `unsafe` leaf)**
    - Portable traits: `ClipboardObserver`, `ClipboardWriter`, `ActiveAppProvider`, `PasteInjector`, `DisplayGeometry`, `FilePreviewer`.
    - Ships a deterministic in-memory `fake` backend for unit and headless UI tests.
-   - **macOS (Phase 3)**: `NSPasteboard` change-count watcher (~200 ms, zero-alloc when idle), multi-UTI capture, `NSWorkspace.frontmostApplication`, `CGEventPost` synthetic `⌘V` (with graceful copy-only fallback without Accessibility), active display bottom-edge geometry, QuickLook thumbnails.
-   - **Linux (Phase 5)**: Wayland `zwlr_data_control_manager_v1` / `ext_data_control_v1` + X11 `XFixes` watcher, `xdg-desktop-portal` GlobalShortcuts (via Rune), `.desktop` app metadata, paste injection via EIS / Wayland virtual keyboard or copy-only fallback.
-5. **`shelf-desktop` (Anomaly Rune UI, `#![forbid(unsafe_code)]`)**
-   - Pins the exact `fairly-certain/rune` rev (`74553320438908d3983694841e008238b77042cc`) used by `somewhere-desktop` and `plugged-in-desktop` so Ohm's shared `~/.cache/ohm-build-dir` reuses compiled Rune artefacts directly.
-   - Accessory process (`ActivationPolicy::Accessory` / `LSUIElement`, optional `rune::tray` icon), borderless bottom-edge shelf with `WindowBackdrop::Blur`, global hotkey (`⌘⇧B`), virtualised horizontal card strip, `rune-highlights` code previews, drag-out (`rune::drag_out`), subtle haptics (`rune::haptics`), and headless `--snap` / `--tree` QA scenes.
-   - Wires Rune's `on_rest`, `on_active_trim`, and `on_memory_warning` hooks plus a strict `GpuBudget` on `ImageCache` so textures and caches drop cleanly seconds after the shelf closes.
-6. **`shelf-sync` (Phase 6) & `mobile/` (Phase 7)**
-   - Kept out of the default v1 desktop Cargo graph (just like `somewhere-desktop/mobile/ffi`) so local macOS compiles stay instant and zero `tokio`/`iroh` code bloats v1.
-   - **Sovereign E2EE P2P sync**: reuses Fairly Certain's key-custody model (hardware-bound `P-256` Secure Enclave / Android StrongBox / macOS Keychain + `Ed25519` peer identity + `iroh` QUIC transport + `postcard` wire framing).
-   - **Lazy bulk transfer**: eagerly syncs compact metadata + tiny thumbnails (~10 KB) across paired devices; pulls heavy full-res images/files on demand so phones do not burn battery or storage syncing gigabytes of desktop screenshots.
-   - **Device-origin badges & privacy**: cards show which device copied an item (Mac, Linux, iPhone, Android); concealed/password items are strictly `local_only` and never enter `sync_ops`.
+   - Loop-prevention marker UTI (`dev.fairlycertain.shelf.internal`) stamped on Shelf/agent clipboard writes so the live watcher never double-records its own writes.
+   - **macOS (Phase 3)**: `NSPasteboard` change-count watcher (~200 ms, zero-alloc idle), multi-UTI capture & write-back, `NSWorkspace.frontmostApplication`, `CGEventPost` synthetic `⌘V` (with graceful copy-only fallback without Accessibility), active display bottom-edge geometry, QuickLook thumbnails.
+   - **Linux (Phase 6)**: Wayland `ext_data_control_v1` / `zwlr_data_control_manager_v1` + X11 `XFixes`, `xdg-desktop-portal` GlobalShortcuts, `.desktop` icons.
+5. **`shelf-cli` (`shelf` binary + `shelf mcp serve`, `#![forbid(unsafe_code)]`, Phase 4)**
+   - Zero Rune/GUI dependencies so agents get `< 5 ms` CLI invocations and a tiny stdio MCP server with zero network ports.
+   - Works directly over SQLite WAL even when `Shelf.app` is closed, AND pings a same-user `0600` Unix socket (`shelf.sock`) when `Shelf.app` is running so the visual shelf refreshes in `< 1 ms`.
+   - Designed for every local coding/research agent (Claude Code, Codex, Antigravity, Amp, OpenCode, T3 Code) with strict authority and token-size guardrails (see Section 3).
+6. **`shelf-desktop` (Anomaly Rune UI, `#![forbid(unsafe_code)]`, Phase 5)**
+   - Exact `fairly-certain/rune` rev (`74553320438908d3983694841e008238b77042cc`) shared with `somewhere-desktop` and `plugged-in-desktop` for Ohm build-cache reuse.
+   - Accessory process (`ActivationPolicy::Accessory` / `LSUIElement`), borderless bottom-edge translucent shelf (`WindowBackdrop::Blur`), global hotkey (`⌘⇧B`), virtualised horizontal card strip, `rune-highlights` code previews, agent provenance badges (`agent:claude`, `agent:codex`, etc.), drag-out, subtle haptics, `on_rest`/`on_active_trim`/`on_memory_warning` memory eviction, and headless `--snap`/`--tree` QA scenes.
+7. **`shelf-sync` (Phase 7) & `mobile/` (Phase 8)**
+   - Excluded from the default v1 desktop Cargo graph so macOS builds stay fast and tiny.
+   - Sovereign E2EE P2P sync over `iroh` + `postcard` + hardware-bound `P-256` / `Ed25519` device custody (`somewhere` ADR-006 + `plugged-in` lazy `BlobOffer`/`BlobRequest` transfer).
+   - `mobile/ffi` (UniFFI) + `mobile/ios` (SwiftUI + Share Extension / Pasteboard + Secure Enclave) + `mobile/android` (Kotlin + ClipboardManager + StrongBox/TEE).
 
 ---
 
-## 3. Memory & Performance Budget
+## 3. Agent-First Pasteboard Design
+
+Any local agent on the machine should be able to inspect recent copies, pull a copied screenshot or error trace into its workflow, or hand off generated text, code, links, images, or files back onto Shelf (and optionally straight onto the OS clipboard) without fighting the user or leaking secrets.
+
+### CLI & MCP Surface (`crates/shelf-cli`)
+
+| CLI command | MCP tool (`shelf mcp serve`) | Purpose |
+|---|---|---|
+| `shelf latest [--kind K] [--live] [--json]` | `shelf_latest` | Fetch newest item metadata (with `--live`, captures current OS pasteboard first even if `Shelf.app` is closed) |
+| `shelf list [--limit N] [--kind K] [--app A] [--saved] [--json]` | `shelf_list` | Paginated metadata list (`preview_text` bounded, never dumps raw binary blobs) |
+| `shelf search "<query>" [--limit N] [--json]` | `shelf_search` | Full FTS5 + inline filter search (`type:`, `app:`, `is:saved`, `-term`, `"phrase"`) |
+| `shelf get <id\|latest> [--uti U] [--out <path>] [--meta]` | `shelf_get` | Read full text (`<= 32 KiB` inline cap on MCP; `--out <path>` materialises large text, images, or binary blobs as a file path so agents inspect screenshots without blowing up tokens) |
+| `shelf put [--copy] [--save] [--title T] [--file P] [--agent A]` | `shelf_put` | Capture stdin or `--file` into Shelf (and live OS pasteboard if `--copy`), auto-classified and tagged with agent provenance (`source_app = "agent:<name>"`) |
+| `shelf copy <id\|latest> [--plain]` | `shelf_copy` | Promote an existing Shelf item onto the live OS pasteboard so the user can press `⌘V` immediately |
+| `shelf save <id>` / `shelf unsave <id>` / `shelf delete <id>` | `shelf_save` / `shelf_delete` | Organise or tombstone items cleanly |
+| `shelf status --json` / `shelf audit [--limit N]` | `shelf_status` | Store health, watcher status, Accessibility permission state, and recent agent read/write audit trail |
+
+### Agent Safety, Provenance & Wire Guardrails
+- **Zero-secret exposure:** Concealed/transient pasteboard markers and password managers (`com.apple.Passwords`, `com.apple.keychainaccess`, 1Password, Bitwarden, KeePassXC) are never captured into Shelf. Items marked `is_local_only` or matching `agent_blocked_bundles` are hidden from agent CLI/MCP reads by default.
+- **Explicit authority switches (`settings`):** Independently toggleable policy flags (`agent.allow_read`, `agent.allow_put`, `agent.allow_live_clipboard_write`, optional `agent.max_age_secs` read window).
+- **Clear visual provenance:** Items created by an agent record `source_app.bundle_id = "agent.<name>"` (from `--agent` or `SHELF_AGENT`), rendering a distinct agent badge on the card in `Shelf.app` so you always know which items came from an agent vs your own copies.
+- **No duplicate capture loops:** `shelf put --copy` and `shelf copy` stamp `dev.fairlycertain.shelf.internal` onto `NSPasteboard` and notify `Shelf.app` over `shelf.sock` (`0600`) so the watcher refreshes cleanly without re-ingesting the same payload twice.
+- **Token-safe responses & stable error codes:** Inline MCP responses stay bounded (`<= 32 KiB`, matching `somewhere`'s workspace MCP discipline), binary/image payloads always export to a file path rather than giant base64 strings, and errors return stable `SHELF_*` reason codes (`SHELF_NOT_FOUND`, `SHELF_POLICY_DENIED`, `SHELF_CLIPBOARD_UNAVAILABLE`, `SHELF_BLOB_TOO_LARGE`).
+
+---
+
+## 4. Memory & Performance Budget
 
 | Subsystem | Guardrail | Budget |
 |---|---|---|
 | Idle background shelf (hidden) | GPU textures & card caches evicted via `on_rest`/`on_active_trim`; zero-alloc clipboard poll | **12–20 MB RSS** |
 | Shelf open (scrolling 23k items) | Virtualised strip mounts only ~8–12 visible cards; `ImageCache` capped at `16 MB` `GpuBudget`; WebP thumbs `<= 480 px` | **30–45 MB RSS** |
-| SQLite WAL + FTS5 | Heavy payloads externalised to Zstd CAS; `PRAGMA cache_size = -4000` | **4–8 MB RSS** |
-| Instant search (23k+ items) | FTS5 indexed query on `rune::Latest` worker; UI never blocks | **< 5 ms p99** |
+| SQLite WAL + FTS5 | Heavy payloads externalised to Zstd CAS; `PRAGMA cache_size = -4096` | **4–8 MB RSS** |
+| Instant search (23k+ items) | Verified live at `0.18–3.59 ms` p50 on migrated DB | **< 5 ms p99** |
+| `shelf` CLI invocation | Zero GUI/Tokio deps; direct SQLite WAL + `shelf.sock` | **< 5 ms startup** |
 
 ---
 
-## 4. Implementation Phases & Testable Outcomes
+## 5. Implementation Phases & Testable Outcomes
 
-### Phase 0: Suite Repo Scaffold, Ohm Cache & Hygiene Gates (Current)
-- Create `/Users/micheal/Development/fairly-certain/shelf` with layered workspace crates, `rust-toolchain.toml` (`1.100.0`), Ohm-aware `Makefile`, `clippy.toml`, `.cargo/config.toml`, `.githooks/pre-commit`, and `scripts/check-rune-pins.py`.
-- **Testable outcome**: `RUSTUP_TOOLCHAIN=ohm make check` passes green across all 6 crates and `make snap` renders a baseline headless Rune PNG.
+### Phase 0: Suite Repo Scaffold, Ohm Cache & Hygiene Gates (Done — `cc88291`)
+- Layered workspace, `rust-toolchain.toml` (`1.100.0`), Ohm-aware `Makefile`, `clippy.toml`, `.githooks/pre-commit`, `check-rune-pins.py`, headless Rune smoke snap.
 
-### Phase 1: Protocol, Domain Recogniser & Storage Engine (`shelf-protocol` + `shelf-core` + `shelf-store`)
-- Implement `ItemId` (UUIDv7), `DeviceId`, `Hlc`, `ContentHash` (BLAKE3), `ContentKind`, `SyncOp`, and `BlobOffer`.
-- Implement rich deterministic content classifier (colours, URLs, files, images, code languages, structured tokens) and search query parser (`app:`, `type:`, `is:saved`).
-- Implement SQLite WAL + FTS5 schema, atomic durable writes, Zstd CAS blob store, bounded WebP thumbnailer, and `sync_ops` journal.
-- **Testable outcome**: Automated tests + 25,000-item benchmark prove `< 5 ms` p99 search, exact dedup, crash-safe writes, and bounded DB size.
+### Phase 1: Protocol, Domain Recogniser & Storage Engine (Done — `6fe43da`)
+- `shelf-protocol`, `shelf-core` (16-language code recogniser, Hex/RGB/HSL/OKLCH colours, links, files, image headers, token hints, FTS5 query parser, privacy policy, HLC merge), `shelf-store` (SQLite WAL + external-content FTS5 + Zstd CAS + WebP thumbs + `sync_ops`), 25k-item benchmark.
 
-### Phase 2: Lossless Paste.app Migration (`shelf-migrate`)
-- Build read-only importer reading `~/Backups/paste-setapp-2026-12-24` (or any Paste directory), decoding all 5 observed formats (including Apple LZFSE via `libcompression`), migrating all 23,086 items + 113 source apps + icons, deduplicating blobs, generating WebP thumbnails, and writing a verification audit report.
-- **Testable outcome**: Full run against `~/Backups/paste-setapp-2026-12-24` imports 100% of items with `0` decode errors, spot-check fidelity across all 6 `ZRAWTYPE`s, and measured disk shrinkage.
+### Phase 2: Lossless Paste.app Migration & Cutover Audit (Done — `1da551b`, `9f71776`)
+- Pure-Rust `shelf-migrate` (LZFSE + raw deflate + bplist + JSON), verified backup & uninstall of Paste, lossless migration of all `23,095` items + `113` apps + `2,167 / 2,167` raster thumbnails, independent Helium audit.
 
-### Phase 3: macOS Platform Bridge (`shelf-platform` macOS backend)
-- Implement `NSPasteboard` change-count watcher, multi-UTI reader, ignored-app + concealed/transient filter, `NSWorkspace` frontmost app + icon capture, `CGEventPost` paste-back (with copy-only fallback), active-display bottom-edge geometry, and QuickLook file thumbnails.
-- **Testable outcome**: Integration tests verify live capture of text/image/file, automatic skipping of concealed passwords and ignored apps, and lossless pasteboard round-trips.
+### Phase 3: macOS Platform Bridge (`crates/shelf-platform`) — Next
+- Define portable OS traits (`ClipboardObserver`, `ClipboardWriter`, `ActiveAppProvider`, `PasteInjector`, `DisplayGeometry`, `FilePreviewer`) + deterministic `FakePlatform`.
+- Implement macOS native adapter (isolated `unsafe` with `undocumented_unsafe_blocks = "deny"`):
+  - `NSPasteboard` change-count watcher (~200 ms poll, zero-alloc when idle), multi-UTI read/write, `dev.fairlycertain.shelf.internal` loop-prevention marker.
+  - Privacy filtering (`org.nspasteboard.ConcealedType` / `TransientType` / `AutoGeneratedType` + ignored bundle IDs).
+  - `NSWorkspace.frontmostApplication` bundle ID, localised name, and cached `64×64` WebP app icon.
+  - Paste-back engine: restore previous app focus and post synthetic `⌘V` via `CGEventPost` (graceful copy-only fallback if Accessibility permission is not yet granted).
+  - Active-display bottom-edge geometry resolver and QuickLook / `NSWorkspace` file metadata + thumbnails.
+- **Testable outcome**: Unit tests on `FakePlatform` + macOS integration tests verifying live multi-UTI capture, concealed/internal marker skipping, and lossless pasteboard round-trips.
 
-### Phase 4: macOS Rune Bottom Shelf UI, Packaging & Cutover (`shelf-desktop`)
-- Build borderless translucent bottom-edge shelf (`WindowBackdrop::Blur`, `ActivationPolicy::Accessory`), global `⌘⇧B` toggle, instant search bar + filter chips (`All`, `Saved`, `Text`, `Code`, `Links`, `Images`, `Files`, `Colours`), virtualised horizontal card strip with bespoke card designs, keyboard-first flow (`←`/`→`, `↩`, `⇧↩` plain text, `⌘1`–`⌘9`, `Space` quick preview, `⌘S` save/star, `⌘⌫` delete), drag-out, settings drawer, and idle memory eviction hooks (`on_rest`/`on_active_trim`/`on_memory_warning`).
-- Add `scripts/install-macos.sh` (ad-hoc / `Fairly Certain Dev` signing, `LSUIElement`, `Info.plist`, Launch at Login).
-- **Testable outcome**: Headless `--snap` scenes verify dark/light + every card kind; live run with the 23,086 migrated items hits `< 16 ms` open, `< 5 ms` search, `< 20 MB` idle RSS, and `< 45 MB` open RSS; `/Applications/Shelf.app` runs cleanly on login.
+### Phase 4: Agent-First CLI, Local IPC & Stdio MCP (`crates/shelf-cli`)
+- Add `AgentPolicy` + `agent_audit` table to `shelf-core` / `shelf-store`.
+- Implement `shelf` CLI binary (`latest`, `list`, `search`, `get`, `put`, `copy`, `save`, `delete`, `status`, `audit`) with `--json`, bounded inline outputs, file materialisation (`--out`), stdin/file capture, live pasteboard `--copy`/`--live`, and `SHELF_*` error codes.
+- Implement `shelf mcp serve` (stdio JSON-RPC MCP server exposing `shelf_latest`, `shelf_list`, `shelf_search`, `shelf_get`, `shelf_put`, `shelf_copy`, `shelf_save`, `shelf_status`).
+- Define lightweight `0600` local Unix socket notification protocol (`shelf.sock`) so CLI/MCP writes wake a running `Shelf.app` instantly while still working standalone when `Shelf.app` is closed.
+- Install `~/.local/bin/shelf` symlink and add a concise `SKILL.md` / CLI usage guide for local coding agents.
+- **Testable outcome**: End-to-end CLI & MCP stdio protocol tests verify live capture, `shelf put --copy` loop-free hand-off, binary image export via `--out`, policy enforcement (`SHELF_POLICY_DENIED` on blocked/local-only items), and `< 5 ms` warm search responses against the 23,095-item store.
 
-### Phase 5: Linux Desktop Support
+### Phase 5: macOS Anomaly Rune Bottom Shelf UI & Packaging (`crates/shelf-desktop`)
+- Build borderless translucent bottom-edge shelf (`WindowBackdrop::Blur`, `ActivationPolicy::Accessory`), global `⌘⇧B` toggle, instant search bar + filter chips (`All`, `Saved`, `Text`, `Code`, `Links`, `Images`, `Files`, `Colours`), virtualised horizontal card strip with bespoke renderers per `ContentKind` (including `rune-highlights` code colouring, full-card colour swatches, WebP image cards, file cards, link cards, and distinct agent-provenance badges).
+- Wire keyboard-first flow (`←`/`→`, `↩` paste, `⇧↩` plain text, `⌘1`–`⌘9`, `Space` quick preview, `⌘S` save/star, `⌘⌫` delete), drag-out (`rune::drag_out`), settings drawer (hotkey, ignored apps, agent access switches, menu bar toggle, launch at login), `shelf.sock` live listener, and idle memory eviction hooks (`on_rest`/`on_active_trim`/`on_memory_warning`).
+- Finalise `scripts/install-macos.sh` (installs `/Applications/Shelf.app` + `~/.local/bin/shelf`, `Fairly Certain Dev` signing, `LSUIElement`, Launch at Login).
+- **Testable outcome**: Headless `--snap` scenes verify dark/light + every card kind (including agent-contributed cards); live run against the 23,095-item DB hits `< 16 ms` open, `< 5 ms` search, `< 20 MB` idle RSS, and `< 45 MB` open RSS.
+
+### Phase 6: Linux Desktop Support
 - Add `shelf-platform` Linux adapter (Wayland `ext_data_control_v1`/`zwlr_data_control_manager_v1` + X11 `XFixes`, `.desktop` app icons, active display geometry) and `scripts/install-linux.sh`.
 - Add `make qa-remote` using Fairly Certain's Boat sandbox runner (`boat-desktop-qa.py`).
-- **Testable outcome**: `make qa-remote` passes Linux Rune UI smoke tests and live clipboard capture works on the Linux desktop box (`ssh maybe`).
+- **Testable outcome**: `make qa-remote` passes Linux Rune UI smoke tests, and `shelf` CLI/MCP + live clipboard capture work on `ssh maybe`.
 
-### Phase 6: Sovereign E2EE Cross-Device Sync (`shelf-sync`)
+### Phase 7: Sovereign E2EE Cross-Device Sync (`crates/shelf-sync`)
 - Implement opt-in `shelf-sync` over `iroh` + `postcard` + hardware-bound device custody (`P-256` / `Ed25519` pairing via `shelf://pair?...` or shared Fairly Certain device identity).
-- Sync `sync_ops` metadata + small thumbnails eagerly; fetch full blobs lazily on demand; keep `local_only` / concealed items strictly off the wire.
-- **Testable outcome**: Live Mac ↔ Linux bidirectional sync test verifies sub-second text sync, lazy image pull, offline catch-up via `Hlc` op-log, and zero leakage of concealed items.
+- Sync `sync_ops` metadata + compact thumbnails eagerly; pull heavy full-res blobs lazily on demand (`BlobOffer`/`BlobRequest`); keep `is_local_only` items strictly off the wire.
+- **Testable outcome**: Live Mac ↔ Linux bidirectional sync test verifies sub-second text/agent-snippet hand-off, lazy image pull, offline catch-up via HLC op-log, and zero leakage of local-only items.
 
-### Phase 7: iOS & Android Companion Apps (`mobile/`)
+### Phase 8: iOS & Android Companion Apps (`mobile/`)
 - Add excluded `mobile/ffi` workspace (`shelf-app-ffi` via UniFFI) wrapping `shelf-protocol`, `shelf-core`, `shelf-store`, and `shelf-sync`.
 - Add `mobile/ios` (SwiftUI + Share Extension / Pasteboard bridge + Secure Enclave signer) and `mobile/android` (Kotlin + ClipboardManager / Quick Settings tile + Keystore StrongBox/TEE signer), mirroring `somewhere-desktop/mobile/`.
 - **Testable outcome**: Paired iPhone / Android device exchanges text, links, and lazy images with macOS and Linux Shelf instances end-to-end encrypted.
 
 ---
 
-## 5. What's Next
+## 6. What's Next
 
-1. Confirm whether to quit and uninstall Setapp `Paste.app` now (verified backup is already secured at `~/Backups/paste-setapp-2026-12-24`).
-2. Confirm whether v1 keeps a simple **Saved / Starred** toggle (`⌘S`) instead of full multi-folder pinboards (with schema support kept clean if multi-boards are ever wanted later).
-3. Begin **Phase 1** (`shelf-protocol`, `shelf-core`, `shelf-store`) immediately once approved.
+1. Review the agent-first design (Section 3 & Phase 4) — confirm default agent permissions (e.g. read + put + live `--copy` all enabled by default for local same-user agents, or read + shelf-put enabled with live OS clipboard write opt-in?).
+2. Proceed into **Phase 3** (`shelf-platform` macOS native bridge) and **Phase 4** (`shelf-cli` + `shelf mcp serve`).
