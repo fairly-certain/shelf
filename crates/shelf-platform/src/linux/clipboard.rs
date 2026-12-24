@@ -24,11 +24,11 @@ use crate::{
     ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot, PlatformError,
 };
 
-/// How often a read starts again because another app copied in the middle of it.
-const READ_ATTEMPTS: usize = 3;
+/// How often a read is tried, when another app copies in the middle of it or nothing arrives.
+const READ_ATTEMPTS: usize = 2;
 
-/// The system clipboard. Safe to call from any thread; a stuck source app can hold a read for
-/// about five seconds per format, so do not read on the UI thread.
+/// The system clipboard. Safe to call from any thread. A stuck source app holds a read for about
+/// two seconds per format, twice over, so do not read on the UI thread.
 #[derive(Clone)]
 pub struct LinuxClipboard {
     memory: Arc<Mutex<Memory>>,
@@ -214,6 +214,7 @@ fn read_board(
     keys: &RandomState,
     last: &mut Seen,
 ) -> Result<Read, PlatformError> {
+    let mut failure = String::from("the clipboard kept changing while it was read");
     for _ in 0..READ_ATTEMPTS {
         let types = board.types();
         if types.is_empty() {
@@ -251,10 +252,12 @@ fn read_board(
             continue;
         }
         if read.is_empty() && !wanted.is_empty() {
-            return Err(PlatformError::Unavailable(format!(
+            // `xclip` cannot serve a large copy to Mutter and Shelf at once. The second try works.
+            failure = format!(
                 "the copied content did not arrive, or is over {} MB",
                 MAX_FORMAT_BYTES / (1024 * 1024)
-            )));
+            );
+            continue;
         }
 
         let formats: Vec<_> = read
@@ -278,9 +281,7 @@ fn read_board(
             is_internal: false,
         });
     }
-    Err(PlatformError::Unavailable(
-        "the clipboard kept changing while it was read".into(),
-    ))
+    Err(PlatformError::Unavailable(failure))
 }
 
 /// One item per file, with the other formats on the first. Everything else is a single item.
