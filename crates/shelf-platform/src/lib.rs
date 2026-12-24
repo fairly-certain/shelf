@@ -19,10 +19,21 @@ pub use linux::{
 #[cfg(target_os = "macos")]
 pub use macos::{MacClipboard, MacDisplayGeometry, MacPasteInjector, MacPlatform, MacWorkspace};
 pub use traits::{
-    ActiveAppBackend, ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
-    DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, MAX_REPRESENTATION_BYTES,
-    PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI, ShelfBounds,
+    ActiveAppBackend, ActiveAppInfo, CONCEALED_UTIS, ClipboardBackend, ClipboardRepresentation,
+    ClipboardSnapshot, DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo,
+    MAX_REPRESENTATION_BYTES, MissingReason, MissingRepresentation, PasteInjectorBackend,
+    PasteOutcome, SHELF_INTERNAL_UTI, ShelfBounds, is_concealed_uti,
 };
+
+/// Turns this process into the clipboard helper and exits, if it was started as one.
+///
+/// On macOS, reading the clipboard starts a second copy of the running executable for a moment, so
+/// that a stuck source app blocks that process and not Shelf. Every program that reads the
+/// clipboard must call this first in `main`, before parsing arguments. Elsewhere it does nothing.
+pub fn run_helper_if_requested() {
+    #[cfg(target_os = "macos")]
+    macos::helper::run_if_requested();
+}
 
 /// Errors produced by OS clipboard, focus, display, or Accessibility bridges.
 #[derive(Debug, Error)]
