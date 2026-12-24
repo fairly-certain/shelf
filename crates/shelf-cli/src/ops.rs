@@ -637,11 +637,8 @@ impl ShelfOps<'_> {
     fn blob(&self, item: &ClipItem, rep: &RepresentationMeta) -> Result<Vec<u8>, CmdError> {
         self.store.blobs().get_blob(rep.blob_hash)?.ok_or_else(|| {
             not_found(format!(
-                "the {} of clip {} ({} bytes) is not on this device; `shelf sync fetch {}` asks the others for it",
-                rep.uti,
-                item.id,
-                rep.byte_size,
-                rep.blob_hash.to_hex()
+                "the {} of that clip ({} bytes) is not on this device; `shelf sync fetch {}` asks the others for it",
+                rep.uti, rep.byte_size, item.id
             ))
         })
     }
@@ -1044,7 +1041,7 @@ pub(crate) mod tests {
             ops.copy(&id, false).unwrap_err(),
         ] {
             assert_eq!(err.exit_code(), 3);
-            assert!(err.message.contains("not on this device"));
+            assert!(err.message.contains(&format!("`shelf sync fetch {id}`")));
         }
         assert_eq!(bench.fake.change_count().unwrap(), 1);
     }
