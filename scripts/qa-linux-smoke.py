@@ -134,7 +134,7 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
 
         # 4. Run 1-tick headless watch smoke test.
         watch = subprocess.run(
-            [*base, "watch", "--interval-ms", "20", "--max-ticks", "2"],
+            [*base, "watch", "--interval-ms", "25", "--max-ticks", "2"],
             capture_output=True,
             text=True,
             timeout=15,
