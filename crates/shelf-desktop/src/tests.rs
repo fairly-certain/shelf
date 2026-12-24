@@ -1434,3 +1434,12 @@ fn hundreds_of_clips_arriving_at_once_leave_no_hole() {
     assert_eq!(rig.order(), true_order);
     assert_eq!(rig.selected(), chosen);
 }
+
+#[test]
+fn a_second_app_does_not_start_on_the_same_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = crate::only_app(dir.path()).unwrap();
+    assert!(crate::only_app(dir.path()).is_err());
+    drop(first);
+    assert!(crate::only_app(dir.path()).unwrap().is_some());
+}
