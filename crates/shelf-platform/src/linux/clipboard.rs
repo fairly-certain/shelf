@@ -16,8 +16,8 @@ use crate::linux::holder;
 use crate::linux::marks::{self, Arrival, Marks, Verdict};
 use crate::linux::mime::{
     CONCEALED_UTI, MIME_GNOME_FILES, MIME_TEXT, MIME_URI_LIST, SHELF_INTERNAL_MIME, UTI_FILE,
-    UTI_TEXT, UTI_URL, formats_to_read, is_concealed, is_internal, mime_for_uti, parse_uri_list,
-    path_from_file_url,
+    UTI_SOURCE_URL, UTI_TEXT, UTI_URL, decode_source_url, formats_to_read, is_concealed,
+    is_internal, mime_for_uti, parse_uri_list, path_from_file_url, source_url_type,
 };
 use crate::linux::workspace::LinuxWorkspace;
 use crate::{
@@ -260,11 +260,16 @@ fn read_board(
         }
 
         let wanted = formats_to_read(&types);
-        let read: Vec<(&'static str, Vec<u8>)> = wanted
+        let mut read: Vec<(&'static str, Vec<u8>)> = wanted
             .iter()
             .filter_map(|(mime, uti)| Some((*uti, board.read(mime)?)))
             .filter(|(_, bytes)| !bytes.is_empty())
             .collect();
+        // Where it was copied from is worth nothing without what was copied.
+        let page = source_url_type(&types)
+            .filter(|_| !read.is_empty())
+            .and_then(|mime| board.read(mime))
+            .map(|bytes| decode_source_url(&bytes));
         // Another app may have copied since the types were listed, and its password would be stored
         // under the previous copy's types. Listing them again takes a round trip to the display
         // server, by which time a copy made before it has been counted.
@@ -285,12 +290,15 @@ fn read_board(
         }
 
         let key = board.marks().key;
-        let formats: Vec<Format> = read
+        let mut formats: Vec<Format> = read
             .iter()
             .map(|(uti, bytes)| (*uti, blake3::keyed_hash(&key, bytes)))
             .collect();
         let hashes = formats.iter().map(|&(_, hash)| hash);
         let verdict = board.marks().judge(arrival, &types, hashes);
+        if let Some(page) = &page {
+            formats.push((UTI_SOURCE_URL, blake3::keyed_hash(&key, page.as_bytes())));
+        }
         match verdict {
             Verdict::Ordinary => {}
             Verdict::Secret => {
@@ -311,6 +319,7 @@ fn read_board(
             return Ok((Read::default(), revision));
         }
         *last = formats;
+        read.extend(page.map(|page| (UTI_SOURCE_URL, page.into_bytes())));
         let read = Read {
             items: into_items(read),
             ..Read::default()
@@ -731,6 +740,57 @@ mod tests {
         // Copying the same thing again in full is a copy.
         desk.copy(X11App, rich);
         assert_eq!(desk.read_with(&mut last).items.len(), 1);
+    }
+
+    /// Chromium's and Firefox's own names and encodings for the page something was copied from.
+    #[test]
+    fn a_copy_from_a_browser_says_which_page() {
+        const PAGE: &str = "https://a.ie/p?q";
+        const CHROMIUM: Copy = &[
+            ("chromium/x-source-url", PAGE.as_bytes()),
+            ("text/plain", b"x"),
+        ];
+        const FIREFOX: Copy = &[
+            ("text/plain", b"x"),
+            ("text/x-moz-url-priv", b"h\0t\0t\0p\0:\0/\0/\0a\0"),
+        ];
+        for (copy, page) in [(CHROMIUM, PAGE), (FIREFOX, "http://a")] {
+            let (desk, mut last) = (Desk::new(), Vec::new());
+            desk.copy(X11App, copy);
+            let items = desk.read_with(&mut last).items;
+            assert_eq!(
+                items,
+                [[rep(UTI_TEXT, b"x"), rep(UTI_SOURCE_URL, page.as_bytes())]]
+            );
+            // Another app is not told where its user has been.
+            assert!(written(&items, "chromium/x-source-url").is_none());
+            assert!(written(&items, UTI_SOURCE_URL).is_none());
+            // Closing the browser leaves the words behind, which is not another copy.
+            desk.copy(GnomeAfterX11App, &[("text/plain", b"x")]);
+            assert_eq!(desk.read_with(&mut last), Read::default());
+        }
+        // An address on its own is not a clip.
+        let desk = Desk::new();
+        const LEFT: Copy = &[
+            ("text/plain", GONE),
+            ("chromium/x-source-url", b"https://a.ie/"),
+        ];
+        desk.copy(X11App, LEFT);
+        assert!(read_board(&desk, &mut Vec::new()).is_err());
+    }
+
+    /// Chromium marks what is copied in an Incognito window as a password.
+    #[test]
+    fn a_private_window_gives_nothing_away() {
+        let desk = Desk::new();
+        const PRIVATE: Copy = &[
+            (MIME_TEXT, b"x"),
+            ("chromium/x-source-url", b"https://a.ie/"),
+            HINT,
+        ];
+        desk.copy(X11App, PRIVATE);
+        assert_eq!(desk.read_now(), Read::concealed());
+        assert_eq!(desk.reads.get(), 0);
     }
 
     #[test]

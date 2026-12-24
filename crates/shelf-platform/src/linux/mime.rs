@@ -17,6 +17,11 @@ pub(crate) const MIME_GNOME_FILES: &str = "x-special/gnome-copied-files";
 pub(crate) const UTI_TEXT: &str = "public.utf8-plain-text";
 pub(crate) const UTI_FILE: &str = "public.file-url";
 pub(crate) const UTI_URL: &str = "public.url";
+/// The page something was copied from. Chromium's own name for it on macOS.
+pub(crate) const UTI_SOURCE_URL: &str = "org.chromium.source-url";
+/// The same on Linux: from Chromium (`ui/base/clipboard/clipboard_constants.h`), and from Firefox
+/// (`kURLPrivateMime`), which names the site and leaves the page out.
+const SOURCE_URLS: [&str; 2] = ["chromium/x-source-url", "text/x-moz-url-priv"];
 
 /// Encodings of one picture, best first. Apps offer the same picture in many of them, so only the
 /// first one offered is read.
@@ -106,6 +111,23 @@ pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)>
         }
     }
     wanted
+}
+
+/// The type to ask for the address of the page this was copied from, if a browser `offered` it.
+pub(crate) fn source_url_type(offered: &[String]) -> Option<&str> {
+    let mut names = SOURCE_URLS.into_iter();
+    names.find(|name| offered.iter().any(|o| o == name))
+}
+
+/// The address in what a browser gave for [`source_url_type`]. Firefox writes UTF-16.
+pub(crate) fn decode_source_url(bytes: &[u8]) -> String {
+    let is_utf16 = bytes.len().is_multiple_of(2) && bytes.get(1) == Some(&0);
+    if is_utf16 {
+        let units = bytes.as_chunks::<2>().0.iter();
+        String::from_utf16_lossy(&units.map(|u| u16::from_le_bytes(*u)).collect::<Vec<_>>())
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
 }
 
 /// The type GNOME asks for, to keep after the app that `offered` it has closed. It keeps one: text if
