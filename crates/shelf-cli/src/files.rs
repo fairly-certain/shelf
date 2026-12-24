@@ -73,24 +73,29 @@ fn read_open(file: File, path: &Path) -> Result<Vec<u8>, CmdError> {
 
 /// Reads a file an MCP caller named.
 ///
-/// The rule: an absolute path to a regular file, not itself a symlink, in the home folder or a temp
-/// folder. That leaves out the rest of the disk: `/etc`, `/proc`, `/run`, other people's files.
+/// The rule: an absolute path to a regular file, not itself a symlink, in the home folder, or in a
+/// temp folder and the user's own. That leaves out the rest of the disk: `/etc`, `/proc`, `/run`.
 /// Within those two, still refused are:
 ///
 /// - Shelf's own folder,
 /// - `~/Library`, `~/snap` and every hidden folder at the top of the home folder, where apps keep
 ///   their logins,
-/// - anything in a Git folder, because remotes and hooks hold tokens,
+/// - what a link in one of those hidden folders leads to, because dotfile managers keep the real
+///   `~/.netrc` or `~/.config/gh/hosts.yml` in an ordinary folder. See [`linked_from`],
+/// - folders called `.ssh`, `.config` and the like wherever they are ([`KEEPS_LOGINS`]),
+/// - what belongs to a Git or Mercurial repository, because remotes and hooks hold tokens. The
+///   checked-out files are fine,
 /// - names that start with a dot (`.env`) or `krb5cc` (Kerberos tickets, which live in `/tmp`).
 ///
 /// The path is judged as written, with symlinks resolved, and once more by the name the system gives
-/// the file that was really opened. Folders are compared by identity. So a link into `~/.ssh`, a
-/// `~/.ssh` that is itself a link (as dotfile managers make) and a folder swapped during the call
-/// all fail to get round it.
+/// the file that was really opened. Files and folders are compared by identity. So a link into
+/// `~/.ssh`, a `~/.ssh` that is itself a link and a folder swapped during the call all fail to get
+/// round it.
 ///
 /// It does not stop an agent that has its own shell or file tools, which can read those files and
-/// send the text, and it cannot know that an ordinary file such as `~/Documents/passwords.txt` is
-/// private. Hidden folders inside a project are readable, because agents work in some of them.
+/// send the text, and it cannot know that an ordinary file such as `~/Documents/passwords.txt`, or
+/// a copy of a key in `~/backup`, is private. Other hidden folders inside a project are readable,
+/// because agents work in some of them.
 pub fn read_offered(
     path: &Path,
     data_dir: &Path,
@@ -112,7 +117,8 @@ pub fn read_offered(
     let places = home
         .and_then(|home| Places::new(home, data_dir))
         .ok_or_else(|| refused(path, "the home folder could not be read"))?;
-    if let Some(why) = places.private(path).or_else(|| places.closed(&real)) {
+    let owner = fs::metadata(&real).map_err(cannot)?.uid();
+    if let Some(why) = places.private(path).or_else(|| places.closed(&real, owner)) {
         return Err(refused(path, why));
     }
 
@@ -120,13 +126,14 @@ pub fn read_offered(
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file =
         File::from(rustix::fs::open(&real, flags, Mode::empty()).map_err(|e| cannot(e.into()))?);
-    if !file.metadata().map_err(cannot)?.is_file() {
+    let opened = file.metadata().map_err(cannot)?;
+    if !opened.is_file() {
         return Err(bad_path(format!(
             "{} is not a regular file",
             path.display()
         )));
     }
-    if let Some(why) = places.closed(&opened_path(&file).map_err(cannot)?) {
+    if let Some(why) = places.closed(&opened_path(&file).map_err(cannot)?, opened.uid()) {
         return Err(refused(path, why));
     }
     read_open(file, path)
@@ -151,11 +158,39 @@ fn is_hidden(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
 }
 
-/// `.git`, and `project.git` as bare repositories are called.
-fn is_git_folder(name: &OsStr) -> bool {
-    name.to_ascii_lowercase()
-        .as_encoded_bytes()
-        .ends_with(b".git")
+/// Folders that hold keys and logins wherever they are, such as in a dotfiles repository or a copy
+/// of an old home folder.
+const KEEPS_LOGINS: [&str; 6] = [".ssh", ".aws", ".gnupg", ".kube", ".docker", ".config"];
+
+fn keeps_logins(folder: &Path) -> bool {
+    folder
+        .file_name()
+        .is_some_and(|name| KEEPS_LOGINS.iter().any(|n| name.eq_ignore_ascii_case(n)))
+}
+
+/// Whether this folder is a repository itself, not the checkout of one. A bare one can have any
+/// name, so it is known by what Git itself looks for.
+fn is_repository(folder: &Path) -> bool {
+    folder
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".hg"))
+        || (folder.join("HEAD").exists()
+            && folder.join("objects").is_dir()
+            && folder.join("refs").is_dir())
+}
+
+/// Adds what the links in an app's folder lead to. Two levels are enough for `~/.aws/credentials`
+/// and `~/.config/gh/hosts.yml`, and take well under a tenth of a second. Links to folders count
+/// only on the first (`~/.config/gh`): further in, tools link to the projects they work on.
+fn linked_from(folder: &Path, further_in: bool, found: &mut Vec<PathBuf>) {
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let path = entry.path();
+        match entry.file_type() {
+            Ok(kind) if kind.is_symlink() && (!further_in || path.is_file()) => found.push(path),
+            Ok(kind) if kind.is_dir() && !further_in => linked_from(&path, true, found),
+            _ => {}
+        }
+    }
 }
 
 /// What a file or folder is, whatever it is called. One folder can have several names: links, and
@@ -166,9 +201,9 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
 
 /// The folders [`read_offered`] goes by.
 struct Places {
-    /// Home and the temp folders.
-    open: HashSet<(u64, u64)>,
-    /// Folders inside those where apps keep keys and logins, with links followed.
+    home: Option<(u64, u64)>,
+    temp: HashSet<(u64, u64)>,
+    /// Where apps keep keys and logins, with links followed.
     private: HashSet<(u64, u64)>,
     shelf: Option<(u64, u64)>,
 }
@@ -178,16 +213,16 @@ impl Places {
         let home = fs::canonicalize(home).ok()?;
         // A hidden link back to home or above would otherwise make every file private.
         let above: Vec<_> = home.ancestors().filter_map(identity).collect();
-        let private = fs::read_dir(&home)
-            .ok()?
-            .flatten()
-            .filter(|e| {
-                let name = e.file_name();
-                is_hidden(&name) || name.eq_ignore_ascii_case("Library") || name == "snap"
-            })
-            .filter_map(|e| identity(&e.path()))
-            .filter(|found| !above.contains(found))
-            .collect();
+        let mut private = Vec::new();
+        for entry in fs::read_dir(&home).ok()?.flatten() {
+            let name = entry.file_name();
+            if is_hidden(&name) {
+                linked_from(&entry.path(), false, &mut private);
+            } else if !name.eq_ignore_ascii_case("Library") && name != "snap" {
+                continue;
+            }
+            private.push(entry.path());
+        }
         let temp = [
             PathBuf::from("/tmp"),
             PathBuf::from("/var/tmp"),
@@ -196,13 +231,13 @@ impl Places {
         // A service account's home can be `/`.
         let whole_disk = identity(Path::new("/"));
         Some(Self {
-            open: temp
+            home: identity(&home).filter(|home| Some(*home) != whole_disk),
+            temp: temp.iter().filter_map(|folder| identity(folder)).collect(),
+            private: private
                 .iter()
-                .chain([&home])
-                .filter_map(|folder| identity(folder))
-                .filter(|folder| Some(*folder) != whole_disk)
+                .filter_map(|path| identity(path))
+                .filter(|found| !above.contains(found))
                 .collect(),
-            private,
             shelf: identity(data_dir),
         })
     }
@@ -215,15 +250,18 @@ impl Places {
         {
             return Some("files with such a name often hold secrets");
         }
-        path.ancestors().skip(1).find_map(|folder| {
-            if folder.file_name().is_some_and(is_git_folder) {
+        let mut checked_out = false;
+        path.ancestors().find_map(|folder| {
+            // A worktree can sit inside the bare repository it came from.
+            checked_out = checked_out || folder.join(".git").exists();
+            if !checked_out && is_repository(folder) {
                 return Some("Git keeps tokens under there");
             }
-            let folder = identity(folder)?;
-            if Some(folder) == self.shelf {
+            let found = identity(folder)?;
+            if Some(found) == self.shelf {
                 Some("it is Shelf's own data")
-            } else if self.private.contains(&folder) {
-                Some("apps keep keys and logins under there")
+            } else if self.private.contains(&found) || keeps_logins(folder) {
+                Some("apps keep keys and logins there")
             } else {
                 None
             }
@@ -231,13 +269,19 @@ impl Places {
     }
 
     /// Why a file whose real path is `path` may not be read, if it may not.
-    fn closed(&self, path: &Path) -> Option<&'static str> {
+    fn closed(&self, path: &Path, owner: u32) -> Option<&'static str> {
         self.private(path).or_else(|| {
-            let inside = path
-                .ancestors()
-                .filter_map(identity)
-                .any(|folder| self.open.contains(&folder));
-            (!inside).then_some("it is outside the home and temp folders")
+            let around: Vec<_> = path.ancestors().filter_map(identity).collect();
+            if self.home.is_some_and(|home| around.contains(&home)) {
+                None
+            } else if !around.iter().any(|folder| self.temp.contains(folder)) {
+                Some("it is outside the home and temp folders")
+            } else if owner != rustix::process::geteuid().as_raw() {
+                // Everyone shares `/tmp`.
+                Some("it is someone else's")
+            } else {
+                None
+            }
         })
     }
 }
@@ -420,8 +464,7 @@ mod tests {
             root.path().join("home/code/app/.git/config"),
             root.path().join("home/code/app/gitdir/config"),
             plant("home/code/app/.git/modules/lib/config"),
-            // A bare repository keeps the same file, and macOS does not mind the case.
-            plant("home/code/lib.git/config"),
+            // macOS does not mind the case.
             plant("home/code/other/.GIT/config"),
             plant("home/snap/firefox/common/logins.json"),
             plant("tmp/krb5cc_1000"),
@@ -438,6 +481,71 @@ mod tests {
         assert!(read_offered(&shot, &data, None).is_err());
         assert!(read_offered(Path::new("tmp/shot.png"), &data, Some(&home)).is_err());
         assert!(read_offered(&root.path().join("tmp"), &data, Some(&home)).is_err());
+    }
+
+    /// Dotfile managers keep the real files in an ordinary folder and link to them one by one.
+    #[test]
+    fn mcp_refuses_the_real_file_behind_a_link_in_a_private_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        for (real, link) in [
+            ("dotfiles/netrc", ".netrc"),
+            ("dotfiles/ssh/.ssh/id_ed25519", ".ssh/id_ed25519"),
+            ("dotfiles/aws/credentials", ".aws/credentials"),
+            ("dotfiles/gh/hosts.yml", ".config/gh/hosts.yml"),
+            ("dotfiles/glab/config.yml", ".config/glab"),
+            ("stow/tools/.config/gh/hosts.yml", ".config/gh2/hosts.yml"),
+            // Nothing links to these, but the folder's name says enough.
+            ("stow/tools/.config/hub", ".local/state/a/b/c/hub"),
+            ("backup/.SSH/id_rsa", ".local/state/a/b/c/id_rsa"),
+        ] {
+            let (real, link) = (home.join(real), home.join(link));
+            write_atomic(&real, b"key").unwrap();
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            let to = if link.ends_with("glab") {
+                real.parent().unwrap()
+            } else {
+                &real
+            };
+            std::os::unix::fs::symlink(to, &link).unwrap();
+            let err = read_offered(&real, Path::new("/no"), Some(&home)).unwrap_err();
+            assert_eq!(err.code, WireErrorCode::PolicyDenied, "{}", real.display());
+        }
+        // Tools also link from deep inside their folders to the projects they work on.
+        let project = home.join("code/app");
+        write_atomic(&project.join("shot.png"), b"shot").unwrap();
+        fs::create_dir_all(home.join(".cache/tool/runs")).unwrap();
+        std::os::unix::fs::symlink(&project, home.join(".cache/tool/runs/app")).unwrap();
+        assert!(read_offered(&project.join("shot.png"), Path::new("/no"), Some(&home)).is_ok());
+    }
+
+    #[test]
+    fn mcp_knows_a_repository_by_what_is_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let plant = |relative: &str| {
+            let path = home.join(relative);
+            write_atomic(&path, b"content").unwrap();
+            path
+        };
+        let read = |path: &Path| read_offered(path, Path::new("/no"), Some(&home));
+        for repository in ["code/app/.bare", "repos/app", "code/app.git"] {
+            plant(&format!("{repository}/HEAD"));
+            plant(&format!("{repository}/refs/heads/main"));
+            plant(&format!("{repository}/objects/pack/a.pack"));
+            for private in ["config", "hooks/push"] {
+                let file = plant(&format!("{repository}/{private}"));
+                assert!(read(&file).is_err(), "{}", file.display());
+            }
+        }
+        assert!(read(&plant("code/app/.hg/hgrc")).is_err());
+
+        // A checkout may sit inside the repository it belongs to, or in a folder that is only
+        // named like one.
+        plant("code/app.git/feature/.git");
+        for ordinary in ["code/app.git/feature/shots/a.png", "sites/me.git/a.png"] {
+            assert!(read(&plant(ordinary)).is_ok(), "{ordinary}");
+        }
     }
 
     /// These tests plant their files under the temp folder, which is itself allowed, so home and
@@ -462,6 +570,21 @@ mod tests {
                 assert_eq!(err.code, WireErrorCode::PolicyDenied, "{}", path.display());
             }
         }
+    }
+
+    #[test]
+    fn mcp_reads_only_the_users_own_files_from_a_shared_temp_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let shared = tempfile::tempdir().unwrap();
+        let path = fs::canonicalize(shared.path()).unwrap().join("shot.png");
+        write_atomic(&path, b"shot").unwrap();
+        let places = Places::new(home.path(), Path::new("/no")).unwrap();
+        let me = fs::metadata(&path).unwrap().uid();
+        assert_eq!(places.closed(&path, me), None);
+        assert!(places.closed(&path, me + 1).is_some());
+        // A container may leave root's files in a project.
+        let places = Places::new(path.parent().unwrap(), Path::new("/no")).unwrap();
+        assert_eq!(places.closed(&path, me + 1), None);
     }
 
     /// Swaps a folder with a link to `~/.ssh` as fast as it can while the file in it is read.
