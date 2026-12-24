@@ -1,185 +1,316 @@
-//! Visual design tokens, sRGB-correct translucent dark/light palettes, syntax highlighting
-//! colours, and human-friendly formatting helpers for Shelf.
+//! Every size, space, radius, colour and type style Shelf uses, and how people-facing numbers are
+//! written. Views take their values from here. A test fails on a literal anywhere else.
 //!
-//! Note: `rune::Color { r, g, b, a }` stores linear RGB; always construct colours with
-//! `Color::srgb` / `Color::srgb_u8` / `Color::srgba_u8` so hex values render accurately on Metal.
+//! `rune::Color` stores linear RGB, so colours are always built with `Color::srgb`.
 
-use rune::Color;
+use rune::{Color, Cx, TextStyle};
 use rune_highlights::Token;
+use shelf_protocol::ColourMeta;
 
-/// Bottom-docked shelf height in logical points (matches classic full-width shelf ergonomics).
+// Space. Things that belong together sit SNUG or NEAR. Groups are at least twice as far apart.
+pub(crate) const SNUG: f32 = 4.0;
+pub(crate) const NEAR: f32 = 8.0;
+pub(crate) const APART: f32 = 16.0;
+/// From the panel's edge to its content.
+pub(crate) const EDGE: f32 = 20.0;
+/// From a card's edge to everything on it.
+pub(crate) const INSET: f32 = 16.0;
+/// Between cards.
+pub(crate) const CARD_GAP: f32 = 10.0;
+
+// Radius.
+pub(crate) const PANEL_RADIUS: f32 = 16.0;
+pub(crate) const CARD_RADIUS: f32 = 12.0;
+pub(crate) const CONTROL_RADIUS: f32 = 6.0;
+/// The ring around the selected card, and the air between them.
+pub(crate) const RING: f32 = 2.0;
+pub(crate) const RING_GAP: f32 = 2.0;
+
+// Sizes.
+/// Height of the shelf docked at the bottom of the display.
 pub(crate) const SHELF_HEIGHT: f32 = 336.0;
+/// Height of the panel while a preview is open above the shelf.
+pub(crate) const PREVIEW_HEIGHT: f32 = 700.0;
+/// The least room above the shelf worth putting a preview in.
+pub(crate) const PREVIEW_ROOM: f32 = 120.0;
+/// Text in a preview stops here, so lines stay readable on a wide display.
+pub(crate) const PREVIEW_MEASURE: f32 = 860.0;
 /// Default desktop preview window width in logical points.
 pub(crate) const DEFAULT_WIDTH: f32 = 1360.0;
-/// Width of each clipboard card in the horizontal strip.
-pub(crate) const CARD_WIDTH: f32 = 252.0;
-/// Height of each clipboard card in the horizontal strip.
-pub(crate) const CARD_HEIGHT: f32 = 244.0;
-/// Horizontal spacing between cards.
-pub(crate) const CARD_GAP: f32 = 12.0;
-/// Corner radius for cards.
-pub(crate) const CARD_RADIUS: f32 = 14.0;
+/// Size of the bar that says one line after the shelf has gone.
+pub(crate) const NOTICE_WIDTH: f32 = 440.0;
+pub(crate) const NOTICE_HEIGHT: f32 = 52.0;
+pub(crate) const BAR_HEIGHT: f32 = 28.0;
+/// Above and below the text in the search box, which makes it as tall as the bar.
+pub(crate) const SEARCH_PAD: f32 = 5.0;
+pub(crate) const SEARCH_WIDTH: f32 = 300.0;
+/// The search box never takes more of the bar than this, however large the text.
+pub(crate) const SEARCH_SHARE: f32 = 0.35;
+pub(crate) const SETTINGS_WIDTH: f32 = 520.0;
+pub(crate) const SETTING_HEIGHT: f32 = 40.0;
+pub(crate) const MENU_WIDTH: f32 = 230.0;
+pub(crate) const APP_ICON: f32 = 14.0;
+pub(crate) const APP_ICON_RADIUS: f32 = 3.0;
+pub(crate) const SWITCH_WIDTH: f32 = 34.0;
+pub(crate) const SWITCH_HEIGHT: f32 = 20.0;
+pub(crate) const HAIRLINE: f32 = 1.0;
+/// Text that runs past its card fades out over this much.
+pub(crate) const TEXT_FADE: f32 = 28.0;
+/// Cards that run past the panel fade out over this much.
+pub(crate) const STRIP_FADE: f32 = 24.0;
+/// A picture whose bytes are elsewhere is shown at this strength.
+pub(crate) const AWAY_DIM: f32 = 0.35;
 
-/// Colour palette tuned for macOS frosted glass (`SystemMaterial::Popover`).
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Palette {
-    pub(crate) backdrop_tint: Color,
-    pub(crate) top_border: Color,
-    pub(crate) card_bg: Color,
-    pub(crate) card_bg_selected: Color,
-    pub(crate) card_border: Color,
-    pub(crate) card_border_selected: Color,
-    pub(crate) code_bg: Color,
-    pub(crate) search_bg: Color,
-    pub(crate) search_border: Color,
-    pub(crate) chip_bg: Color,
-    pub(crate) chip_bg_active: Color,
-    pub(crate) text: Color,
-    pub(crate) text_secondary: Color,
-    pub(crate) text_muted: Color,
-    pub(crate) accent: Color,
-    pub(crate) agent_accent: Color,
-    pub(crate) agent_pill_bg: Color,
-    pub(crate) star_gold: Color,
-    pub(crate) pill_bg: Color,
-    pub(crate) modal_scrim: Color,
-    pub(crate) modal_bg: Color,
-    pub(crate) toggle_on_bg: Color,
-    pub(crate) toggle_on_fg: Color,
+// Card widths follow content between these.
+pub(crate) const CARD_MIN_WIDTH: f32 = 164.0;
+pub(crate) const CARD_READING_WIDTH: f32 = 264.0;
+pub(crate) const CARD_MAX_WIDTH: f32 = 360.0;
+/// Height of a card at the shelf's normal height, for giving pictures their shape.
+pub(crate) const PICTURE_HEIGHT: f32 = 222.0;
+/// Average width of a character of body text and of code.
+pub(crate) const BODY_CHAR: f32 = 6.7;
+pub(crate) const CODE_CHAR: f32 = 7.2;
+/// A clip up to this long is set larger, at this average width.
+pub(crate) const FEW_WORDS: usize = 60;
+pub(crate) const FEW_WORDS_CHAR: f32 = 8.8;
+/// Lines of text a card has room for, and what to keep so the last one can fade.
+pub(crate) const CARD_LINES: usize = 10;
+pub(crate) const CARD_TEXT_LINES: usize = CARD_LINES + 3;
+pub(crate) const CARD_TEXT_CHARS: usize = 900;
+
+const REGULAR: f32 = 400.0;
+const STRONG: f32 = 600.0;
+
+/// How wide a card is at normal text size, and whether larger text makes it wider.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct CardWidth {
+    pub(crate) points: f32,
+    pub(crate) grows: bool,
 }
 
-impl Palette {
-    /// Returns Shelf's dark or light palette in accurate sRGB -> linear colour space.
-    #[must_use]
-    pub(crate) fn for_mode(dark: bool) -> Self {
-        if dark {
-            Self {
-                backdrop_tint: Color::srgb(0x11_13_18).alpha(0.86),
-                top_border: Color::srgb(0xFF_FF_FF).alpha(0.11),
-                card_bg: Color::srgb(0x19_1C_24).alpha(0.95),
-                card_bg_selected: Color::srgb(0x1E_23_2E).alpha(0.98),
-                card_border: Color::srgb(0xFF_FF_FF).alpha(0.09),
-                card_border_selected: Color::srgb(0x3B_82_F6).alpha(0.95),
-                code_bg: Color::srgb(0x12_15_1C).alpha(0.98),
-                search_bg: Color::srgb(0x17_1A_22).alpha(0.92),
-                search_border: Color::srgb(0xFF_FF_FF).alpha(0.14),
-                chip_bg: Color::srgb(0xFF_FF_FF).alpha(0.06),
-                chip_bg_active: Color::srgb(0x3B_82_F6).alpha(0.22),
-                text: Color::srgb(0xF3_F5_F9),
-                text_secondary: Color::srgb(0xB4_BC_CA),
-                text_muted: Color::srgb(0x7E_87_96),
-                accent: Color::srgb(0x60_A5_FA),
-                agent_accent: Color::srgb(0xA7_8B_FA),
-                agent_pill_bg: Color::srgb(0x8B_5C_F6).alpha(0.22),
-                star_gold: Color::srgb(0xFB_BF_24),
-                pill_bg: Color::srgb(0xFF_FF_FF).alpha(0.09),
-                modal_scrim: Color::srgb(0x06_08_0D).alpha(0.72),
-                modal_bg: Color::srgb(0x17_1A_22).alpha(0.98),
-                toggle_on_bg: Color::srgb(0x3B_82_F6).alpha(0.25),
-                toggle_on_fg: Color::srgb(0x93_C5_FD),
-            }
-        } else {
-            Self {
-                backdrop_tint: Color::srgb(0xF2_F4_F8).alpha(0.88),
-                top_border: Color::srgb(0x00_00_00).alpha(0.10),
-                card_bg: Color::srgb(0xFF_FF_FF).alpha(0.96),
-                card_bg_selected: Color::srgb(0xF8_FA_FF),
-                card_border: Color::srgb(0x00_00_00).alpha(0.09),
-                card_border_selected: Color::srgb(0x25_63_EB),
-                code_bg: Color::srgb(0xF5_F7_FA),
-                search_bg: Color::srgb(0xFF_FF_FF).alpha(0.95),
-                search_border: Color::srgb(0x00_00_00).alpha(0.13),
-                chip_bg: Color::srgb(0x00_00_00).alpha(0.05),
-                chip_bg_active: Color::srgb(0x25_63_EB).alpha(0.14),
-                text: Color::srgb(0x11_18_27),
-                text_secondary: Color::srgb(0x4B_55_63),
-                text_muted: Color::srgb(0x6B_72_80),
-                accent: Color::srgb(0x25_63_EB),
-                agent_accent: Color::srgb(0x7C_3A_ED),
-                agent_pill_bg: Color::srgb(0x7C_3A_ED).alpha(0.13),
-                star_gold: Color::srgb(0xD9_77_06),
-                pill_bg: Color::srgb(0x00_00_00).alpha(0.06),
-                modal_scrim: Color::srgb(0x0F_17_2A).alpha(0.38),
-                modal_bg: Color::srgb(0xFF_FF_FF).alpha(0.98),
-                toggle_on_bg: Color::srgb(0x25_63_EB).alpha(0.14),
-                toggle_on_fg: Color::srgb(0x1D_4E_D8),
-            }
+/// How the interface should look right now: theme, text size and the system's display settings.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Look {
+    pub(crate) p: Palette,
+    pub(crate) dark: bool,
+    /// Blur what is behind the panel. Off when the person asked for less transparency.
+    pub(crate) see_through: bool,
+    scale: f32,
+}
+
+impl Look {
+    pub(crate) fn read<S>(cx: &Cx<S>) -> Self {
+        let dark = cx.system_dark();
+        let see_through = !cx.system_reduced_transparency();
+        Self {
+            p: Palette::new(dark, cx.system_increased_contrast(), see_through),
+            dark,
+            see_through,
+            scale: cx.system_text_scale(),
         }
+    }
+
+    /// A length that grows with the text it holds.
+    pub(crate) fn with_text(&self, points: f32) -> f32 {
+        points * self.scale
+    }
+
+    pub(crate) fn card_width(&self, width: CardWidth) -> f32 {
+        if width.grows {
+            self.with_text(width.points)
+        } else {
+            width.points
+        }
+    }
+
+    fn style(&self, size: f32, line: f32, weight: f32) -> TextStyle {
+        TextStyle::new(size * self.scale, weight).lh(line * self.scale)
+    }
+
+    /// What was copied, and anything said in a sentence.
+    pub(crate) fn body(&self) -> TextStyle {
+        self.style(13.0, 18.0, REGULAR)
+    }
+
+    /// A clip of a few words, which has the room to be read from further away.
+    pub(crate) fn few_words(&self) -> TextStyle {
+        self.style(17.0, 24.0, REGULAR)
+    }
+
+    pub(crate) fn heading(&self) -> TextStyle {
+        self.style(13.0, 18.0, STRONG)
+    }
+
+    pub(crate) fn code(&self) -> TextStyle {
+        self.style(12.0, 18.0, REGULAR).mono()
+    }
+
+    /// Where it came from and when. Digits keep their width so ages line up.
+    pub(crate) fn detail(&self) -> TextStyle {
+        self.style(11.0, 16.0, REGULAR).features("'tnum' 1")
+    }
+
+    /// A colour's value on its swatch.
+    pub(crate) fn display(&self) -> TextStyle {
+        self.style(17.0, 22.0, STRONG).mono()
     }
 }
 
-/// Converts a stored `0xAARRGGBB` sRGB accent into an accurate `rune::Color`.
-#[must_use]
-pub(crate) fn color_from_argb(argb: u32) -> Color {
-    let r = ((argb >> 16) & 0xff) as u8;
-    let g = ((argb >> 8) & 0xff) as u8;
-    let b = (argb & 0xff) as u8;
-    Color::srgb_u8(r, g, b)
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Palette {
+    pub(crate) panel: Color,
+    pub(crate) panel_edge: Color,
+    pub(crate) menu: Color,
+    pub(crate) card: Color,
+    pub(crate) card_hover: Color,
+    pub(crate) card_press: Color,
+    pub(crate) card_edge: Color,
+    /// Behind a chosen filter and a hovered control.
+    pub(crate) control: Color,
+    pub(crate) control_hover: Color,
+    /// Around the selected card.
+    pub(crate) ring: Color,
+    pub(crate) text: Color,
+    pub(crate) secondary: Color,
+    pub(crate) tertiary: Color,
+    pub(crate) accent: Color,
+    pub(crate) star: Color,
+    pub(crate) switch_on: Color,
+    pub(crate) switch_off: Color,
+    pub(crate) knob: Color,
 }
 
-/// Converts a stored `0xAARRGGBB` accent into a tasteful translucent card header tint.
+impl Palette {
+    pub(crate) fn new(dark: bool, more_contrast: bool, see_through: bool) -> Self {
+        let white = |a: f32| Color::srgb(0xFF_FF_FF).alpha(a);
+        let black = |a: f32| Color::srgb(0x00_00_00).alpha(a);
+        let mut p = if dark {
+            Self {
+                panel: Color::srgb(0x1F_20_22),
+                panel_edge: white(0.12),
+                menu: Color::srgb(0x33_35_39),
+                card: Color::srgb(0x2B_2D_30),
+                card_hover: Color::srgb(0x32_34_38),
+                card_press: Color::srgb(0x27_29_2C),
+                card_edge: white(0.07),
+                control: white(0.10),
+                control_hover: white(0.06),
+                ring: Color::srgb(0xF2_F2_F0),
+                text: Color::srgb(0xF2_F2_F0),
+                secondary: Color::srgb(0xB9_BA_BB),
+                tertiary: Color::srgb(0xA0_A2_A5),
+                accent: Color::srgb(0x7F_B4_FF),
+                star: Color::srgb(0xFF_C5_3D),
+                switch_on: Color::srgb(0x3D_7D_E0),
+                switch_off: Color::srgb(0x7C_7E_82),
+                knob: Color::srgb(0xFF_FF_FF),
+            }
+        } else {
+            Self {
+                panel: Color::srgb(0xF1_F1_EE),
+                panel_edge: black(0.12),
+                menu: Color::srgb(0xFF_FF_FF),
+                card: Color::srgb(0xFF_FF_FF),
+                card_hover: Color::srgb(0xFA_FA_F8),
+                card_press: Color::srgb(0xF4_F4_F1),
+                card_edge: black(0.09),
+                control: black(0.08),
+                control_hover: black(0.05),
+                ring: Color::srgb(0x1A_1B_1C),
+                text: Color::srgb(0x1A_1B_1C),
+                secondary: Color::srgb(0x4C_4E_51),
+                tertiary: Color::srgb(0x61_64_68),
+                accent: Color::srgb(0x15_4B_AC),
+                star: Color::srgb(0xA6_66_00),
+                switch_on: Color::srgb(0x1F_66_D6),
+                switch_off: Color::srgb(0x7C_7E_82),
+                knob: Color::srgb(0xFF_FF_FF),
+            }
+        };
+        if more_contrast {
+            p.tertiary = p.secondary;
+            p.secondary = p.text;
+            let edge = if dark { white(0.55) } else { black(0.55) };
+            p.panel_edge = edge;
+            p.card_edge = edge;
+        } else if see_through {
+            p.panel = p.panel.alpha(0.94);
+        }
+        p
+    }
+}
+
+/// The colour a clip holds, without its transparency.
 #[must_use]
-pub(crate) fn header_tint(accent_argb: Option<u32>, is_agent: bool, dark: bool) -> Color {
-    let base = if let Some(argb) = accent_argb {
-        color_from_argb(argb)
-    } else if is_agent {
-        Palette::for_mode(dark).agent_accent
+pub(crate) fn swatch_fill(colour: &ColourMeta) -> Color {
+    Color::srgb_u8(colour.r, colour.g, colour.b)
+}
+
+/// Black or white, whichever reads better on `fill`.
+#[must_use]
+pub(crate) fn text_on(fill: Color) -> Color {
+    let (black, white) = (Color::srgb(0x00_00_00), Color::srgb(0xFF_FF_FF));
+    if contrast(black, fill) >= contrast(white, fill) {
+        black
     } else {
-        Palette::for_mode(dark).accent
-    };
-    base.alpha(if dark { 0.20 } else { 0.12 })
+        white
+    }
 }
 
-/// Maps a `rune-highlights` [`Token`] into an sRGB-calibrated syntax colour.
+/// WCAG contrast between two opaque colours, from 1 to 21.
+#[must_use]
+pub(crate) fn contrast(a: Color, b: Color) -> f32 {
+    // Rune's channels are already linear.
+    let light = |c: Color| 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b + 0.05;
+    let (a, b) = (light(a), light(b));
+    a.max(b) / a.min(b)
+}
+
+/// Maps a `rune-highlights` [`Token`] into a colour that reads on a card.
 #[must_use]
 pub(crate) fn syntax_color(token: Token, dark: bool) -> Option<Color> {
     if token == Token::NONE {
         return None;
     }
+    // (name prefix, on dark, on light)
+    const COLOURS: [(&str, u32, u32); 11] = [
+        ("keyword", 0xD5_A6_FF, 0x7E_22_CE),
+        ("string", 0x9C_D9_A8, 0x1B_6B_38),
+        ("comment", 0xA0_A2_A5, 0x61_64_68),
+        ("number", 0xF5_B3_7A, 0xA8_3A_0A),
+        ("constant", 0xF5_B3_7A, 0xA8_3A_0A),
+        ("function", 0x8C_BE_FF, 0x1D_4E_C0),
+        ("type", 0xEB_CF_7F, 0x80_57_00),
+        ("operator", 0xB9_BA_BB, 0x4C_4E_51),
+        ("punctuation", 0xB9_BA_BB, 0x4C_4E_51),
+        ("property", 0x83_D6_CC, 0x0B_66_60),
+        ("attribute", 0x83_D6_CC, 0x0B_66_60),
+    ];
     let name = token.name();
-    let c = if dark {
-        match name {
-            n if n.starts_with("keyword") => Color::srgb(0xC0_84_FC),
-            n if n.starts_with("string") => Color::srgb(0x86_EF_AC),
-            n if n.starts_with("comment") => Color::srgb(0x6B_72_80),
-            n if n.starts_with("number") || n.starts_with("constant") => Color::srgb(0xFD_BA_74),
-            n if n.starts_with("function") => Color::srgb(0x60_A5_FA),
-            n if n.starts_with("type") => Color::srgb(0xFD_E0_47),
-            n if n.starts_with("operator") || n.starts_with("punctuation") => {
-                Color::srgb(0x94_A3_B8)
-            }
-            n if n.starts_with("property") || n.starts_with("attribute") => Color::srgb(0x5E_EA_D4),
-            _ => Color::srgb(0xE2_E8_F0),
-        }
-    } else {
-        match name {
-            n if n.starts_with("keyword") => Color::srgb(0x7E_22_CE),
-            n if n.starts_with("string") => Color::srgb(0x15_80_3D),
-            n if n.starts_with("comment") => Color::srgb(0x6B_72_80),
-            n if n.starts_with("number") || n.starts_with("constant") => Color::srgb(0xC2_41_0C),
-            n if n.starts_with("function") => Color::srgb(0x1D_4E_D8),
-            n if n.starts_with("type") => Color::srgb(0xA1_62_07),
-            n if n.starts_with("property") || n.starts_with("attribute") => Color::srgb(0x0F_76_6E),
-            _ => Color::srgb(0x1F_29_37),
-        }
-    };
-    Some(c)
+    COLOURS
+        .iter()
+        .find(|(prefix, ..)| name.starts_with(prefix))
+        .map(|(_, on_dark, on_light)| Color::srgb(if dark { *on_dark } else { *on_light }))
 }
 
-/// Formats an item timestamp relative to `now_ms`.
+/// How long ago, in as few words as still read as words: `now`, `3 min`, `2 hr`, `5 days`.
 #[must_use]
-pub(crate) fn format_relative_time(item_ms: u64, now_ms: u64) -> String {
-    let diff_secs = now_ms.saturating_sub(item_ms) / 1_000;
-    if diff_secs < 45 {
-        "Just now".to_owned()
-    } else if diff_secs < 3_600 {
-        format!("{}m ago", diff_secs / 60)
-    } else if diff_secs < 86_400 {
-        format!("{}h ago", diff_secs / 3_600)
-    } else if diff_secs < 86_400 * 30 {
-        format!("{}d ago", diff_secs / 86_400)
-    } else {
-        format!("{}mo ago", (diff_secs / (86_400 * 30)).max(1))
+pub(crate) fn format_age(then_ms: u64, now_ms: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let secs = now_ms.saturating_sub(then_ms) / 1_000;
+    let several = |n: u64, one: &str, many: &str| {
+        let n = n.max(1);
+        format!("{n} {}", if n == 1 { one } else { many })
+    };
+    match secs {
+        0..45 => "now".to_owned(),
+        45..HOUR => several(secs / MINUTE, "min", "min"),
+        HOUR..DAY => several(secs / HOUR, "hr", "hr"),
+        DAY..2_592_000 => several(secs / DAY, "day", "days"),
+        2_592_000..31_536_000 => several(secs / (30 * DAY), "month", "months"),
+        _ => several(secs / (365 * DAY), "year", "years"),
     }
 }
 
@@ -198,14 +329,181 @@ pub(crate) fn format_count(n: u64) -> String {
     out
 }
 
-/// Formats a byte count cleanly (`412 B`, `18.4 KB`, `2.1 MB`).
+const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+
+/// The largest unit `bytes` fills at least once, and how many bytes one of it is.
+fn unit_for(bytes: u64) -> (&'static str, f64) {
+    let mut size = 1.0;
+    let mut name = UNITS[0];
+    for unit in &UNITS[1..] {
+        if bytes as f64 / size < 1_024.0 {
+            break;
+        }
+        size *= 1_024.0;
+        name = unit;
+    }
+    (name, size)
+}
+
+/// Up to one decimal, and none once it stops mattering: `2.1`, `18`, `471`.
+fn short(value: f64) -> String {
+    if value < 9.95 && value.fract() >= 0.05 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    }
+}
+
+/// Progress in one unit, so the two numbers compare: `18 of 42 MB`.
+#[must_use]
+pub(crate) fn format_progress(received: u64, total: u64) -> String {
+    let (unit, size) = unit_for(total);
+    format!(
+        "{} of {} {unit}",
+        short(received as f64 / size),
+        short(total as f64 / size)
+    )
+}
+
+/// Formats a byte count (`412 B`, `18 KB`, `2.1 MB`).
 #[must_use]
 pub(crate) fn format_bytes(bytes: u64) -> String {
-    if bytes < 1_024 {
-        format!("{bytes} B")
-    } else if bytes < 1_024 * 1_024 {
-        format!("{:.1} KB", bytes as f64 / 1_024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1_024.0 * 1_024.0))
+    let (unit, size) = unit_for(bytes);
+    format!("{} {unit}", short(bytes as f64 / size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `top` painted over an opaque `under`. Rune blends in sRGB.
+    fn over(top: Color, under: Color) -> Color {
+        let mix = |a: f32, b: f32| {
+            (a.powf(1.0 / 2.2) * top.a + b.powf(1.0 / 2.2) * (1.0 - top.a)).powf(2.2)
+        };
+        Color {
+            r: mix(top.r, under.r),
+            g: mix(top.g, under.g),
+            b: mix(top.b, under.b),
+            a: 1.0,
+        }
+    }
+
+    #[test]
+    fn all_text_reads_at_four_and_a_half_to_one() {
+        const TOKENS: [&str; 11] = [
+            "keyword",
+            "string",
+            "comment",
+            "number",
+            "constant",
+            "function",
+            "type",
+            "operator",
+            "punctuation",
+            "property",
+            "attribute",
+        ];
+        let behind = [Color::srgb(0x00_00_00), Color::srgb(0xFF_FF_FF)];
+        for dark in [true, false] {
+            for more_contrast in [true, false] {
+                for see_through in [true, false] {
+                    let p = Palette::new(dark, more_contrast, see_through);
+                    let case = format!("dark={dark} more={more_contrast} see={see_through}");
+                    let check = |what: &str, ink: Color, on: Color, least: f32| {
+                        let got = contrast(ink, on);
+                        assert!(got >= least, "{what} is {got:.2} to 1; {case}");
+                    };
+                    for card in [p.card, p.card_hover, p.card_press] {
+                        for (what, ink) in [
+                            ("text", p.text),
+                            ("secondary", p.secondary),
+                            ("tertiary", p.tertiary),
+                            ("accent", p.accent),
+                        ] {
+                            check(what, ink, card, 4.5);
+                        }
+                        check("star", p.star, card, 3.0);
+                        check("ring", p.ring, card, 3.0);
+                    }
+                    for wall in behind {
+                        let panel = over(p.panel, wall);
+                        for fill in [panel, over(p.control, panel), over(p.control_hover, panel)] {
+                            check("bar text", p.text, fill, 4.5);
+                            check("bar secondary", p.secondary, fill, 4.5);
+                            check("bar accent", p.accent, fill, 4.5);
+                        }
+                        check("bar tertiary", p.tertiary, panel, 4.5);
+                        check("switch", p.switch_on, panel, 3.0);
+                        check("switch", p.switch_off, panel, 3.0);
+                    }
+                    for fill in [
+                        p.menu,
+                        over(p.control, p.menu),
+                        over(p.control_hover, p.menu),
+                    ] {
+                        check("menu text", p.text, fill, 4.5);
+                        check("menu keys", p.secondary, fill, 4.5);
+                    }
+                    check("knob", p.knob, p.switch_on, 3.0);
+                    check("knob", p.knob, p.switch_off, 3.0);
+                }
+            }
+            for name in TOKENS {
+                let ink = syntax_color(Token::from_name(name).unwrap(), dark).unwrap();
+                let card = Palette::new(dark, false, false).card;
+                assert!(contrast(ink, card) >= 4.5, "{name}, dark={dark}");
+            }
+        }
+    }
+
+    #[test]
+    fn text_reads_on_any_swatch() {
+        for rgb in (0..0x01_00_00_00).step_by(0x01_35_7B) {
+            let fill = Color::srgb(rgb);
+            assert!(contrast(text_on(fill), fill) >= 4.5, "{rgb:06X}");
+        }
+    }
+
+    #[test]
+    fn views_take_every_value_from_here() {
+        let views = [
+            include_str!("ui.rs"),
+            include_str!("ui/card.rs"),
+            include_str!("ui/menu.rs"),
+            include_str!("ui/preview.rs"),
+            include_str!("ui/settings.rs"),
+        ];
+        for line in views.iter().flat_map(|v| v.lines()) {
+            let code = line.split("//").next().unwrap_or_default();
+            assert!(!code.contains("Color::srgb"), "a colour of its own: {line}");
+            assert!(
+                !code.contains("TextStyle::"),
+                "a type style of its own: {line}"
+            );
+            for word in code.split(|c: char| !(c.is_ascii_digit() || c == '.' || c == '_')) {
+                let is_size = word.contains('.') && word.parse::<f32>().is_ok();
+                assert!(
+                    !is_size || matches!(word, "0.0" | "1.0" | "0.5"),
+                    "a size of its own, {word}: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn numbers_are_written_for_people() {
+        assert_eq!(format_count(999), "999");
+        assert_eq!(format_count(1_234_567), "1,234,567");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(482_304), "471 KB");
+        assert_eq!(format_bytes(2_202_009), "2.1 MB");
+        assert_eq!(format_progress(1024 * 1024, 42 * 1024 * 1024), "1 of 42 MB");
+        let ago = |secs: u64| format_age(0, secs * 1_000);
+        assert_eq!(ago(20), "now");
+        assert_eq!(ago(50), "1 min");
+        assert_eq!(ago(7_200), "2 hr");
+        assert_eq!(ago(86_400), "1 day");
+        assert_eq!(ago(86_400 * 400), "1 year");
     }
 }

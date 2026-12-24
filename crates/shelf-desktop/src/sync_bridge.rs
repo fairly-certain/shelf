@@ -11,7 +11,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use shelf_protocol::{ContentHash, DeviceId, FetchState, ItemId};
+use shelf_protocol::{DeviceId, FetchState, ItemId};
 use shelf_sync::{FetchCallback, MutationCallback, SyncNode, SyncNodeConfig};
 use tokio::sync::{Notify, mpsc as async_mpsc, watch};
 
@@ -107,14 +107,6 @@ impl SyncBridge {
     /// receives [`FetchState::Cancelled`].
     pub(crate) fn cancel_fetch(&self, id: ItemId) {
         drop(self.tx.send(SyncRequest::CancelFetch(id)));
-    }
-
-    /// Fetches nothing. It stays only until `worker.rs` stops calling it: preview and paste must use
-    /// [`Self::start_fetch`], which reports what happens instead of blocking the worker. Delete this
-    /// and `shelf_sync::MAX_FETCH_BLOB_BYTES` with those calls.
-    #[expect(clippy::unused_self, reason = "removed together with its callers")]
-    pub(crate) const fn fetch_blob(&self, _hash: ContentHash, _max_bytes: u64) -> bool {
-        false
     }
 
     /// Gracefully shuts down [`SyncNode`] (cancelling any in-flight dials immediately) and joins

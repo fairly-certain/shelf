@@ -1,0 +1,1426 @@
+//! What Shelf does when it is used: the real app, worker and store, a pretend desktop, and keys and
+//! clicks sent the way the window would send them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use shelf_core::{Clock, FakeClock, PrivacyPolicy};
+use shelf_platform::{ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, FakePlatform};
+use shelf_protocol::{ClipItem, DeviceId, FetchState, ItemId};
+use shelf_store::{
+    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
+    ingest_clipboard_items,
+};
+
+use crate::away::{Away, Whereabouts};
+use crate::desktop::Desktop;
+use crate::notice::{Notice, WhyNot};
+use crate::state::{Panel, ShelfState};
+use crate::worker::{Content, Purpose, ShelfWorker, WorkerCommand, WorkerEvent};
+
+const TEXT: &str = "public.utf8-plain-text";
+const SIZE: (f32, f32) = (1440.0, 336.0);
+/// The app in front when [`FakePlatform`] starts.
+const EDITOR: i32 = 4242;
+
+fn device() -> DeviceId {
+    DeviceId::new("local:test")
+}
+
+/// A second hand on the same store, as an agent or sync would be.
+struct Elsewhere {
+    dir: tempfile::TempDir,
+    store: ShelfStore,
+    clock: Arc<FakeClock>,
+}
+
+impl Elsewhere {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = ShelfStore::open(&StoreConfig::new(dir.path().into()), device()).unwrap();
+        Self {
+            dir,
+            store,
+            clock: Arc::new(FakeClock::new(1_766_586_000_000)),
+        }
+    }
+
+    fn copy(&mut self, items: &[&[(&str, &[u8])]]) -> ItemId {
+        self.clock.advance(1_000);
+        let raw: Vec<Vec<RawRepresentation>> = items
+            .iter()
+            .map(|reps| {
+                reps.iter()
+                    .map(|(uti, bytes)| RawRepresentation {
+                        uti: (*uti).to_owned(),
+                        bytes: bytes.to_vec(),
+                    })
+                    .collect()
+            })
+            .collect();
+        let app = IngestSourceApp {
+            bundle_id: "dev.zed.Zed".to_owned(),
+            name: "Zed".to_owned(),
+            accent_argb: None,
+            icon_png: None,
+        };
+        let outcome = ingest_clipboard_items(
+            &mut self.store,
+            &raw,
+            Some(&app),
+            &PrivacyPolicy::default(),
+            &device(),
+            self.clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        match outcome {
+            IngestOutcome::Stored { item, .. } => item.id,
+            other => panic!("not stored: {other:?}"),
+        }
+    }
+
+    fn copy_text(&mut self, text: &str) -> ItemId {
+        self.copy(&[&[(TEXT, text.as_bytes())]])
+    }
+
+    fn item(&self, id: ItemId) -> ClipItem {
+        self.store.get_item(id).unwrap().unwrap()
+    }
+
+    fn is_listed(&self, id: ItemId) -> bool {
+        self.item(id).deleted_at_ms.is_none()
+    }
+
+    fn lose_bytes(&self, id: ItemId) {
+        for rep in self.item(id).representations {
+            std::fs::remove_file(self.store.blobs().blob_path(rep.blob_hash)).unwrap();
+        }
+    }
+
+    fn worker(&self) -> ShelfWorker {
+        ShelfWorker::spawn(self.dir.path().into(), device(), self.clock.clone()).unwrap()
+    }
+
+    /// Starts the app on this store with the shelf open and settled.
+    fn open_shelf(self) -> Rig {
+        let mut rig = self.start();
+        rig.toggle();
+        rig.settle();
+        rig
+    }
+
+    fn start(self) -> Rig {
+        self.start_with(false)
+    }
+
+    /// With `drawn_menus`, Shelf draws its own menus, as it must on Linux.
+    fn start_with(self, drawn_menus: bool) -> Rig {
+        let desk = FakePlatform::new();
+        let (worker, fake, clock) = (self.worker(), desk.clone(), self.clock.clone());
+        let rt = crate::turns::report_slow_ones(crate::app(crate::spec()))
+            .in_window_popup_menus(drawn_menus)
+            .init(move || {
+                let mut state = ShelfState::headless_base();
+                state.panel = Panel::Hidden;
+                state.desktop = Desktop::fake(&fake);
+                state.clock = clock;
+                state.start_capture(Box::new(fake), &worker);
+                state.worker = Some(worker);
+                state.start_search();
+                state
+            })
+            .headless_runtime(SIZE, Env::default());
+        let mut rig = Rig {
+            rt,
+            desk,
+            other: self,
+        };
+        rig.settle();
+        rig
+    }
+}
+
+struct Rig {
+    rt: Runtime<ShelfState>,
+    desk: FakePlatform,
+    other: Elsewhere,
+}
+
+impl Rig {
+    fn turn(&mut self) {
+        std::thread::park_timeout(Duration::from_millis(4));
+        self.rt.frame(1.0 / 60.0);
+    }
+
+    /// Runs until the worker has gone quiet.
+    fn settle(&mut self) {
+        for _ in 0..25 {
+            self.turn();
+        }
+    }
+
+    #[track_caller]
+    fn until(&mut self, what: &str, done: impl Fn(&Self) -> bool) {
+        for _ in 0..1_500 {
+            if done(self) {
+                return;
+            }
+            self.turn();
+        }
+        panic!("never happened: {what}; {:?}", self.rt.state);
+    }
+
+    /// Lets time go by. The worker sleeps in real time, so it is woken to look at the clock.
+    fn pass(&self, ms: u64) {
+        self.other.clock.advance(ms);
+        if let Some(worker) = &self.rt.state.worker {
+            worker.send(WorkerCommand::RefreshStatus);
+        }
+    }
+
+    fn toggle(&mut self) {
+        self.other.clock.advance(1_000);
+        self.rt.update(|s, tx| s.toggle_shelf(tx));
+        self.rt.update(|s, tx| s.handle_focus_change(true, tx));
+    }
+
+    /// The window left the screen, so the app behind it has the keyboard again.
+    fn lose_focus(&mut self) {
+        self.rt.update(|s, tx| s.handle_focus_change(false, tx));
+    }
+
+    fn key(&mut self, key: Key, mods: Mods) {
+        self.rt.key(KeyEvent { key, mods });
+    }
+
+    fn press(&mut self, key: Key) {
+        self.key(key, Mods::default());
+        self.rt.frame(1.0 / 60.0);
+    }
+
+    fn command(&mut self, ch: char) {
+        let mods = Mods {
+            cmd: true,
+            ..Mods::default()
+        };
+        self.key(Key::Command(ch), mods);
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.key(Key::Text(ch.to_string()), Mods::default());
+        }
+    }
+
+    fn selected(&self) -> Option<ItemId> {
+        self.rt.state.list.selected()
+    }
+
+    fn order(&self) -> Vec<ItemId> {
+        self.rt.state.list.slots().iter().map(|s| s.id).collect()
+    }
+
+    fn clipboard_text(&self) -> String {
+        let items = self.desk.clipboard_items();
+        let rep = items.iter().flatten().find(|r| r.uti == TEXT);
+        rep.map_or_else(String::new, |r| String::from_utf8(r.bytes.clone()).unwrap())
+    }
+
+    /// Something outside Shelf changed the store and said so.
+    fn announce_change(&self) {
+        let ev = shelf_cli::ipc::ShelfNotifyEvent::SyncUpdated;
+        assert!(shelf_cli::ipc::notify_listener(self.other.dir.path(), &ev));
+    }
+}
+
+fn abc() -> (Elsewhere, [ItemId; 3]) {
+    let mut other = Elsewhere::new();
+    let ids = ["alpha", "bravo", "charlie"].map(|t| other.copy_text(t));
+    (other, ids)
+}
+
+#[test]
+fn a_clip_arriving_while_open_never_changes_what_return_pastes() {
+    let mut other = Elsewhere::new();
+    for n in 0..12 {
+        other.copy_text(&format!("older {n}"));
+    }
+    let bravo = other.copy_text("bravo");
+    let charlie = other.copy_text("charlie");
+    let mut rig = other.open_shelf();
+    assert_eq!(rig.selected(), Some(charlie));
+    rig.press(Key::Right);
+    assert_eq!(rig.selected(), Some(bravo));
+    let bravo_at = |rig: &Rig| rig.rt.find(&bravo.to_string()).unwrap().0;
+    let before = bravo_at(&rig);
+
+    let newer = rig.other.copy_text("put by an agent");
+    rig.announce_change();
+    rig.until("the new clip is listed", |r| r.order().contains(&newer));
+    rig.settle();
+
+    assert_eq!(rig.selected(), Some(bravo));
+    assert!(
+        (bravo_at(&rig) - before).abs() < 1.0,
+        "the strip moved under the person"
+    );
+    rig.press(Key::Enter);
+    rig.until("it is on the clipboard", |r| r.clipboard_text() == "bravo");
+}
+
+#[test]
+fn starring_or_copying_again_leaves_every_card_in_its_place() {
+    let (other, [alpha, bravo, charlie]) = abc();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Right);
+    rig.command('s');
+    rig.settle();
+    assert!(rig.other.item(bravo).is_saved);
+    assert_eq!(rig.order(), [charlie, bravo, alpha]);
+
+    rig.other.copy_text("alpha");
+    rig.announce_change();
+    rig.settle();
+    assert_eq!(rig.order(), [charlie, bravo, alpha]);
+
+    rig.toggle();
+    rig.settle();
+    rig.toggle();
+    rig.settle();
+    assert_eq!(rig.order()[0], alpha, "the next open shows the true order");
+}
+
+#[test]
+fn return_pressed_before_the_search_answers_pastes_what_was_searched_for() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.type_text("bravo");
+    // No frame and no waiting: the answer cannot have arrived.
+    rig.key(Key::Enter, Mods::default());
+    assert_eq!(rig.clipboard_text(), "");
+    rig.until("the searched-for clip is on the clipboard", |r| {
+        r.clipboard_text() == "bravo"
+    });
+}
+
+#[test]
+fn return_right_after_opening_pastes_the_clip_copied_a_moment_ago() {
+    let (other, _) = abc();
+    let mut rig = other.start();
+    rig.other.copy_text("just now");
+    rig.toggle();
+    rig.key(Key::Enter, Mods::default());
+    rig.until("the newest clip is on the clipboard", |r| {
+        r.clipboard_text() == "just now"
+    });
+}
+
+#[test]
+fn a_clip_whose_bytes_are_missing_is_never_pasted_as_its_label() {
+    let (other, [_, _, charlie]) = abc();
+    other.lose_bytes(charlie);
+    let mut rig = other.open_shelf();
+    let before = rig.desk.change_count().unwrap();
+    rig.press(Key::Enter);
+    rig.until("Shelf says why", |r| {
+        r.rt.state.notice == Some(Notice::NotDone(Purpose::Paste, WhyNot::NotHere))
+    });
+    assert!(rig.rt.state.is_open(), "the reason has to be readable");
+    assert_eq!(rig.desk.change_count().unwrap(), before);
+    assert_eq!(rig.desk.paste_count(), 0);
+}
+
+#[test]
+fn paste_keys_go_at_once_when_the_app_is_in_front_and_shelf_has_left() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Enter);
+    rig.until("the panel has gone", |r| r.rt.state.panel == Panel::Hidden);
+    assert_eq!(
+        rig.desk.paste_count(),
+        0,
+        "Shelf still had the keyboard and would have pasted into itself"
+    );
+    rig.lose_focus();
+    assert_eq!(rig.desk.paste_count(), 1, "no timer needed");
+}
+
+#[test]
+fn paste_keys_are_not_sent_to_the_wrong_app() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Enter);
+    // Another app takes the front as the panel closes.
+    rig.desk.set_frontmost_app(Some(ActiveAppInfo {
+        bundle_id: "com.example.other".to_owned(),
+        name: "Other".to_owned(),
+        pid: EDITOR + 1,
+        icon_png: None,
+    }));
+    rig.until("the clip is on the clipboard", |r| {
+        r.clipboard_text() == "charlie"
+    });
+    rig.lose_focus();
+    assert_eq!(rig.desk.last_activated_pid(), Some(EDITOR));
+    for _ in 0..20 {
+        rig.other.clock.advance(20);
+        for _ in 0..12 {
+            rig.turn();
+        }
+    }
+    assert_eq!(rig.rt.state.notice, Some(Notice::PasteYourself));
+    assert_eq!(rig.rt.state.panel, Panel::NoticeBar, "it has to be seen");
+    assert_eq!(rig.desk.paste_count(), 0);
+}
+
+#[test]
+fn without_permission_the_clip_is_copied_and_shelf_says_so_after_closing() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.desk.set_accessibility(false);
+    rig.press(Key::Enter);
+    rig.until("the clip is on the clipboard", |r| {
+        r.clipboard_text() == "charlie"
+    });
+    rig.lose_focus();
+    rig.turn();
+    assert_eq!(rig.desk.paste_count(), 0);
+    if cfg!(target_os = "linux") {
+        // The Linux backend says it with a desktop notification. Twice would be once too often.
+        assert_eq!(rig.rt.state.panel, Panel::Hidden);
+        return;
+    }
+    assert_eq!(rig.rt.state.notice, Some(Notice::MayNotPressKeys));
+    assert_eq!(rig.rt.state.panel, Panel::NoticeBar);
+    let seen = format!("{:?}", rig.rt.accessibility_json());
+    assert!(seen.contains("to paste."), "{seen}");
+}
+
+#[test]
+fn three_copied_files_are_pasted_as_three() {
+    let mut other = Elsewhere::new();
+    let url = |n: u8| format!("file:///tmp/{n}.txt").into_bytes();
+    let (a, b, c) = (url(1), url(2), url(3));
+    const FILE: &str = "public.file-url";
+    let id = other.copy(&[
+        &[(FILE, &a), (TEXT, b"1.txt")],
+        &[(FILE, &b), (TEXT, b"2.txt")],
+        &[(FILE, &c), (TEXT, b"3.txt")],
+    ]);
+    let worker = other.worker();
+    let ask = |plain_only| {
+        worker.send(WorkerCommand::LoadContent {
+            id,
+            plain_only,
+            purpose: Purpose::Paste,
+        });
+        for _ in 0..500 {
+            std::thread::park_timeout(Duration::from_millis(4));
+            for ev in worker.drain_events() {
+                if let WorkerEvent::Content {
+                    content: answer, ..
+                } = ev
+                {
+                    return answer;
+                }
+            }
+        }
+        panic!("no answer")
+    };
+    let rep = |uti: &str, bytes: &[u8]| ClipboardRepresentation {
+        uti: uti.to_owned(),
+        bytes: bytes.to_vec(),
+    };
+    assert_eq!(
+        ask(false),
+        Content::Ready(vec![
+            vec![rep(FILE, &a), rep(TEXT, b"1.txt")],
+            vec![rep(FILE, &b), rep(TEXT, b"2.txt")],
+            vec![rep(FILE, &c), rep(TEXT, b"3.txt")],
+        ])
+    );
+    assert_eq!(
+        ask(true),
+        Content::Ready(vec![vec![rep(TEXT, b"1.txt\n2.txt\n3.txt")]])
+    );
+}
+
+#[test]
+fn a_deleted_clip_comes_back_to_its_place_and_is_erased_only_after_the_window() {
+    let (other, [alpha, bravo, charlie]) = abc();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Right);
+    let cmd = Mods {
+        cmd: true,
+        ..Mods::default()
+    };
+    rig.key(Key::Backspace, cmd);
+    rig.rt.frame(1.0 / 60.0);
+    assert_eq!(rig.order(), [charlie, alpha], "gone at once");
+    assert_eq!(rig.rt.state.notice, Some(Notice::Deleted));
+    rig.until("the store hid it", |r| !r.other.is_listed(bravo));
+
+    // Closing and opening again does not end the chance to undo.
+    rig.toggle();
+    rig.toggle();
+    assert_eq!(rig.rt.state.notice, Some(Notice::Deleted));
+    rig.command('z');
+    rig.until("the store has it again", |r| r.other.is_listed(bravo));
+    rig.settle();
+    assert_eq!(rig.order(), [charlie, bravo, alpha]);
+    assert_eq!(rig.selected(), Some(bravo));
+
+    rig.key(Key::Backspace, cmd);
+    let told = |r: &Rig| {
+        let ops = r.other.store.sync_ops_since(0, 100).unwrap();
+        ops.iter().any(|(_, op)| {
+            op.item_id == bravo
+                && matches!(op.kind, shelf_protocol::SyncOpKind::TombstoneItem { .. })
+        })
+    };
+    rig.settle();
+    assert!(!told(&rig), "nothing is sent while it can be undone");
+    rig.pass(12_000);
+    rig.until("it is erased and the deletion recorded", |r| told(r));
+    rig.command('z');
+    rig.settle();
+    assert_eq!(rig.order(), [charlie, alpha], "too late");
+}
+
+#[test]
+fn every_clip_can_be_reached_and_memory_stays_flat() {
+    let mut other = Elsewhere::new();
+    let oldest = other.copy_text("the very first");
+    for n in 0..400 {
+        other.copy_text(&format!("clip number {n}"));
+    }
+    let mut rig = other.open_shelf();
+    let mut steps = 0;
+    while rig.selected() != Some(oldest) {
+        rig.press(Key::PageDown);
+        rig.turn();
+        steps += 1;
+        assert!(steps < 1_000, "stuck at {:?}", rig.rt.state);
+    }
+    assert_eq!(rig.rt.state.list.len(), 401);
+    rig.settle();
+    let held = |r: &Rig| {
+        let slots = r.rt.state.list.slots();
+        slots.iter().filter(|s| s.card.is_some()).count()
+    };
+    assert!(held(&rig) < 230, "{} full cards held", held(&rig));
+
+    rig.press(Key::Home);
+    rig.settle();
+    assert_eq!(rig.rt.state.list.selected_index(), Some(0));
+    assert!(
+        rig.rt.state.list.slots()[..5]
+            .iter()
+            .all(|s| s.card.is_some()),
+        "cards let go on the way are loaded again"
+    );
+}
+
+#[test]
+fn end_reaches_the_oldest_clip_from_anywhere() {
+    let mut other = Elsewhere::new();
+    let oldest = other.copy_text("the very first");
+    for n in 0..200 {
+        other.copy_text(&format!("clip number {n}"));
+    }
+    let mut rig = other.open_shelf();
+    rig.press(Key::End);
+    rig.until("the oldest clip is selected", |r| {
+        r.selected() == Some(oldest) && r.rt.find(&oldest.to_string()).is_some()
+    });
+}
+
+#[test]
+fn arrows_walk_through_what_was_searched_for() {
+    let mut other = Elsewhere::new();
+    let one = other.copy_text("apple one");
+    other.copy_text("pear");
+    let two = other.copy_text("apple two");
+    let mut rig = other.open_shelf();
+    rig.type_text("apple");
+    rig.until("two results", |r| r.order() == [two, one]);
+    rig.press(Key::Right);
+    assert_eq!(rig.selected(), Some(one));
+    rig.press(Key::Up);
+    assert_eq!(rig.selected(), Some(two));
+}
+
+#[test]
+fn screenshot_keys_do_not_paste() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let mods = Mods {
+        cmd: true,
+        shift: true,
+        ..Mods::default()
+    };
+    for ch in ['3', '4', '5', '#', '$', '%', '£'] {
+        rig.key(Key::Command(ch), mods);
+    }
+    rig.settle();
+    assert_eq!(rig.clipboard_text(), "");
+    rig.command('3');
+    rig.until("⌘3 still pastes the third clip", |r| {
+        r.clipboard_text() == "alpha"
+    });
+}
+
+#[test]
+fn a_click_pastes_the_card_under_the_pointer_even_if_the_list_just_grew() {
+    let (other, [_, bravo, _]) = abc();
+    let mut rig = other.open_shelf();
+    let key = bravo.to_string();
+    rig.rt.click(&key);
+    assert_eq!(rig.selected(), Some(bravo));
+    rig.other.copy_text("newer");
+    rig.announce_change();
+    rig.settle();
+    rig.rt.click(&key);
+    rig.until("bravo is on the clipboard", |r| {
+        r.clipboard_text() == "bravo"
+    });
+}
+
+/// A shelf whose newest clip has its bytes on a MacBook. `arrive` puts them here.
+struct Remote {
+    rig: Rig,
+    id: ItemId,
+    kept: Vec<(std::path::PathBuf, Vec<u8>)>,
+}
+
+impl Remote {
+    fn new() -> Self {
+        let (other, [_, _, id]) = abc();
+        let blob = |rep: &shelf_protocol::RepresentationMeta| {
+            let path = other.store.blobs().blob_path(rep.blob_hash);
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        };
+        let kept = other.item(id).representations.iter().map(blob).collect();
+        other.lose_bytes(id);
+        let mut rig = other.open_shelf();
+        rig.rt.update(move |s, _| {
+            s.list.edit_card(id, |card| {
+                assert!(card.away.is_some(), "the store says the bytes are missing");
+                card.away = Some(Away {
+                    device: Some("MacBook".to_owned()),
+                    missing_bytes: 7,
+                });
+            });
+        });
+        Self { rig, id, kept }
+    }
+
+    fn answer(&mut self, state: FetchState) {
+        let id = self.id;
+        self.rig.rt.update(move |s, tx| {
+            s.on_event(WorkerEvent::FetchUpdate { id, state }, tx);
+        });
+    }
+
+    fn arrive(&mut self) {
+        for (path, bytes) in &self.kept {
+            shelf_store::durable::write_atomic(path, bytes).unwrap();
+        }
+        self.answer(FetchState::Done);
+    }
+
+    /// Return, then the answer the worker gives at once because nothing is paired here, replaced
+    /// by the first progress a real device would send.
+    fn ask(&mut self) {
+        self.rig.press(Key::Enter);
+        self.rig.settle();
+        self.answer(FetchState::Fetching {
+            received_bytes: 0,
+            total_bytes: 7,
+        });
+    }
+
+    fn whereabouts(&self) -> Whereabouts<'_> {
+        self.rig.rt.state.whereabouts(self.id)
+    }
+}
+
+#[test]
+fn a_fetch_that_lands_at_once_pastes_and_a_slow_one_waits_for_a_second_return() {
+    let mut quick = Remote::new();
+    quick.ask();
+    quick.rig.other.clock.advance(400);
+    quick.arrive();
+    quick
+        .rig
+        .until("it pastes", |r| r.clipboard_text() == "charlie");
+
+    let mut slow = Remote::new();
+    slow.ask();
+    slow.rig.other.clock.advance(600);
+    slow.arrive();
+    slow.rig.settle();
+    assert_eq!(slow.rig.clipboard_text(), "", "never paste late");
+    assert!(slow.rig.rt.state.is_open());
+    assert_eq!(slow.rig.rt.state.notice, Some(Notice::Landed));
+    slow.rig.press(Key::Enter);
+    slow.rig
+        .until("Return pastes it", |r| r.clipboard_text() == "charlie");
+}
+
+#[test]
+fn moving_on_or_closing_while_a_clip_is_fetched_means_it_is_not_pasted() {
+    let mut moved = Remote::new();
+    moved.ask();
+    moved.rig.press(Key::Right);
+    moved.arrive();
+    moved.rig.settle();
+    assert_eq!(moved.rig.clipboard_text(), "");
+
+    let mut closed = Remote::new();
+    closed.ask();
+    closed.rig.toggle();
+    assert!(
+        matches!(closed.whereabouts(), Whereabouts::Coming { .. }),
+        "closing does not cancel"
+    );
+    closed.arrive();
+    closed.rig.settle();
+    assert_eq!(closed.rig.clipboard_text(), "");
+    assert_eq!(closed.whereabouts(), Whereabouts::Here);
+}
+
+#[test]
+fn a_second_return_during_a_long_fetch_cancels_it() {
+    let mut remote = Remote::new();
+    remote.ask();
+    remote.rig.press(Key::Enter);
+    assert!(
+        matches!(remote.whereabouts(), Whereabouts::Coming { .. }),
+        "a quick double press is not a change of mind"
+    );
+    remote.rig.other.clock.advance(600);
+    remote.rig.press(Key::Enter);
+    assert!(matches!(remote.whereabouts(), Whereabouts::Away(_)));
+    remote.answer(FetchState::Fetching {
+        received_bytes: 3,
+        total_bytes: 7,
+    });
+    assert!(
+        matches!(remote.whereabouts(), Whereabouts::Away(_)),
+        "progress already on its way does not start it again"
+    );
+}
+
+#[test]
+fn a_clip_asked_for_while_its_device_is_off_waits_until_return_or_delete_ends_it() {
+    let mut remote = Remote::new();
+    remote.ask();
+    remote.answer(FetchState::Offline);
+    assert!(matches!(remote.whereabouts(), Whereabouts::Offline(_)));
+    remote.rig.other.clock.advance(600);
+    remote.rig.press(Key::Enter);
+    assert!(matches!(remote.whereabouts(), Whereabouts::Away(_)));
+    remote.answer(FetchState::Offline);
+    assert!(
+        matches!(remote.whereabouts(), Whereabouts::Away(_)),
+        "a late answer does not start it waiting again"
+    );
+}
+
+#[test]
+fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
+    let mut other = Elsewhere::new();
+    let path = other.dir.path().join("a report.txt");
+    let id = other.copy(&[&[(
+        "public.file-url",
+        format!("file://{}", path.display()).as_bytes(),
+    )]]);
+    let mut item = other.item(id);
+    // The same clip as another device would describe it.
+    let mut far = Elsewhere::new();
+    item.origin_device = DeviceId::new("linux:0123456789abcdef");
+    let shelf_protocol::ItemDetails::File(ref mut files) = item.details else {
+        panic!("not a file clip: {item:?}")
+    };
+    files.entries[0].path = "/home/ana/a report.txt".to_owned();
+    for rep in &item.representations {
+        let bytes = other
+            .store
+            .blobs()
+            .get_blob(rep.blob_hash)
+            .unwrap()
+            .unwrap();
+        far.store.blobs().put_blob(&bytes).unwrap();
+    }
+    let op = shelf_protocol::SyncOp {
+        op_id: ItemId::from_unix_ms(1, [9; 10]),
+        hlc: shelf_protocol::Hlc {
+            wall_ms: item.updated_at_ms,
+            counter: 0,
+            device_id: item.origin_device.clone(),
+        },
+        item_id: id,
+        kind: shelf_protocol::SyncOpKind::InsertItem {
+            item: Box::new(item),
+        },
+    };
+    let clock = far.clock.clone();
+    far.store.apply_remote_sync_op(&op, clock.as_ref()).unwrap();
+
+    let asked = |far: &Elsewhere| {
+        let worker = far.worker();
+        worker.send(WorkerCommand::LoadContent {
+            id,
+            plain_only: false,
+            purpose: Purpose::Paste,
+        });
+        for _ in 0..500 {
+            std::thread::park_timeout(Duration::from_millis(4));
+            for ev in worker.drain_events() {
+                if let WorkerEvent::Content {
+                    content: answer, ..
+                } = ev
+                {
+                    return answer;
+                }
+            }
+        }
+        panic!("no answer")
+    };
+    assert_eq!(asked(&far), Content::NotHere, "only the path is here");
+
+    let part = shelf_store::ContentPart::File(0);
+    let mut partial = shelf_store::Partial::open(far.store.partial_path(id, part))
+        .unwrap()
+        .unwrap();
+    partial.append(b"the report").unwrap();
+    let received = partial.finish(part).unwrap();
+    assert!(far.store.publish(id, &received).unwrap());
+    let landed = far.store.local_file_paths(&far.item(id));
+    let Content::Ready(items) = asked(&far) else {
+        panic!("still not here")
+    };
+    let url = String::from_utf8(items[0][0].bytes.clone()).unwrap();
+    assert_eq!(items[0][0].uti, "public.file-url");
+    assert!(url.ends_with("a%20report.txt"), "{url}");
+    assert_eq!(landed.len(), 1);
+    assert!(!url.contains("/home/ana"), "{url}");
+}
+
+#[test]
+fn a_waiting_device_is_let_in_only_by_a_person() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let peer = shelf_store::SyncPeerRecord {
+        endpoint_id: "ab".repeat(32),
+        name: "MacBook".to_owned(),
+        addrs: Vec::new(),
+        relay_url: None,
+        last_pulled_seq: 0,
+        last_pushed_seq: 0,
+        last_seen_ms: None,
+        created_at_ms: 1,
+        revoked: false,
+        approved_at_ms: None,
+        last_error: None,
+    };
+    let clock = rig.other.clock.clone();
+    let ask = |rig: &Rig| rig.other.store.request_peer(&peer, "agent", clock.as_ref());
+    ask(&rig).unwrap();
+    rig.announce_change();
+    rig.until("the request shows", |r| r.rt.find("pairing").is_some());
+    let code = rig.rt.state.pairing[0].code.clone();
+    let said = format!("{:?}", rig.rt.accessibility_json());
+    assert!(said.contains(&code), "the code is on screen");
+
+    rig.rt.click("refuse");
+    rig.until("it is forgotten", |r| {
+        r.other.store.list_pending_peers().unwrap().is_empty()
+    });
+    assert!(rig.other.store.list_sync_peers(false).unwrap().is_empty());
+}
+
+#[test]
+fn a_clip_that_is_gone_or_edited_elsewhere_is_not_fetched_again() {
+    for state in [FetchState::Gone, FetchState::Changed] {
+        let mut remote = Remote::new();
+        remote.answer(state);
+        remote.rig.press(Key::Enter);
+        assert_eq!(remote.rig.rt.state.notice, Some(Notice::CannotFetch));
+        assert!(!matches!(remote.whereabouts(), Whereabouts::Coming { .. }));
+        assert_eq!(remote.rig.clipboard_text(), "");
+    }
+}
+
+#[test]
+fn a_flash_of_lost_focus_while_opening_does_not_close_the_shelf() {
+    let (other, _) = abc();
+    let mut rig = other.start();
+    let at = rig.other.clock.now_unix_ms() + 10_000;
+    rig.rt.update(move |s, tx| {
+        s.toggle_shelf_at(Some("token".to_owned()), at, tx);
+        assert!(s.is_open());
+        // A shortcut burst, a blur before focus ever came, and one just after it came.
+        s.toggle_shelf_at(None, at + 50, tx);
+        s.handle_focus_change_at(false, at + 60, tx);
+        s.handle_focus_change_at(true, at + 80, tx);
+        s.handle_focus_change_at(false, at + 100, tx);
+        assert!(s.is_open());
+        s.handle_focus_change_at(false, at + 600, tx);
+        assert!(!s.is_open(), "a real loss of focus closes it");
+    });
+}
+
+#[test]
+fn a_screen_reader_hears_one_label_a_card_which_is_chosen_and_whether_switches_are_on() {
+    let (other, [_, bravo, _]) = abc();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Right);
+    let options = rig.rt.elements();
+    let cards = options.iter().filter(|e| e.role == "option").count();
+    assert_eq!(cards, 3);
+
+    let tree = format!("{:?}", rig.rt.accessibility_json());
+    for said in ["alpha. Text from Zed", "bravo. Text from Zed"] {
+        assert_eq!(tree.matches(said).count(), 1, "{said} once in {tree}");
+    }
+    let said = rig
+        .rt
+        .find_by_role("option", "bravo. Text from Zed, just now");
+    assert_eq!(
+        said.unwrap().key.as_deref(),
+        Some(bravo.to_string().as_str())
+    );
+
+    rig.command(',');
+    rig.settle();
+    let before = rig.rt.state.agent_policy.allow_read;
+    // The ordinary keys work in settings: Tab to the second switch, Space to flip it.
+    rig.press(Key::Tab);
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    assert_eq!(rig.rt.state.agent_policy.allow_read, !before);
+    rig.press(Key::Escape);
+    rig.press(Key::Escape);
+    assert_eq!(
+        rig.rt.state.panel,
+        Panel::Hidden,
+        "Escape goes back a step at a time"
+    );
+}
+
+/// Every scene at every size, theme and text size: nothing pressable off the edge or squashed, no
+/// key used twice, and no complaint from Rune's own accessibility audit.
+#[test]
+fn every_scene_lays_out_cleanly_at_every_size() {
+    for (name, scene) in crate::fixtures::SCENES {
+        for width in [900.0, 1440.0, 3440.0] {
+            for text_scale in [1.0, 1.5, 2.0] {
+                let mut rt = crate::app(crate::spec())
+                    .init(|| {
+                        let mut state = ShelfState::default();
+                        scene(&mut state);
+                        state
+                    })
+                    .headless_runtime((width, 336.0), Env::default());
+                rt.set_system_text_scale(text_scale);
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                let case = format!("{name} at {width} wide, text at {text_scale}");
+                let issues = rt.a11y_audit();
+                let issues: Vec<_> = issues
+                    .iter()
+                    .map(|i| (&i.key, &i.role, &i.detail))
+                    .collect();
+                assert!(issues.is_empty(), "{case}: {issues:?}");
+                for e in rt.elements() {
+                    assert!(!e.path.contains("#dup"), "{case}: {} twice", e.path);
+                    if e.role != "button" && e.role != "switch" {
+                        continue;
+                    }
+                    let (x, w, h) = (e.rect[0], e.rect[2], e.rect[3]);
+                    assert!(
+                        x >= 0.0 && x + w <= width + 0.5 && h >= 20.0,
+                        "{case}: {:?} is at {:?}",
+                        e.key,
+                        e.rect
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn rep(uti: &str, bytes: &[u8]) -> ClipboardRepresentation {
+    ClipboardRepresentation {
+        uti: uti.to_owned(),
+        bytes: bytes.to_vec(),
+    }
+}
+
+impl Rig {
+    /// Another app wrote the clipboard, and the system told Shelf.
+    fn hear_copy(&mut self) {
+        self.other.clock.advance(1_000);
+        self.rt.update(|s, _| s.on_clipboard_change());
+    }
+
+    fn excerpts(&self) -> Vec<String> {
+        let slots = self.rt.state.list.slots();
+        let cards = slots.iter().filter_map(|s| s.card.as_ref());
+        cards.map(|c| c.excerpt.clone()).collect()
+    }
+}
+
+#[test]
+fn an_app_that_is_slow_to_hand_over_a_copy_holds_up_nothing() {
+    let (other, [_, bravo, _]) = abc();
+    let mut rig = other.open_shelf();
+    let slow = rig.rt.state.turns.slow;
+    rig.desk.set_read_delay(Duration::from_millis(400));
+    rig.desk
+        .simulate_user_copy(vec![rep(TEXT, b"slow to arrive")], None);
+    rig.hear_copy();
+    rig.type_text("bravo");
+    rig.until("the search answers first", |r| r.order() == [bravo]);
+    assert!(rig.other.store.count_items(None).unwrap() == 3);
+    rig.press(Key::Escape);
+    rig.until("the copy arrives", |r| {
+        r.excerpts().iter().any(|e| e == "slow to arrive")
+    });
+    assert!(
+        rig.rt.state.turns.slow < slow + 5,
+        "only debug-build frames were slow, never 400 ms of waiting"
+    );
+}
+
+#[test]
+fn a_copy_made_with_the_shelf_open_or_in_two_steps_is_kept() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let later = vec![vec![rep(TEXT, b"cleared, then written")]];
+    rig.desk.simulate_clear_then_write(later, None, 1);
+    rig.hear_copy();
+    rig.until("it is kept", |r| {
+        r.excerpts().iter().any(|e| e == "cleared, then written")
+    });
+}
+
+#[test]
+fn shelf_says_when_a_copy_was_too_large_to_keep_and_leaves_secrets_alone() {
+    let (other, _) = abc();
+    let mut rig = other.start();
+    let missing = shelf_platform::MissingRepresentation {
+        item_index: 0,
+        uti: "public.tiff".to_owned(),
+        reason: shelf_platform::MissingReason::TooLarge { byte_size: None },
+    };
+    rig.desk
+        .simulate_partial_copy(vec![vec![rep(TEXT, b"a caption")]], vec![missing], None);
+    rig.hear_copy();
+    if !cfg!(target_os = "macos") {
+        // A window shown now could take the keyboard, so it is said at the next open.
+        rig.settle();
+        assert_eq!(rig.rt.state.panel, Panel::Hidden);
+        rig.toggle();
+    }
+    rig.until("Shelf says so", |r| {
+        matches!(r.rt.state.notice, Some(Notice::NotKept(_)))
+    });
+    if cfg!(target_os = "macos") {
+        assert_eq!(rig.rt.state.panel, Panel::NoticeBar);
+    }
+    rig.until("what could be read is kept", |r| {
+        r.excerpts()[0] == "a caption"
+    });
+
+    let secret = vec![
+        rep(TEXT, b"hunter2"),
+        rep("org.nspasteboard.ConcealedType", b""),
+    ];
+    rig.desk.simulate_user_copy(secret, None);
+    rig.hear_copy();
+    rig.settle();
+    assert_eq!(rig.other.store.count_items(None).unwrap(), 4);
+}
+
+#[test]
+fn the_first_frame_after_opening_is_already_right() {
+    let mut other = Elsewhere::new();
+    let picture = {
+        let mut png = std::io::Cursor::new(Vec::new());
+        let pixels = image::RgbaImage::from_pixel(64, 40, image::Rgba([20, 90, 200, 255]));
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        png.into_inner()
+    };
+    for n in 0..80 {
+        other.copy_text(&format!("clip {n}"));
+    }
+    let shown = other.copy(&[&[("public.png", &picture)]]);
+    let mut rig = other.open_shelf();
+    rig.type_text("clip 7");
+    rig.settle();
+    rig.press(Key::PageDown);
+    rig.toggle();
+    rig.settle();
+
+    // Copied with the shelf closed.
+    rig.desk
+        .simulate_user_copy(vec![rep(TEXT, b"the newest")], None);
+    rig.hear_copy();
+    rig.until("it is listed while hidden", |r| {
+        r.excerpts().first().is_some_and(|e| e == "the newest")
+    });
+
+    rig.toggle();
+    rig.rt.frame(1.0 / 60.0);
+    let state = &rig.rt.state;
+    assert_eq!(state.search_edit.text, "");
+    assert_eq!(state.list.selected_index(), Some(0));
+    assert_eq!(state.list.slots()[1].id, shown);
+    let thumb = state.list.card(shown).unwrap().thumb_hash.unwrap();
+    assert!(state.thumbs.get(thumb).is_some(), "no picture pops in");
+}
+
+#[test]
+fn a_slow_turn_of_the_main_thread_is_reported() {
+    let (other, _) = abc();
+    let mut rig = other.start();
+    let before = rig.rt.state.turns.slow;
+    rig.rt
+        .update(|_, _| std::thread::park_timeout(Duration::from_millis(12)));
+    assert_eq!(rig.rt.state.turns.slow, before + 1);
+}
+
+const RTF: &str = "public.rtf";
+
+fn command() -> Mods {
+    Mods {
+        cmd: true,
+        ..Mods::default()
+    }
+}
+
+/// Three clips, the middle one with formatting.
+fn abc_with_formatting() -> (Elsewhere, [ItemId; 3]) {
+    let mut other = Elsewhere::new();
+    let alpha = other.copy_text("alpha");
+    let bravo = other.copy(&[&[(TEXT, b"bravo"), (RTF, b"{\\rtf1 bravo}")]]);
+    let charlie = other.copy_text("charlie");
+    (other, [alpha, bravo, charlie])
+}
+
+impl Rig {
+    fn right_click(&mut self, id: ItemId) {
+        let (x, y) = self.rt.find(&id.to_string()).unwrap();
+        self.rt.pointer_move(x, y);
+        self.rt.secondary_down(x, y);
+        self.rt.secondary_up(x, y);
+        self.rt.frame(1.0 / 60.0);
+    }
+
+    fn menu_titles(&self) -> Vec<String> {
+        let menu = self.rt.popup_menu().expect("a menu is open");
+        let items = menu.entries().iter().filter_map(|e| match e {
+            rune::PopupEntry::Item(item) => Some(item.title.clone()),
+            _ => None,
+        });
+        items.collect()
+    }
+
+    fn formats(&self) -> Vec<String> {
+        let items = self.desk.clipboard_items();
+        let utis = items.iter().flatten().map(|r| r.uti.clone());
+        utis.filter(|u| u != shelf_platform::SHELF_INTERNAL_UTI)
+            .collect()
+    }
+}
+
+#[test]
+fn command_c_copies_the_whole_clip_and_leaves_the_shelf_as_it_was() {
+    let (other, [alpha, bravo, charlie]) = abc_with_formatting();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Right);
+    rig.command('c');
+    rig.until("it is copied", |r| r.clipboard_text() == "bravo");
+    rig.settle();
+    assert_eq!(rig.formats(), [TEXT, RTF], "every format");
+    assert_eq!(rig.rt.state.notice, Some(Notice::Copied));
+    assert!(rig.rt.state.is_open());
+    assert_eq!(rig.desk.paste_count(), 0);
+    assert_eq!(rig.selected(), Some(bravo));
+    assert_eq!(rig.order(), [charlie, bravo, alpha], "nothing moved");
+
+    // Shelf's own write is heard like any other and is not a new clip.
+    rig.hear_copy();
+    rig.settle();
+    assert_eq!(rig.other.store.count_items(None).unwrap(), 3);
+    rig.toggle();
+    rig.toggle();
+    rig.settle();
+    assert_eq!(rig.order(), [bravo, charlie, alpha], "now the most recent");
+}
+
+#[test]
+fn text_selected_in_the_search_box_or_the_preview_is_what_command_c_copies() {
+    let (other, _) = abc_with_formatting();
+    let mut rig = other.open_shelf();
+    rig.type_text("brav");
+    rig.settle();
+    rig.key(Key::Command('a'), command());
+    rig.command('c');
+    rig.settle();
+    assert_eq!(rig.formats(), [""; 0], "the clip was not copied");
+    assert_eq!(rig.rt.state.notice, None);
+
+    rig.press(Key::Escape);
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    let words = rig.rt.elements();
+    let shown = words
+        .iter()
+        .find(|e| e.path.contains("preview-scroll") && e.text.as_deref() == Some("charlie"))
+        .expect("the preview shows the clip");
+    let (x, y) = (shown.rect[0] + 10.0, shown.rect[1] + 8.0);
+    for _ in 0..2 {
+        rig.rt.pointer_down(x, y);
+        rig.rt.pointer_up(x, y);
+    }
+    rig.rt.frame(1.0 / 60.0);
+    rig.command('c');
+    rig.settle();
+    assert_eq!(rig.rt.state.notice, None, "the selected word won");
+}
+
+#[test]
+fn a_right_click_menu_acts_on_the_clip_it_was_opened_on() {
+    let (other, [_, bravo, charlie]) = abc_with_formatting();
+    let mut rig = other.open_shelf();
+    rig.right_click(bravo);
+    assert_eq!(rig.selected(), Some(bravo));
+    assert_eq!(
+        rig.menu_titles(),
+        [
+            "Paste",
+            "Paste as plain text",
+            "Copy",
+            "Copy as plain text",
+            "Star",
+            "Delete"
+        ]
+    );
+    // The system menu takes the keyboard, and a new clip lands while it is up.
+    rig.other.clock.advance(5_000);
+    rig.lose_focus();
+    assert!(rig.rt.state.is_open());
+    let newer = rig.other.copy_text("newer");
+    rig.announce_change();
+    rig.until("it is listed", |r| r.order().contains(&newer));
+    rig.rt.resolve_popup(Some("Copy as plain text")).unwrap();
+    rig.rt.update(|s, tx| s.handle_focus_change(true, tx));
+    rig.until("bravo is copied", |r| r.clipboard_text() == "bravo");
+    assert_eq!(rig.formats(), [TEXT], "without its formatting");
+
+    // A clip that is only plain text has nothing to leave behind.
+    rig.right_click(charlie);
+    assert_eq!(rig.menu_titles(), ["Paste", "Copy", "Star", "Delete"]);
+    rig.rt.resolve_popup(Some("Star")).unwrap();
+    rig.settle();
+    assert!(rig.other.item(charlie).is_saved);
+    rig.right_click(charlie);
+    assert_eq!(rig.menu_titles()[2], "Unstar");
+    rig.rt.resolve_popup(Some("Delete")).unwrap();
+    rig.until("it is hidden", |r| !r.other.is_listed(charlie));
+
+    // Dismissed because the person went elsewhere: the shelf closes as usual.
+    rig.right_click(bravo);
+    rig.lose_focus();
+    rig.rt.resolve_popup(None).unwrap();
+    assert!(rig.rt.state.is_open());
+    rig.pass(1_000);
+    rig.until("the shelf closes", |r| !r.rt.state.is_open());
+}
+
+#[test]
+fn a_menu_shelf_draws_itself_works_from_the_keyboard_and_is_read_out() {
+    let (other, [_, bravo, _]) = abc_with_formatting();
+    let mut rig = other.start_with(true);
+    rig.toggle();
+    rig.settle();
+    rig.press(Key::Right);
+    for open_with in [
+        (Key::ContextMenu, Mods::default()),
+        (
+            Key::Function(10),
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+    ] {
+        rig.key(open_with.0, open_with.1);
+        rig.turn();
+        rig.turn();
+        let entry = rig.rt.find_by_role("menuitem", "Copy").unwrap();
+        assert!(entry.rect[1] + entry.rect[3] <= SIZE.1, "on screen");
+        assert!(rig.rt.a11y_audit().is_empty(), "{:?}", rig.rt.a11y_audit());
+        rig.press(Key::Escape);
+        rig.turn();
+        assert!(rig.rt.find("card-menu").is_none());
+        assert!(rig.rt.state.is_open(), "Escape closed only the menu");
+    }
+    rig.key(Key::ContextMenu, Mods::default());
+    rig.turn();
+    rig.turn();
+    for _ in 0..3 {
+        rig.press(Key::Down);
+    }
+    let read = format!("{:?}", rig.rt.accessibility_json());
+    assert!(read.contains("menu/Copy"), "the lit entry is announced");
+    rig.press(Key::Enter);
+    rig.until("bravo is copied", |r| r.clipboard_text() == "bravo");
+    assert_eq!(rig.selected(), Some(bravo));
+}
+
+#[test]
+fn copying_a_clip_from_another_device_waits_for_it_and_gives_way_to_a_newer_copy() {
+    let mut remote = Remote::new();
+    remote.rig.command('c');
+    remote.rig.settle();
+    assert_eq!(remote.rig.rt.state.notice, Some(Notice::CopiesOnArrival));
+    assert_eq!(remote.rig.formats(), [""; 0], "no preview in its place");
+    remote.answer(FetchState::Fetching {
+        received_bytes: 1,
+        total_bytes: 7,
+    });
+    // Closing and a long wait change nothing: this was asked for.
+    remote.rig.toggle();
+    remote.rig.other.clock.advance(60_000);
+    remote.arrive();
+    remote
+        .rig
+        .until("it is copied", |r| r.clipboard_text() == "charlie");
+
+    let mut overtaken = Remote::new();
+    overtaken.rig.command('c');
+    overtaken.rig.settle();
+    overtaken
+        .rig
+        .desk
+        .simulate_user_copy(vec![rep(TEXT, b"something else")], None);
+    overtaken.rig.hear_copy();
+    overtaken.answer(FetchState::Fetching {
+        received_bytes: 1,
+        total_bytes: 7,
+    });
+    overtaken.arrive();
+    overtaken.rig.settle();
+    assert_eq!(overtaken.rig.clipboard_text(), "something else");
+}
+
+#[test]
+#[ignore = "prints timings over a 25,000-clip store; run alone with --release --nocapture"]
+fn timings_over_a_long_history() {
+    let mut other = Elsewhere::new();
+    let seed = other.copy_text("seed");
+    let seed = other.item(seed);
+    let items: Vec<ClipItem> = (0..25_000u64)
+        .map(|n| {
+            let at = seed.updated_at_ms - n * 60_000 - 1;
+            let mut rand = [0u8; 10];
+            rand[..8].copy_from_slice(&n.to_be_bytes());
+            ClipItem {
+                id: ItemId::from_unix_ms(at, rand),
+                created_at_ms: at,
+                updated_at_ms: at,
+                preview_text: format!("clip {n} about the release and what the batch size does"),
+                search_text: format!("clip {n} about the release and what the batch size does"),
+                content_hash: shelf_core::hash_bytes(&n.to_be_bytes()),
+                ..seed.clone()
+            }
+        })
+        .collect();
+    let clock = other.clock.clone();
+    other
+        .store
+        .insert_batch(
+            &items,
+            shelf_store::DedupeMode::PreserveHistory,
+            clock.as_ref(),
+            false,
+        )
+        .unwrap();
+    let mut rig = other.open_shelf();
+    let timed = |rig: &mut Rig, what: &str, act: &dyn Fn(&mut Rig), done: &dyn Fn(&Rig) -> bool| {
+        let (mut worst, mut turns) = (Duration::ZERO, 0);
+        let whole = real_time();
+        act(rig);
+        while !done(rig) {
+            std::thread::park_timeout(Duration::from_micros(200));
+            let turn = real_time();
+            rig.rt.frame(1.0 / 60.0);
+            worst = worst.max(turn.elapsed());
+            turns += 1;
+            assert!(turns < 100_000, "never happened: {what}");
+        }
+        eprintln!(
+            "{what}: {:.1?} in all, longest turn {worst:.1?}",
+            whole.elapsed()
+        );
+    };
+    let generation = |r: &Rig| r.rt.state.is_settled();
+    timed(
+        &mut rig,
+        "search for a common word",
+        &|r| r.type_text("release"),
+        &|r| generation(r) && r.rt.state.search_edit.text == "release",
+    );
+    rig.press(Key::Escape);
+    rig.settle();
+    timed(
+        &mut rig,
+        "End: load all 25,001",
+        &|r| r.press(Key::End),
+        &|r| r.rt.state.list.selected_index() == Some(25_000),
+    );
+    let newer = rig.other.copy_text("newer");
+    timed(
+        &mut rig,
+        "a clip arrives with all of them loaded",
+        &|r| r.announce_change(),
+        &|r| r.rt.state.list.contains(newer),
+    );
+    timed(&mut rig, "one step", &|r| r.press(Key::Left), &|_| true);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): measures real elapsed time"
+)]
+fn real_time() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[test]
+fn hundreds_of_clips_arriving_at_once_leave_no_hole() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let chosen = rig.selected();
+    for n in 0..200 {
+        rig.other.copy_text(&format!("synced {n}"));
+    }
+    rig.announce_change();
+    rig.until("all are listed", |r| r.rt.state.list.len() == 203);
+    let store = &rig.other.store;
+    let all = store
+        .search(&shelf_core::ParsedQuery::default(), 300, 0)
+        .unwrap();
+    let true_order: Vec<ItemId> = all.items.iter().map(|i| i.id).collect();
+    assert_eq!(rig.order(), true_order);
+    assert_eq!(rig.selected(), chosen);
+}

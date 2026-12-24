@@ -1,830 +1,347 @@
-//! Anomaly Rune view tree for Shelf: macOS translucent frosted glass bottom bar, instant search
-//! input, filter chips, virtualised horizontal card strip (`virtual_cols`), bespoke per-type cards,
-//! `Space` quick preview, and Settings drawer.
+//! What Shelf draws: one bar for finding, one strip of clips, and a preview above them.
+
+mod card;
+mod menu;
+mod preview;
+mod settings;
 
 use std::borrow::Cow;
+use std::rc::Rc;
 
 use rune::{
-    Color, Cx, El, InputMode, IntoTextStr, ScrollSpec, SurfaceFit, SystemMaterial, TextStyle, Tx,
-    col, el, row, text, text_input,
+    Color, Cx, El, InputMode, IntoTextStr, LiveRegion, Mods, Span, SystemMaterial, TextStyle, Tx,
+    col, row, text, text_input,
 };
-use shelf_protocol::{ContentKind, ItemDetails};
 
-use crate::model::{CardItem, FilterTab};
-use crate::state::ShelfState;
+use crate::menu::CardMenu;
+use crate::model::{FilterTab, SharedSpans};
+use crate::notice::Notice;
+use crate::state::{Panel, ShelfState};
 use crate::theme::{
-    CARD_GAP, CARD_HEIGHT, CARD_RADIUS, CARD_WIDTH, Palette, color_from_argb, format_bytes,
-    format_count, header_tint,
+    APART, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CONTROL_RADIUS, EDGE, HAIRLINE, Look, NEAR,
+    PANEL_RADIUS, PREVIEW_ROOM, RING, RING_GAP, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH,
+    SHELF_HEIGHT, SNUG, STRIP_FADE, format_count,
 };
-use crate::worker::WorkerCommand;
 
-#[inline]
-fn sans(content: impl IntoTextStr, size: f32, weight: f32, color: Color) -> El {
-    text(content)
-        .font(TextStyle::new(size, weight))
-        .color(color)
+fn words(content: impl IntoTextStr, style: TextStyle, color: Color) -> El {
+    text(content).font(style).color(color)
 }
 
-#[inline]
-fn mono(content: impl IntoTextStr, size: f32, weight: f32, color: Color) -> El {
-    text(content)
-        .font(TextStyle::new(size, weight).mono())
-        .color(color)
+/// The syntax colours for this theme, or none.
+fn spans_for(spans: Option<&SharedSpans>, dark: bool) -> Rc<[Span]> {
+    spans.map_or_else(
+        || Rc::from([]),
+        |(on_dark, on_light)| Rc::clone(if dark { on_dark } else { on_light }),
+    )
 }
 
-/// Root Rune view function rendered at 60/120 Hz on Metal.
+/// A word that can be pressed.
+fn word_button(key: &str, label: &str, color: Color, look: &Look) -> El {
+    row()
+        .key(key)
+        .label(label)
+        .h(look.with_text(BAR_HEIGHT))
+        .px(NEAR)
+        .radius(CONTROL_RADIUS)
+        .center()
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(look.p.control_hover)
+        .press_fill(look.p.control)
+        .child(words(label, look.body(), color).a11y_hidden())
+}
+
 pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
-    let dark = cx.system_dark();
-    let p = Palette::for_mode(dark);
-
-    let mut root = el()
+    // Clicking a button leaves the caret in the search box, so typing always searches.
+    cx.keyboard_focus_only();
+    let look = Look::read(cx);
+    let p = look.p;
+    let mut panel = col()
         .key("shelf-root")
         .w_full()
         .h_full()
-        .system_material(SystemMaterial::Popover)
-        .fill(p.backdrop_tint)
-        .border(1.0, p.top_border)
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(10.0)
-                .child(top_bar(s, p))
-                .child(card_strip(s, p, dark))
-                .child(footer_hints(s, p)),
-        );
-
-    if s.preview_open
-        && let Some(item) = s.selected_item()
-    {
-        root = root.child(preview_overlay(s, item, p, dark));
-    } else if s.settings_open {
-        root = root.child(settings_overlay(s, p));
+        .justify_end()
+        .radius(PANEL_RADIUS)
+        .fill(p.panel)
+        .border(HAIRLINE, p.panel_edge)
+        // Selecting, searching and opening things land on the next frame. Nothing here fades.
+        .instant_changes();
+    if look.see_through {
+        panel = panel.system_material(SystemMaterial::Popover);
+    }
+    if s.panel == Panel::NoticeBar {
+        return panel.justify_center().child(notice_bar(s, &look));
     }
 
-    root
+    let previewed = s.preview_open.then(|| s.list.selected_card()).flatten();
+    let has_room = cx.window_height() - SHELF_HEIGHT >= PREVIEW_ROOM;
+    let mut shelf = col()
+        .key("shelf")
+        .w_full()
+        .h(SHELF_HEIGHT)
+        .pt(APART)
+        .pb(APART - RING - RING_GAP);
+    if let Some(card) = previewed
+        && has_room
+    {
+        panel = panel.child(preview::pane(s, card, &look).pt(EDGE));
+    }
+    shelf = if s.settings_open {
+        shelf
+            .child(settings::bar(&look))
+            .child(settings::body(s, &look))
+    } else if let Some(card) = previewed
+        && !has_room
+    {
+        shelf
+            .child(bar(s, &look))
+            .child(preview::pane(s, card, &look).pt(APART - RING))
+    } else {
+        shelf.child(bar(s, &look)).child(strip(s, look))
+    };
+    panel = panel.child(shelf);
+    if let Some(menu) = &s.menu {
+        panel = panel.children(menu::over(menu, cx.window_size(), &look));
+    }
+    panel
 }
 
-fn top_bar(s: &ShelfState, p: Palette) -> El {
-    let placeholder_text = if s.total_active > 0 {
-        format!(
-            "Search {} clips… (type:code, app:arc, is:saved)",
-            format_count(s.total_active)
-        )
-    } else {
-        "Search clipboard history…".to_owned()
-    };
+/// The one line shown after the shelf has gone.
+fn notice_bar(s: &ShelfState, look: &Look) -> El {
+    let mut bar = row().key("notice-bar").w_full().px(EDGE).center_y();
+    if let Some(notice) = &s.notice {
+        bar = bar.child(notice_line(notice, look));
+    }
+    bar
+}
 
-    let search_style = TextStyle::new(13.5, 400.0);
-
-    let mut search_box = row()
-        .key("search-wrap")
-        .w(372.0)
-        .h(32.0)
-        .radius(9.0)
-        .px(11.0)
-        .py(5.0)
-        .gap(6.0)
-        .fill(p.search_bg)
-        .border(1.0, p.search_border)
+fn notice_line(notice: &Notice, look: &Look) -> El {
+    let mut line = row()
+        .key("notice")
+        .grow(1.0)
+        .shrink()
         .center_y()
+        .gap(NEAR)
         .child(
-            text_input(&s.search_edit, search_style)
-                .key("search-input")
-                .label("Search clipboard history")
-                .grow(1.0)
+            words(notice.text(), look.body(), look.p.text)
+                .live_region(LiveRegion::Polite)
                 .shrink()
-                .color(p.text)
-                .single_line()
-                .input_mode(InputMode::Search)
-                .placeholder(placeholder_text, p.text_muted)
-                .on_edit(|st: &mut ShelfState| &mut st.search_edit)
-                .on_input_change(|st: &mut ShelfState, tx: &mut Tx| {
-                    st.on_search_changed(tx);
-                }),
+                .truncate(),
         );
+    if let Some(action) = notice.action() {
+        line = line.child(
+            word_button("notice-action", action, look.p.accent, look)
+                .on_press(ShelfState::open_accessibility_settings),
+        );
+    }
+    line
+}
 
+/// A device asking to share this history.
+fn pairing_line(peer: &shelf_sync::PairingRequest, look: &Look) -> El {
+    let answer = |key: &str, label: &str, color, allow| {
+        word_button(key, label, color, look)
+            .label(format!("{label} {}", peer.name))
+            .on_press(move |st: &mut ShelfState| st.answer_pairing(allow))
+    };
+    row()
+        .key("pairing")
+        .grow(1.0)
+        .shrink()
+        .center_y()
+        .gap(SNUG)
+        .child(
+            words(
+                format!(
+                    "{} wants to share clips. Its code is {}.",
+                    peer.name, peer.code
+                ),
+                look.body(),
+                look.p.text,
+            )
+            .live_region(LiveRegion::Polite)
+            .shrink()
+            .truncate(),
+        )
+        .child(answer("allow", "Allow", look.p.accent, true))
+        .child(answer("refuse", "Refuse", look.p.secondary, false))
+}
+
+fn bar(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let placeholder = match s.total_active {
+        0 => "Search".to_owned(),
+        1 => "Search 1 clip".to_owned(),
+        n => format!("Search {} clips", format_count(n)),
+    };
+    let mut input = text_input(&s.search_edit, look.body())
+        .key("search-input")
+        .py(look.with_text(SEARCH_PAD))
+        .label("Search clips")
+        .controls("strip")
+        .grow(1.0)
+        .shrink()
+        .color(p.text)
+        .single_line()
+        .no_focus_ring()
+        .input_mode(InputMode::Search)
+        .placeholder(placeholder, p.tertiary)
+        .on_edit(|st: &mut ShelfState| &mut st.search_edit)
+        .on_input_change(ShelfState::search_if_edited);
+    let menu_entry = s.menu.as_ref().and_then(CardMenu::lit_action);
+    if let Some(action) = menu_entry {
+        input = input.active_descendant(menu::key_of(action));
+    } else if let Some(id) = s.list.selected() {
+        input = input.active_descendant(id.to_string());
+    }
+    let mut search = row()
+        .key("search")
+        .w(look.with_text(SEARCH_WIDTH))
+        .max_w_frac(SEARCH_SHARE)
+        .center_y()
+        .child(input);
     if !s.search_edit.text.is_empty() {
-        search_box = search_box.child(
-            el().key("btn-clear-search")
-                .label("Clear search")
-                .size(18.0, 18.0)
-                .radius(9.0)
-                .center()
-                .fill(p.pill_bg)
-                .on_press(|st: &mut ShelfState, tx: &mut Tx| {
+        search = search.child(
+            word_button("clear-search", "Clear", p.secondary, look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
                     st.clear_search(tx);
                     tx.focus("search-input", false);
-                })
-                .child(sans("×", 12.0, 600.0, p.text_secondary)),
+                },
+            ),
         );
     }
 
-    let mut chips = row().key("filter-chips").gap(6.0).center_y();
-    for &tab in FilterTab::ALL {
-        let active = s.active_filter == tab;
-        chips = chips.child(
-            row()
-                .key(format!("chip-{}", tab.label()))
-                .label(format!("Filter {}", tab.label()))
-                .h(28.0)
-                .px(10.0)
-                .radius(8.0)
-                .center()
-                .fill(if active { p.chip_bg_active } else { p.chip_bg })
-                .border(
-                    1.0,
-                    if active {
-                        p.accent.alpha(0.55)
-                    } else {
-                        Color {
-                            r: 0.0,
-                            g: 0.0,
-                            b: 0.0,
-                            a: 0.0,
-                        }
-                    },
-                )
-                .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
-                    st.set_filter(tab, tx);
-                })
-                .child(sans(
-                    tab.label(),
-                    12.0,
-                    if active { 600.0 } else { 500.0 },
-                    if active { p.accent } else { p.text_secondary },
-                )),
-        );
-    }
-
-    let settings_btn = row()
-        .key("btn-settings")
-        .label("Shelf Settings")
-        .h(28.0)
-        .px(10.0)
-        .radius(8.0)
-        .center()
-        .fill(if s.settings_open {
-            p.chip_bg_active
-        } else {
-            p.chip_bg
-        })
-        .on_press(|st: &mut ShelfState, _tx: &mut Tx| {
-            st.settings_open = !st.settings_open;
-            st.preview_open = false;
-            if st.settings_open
-                && let Some(ref worker) = st.worker
-            {
-                worker.send(WorkerCommand::RefreshStatus);
-            }
-        })
-        .child(sans(
-            "Settings",
-            12.0,
-            500.0,
-            if s.settings_open {
-                p.accent
-            } else {
-                p.text_secondary
-            },
-        ));
-
+    // A message takes the filters' place for as long as it lasts, so nothing else has to move.
+    let middle = if let Some(notice) = &s.notice {
+        notice_line(notice, look)
+    } else if let Some(peer) = s.pairing.first() {
+        pairing_line(peer, look)
+    } else {
+        filters(s, look)
+    };
     row()
-        .key("top-bar")
+        .key("bar")
         .w_full()
-        .h(34.0)
-        .gap(12.0)
+        .h(look.with_text(BAR_HEIGHT))
+        // Words that can be pressed have room around them. Take it back at the right edge.
+        .pl(EDGE)
+        .pr(EDGE - NEAR)
+        .gap(APART)
         .center_y()
-        .child(search_box)
-        .child(chips)
-        .child(el().grow(1.0))
-        .child(settings_btn)
+        .child(search)
+        .child(middle)
+        .child(
+            word_button("settings", "Settings", p.secondary, look)
+                .on_press(ShelfState::toggle_settings),
+        )
 }
 
-fn card_strip(s: &ShelfState, p: Palette, dark: bool) -> El {
-    if s.items.is_empty() {
-        let msg = if s.search_edit.text.is_empty() {
-            "Copy anything — text, code, links, colours, images, or files — to see it here."
-        } else {
-            "No matching clipboard items."
-        };
-        return el()
-            .key("empty-strip")
-            .w_full()
-            .h(CARD_HEIGHT)
-            .center()
-            .child(sans(msg, 14.0, 400.0, p.text_muted));
+fn filters(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let mut tabs = row().key("filters").role("tablist").label("Show");
+    for &tab in FilterTab::ALL {
+        let chosen = s.active_filter == tab;
+        let color = if chosen { p.text } else { p.secondary };
+        let mut word = word_button(tab.label(), tab.label(), color, look)
+            .role("tab")
+            .checked(chosen)
+            // Tab steps through these already.
+            .tab_index(-1)
+            .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.set_filter(tab, tx));
+        if chosen {
+            word = word.fill(p.control);
+        }
+        tabs = tabs.child(word);
     }
+    row()
+        .key("filter-scroll")
+        .grow(1.0)
+        .shrink()
+        .scroll_x()
+        .scroll_edge_fade(STRIP_FADE)
+        .child(tabs)
+}
 
+fn strip(s: &ShelfState, look: Look) -> El {
+    let around_ring = RING + RING_GAP;
+    if s.list.is_empty() {
+        return col()
+            .key("empty")
+            .w_full()
+            .grow(1.0)
+            .px(EDGE)
+            .pt(EDGE)
+            .gap(SNUG)
+            .children(nothing_here(s, &look));
+    }
     row()
         .key("strip")
+        .role("listbox")
+        .label("Clips")
         .w_full()
-        .h(CARD_HEIGHT + 4.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .mt(APART - NEAR)
         .scroll_x()
         .scroll_x_wheel(true)
-        .scroll_margin(16.0)
+        .scroll_margin(EDGE + STRIP_FADE)
+        .scroll_edge_fade(STRIP_FADE)
         .child(
             row()
                 .key("cards")
-                .h(CARD_HEIGHT)
+                .h_full()
+                .px(EDGE)
+                .py(around_ring)
                 .gap(CARD_GAP)
                 .virtual_cols(
-                    s.items.len(),
-                    CARD_WIDTH + CARD_GAP,
-                    |st: &ShelfState, i| Cow::Borrowed(st.items[i].id_key.as_str()),
-                    move |st: &ShelfState, i| render_card(st, i, p, dark),
-                ),
-        )
-}
-
-fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
-    let item = &s.items[idx];
-    let selected = idx == s.selected_idx;
-
-    let tint = header_tint(item.accent_argb, item.is_agent, dark);
-    let badge_slot = if idx < 9 {
-        if cfg!(target_os = "macos") {
-            Some(format!("⌘{}", idx + 1))
-        } else {
-            Some(format!("^{}", idx + 1))
-        }
-    } else {
-        None
-    };
-
-    let icon_el = if let Some(icon_img) = item.icon_hash.and_then(|h| s.app_icons.get(&h)) {
-        el().size(18.0, 18.0)
-            .radius(4.0)
-            .pixels_fit(icon_img.pixels(), SurfaceFit::Fit)
-    } else {
-        let dot_color = if item.is_agent {
-            p.agent_accent
-        } else if let Some(argb) = item.accent_argb {
-            color_from_argb(argb)
-        } else {
-            p.accent
-        };
-        el().size(10.0, 10.0).radius(5.0).fill(dot_color)
-    };
-
-    let mut header = row()
-        .w_full()
-        .h(38.0)
-        .px(11.0)
-        .py(5.0)
-        .gap(8.0)
-        .center_y()
-        .fill(tint)
-        .child(icon_el)
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .gap(1.0)
-                .child(sans(item.source_name.as_str(), 12.0, 600.0, p.text).truncate())
-                .child(sans(item.relative_time.as_str(), 10.0, 400.0, p.text_muted)),
-        );
-
-    if item.is_agent {
-        header = header.child(
-            el().px(5.0)
-                .py(2.0)
-                .radius(5.0)
-                .fill(p.agent_pill_bg)
-                .child(sans("AGENT", 9.0, 600.0, p.agent_accent)),
-        );
-    }
-    if item.is_saved {
-        header = header.child(sans("★", 13.0, 500.0, p.star_gold));
-    }
-    if let Some(shortcut) = badge_slot {
-        header = header.child(el().px(5.0).py(2.0).radius(5.0).fill(p.pill_bg).child(sans(
-            shortcut,
-            10.0,
-            600.0,
-            p.text_secondary,
-        )));
-    }
-
-    let body = render_card_body(s, item, p, dark);
-
-    let footer = row()
-        .w_full()
-        .h(26.0)
-        .px(11.0)
-        .center_y()
-        .child(sans(item.footer_badge.as_str(), 10.5, 400.0, p.text_muted).truncate());
-
-    col()
-        .key(item.id_key.as_str())
-        .size(CARD_WIDTH, CARD_HEIGHT)
-        .radius(CARD_RADIUS)
-        .clip_rounded(CARD_RADIUS)
-        .fill(if selected {
-            p.card_bg_selected
-        } else {
-            p.card_bg
-        })
-        .border(
-            if selected { 2.0 } else { 1.0 },
-            if selected {
-                p.card_border_selected
-            } else {
-                p.card_border
-            },
-        )
-        .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
-            if st.selected_idx == idx {
-                st.paste_index(idx, false, tx);
-            } else {
-                st.selected_idx = idx;
-                tx.haptic(rune::Haptic::Selection);
-            }
-        })
-        .child(header)
-        .child(body)
-        .child(footer)
-}
-
-fn render_card_body(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> El {
-    let body_h = CARD_HEIGHT - 38.0 - 26.0;
-
-    match &item.details {
-        ItemDetails::Colour(c) => {
-            let swatch = Color::srgba_u8(c.r, c.g, c.b, c.a);
-            let fg = if c.is_light() {
-                Color::srgb(0x11_18_27)
-            } else {
-                Color::srgb(0xF9_FA_FB)
-            };
-            let fg_sub = fg.alpha(0.84);
-            col()
-                .w_full()
-                .h(body_h)
-                .padding(14.0)
-                .center()
-                .gap(4.0)
-                .fill(swatch)
-                .child(mono(c.to_hex(), 20.0, 600.0, fg))
-                .child(mono(c.to_rgb_css(), 11.0, 400.0, fg_sub))
-                .child(mono(c.to_hsl_css(), 10.5, 400.0, fg_sub))
-        }
-        ItemDetails::Image(meta) => {
-            if let Some(img) = meta.thumb_hash.and_then(|h| s.thumbs.get(&h)) {
-                el().w_full()
-                    .h(body_h)
-                    .fill(p.code_bg)
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
-            } else {
-                col()
-                    .w_full()
-                    .h(body_h)
-                    .center()
-                    .gap(4.0)
-                    .fill(p.code_bg)
-                    .child(sans(meta.format.label(), 18.0, 600.0, p.accent))
-                    .child(mono(
-                        format!("{}×{}", meta.width, meta.height),
-                        12.0,
-                        400.0,
-                        p.text_muted,
-                    ))
-            }
-        }
-        ItemDetails::Code(meta) => {
-            let spans = if dark {
-                item.code_spans_dark.clone()
-            } else {
-                item.code_spans_light.clone()
-            };
-            col()
-                .w_full()
-                .h(body_h)
-                .clip_y()
-                .padding(10.0)
-                .gap(6.0)
-                .fill(p.code_bg)
-                .child(row().gap(6.0).child(
-                    el().px(6.0).py(2.0).radius(5.0).fill(p.pill_bg).child(mono(
-                        meta.language.label(),
-                        10.0,
-                        500.0,
-                        p.accent,
-                    )),
-                ))
-                .child(
-                    text(item.body_preview.as_str())
-                        .font(TextStyle::new(11.0, 400.0).mono().lh(15.0))
-                        .color(p.text)
-                        .spans_shared(spans)
-                        .wrap(),
+                    s.list.len(),
+                    CARD_READING_WIDTH,
+                    |st: &ShelfState, i| Cow::Owned(st.list.slots()[i].id.to_string()),
+                    move |st: &ShelfState, i| card::card(st, i, look),
                 )
-        }
-        ItemDetails::Link(meta) => {
-            let title = meta
-                .title
-                .as_deref()
-                .filter(|t| !t.is_empty())
-                .unwrap_or(meta.host.as_str());
-            col()
-                .w_full()
-                .h(body_h)
-                .clip_y()
-                .padding(12.0)
-                .gap(7.0)
-                .items_start()
-                .child(
-                    el().px(7.0)
-                        .py(3.0)
-                        .radius(6.0)
-                        .fill(p.chip_bg_active)
-                        .child(sans(meta.host.as_str(), 10.5, 600.0, p.accent)),
-                )
-                .child(sans(title, 13.0, 600.0, p.text).wrap().max_lines(3))
-                .child(
-                    mono(meta.url.as_str(), 10.5, 400.0, p.text_muted)
-                        .wrap_anywhere()
-                        .max_lines(2),
-                )
-        }
-        ItemDetails::File(meta) => {
-            let primary = meta.entries.first();
-            let ext_label = primary
-                .and_then(|e| e.extension.as_deref())
-                .map(str::to_ascii_uppercase)
-                .unwrap_or_else(|| "FILE".to_owned());
-            let name = primary.map(|e| e.file_name.as_str()).unwrap_or("File");
-            let path_hint = primary.map(|e| e.path.as_str()).unwrap_or("");
-            let extra = if meta.entries.len() > 1 {
-                Some(format!("+{} more files", meta.entries.len() - 1))
-            } else {
-                None
-            };
-            let mut body = col()
-                .w_full()
-                .h(body_h)
-                .clip_y()
-                .padding(12.0)
-                .gap(6.0)
-                .items_start()
-                .child(
-                    el().px(8.0)
-                        .py(3.0)
-                        .radius(6.0)
-                        .fill(p.pill_bg)
-                        .child(mono(ext_label, 11.0, 600.0, p.accent)),
-                )
-                .child(sans(name, 13.0, 600.0, p.text).wrap_anywhere().max_lines(2))
-                .child(
-                    mono(path_hint, 10.0, 400.0, p.text_muted)
-                        .wrap_anywhere()
-                        .max_lines(2),
-                );
-            if let Some(more) = extra {
-                body = body.child(sans(more, 11.0, 500.0, p.text_secondary));
-            }
-            body
-        }
-        ItemDetails::Text(meta) => {
-            let mut body = col().w_full().h(body_h).clip_y().padding(12.0).gap(6.0);
-            if let Some(hint) = meta.token_hint {
-                let label = match hint {
-                    shelf_protocol::TokenHint::Uuid => "UUID",
-                    shelf_protocol::TokenHint::Jwt => "JWT",
-                    shelf_protocol::TokenHint::Email => "EMAIL",
-                    shelf_protocol::TokenHint::IpAddress => "IP",
-                    shelf_protocol::TokenHint::UnixTimestamp => "EPOCH",
-                    shelf_protocol::TokenHint::GitSha => "GIT SHA",
-                    shelf_protocol::TokenHint::FilePath => "PATH",
-                };
-                body = body.items_start().child(
-                    el().px(6.0)
-                        .py(2.0)
-                        .radius(5.0)
-                        .fill(p.pill_bg)
-                        .child(sans(label, 9.5, 600.0, p.accent)),
-                );
-                body = body.child(
-                    mono(item.body_preview.as_str(), 12.0, 400.0, p.text)
-                        .wrap_anywhere()
-                        .max_lines(5),
-                );
-            } else {
-                body = body.child(
-                    text(item.body_preview.as_str())
-                        .font(TextStyle::new(12.5, 400.0).lh(17.5))
-                        .color(p.text)
-                        .wrap(),
-                );
-            }
-            body
-        }
-    }
-}
-
-fn footer_hints(s: &ShelfState, p: Palette) -> El {
-    let left_status = if let Some(ref toast) = s.status_toast {
-        toast.as_str()
-    } else if cfg!(target_os = "macos") {
-        "↩ Paste  ·  ⇧↩ Plain  ·  Space Preview  ·  ⌘S Save  ·  ⌘⌫ Delete  ·  ⌘1–9 Quick Paste  ·  Esc Close"
-    } else {
-        "↩ Paste  ·  ⇧↩ Plain  ·  Space Preview  ·  Ctrl+S Save  ·  Ctrl+⌫ Delete  ·  Ctrl+1–9 Quick Paste  ·  Esc Close"
-    };
-    row()
-        .key("footer")
-        .w_full()
-        .h(18.0)
-        .center_y()
-        .child(sans(left_status, 11.0, 400.0, p.text_muted))
-        .child(el().grow(1.0))
-        .child(sans(
-            format!("{} shown", s.items.len()),
-            11.0,
-            500.0,
-            p.text_muted,
-        ))
-}
-
-fn preview_overlay(s: &ShelfState, item: &CardItem, p: Palette, dark: bool) -> El {
-    let preview_body = if item.kind == ContentKind::Image {
-        let img_opt = s.preview_image.as_ref().or_else(|| {
-            if let ItemDetails::Image(ref m) = item.details {
-                m.thumb_hash.and_then(|h| s.thumbs.get(&h))
-            } else {
-                None
-            }
-        });
-        if let Some(img) = img_opt {
-            el().key("preview-image")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .radius(9.0)
-                .fill(p.code_bg)
-                .pixels_fit(img.pixels(), SurfaceFit::Fit)
-        } else {
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .center()
-                .radius(9.0)
-                .fill(p.code_bg)
-                .child(sans(item.footer_badge.as_str(), 13.0, 500.0, p.text_muted))
-        }
-    } else {
-        let body = s
-            .preview_full_text
-            .as_deref()
-            .unwrap_or(item.body_preview.as_str());
-        let spans = if item.kind == ContentKind::Code {
-            if s.preview_full_text.is_some() {
-                if dark {
-                    s.preview_spans_dark.clone()
-                } else {
-                    s.preview_spans_light.clone()
-                }
-            } else if dark {
-                item.code_spans_dark.clone()
-            } else {
-                item.code_spans_light.clone()
-            }
-        } else {
-            std::rc::Rc::from([])
-        };
-
-        let text_el = if item.kind == ContentKind::Code {
-            text(body)
-                .font(TextStyle::new(12.0, 400.0).mono().lh(17.0))
-                .color(p.text)
-                .spans_shared(spans)
-                .wrap()
-        } else {
-            text(body)
-                .font(TextStyle::new(12.5, 400.0).lh(18.0))
-                .color(p.text)
-                .wrap()
-        };
-
-        col()
-            .key("preview-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .padding(12.0)
-            .radius(9.0)
-            .fill(p.code_bg)
-            .child(text_el)
-    };
-
-    el().key("preview-overlay")
-        .w_full()
-        .h_full()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .child(
-            el().key("preview-scrim")
-                .w_full()
-                .h_full()
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(p.modal_scrim)
-                .on_press(|st: &mut ShelfState, _tx: &mut Tx| {
-                    st.close_preview();
+                .virtual_row_heights(move |st: &ShelfState, i| {
+                    look.card_width(st.list.slots()[i].width)
+                })
+                .virtual_rows_version(s.list.order_version())
+                .virtual_rows_append_only()
+                .on_visible_rows(|st: &mut ShelfState, range| {
+                    st.on_visible(range);
+                    false
                 }),
         )
-        .child(
-            col()
-                .key("preview-card")
-                .size(720.0, 268.0)
-                .radius(14.0)
-                .padding(16.0)
-                .gap(10.0)
-                .fill(p.modal_bg)
-                .border(1.0, p.card_border_selected)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .child(sans(
-                            format!("{} · {}", item.source_name, item.footer_badge),
-                            13.0,
-                            600.0,
-                            p.text,
-                        ))
-                        .child(el().grow(1.0))
-                        .child(sans("Space or Esc to close", 11.0, 400.0, p.text_muted)),
-                )
-                .child(preview_body),
-        )
 }
 
-fn settings_overlay(s: &ShelfState, p: Palette) -> El {
-    let stats_line = match s.stats {
-        Some(st) => format!(
-            "{} clips · {} apps · {} SQLite DB",
-            format_count(st.active_items),
-            st.source_apps,
-            format_bytes(st.db_bytes)
+/// What to say when there is nothing to show, and the way back.
+fn nothing_here(s: &ShelfState, look: &Look) -> Vec<El> {
+    let filter = s.active_filter;
+    let typed = s.search_edit.text.trim();
+    let (say, way_out) = match (typed.is_empty(), filter) {
+        (true, FilterTab::All) => (
+            "Nothing copied yet".to_owned(),
+            "Copy something anywhere and it shows up here.",
         ),
-        None => "Loading store stats…".to_owned(),
+        (true, _) => (
+            format!("Nothing under {}", filter.label()),
+            "Esc shows everything.",
+        ),
+        (false, FilterTab::All) => (
+            format!("Nothing found for “{typed}”"),
+            "Esc clears the search.",
+        ),
+        (false, _) => (
+            format!("Nothing found for “{typed}” under {}", filter.label()),
+            "Esc clears the search. Tab looks under something else.",
+        ),
     };
-    let ax_line = format!(
-        "{} · {}",
-        if cfg!(target_os = "macos") {
-            if s.accessibility_granted {
-                "Accessibility: Granted (direct ⌘V)"
-            } else {
-                "Accessibility: Copy-only fallback"
-            }
-        } else if s.accessibility_granted {
-            "Auto-paste: Active (Ctrl+V injector ready)"
-        } else {
-            "Auto-paste: Copy-only fallback (install wtype or xdotool)"
-        },
-        if s.ipc_listening {
-            "IPC: Active"
-        } else {
-            "IPC: Shared with shelf watch"
-        }
-    );
-    let sync_line = if s.sync_peer_count == 0 {
-        "Sync: Local only (pair devices with `shelf sync pair`)".to_owned()
-    } else if s.sync_active {
-        let noun = if s.sync_peer_count == 1 {
-            "peer"
-        } else {
-            "peers"
-        };
-        format!(
-            "Sync: {} paired {noun} · Sovereign E2EE P2P active",
-            s.sync_peer_count
-        )
-    } else {
-        let noun = if s.sync_peer_count == 1 {
-            "peer"
-        } else {
-            "peers"
-        };
-        format!("Sync: {} paired {noun} · Starting…", s.sync_peer_count)
-    };
-
-    el().key("settings-overlay")
-        .w_full()
-        .h_full()
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .center()
-        .child(
-            el().key("settings-scrim")
-                .w_full()
-                .h_full()
-                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .fill(p.modal_scrim)
-                .on_press(|st: &mut ShelfState, _tx: &mut Tx| {
-                    st.settings_open = false;
-                }),
-        )
-        .child(
-            col()
-                .key("settings-card")
-                .size(560.0, 290.0)
-                .radius(14.0)
-                .padding(18.0)
-                .gap(9.0)
-                .fill(p.modal_bg)
-                .border(1.0, p.card_border_selected)
-                .child(
-                    row()
-                        .w_full()
-                        .center_y()
-                        .child(sans("Shelf Settings", 15.0, 600.0, p.text))
-                        .child(el().grow(1.0))
-                        .child(
-                            el().px(8.0)
-                                .py(3.0)
-                                .radius(6.0)
-                                .fill(p.chip_bg_active)
-                                .child(sans(
-                                    if cfg!(target_os = "macos") {
-                                        "Hotkey: ⌘ ⇧ B"
-                                    } else {
-                                        "Hotkey: Ctrl+Shift+B"
-                                    },
-                                    11.0,
-                                    600.0,
-                                    p.accent,
-                                )),
-                        ),
-                )
-                .child(sans(stats_line, 12.0, 400.0, p.text_secondary))
-                .child(sans(ax_line, 12.0, 400.0, p.text_secondary))
-                .child(sans(sync_line, 12.0, 400.0, p.text_secondary))
-                .child(toggle_row(
-                    "Launch at Login",
-                    s.login_item_enabled,
-                    p,
-                    |st, _tx| {
-                        let next = !st.login_item_enabled;
-                        if rune::login_item::set_enabled(next).is_ok() {
-                            st.login_item_enabled = next;
-                        }
-                    },
-                ))
-                .child(toggle_row(
-                    "Agent Read Access (shelf CLI & MCP)",
-                    s.agent_policy.allow_read,
-                    p,
-                    |st, _tx| {
-                        st.agent_policy.allow_read = !st.agent_policy.allow_read;
-                        if let Some(ref w) = st.worker {
-                            w.send(WorkerCommand::UpdateAgentPolicy(st.agent_policy.clone()));
-                        }
-                    },
-                ))
-                .child(toggle_row(
-                    "Agent Write & Live Clipboard (shelf put --copy)",
-                    s.agent_policy.allow_put && s.agent_policy.allow_live_clipboard_write,
-                    p,
-                    |st, _tx| {
-                        let next = !(st.agent_policy.allow_put
-                            && st.agent_policy.allow_live_clipboard_write);
-                        st.agent_policy.allow_put = next;
-                        st.agent_policy.allow_live_clipboard_write = next;
-                        if let Some(ref w) = st.worker {
-                            w.send(WorkerCommand::UpdateAgentPolicy(st.agent_policy.clone()));
-                        }
-                    },
-                )),
-        )
+    vec![
+        words(say, look.body(), look.p.text)
+            .live_region(LiveRegion::Polite)
+            .truncate(),
+        words(way_out, look.body(), look.p.tertiary),
+    ]
 }
 
-fn toggle_row(label: &str, on: bool, p: Palette, on_press: fn(&mut ShelfState, &mut Tx)) -> El {
-    row()
-        .key(format!("toggle-{label}"))
-        .label(label)
-        .w_full()
-        .h(32.0)
-        .px(10.0)
-        .radius(8.0)
-        .center_y()
-        .fill(p.chip_bg)
-        .on_press(on_press)
-        .child(sans(label, 12.0, 500.0, p.text))
-        .child(el().grow(1.0))
-        .child(
-            el().px(8.0)
-                .py(2.0)
-                .radius(6.0)
-                .fill(if on { p.toggle_on_bg } else { p.pill_bg })
-                .child(sans(
-                    if on { "ON" } else { "OFF" },
-                    10.5,
-                    600.0,
-                    if on { p.toggle_on_fg } else { p.text_muted },
-                )),
-        )
+/// Holding ⌘ shows which number pastes which card.
+pub(crate) fn on_modifiers(s: &mut ShelfState, mods: Mods, _tx: &mut Tx) {
+    s.shows_numbers = mods.cmd && !mods.shift && !mods.alt;
 }

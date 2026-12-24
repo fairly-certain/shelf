@@ -5,10 +5,16 @@ use std::rc::Rc;
 use rune::Span;
 use rune_highlights::{Highlighter, Lang};
 use shelf_protocol::{
-    ClipItem, CodeLanguage, ContentHash, ContentKind, ItemDetails, ItemId, TokenHint,
+    ClipItem, CodeLanguage, ContentHash, ContentKind, FileMeta, ItemDetails, ItemId,
+    RepresentationMeta,
 };
 
-use crate::theme::{format_bytes, format_relative_time, syntax_color};
+use crate::away::Away;
+use crate::theme::{
+    BODY_CHAR, CARD_LINES, CARD_MAX_WIDTH, CARD_MIN_WIDTH, CARD_READING_WIDTH, CARD_TEXT_CHARS,
+    CARD_TEXT_LINES, CODE_CHAR, CardWidth, FEW_WORDS, FEW_WORDS_CHAR, INSET, PICTURE_HEIGHT,
+    format_bytes, format_count, syntax_color,
+};
 
 /// Top-bar filter chips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,81 +102,297 @@ impl FilterTab {
     }
 }
 
-/// Lightweight card view-model kept in UI state (heavy payloads stay on disk until paste/preview).
-#[derive(Debug, Clone)]
+/// One clip as the worker found it. `card` is present for clips near the screen.
+#[derive(Debug)]
+pub(crate) struct Row {
+    pub(crate) id: ItemId,
+    pub(crate) recency_ms: u64,
+    pub(crate) width: CardWidth,
+    pub(crate) card: Option<Box<CardItem>>,
+}
+
+/// Syntax colours as Rune wants to share them: for the dark theme, and for the light one.
+pub(crate) type SharedSpans = (Rc<[Span]>, Rc<[Span]>);
+
+/// Syntax colours for a code clip, one set per theme.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct CodeSpans {
+    pub(crate) dark: Vec<Span>,
+    pub(crate) light: Vec<Span>,
+}
+
+impl CodeSpans {
+    pub(crate) fn share(&self) -> SharedSpans {
+        (
+            Rc::from(self.dark.as_slice()),
+            Rc::from(self.light.as_slice()),
+        )
+    }
+}
+
+/// What a card draws. Built on the worker so highlighting never runs on the main thread.
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CardItem {
     pub(crate) id: ItemId,
-    pub(crate) id_key: String,
     pub(crate) kind: ContentKind,
     pub(crate) details: ItemDetails,
-    /// Bounded preview text displayed inside the card body.
-    pub(crate) body_preview: String,
-    /// Pre-computed syntax spans for code cards (dark and light cached cheaply).
-    pub(crate) code_spans_dark: Rc<[Span]>,
-    pub(crate) code_spans_light: Rc<[Span]>,
-    pub(crate) source_name: String,
-    pub(crate) is_agent: bool,
-    pub(crate) accent_argb: Option<u32>,
+    /// The start of the clip's text, a little more than a card shows.
+    pub(crate) excerpt: String,
+    pub(crate) code: Option<CodeSpans>,
+    /// The app or agent it was copied from.
+    pub(crate) source: String,
+    /// The one thing worth knowing that the content does not already show.
+    pub(crate) fact: Option<String>,
     pub(crate) icon_hash: Option<ContentHash>,
     pub(crate) thumb_hash: Option<ContentHash>,
     pub(crate) is_saved: bool,
-    pub(crate) relative_time: String,
-    pub(crate) footer_badge: String,
+    /// It has text, and something besides plain text that "as plain text" would leave behind.
+    pub(crate) plain_differs: bool,
+    pub(crate) width: CardWidth,
+    /// Set when some of its content is on another device.
+    pub(crate) away: Option<Away>,
 }
 
 impl CardItem {
     /// Converts a persisted [`ClipItem`] into a render-ready [`CardItem`].
     #[must_use]
-    pub(crate) fn from_clip(item: &ClipItem, now_ms: u64, highlighter: &mut Highlighter) -> Self {
-        let is_agent = item
-            .source_app
-            .as_ref()
-            .is_some_and(|a| a.bundle_id.starts_with("agent."));
-        let source_name = item
-            .source_app
-            .as_ref()
-            .map(|a| a.name.clone())
-            .unwrap_or_else(|| "Clipboard".to_owned());
-        let accent_argb = item.source_app.as_ref().and_then(|a| a.accent_argb);
-        let icon_hash = item.source_app.as_ref().and_then(|a| a.icon_hash);
-
-        let thumb_hash = match &item.details {
-            ItemDetails::Image(meta) => meta.thumb_hash,
-            ItemDetails::File(meta) => meta.thumb_hash,
-            _ => None,
-        };
-
-        let body_preview = clip_card_lines(&item.preview_text, 9, 420);
-
-        let (code_spans_dark, code_spans_light) = if let ItemDetails::Code(meta) = &item.details {
-            highlight_code(&body_preview, meta.language, highlighter)
+    pub(crate) fn from_clip(
+        item: &ClipItem,
+        away: Option<Away>,
+        highlighter: &mut Highlighter,
+    ) -> Self {
+        let app = item.source_app.as_ref();
+        let excerpt = excerpt(&item.preview_text, CARD_TEXT_LINES, CARD_TEXT_CHARS);
+        let code = if let ItemDetails::Code(meta) = &item.details {
+            Some(highlight_code(&excerpt, meta.language, highlighter))
         } else {
-            (Rc::from([]), Rc::from([]))
+            None
         };
-
-        let footer_badge = build_footer_badge(&item.details);
-
         Self {
             id: item.id,
-            id_key: item.id.to_string(),
             kind: item.kind,
             details: item.details.clone(),
-            body_preview,
-            code_spans_dark,
-            code_spans_light,
-            source_name,
-            is_agent,
-            accent_argb,
-            icon_hash,
-            thumb_hash,
+            excerpt,
+            code,
+            source: app.map_or_else(
+                || "Unknown app".to_owned(),
+                |a| {
+                    a.name
+                        .strip_prefix("Agent · ")
+                        .unwrap_or(&a.name)
+                        .to_owned()
+                },
+            ),
+            fact: fact(&item.details),
+            icon_hash: app.and_then(|a| a.icon_hash),
+            thumb_hash: match &item.details {
+                ItemDetails::Image(meta) => meta.thumb_hash,
+                ItemDetails::File(meta) => meta.thumb_hash,
+                _ => None,
+            },
             is_saved: item.is_saved,
-            relative_time: format_relative_time(item.updated_at_ms, now_ms),
-            footer_badge,
+            plain_differs: plain_text_of(&item.representations).is_some_and(|text| {
+                item.representations
+                    .iter()
+                    .any(|rep| rep.item_index != text.item_index || !is_plain_text(&rep.uti))
+            }),
+            width: card_width(item),
+            away,
         }
+    }
+
+    /// One sentence for a screen reader: the content first, then what it is and where it is from.
+    pub(crate) fn spoken(&self, age: &str, away: Option<&str>) -> String {
+        let content = match &self.details {
+            ItemDetails::Link(m) => m.title.clone().unwrap_or_else(|| m.url.clone()),
+            ItemDetails::File(m) => file_names(m).join(", "),
+            ItemDetails::Colour(m) => m.to_hex(),
+            ItemDetails::Image(m) => format!("{} by {} pixels", m.width, m.height),
+            ItemDetails::Text(_) | ItemDetails::Code(_) => excerpt(&self.excerpt, 3, 160),
+        };
+        let kind = match &self.details {
+            ItemDetails::Link(_) => "Link",
+            ItemDetails::File(m) if m.entries.len() > 1 => "Files",
+            ItemDetails::File(_) => "File",
+            ItemDetails::Colour(_) => "Colour",
+            ItemDetails::Image(_) => "Picture",
+            ItemDetails::Code(_) => "Code",
+            ItemDetails::Text(_) => "Text",
+        };
+        let when = if age == "now" {
+            "just now".to_owned()
+        } else {
+            format!("{age} ago")
+        };
+        let mut said = format!("{content}. {kind} from {}, {when}", self.source);
+        if self.is_saved {
+            said.push_str(", starred");
+        }
+        if let Some(away) = away {
+            said.push_str(". ");
+            said.push_str(away);
+        }
+        said
     }
 }
 
-fn clip_card_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
+/// Card width in points at normal text size. Follows the content, so a short clip takes little room
+/// and a picture keeps its shape.
+pub(crate) fn card_width(item: &ClipItem) -> CardWidth {
+    let around = 2.0 * INSET;
+    let widest = |text: &str, char_width: f32| {
+        let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        longest as f32 * char_width + around
+    };
+    let ideal = match &item.details {
+        ItemDetails::Text(m) if m.token_hint.is_some() => widest(&item.preview_text, CODE_CHAR),
+        ItemDetails::Text(_) => {
+            let text = excerpt(&item.preview_text, CARD_TEXT_LINES, CARD_TEXT_CHARS);
+            let char_width = if is_few_words(&text) {
+                FEW_WORDS_CHAR
+            } else {
+                BODY_CHAR
+            };
+            let one_line = widest(&text, char_width);
+            if one_line <= CARD_READING_WIDTH {
+                one_line
+            } else {
+                // Wide enough that the text fills the card's lines, and no wider.
+                let filled = text.chars().count() as f32 * BODY_CHAR / (CARD_LINES - 1) as f32;
+                (filled + around).max(CARD_READING_WIDTH)
+            }
+        }
+        ItemDetails::Code(_) => widest(
+            &excerpt(&item.preview_text, CARD_TEXT_LINES, CARD_TEXT_CHARS),
+            CODE_CHAR,
+        ),
+        ItemDetails::Link(_) => CARD_READING_WIDTH,
+        ItemDetails::File(m) => {
+            let char_width = if m.entries.len() == 1 {
+                FEW_WORDS_CHAR
+            } else {
+                BODY_CHAR
+            };
+            file_names(m)
+                .iter()
+                .map(|name| widest(name, char_width))
+                .fold(0.0, f32::max)
+                .min(CARD_READING_WIDTH)
+        }
+        ItemDetails::Image(m) if m.width > 0 && m.height > 0 => {
+            PICTURE_HEIGHT * m.width as f32 / m.height as f32
+        }
+        ItemDetails::Image(_) => CARD_READING_WIDTH,
+        ItemDetails::Colour(_) => CARD_MIN_WIDTH,
+    };
+    CardWidth {
+        points: ideal.clamp(CARD_MIN_WIDTH, CARD_MAX_WIDTH).ceil(),
+        // A picture keeps its shape, and the shelf does not get taller.
+        grows: item.kind != ContentKind::Image,
+    }
+}
+
+const PLAIN_TEXT: [&str; 5] = [
+    "public.utf8-plain-text",
+    "public.plain-text",
+    "public.text",
+    "public.utf16-plain-text",
+    "public.utf16-external-plain-text",
+];
+/// Addresses that read as text when there is nothing better.
+const ADDRESS: [&str; 2] = ["public.url", "public.file-url"];
+
+fn is_plain_text(uti: &str) -> bool {
+    PLAIN_TEXT.contains(&uti)
+}
+
+/// The representation that reads as text, preferring real text over an address.
+pub(crate) fn plain_text_of<'a>(
+    reps: impl IntoIterator<Item = &'a RepresentationMeta>,
+) -> Option<&'a RepresentationMeta> {
+    let rank = |uti: &str| PLAIN_TEXT.iter().chain(&ADDRESS).position(|u| *u == uti);
+    reps.into_iter()
+        .filter_map(|rep| Some((rank(&rep.uti)?, rep)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, rep)| rep)
+}
+
+/// Whether `text` is short enough to be set larger.
+pub(crate) fn is_few_words(text: &str) -> bool {
+    text.chars().nth(FEW_WORDS).is_none()
+}
+
+pub(crate) fn file_names(meta: &FileMeta) -> Vec<&str> {
+    meta.entries.iter().map(|e| e.file_name.as_str()).collect()
+}
+
+/// The folder a copied file was in, with the home folder shortened: `~/Desktop`.
+pub(crate) fn folder_of(path: &str) -> String {
+    let folder = path
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map_or("", |(folder, _)| folder);
+    for home in ["/Users/", "/home/"] {
+        if let Some(rest) = folder.strip_prefix(home) {
+            return match rest.split_once('/') {
+                Some((_, below)) => format!("~/{below}"),
+                None => "~".to_owned(),
+            };
+        }
+    }
+    folder.to_owned()
+}
+
+fn fact(details: &ItemDetails) -> Option<String> {
+    match details {
+        ItemDetails::Code(m) if m.language != CodeLanguage::Generic => {
+            Some(m.language.label().to_owned())
+        }
+        ItemDetails::Image(m) if m.width > 0 && m.height > 0 => {
+            Some(format!("{} × {}", m.width, m.height))
+        }
+        _ => None,
+    }
+}
+
+/// Everything known about a clip, for its preview.
+pub(crate) fn facts(details: &ItemDetails) -> Vec<String> {
+    let count = |n: usize, one: &str, many: &str| {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        format!("{} {}", format_count(n), if n == 1 { one } else { many })
+    };
+    match details {
+        ItemDetails::Text(m) => {
+            let mut facts = Vec::new();
+            if m.line_count > 1 {
+                facts.push(count(m.line_count as usize, "line", "lines"));
+            }
+            facts.push(count(m.char_count as usize, "character", "characters"));
+            facts
+        }
+        ItemDetails::Code(m) => vec![
+            m.language.label().to_owned(),
+            count(m.line_count as usize, "line", "lines"),
+        ],
+        ItemDetails::Link(_) => Vec::new(),
+        ItemDetails::Image(m) => {
+            let mut facts = vec![m.format.label().to_owned()];
+            facts.extend(fact(details));
+            facts.push(format_bytes(m.byte_size));
+            facts
+        }
+        ItemDetails::File(m) => {
+            let size: Option<u64> = m.entries.iter().map(|e| e.byte_size).sum();
+            let mut facts = vec![count(m.entries.len(), "file", "files")];
+            facts.extend(size.map(format_bytes));
+            facts
+        }
+        ItemDetails::Colour(m) => vec![m.to_rgb_css(), m.to_hsl_css(), m.to_oklch_css()],
+    }
+}
+
+/// The first `max_lines` lines of `s`, up to `max_chars` characters.
+fn excerpt(s: &str, max_lines: usize, max_chars: usize) -> String {
     let mut out = String::new();
     let mut chars_used = 0usize;
     for (idx, line) in s.lines().enumerate() {
@@ -194,22 +416,24 @@ pub(crate) fn highlight_code(
     src: &str,
     lang: CodeLanguage,
     highlighter: &mut Highlighter,
-) -> (Rc<[Span]>, Rc<[Span]>) {
+) -> CodeSpans {
+    let mut spans = CodeSpans::default();
     let Some(hl_lang) = code_lang_to_rune(lang) else {
-        return (Rc::from([]), Rc::from([]));
+        return spans;
     };
-    let tokens = highlighter.highlight(hl_lang, src);
-    let mut dark = Vec::with_capacity(tokens.len());
-    let mut light = Vec::with_capacity(tokens.len());
-    for (range, tok) in tokens {
+    for (range, tok) in highlighter.highlight(hl_lang, src) {
         if let Some(c) = syntax_color(tok, true) {
-            dark.push(Span::new(range.start, range.end).color(c).mono());
+            spans
+                .dark
+                .push(Span::new(range.start, range.end).color(c).mono());
         }
         if let Some(c) = syntax_color(tok, false) {
-            light.push(Span::new(range.start, range.end).color(c).mono());
+            spans
+                .light
+                .push(Span::new(range.start, range.end).color(c).mono());
         }
     }
-    (Rc::from(dark), Rc::from(light))
+    spans
 }
 
 fn code_lang_to_rune(lang: CodeLanguage) -> Option<Lang> {
@@ -234,66 +458,10 @@ fn code_lang_to_rune(lang: CodeLanguage) -> Option<Lang> {
     Lang::from_name(name)
 }
 
-fn build_footer_badge(details: &ItemDetails) -> String {
-    match details {
-        ItemDetails::Text(m) => {
-            let hint = m.token_hint.map(token_hint_label);
-            match hint {
-                Some(h) => format!("{h} · {} chars", m.char_count),
-                None if m.line_count > 1 => {
-                    format!("{} lines · {} chars", m.line_count, m.char_count)
-                }
-                None => format!("{} chars", m.char_count),
-            }
-        }
-        ItemDetails::Code(m) => format!("{} · {} lines", m.language.label(), m.line_count),
-        ItemDetails::Link(m) => m.host.clone(),
-        ItemDetails::Image(m) => {
-            if m.width > 0 && m.height > 0 {
-                format!(
-                    "{} · {}×{} · {}",
-                    m.format.label(),
-                    m.width,
-                    m.height,
-                    format_bytes(m.byte_size)
-                )
-            } else {
-                format!("{} · {}", m.format.label(), format_bytes(m.byte_size))
-            }
-        }
-        ItemDetails::File(m) => {
-            if m.entries.len() == 1 {
-                let ext = m.entries[0]
-                    .extension
-                    .as_deref()
-                    .map(str::to_ascii_uppercase)
-                    .unwrap_or_else(|| "FILE".to_owned());
-                format!("{ext} · 1 file")
-            } else {
-                format!("{} files", m.entries.len())
-            }
-        }
-        ItemDetails::Colour(m) => m.to_oklch_css(),
-    }
-}
-
-const fn token_hint_label(hint: TokenHint) -> &'static str {
-    match hint {
-        TokenHint::Uuid => "UUID",
-        TokenHint::Jwt => "JWT",
-        TokenHint::Email => "Email",
-        TokenHint::IpAddress => "IP",
-        TokenHint::UnixTimestamp => "Epoch",
-        TokenHint::GitSha => "Git SHA",
-        TokenHint::FilePath => "Path",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixtures;
-    use crate::theme::{format_bytes, format_count, format_relative_time};
 
     #[test]
     fn filter_tabs_cycle_cleanly_and_map_kinds() {
@@ -310,33 +478,37 @@ mod tests {
     }
 
     #[test]
-    fn formatters_render_human_readable_counts_sizes_and_times() {
-        assert_eq!(format_count(0), "0");
-        assert_eq!(format_count(999), "999");
-        assert_eq!(format_count(23_095), "23,095");
-        assert_eq!(format_count(1_234_567), "1,234,567");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(482_304), "471.0 KB");
-        assert_eq!(format_relative_time(100_000, 120_000), "Just now");
-        assert_eq!(format_relative_time(0, 180_000), "3m ago");
-        assert_eq!(format_relative_time(0, 7_200_000), "2h ago");
+    fn code_cards_carry_colours_for_both_themes() {
+        let state = fixtures::scene_default();
+        let code: Vec<_> = state
+            .list
+            .slots()
+            .iter()
+            .filter(|s| s.card.as_ref().is_some_and(|c| c.kind == ContentKind::Code))
+            .collect();
+        assert_eq!(code.len(), 2, "Rust and SQL");
+        for slot in code {
+            let (dark, light) = slot.spans.as_ref().unwrap();
+            assert!(!dark.is_empty() && !light.is_empty());
+        }
     }
 
     #[test]
-    fn fixture_scene_highlights_rust_and_sql_and_trims_memory() {
-        let mut state = fixtures::scene_default();
-        assert_eq!(state.items.len(), 7);
-        assert_eq!(state.items[0].kind, ContentKind::Code);
-        assert!(!state.items[0].code_spans_dark.is_empty());
-        assert_eq!(state.items[1].kind, ContentKind::Code);
-        assert!(state.items[1].is_agent);
-        assert!(!state.items[1].code_spans_dark.is_empty());
-        assert_eq!(state.items[2].kind, ContentKind::Colour);
-        assert_eq!(state.items[3].kind, ContentKind::Image);
-        assert!(!state.thumbs.is_empty());
+    fn folders_are_written_the_way_people_say_them() {
+        assert_eq!(folder_of("/Users/ana/Desktop/a.pdf"), "~/Desktop");
+        assert_eq!(folder_of("/home/ana/a.pdf"), "~");
+        assert_eq!(folder_of("/tmp/a/b.txt"), "/tmp/a");
+    }
 
-        // Aggressive memory trim clears cached thumbnails cleanly.
-        assert!(!state.trim_memory(true));
-        assert!(state.thumbs.is_empty());
+    #[test]
+    fn a_screen_reader_hears_the_clip_first_then_where_it_is_from() {
+        let state = fixtures::scene_default();
+        let card = state.list.selected_card().unwrap();
+        let said = card.spoken("3 min", None);
+        assert!(said.starts_with("pub fn search_fts5"), "{said}");
+        assert!(
+            said.ends_with("Code from Zed, 3 min ago, starred"),
+            "{said}"
+        );
     }
 }

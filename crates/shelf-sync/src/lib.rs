@@ -32,9 +32,5 @@ pub use pairing::{PairingRequest, code_matches, pairing_code, pending_pairings, 
 pub use ticket::{PAIRING_TICKET_VERSION, PairingTicket};
 pub use wire::{EAGER_MAX_BYTES, WIRE_PROTOCOL_VERSION};
 
-/// Left only for `shelf-desktop/src/worker.rs`, whose calls to `SyncBridge::fetch_blob` pass it.
-/// Delete both once preview and paste use `SyncBridge::start_fetch`.
-pub const MAX_FETCH_BLOB_BYTES: u64 = 0;
-
 #[cfg(test)]
 mod tests;

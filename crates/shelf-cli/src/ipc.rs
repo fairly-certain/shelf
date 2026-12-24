@@ -4,7 +4,7 @@
 //! send a best-effort non-blocking notification over `shelf.sock` so a running visual shelf refreshes
 //! in `< 1 ms`.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::Write;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -174,29 +174,6 @@ impl IpcListener {
             }
         }
     }
-
-    /// Drains all pending notifications without blocking. Used only by the desktop worker's
-    /// polling loop; delete it when that loop moves to [`Self::spawn`].
-    pub fn drain_events(&self) -> Vec<ShelfNotifyEvent> {
-        let mut events = Vec::new();
-        while let Ok((stream, _)) = self.listener.accept() {
-            drop(stream.set_read_timeout(Some(Duration::from_millis(50))));
-            let mut reader = BufReader::new(stream.take(MAX_IPC_CONNECTION_BYTES));
-            let mut line = String::new();
-            loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        if let Ok(ev) = serde_json::from_str::<ShelfNotifyEvent>(line.trim()) {
-                            events.push(ev);
-                        }
-                    }
-                }
-            }
-        }
-        events
-    }
 }
 
 /// Reads one client's events, a line each, until it closes or has sent too much.
@@ -243,7 +220,11 @@ mod tests {
     #[test]
     fn unix_socket_listener_receives_0600_notifications() {
         let dir = tempfile::tempdir().unwrap();
-        let listener = IpcListener::bind(dir.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _thread = IpcListener::bind(dir.path())
+            .unwrap()
+            .spawn(move |event| tx.send(event).unwrap())
+            .unwrap();
         let id = ItemId::from_unix_ms(1_766_586_000_000, [4; 10]);
         let ev = ShelfNotifyEvent::ItemStored {
             item_id: id,
@@ -253,9 +234,9 @@ mod tests {
         let toggle = ShelfNotifyEvent::ToggleShelf {
             activation_token: Some("tok-123".to_owned()),
         };
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), ev);
         assert!(notify_listener(dir.path(), &toggle));
-        let drained = listener.drain_events();
-        assert_eq!(drained, vec![ev, toggle]);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), toggle);
         let legacy: ShelfNotifyEvent = serde_json::from_str(r#"{"event":"toggle_shelf"}"#).unwrap();
         assert_eq!(
             legacy,
