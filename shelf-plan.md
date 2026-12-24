@@ -188,6 +188,7 @@ Any local agent on the machine should be able to inspect recent copies, pull a c
 Work continues in [frontier-plan.md](frontier-plan.md):
 
 1. **F0**: fix paste, delete, large-clip sync, Linux background capture and the slow open. Set MCP and the CLI up for every agent.
-2. **Five crude trials** that decide what gets built after that, including the first phone experiment.
+2. **Climb, polish and design checks** that every phase must pass, starting with a baseline in F0.
+3. **Five crude trials** that decide what gets built after that, including the first phone experiment.
 
 Phase 8 waits for that experiment. iOS and Android block background clipboard reads, so native apps come only if Shortcuts and a web page fall short.

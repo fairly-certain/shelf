@@ -74,13 +74,33 @@ Sync stays on throughout. Its faults are fixed in place.
 - Select by clip, not position. Hold Return until its own query answers. Undo for delete.
 - Never paste a preview as content. Never paste after failed focus checks. Several files in, several files out.
 - Ask for the process ID only. Newest-first search, no needless counts, load past 60. Clipboard reads off the main thread.
-- Large clips sync: compare blob hashes in the same format, and test with clips made by real capture.
+- Large items sync, or say plainly that they have not: see [Large items on the other machine](#large-items-on-the-other-machine).
 - Delete erases on both machines: row, index, log, blob, thumbnail.
 - Pairing needs a click in the app.
 - Linux hears a copy with Shelf hidden, without bringing back the `wl-paste` focus loop fixed in `174b3c6`. Rune's X11 watcher is the first thing to try, since the app already runs under XWayland on GNOME.
 - **MCP and CLI set up for every agent** on both machines (Claude Code, Codex, OpenCode, Gemini, Amp, T3 Code), with one short skill. Before that: MCP writes exports only to Shelf's own folder, `put` accepts binary, `get --out` will not overwrite.
 
-**Passes when**, by script in a release build: a native Wayland copy raises the count with Shelf hidden; three files in, three out; a clip over 64 KiB arrives byte-identical on the other machine; each agent can read the latest clip and put one back; a planted string is in no file under Shelf's folders after delete; no callback after the first frame exceeds 8 ms over 200 opens.
+**Passes when**, by script in a release build: a native Wayland copy raises the count with Shelf hidden; three files in, three out; a 40 MB picture and a 500 MB file arrive byte-identical after a click, and each of the five states below is shown correctly; each agent can read the latest clip and put one back; a planted string is in no file under Shelf's folders after delete; no callback after the first frame exceeds 8 ms over 200 opens.
+
+### Large items on the other machine
+Small things arrive by themselves. Large things show up greyed out, and you click if you want them.
+
+**What goes across by itself:** all text, and anything up to 1 MB. Of about 23,150 clips, 300 are larger, so a greyed item is the exception. Everything larger, and every copied file, sends its name, type, size and thumbnail only.
+
+| State | What you see | Click or Return |
+|---|---|---|
+| **Here** | The clip, as normal | Pastes |
+| **On the other machine** | The real thumbnail, dimmed. Name at full strength. `On MacBook, 42 MB` | Fetches it |
+| **Coming** | The thumbnail fills with colour as bytes arrive. `18 of 42 MB` | Cancels. Closing Shelf does not |
+| **Other machine is off** | Dimmed. `MacBook is offline` | Fetches when it is back, if you ask |
+| **Gone** | Thumbnail and name stay, greyed. `No longer on MacBook` | Offers to remove it |
+
+- **Copied files need their own path.** The clipboard holds only the file's location, which means nothing on the other machine. On click, Shelf asks the first machine whether the file is still there and unchanged, then streams it. If it was moved, deleted or edited since, it says so. It never sends a different version silently.
+- **Return on a greyed item:** if it lands within half a second, it pastes. If not, Shelf stays open with progress and a second Return pastes. It never pastes late into whatever you moved on to.
+- **Never a label in place of the thing.** No bytes means no paste.
+- **Ask by clip, never by path,** so a paired machine can only fetch what you actually copied.
+
+**To build:** compare blob hashes in one format. Replace the single 12 MiB reply with chunks that resume and are checked against the hash. Replace "no answer in time" with four real answers: have it, gone, changed, offline. Today those all look the same. Record each copied file's size and modified time at the moment of copying, so "changed" can be told from "unchanged".
 
 ### Five crude trials, a day each at most
 They decide the rest of the plan, so they come before the engine.
@@ -94,6 +114,64 @@ They decide the rest of the plan, so they come before the engine.
 | **Meaning search** by script over the real store, this Mac only | Does it find what words miss, on your clips? | No better than prefix search on 20 real hunts |
 
 Then **one delusional idea every Friday**, from the list below. Keep, kill or repeat.
+
+## In every phase: climb, polish, design
+
+No phase is done until all three pass.
+
+### Climb: one number at a time
+Performance is a loop that never closes. For each area: measure, change one thing, compare old and new builds in alternation, keep it only if the gain is larger than the noise and nothing else got worse. Write down every attempt, including the ones thrown away. A kept gain becomes the new ceiling.
+
+| Area | The number | Today | Aim, p99 |
+|---|---|---|---|
+| Open | Hotkey to correct frame, pictures included | first frame 150 to 290 ms (estimate) | 20 ms |
+| Step | Arrow key to highlight | 250 ms fade on every move | next frame |
+| Search | Keystroke to results | up to 26 ms and a thread hop | same frame |
+| Scroll | Dropped frames through all 23,000 | cannot scroll past 60 | none |
+| Paste | Return to key sent | 300 to 530 ms (estimate) | 10 ms |
+| Capture | Copy to searchable, once noticed | not measured | 10 ms |
+| Sync | Copy here to visible there | under 2 s (one run) | 1 s |
+| Fetch | Click to first byte, then speed | not measured | 100 ms, then 80% of what the link can do |
+| CLI and MCP | One call | 14 ms and 7 ms | 5 ms and 1 ms |
+| Memory | Hidden, after an hour of use | 46 to 219 MB | 45 MB |
+| Idle | Wake-ups a second while hidden | about 45 | 5 |
+| Disk | Flushes per copy | one per format | one |
+
+- **Measure the real path.** Stamp hotkey, frame shown, Return and key sent inside the app. Durations only, never content. `shelf status --timings` shows them. The old tests passed while the app stalled for 200 ms, because they timed parts.
+- **A fixed made-up history** of 25,000 clips in the shape of the real one, plus a second set the loop never tunes against.
+- **`make climb`** runs an area and prints old against new. `make check` fails on more work done (rows read, bytes allocated, flushes, frames), because those do not vary with a busy machine. Times are judged on a quiet one, on both Mac and Linux.
+- **Right before fast.** Every search is compared with a plain full scan, and every paste with the bytes copied.
+- **Move on** after two attempts in a row that beat nothing, and take the area furthest from its aim.
+
+### Polish: what a machine can catch, then what it cannot
+**Automatic, on every change.** Render every scene and fail on a broken rule:
+- *Scenes:* light and dark; 900, 1,440 and 3,440 points wide; text at 100, 150 and 200%; Arabic; a 100-character token; no thumbnail; nothing found; no permission; all five large-item states; 1, 60 and 25,000 clips.
+- *Rules:* contrast at least 4.5 to 1. No clipped line, overlap or control off the edge. Text size and Increase Contrast change the picture. The selected clip is announced. Everything works from the keyboard. Nothing moves when results change except the results.
+- *Motion:* Rune's `motion-audit`, with Shelf's own scenarios. No unplanned fade, jump or pop.
+
+To make this possible, attach the keyboard in headless runs. It is about ten lines, and today no agent can test a key press.
+
+**By eye, once a week.** Ten minutes of real use on both machines, writing down everything that feels slow, odd or cheap. Fix the worst five before adding anything. For each visual change, look at before and after side by side without being told which is which.
+
+### Design: the layout rules
+From the review of all 12 current scenes.
+
+| Rule | What breaks it now |
+|---|---|
+| **What you copied is the loudest thing.** The app name is a detail | The app name is the boldest text on every card |
+| **Say it once** | A link shows its host three times. An agent clip is marked four ways |
+| **One left edge** | Insets of 10, 11, 12 and 14 in the same card |
+| **Space groups things:** at least twice as much between groups as inside one | Tinted headers, borders and pills do the grouping |
+| **Room goes to content** | 35 to 40% of a typical card is empty. Five clips fill 1,360 points |
+| **Width follows content.** Text wraps, pictures keep their shape | Every card is the same box. A last line is cut in half |
+| **Hint at what is hidden:** the next item peeks past the edge, cut text fades | A hard cut, and nothing says there are 23,000 more |
+| **One job per view** | Eight filters, a legend and Settings share the search row |
+| **A preview is bigger than the thing** | Preview is barely larger than its card |
+| **Plain words** | "50.2 MB SQLite DB", "IPC: Active" |
+
+- **A small set of tokens** for type, space, colour and radius, in `theme.rs`, with a check that fails on a stray value. Somewhere's desktop app has one to copy.
+- **A design round before F3 is built.** At least three layouts of the stack and the river, drawn in Rune with realistic clips, light and dark, on both machines. You choose by using them. The mocks are the starting point, not the answer.
+- **Until then,** the strip gets only fixes that carry over: tokens, contrast, one left edge, instant selection and the large-item states.
 
 ## Then
 
@@ -122,15 +200,7 @@ The strip is the wrong shape for the common job. The candidates are one object a
 
 The re-use data puts 59 to 63% in the last ten, which leans towards the river first. The caret probe and two weeks of F1 decide. On Linux, plan for no caret position and no hold gesture.
 
-| Moment | Today | Target, p99 |
-|---|---|---|
-| Hotkey to correct frame | first frame 150 to 290 ms (estimate), correct one later | 20 ms |
-| Keystroke to results | up to 26 ms and a thread hop | same frame |
-| Return to key sent | 300 to 530 ms (estimate) | 10 ms |
-| CLI call | 14 ms | 5 ms |
-| Hidden footprint after an hour | 46 to 219 MB | 45 MB |
-
-**Passes when** those numbers hold over 200 real opens, and the river beats a plain list on ten find-that-thing tasks. Then delete the strip.
+**Passes when** open, step, search, scroll and paste meet their aims over 200 real opens, the polish rules are clean, you picked the layout by using it, and the river beats a plain list on ten find-that-thing tasks. Then delete the strip.
 
 ### F4. Hand it over
 Six verbs, the same in the CLI and MCP and backed by one parser: `put`, `get`, `find`, `wait`, `ask`, `why`. They replace today's nine tools, and MCP moves to the current protocol revision. Short handles, one line per clip (330 tokens for twenty, against 3,785), real exit codes, one short skill for every agent.
@@ -198,4 +268,4 @@ Judged one at a time. Each stream stops alone.
 
 ## What's Next
 
-F0 and the five trials.
+F0, with the first `make climb` baseline and the polish scenes built alongside it, so every fix after that is measured. Then the five trials and the design round.
