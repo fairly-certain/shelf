@@ -56,7 +56,7 @@ fn plant(store: &mut ShelfStore, clock: &FakeClock, picture: &[u8]) -> (ClipItem
             rep("public.html", format!("<b>{CANARY}</b>")),
             rep(
                 "org.chromium.source-url",
-                format!("https://bank.example/{CANARY}"),
+                format!("https://{CANARY}.example/{CANARY}"),
             ),
         ]],
         Some(&browser()),
@@ -116,6 +116,11 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
         .unwrap();
     let mut cursor = 0;
     send(&a, &mut b, &mut cursor, &clock);
+    for store in [&mut a, &mut b] {
+        store
+            .save_site_icon(&format!("{CANARY}.example"), Err(9))
+            .unwrap();
+    }
     // Copies kept beside the store: a fetched file, a download cut short, and an agent's export.
     for dir in [dir_a.path(), dir_b.path()] {
         let fetched = dir.join("files").join(words.id.to_string());

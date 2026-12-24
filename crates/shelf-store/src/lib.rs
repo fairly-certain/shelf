@@ -2,6 +2,7 @@
 //! content-addressed Zstd blob store, bounded WebP thumbnail cache, and append-only `sync_ops`
 //! journal for Phase 6 sovereign peer sync.
 
+mod address;
 pub mod blobs;
 pub mod db;
 pub mod durable;
@@ -11,6 +12,7 @@ mod landing;
 mod remote;
 mod schema;
 mod search;
+mod site_icons;
 #[cfg(test)]
 mod tests;
 pub mod transfer;
@@ -27,6 +29,7 @@ pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };
 pub use search::{SearchCursor, SearchPage};
+pub use site_icons::{MAX_SITE_ICON_BYTES, SiteIcon, clean_icon};
 pub use transfer::{
     ContentPart, ContentSource, Grant, MissingPart, Partial, PartialAccess, Received, Unavailable,
     UnreadPartial,

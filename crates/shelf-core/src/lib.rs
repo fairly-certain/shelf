@@ -5,6 +5,7 @@ pub mod agent;
 pub mod classify;
 pub mod clock;
 pub mod merge;
+pub mod page;
 pub mod privacy;
 pub mod query;
 
@@ -15,6 +16,7 @@ pub use agent::{
 pub use classify::{ClassificationInput, ClassificationResult, classify, hash_bytes};
 pub use clock::{Clock, FakeClock, SystemClock};
 pub use merge::{Marks, TIME_ALLOWANCE_MS};
+pub use page::Page;
 pub use privacy::{CaptureDecision, PrivacyPolicy};
 pub use query::{LocalTime, ParsedQuery, QueryTerm};
 

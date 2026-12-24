@@ -9,8 +9,8 @@ use shelf_protocol::{
     SourceAppMeta,
 };
 
+use crate::address::page_address;
 use crate::blobs::StagedFile;
-use crate::schema::{SOURCE_URL_UTI, source_url_from_bytes};
 use crate::{ShelfStore, StoreError};
 
 /// Borrowed pasteboard representation slice supplied by a platform capture or agent put.
@@ -96,7 +96,6 @@ pub fn ingest_clipboard_items(
     let mut image_hint: Option<String> = None;
     let mut image_prio: u8 = 0;
     let mut html: Option<String> = None;
-    let mut source_url: Option<String> = None;
     let mut representations: Vec<RepresentationMeta> = Vec::new();
     let mut files: Vec<StagedFile> = Vec::new();
     let mut unreadable: Vec<String> = Vec::new();
@@ -125,10 +124,6 @@ pub fn ingest_clipboard_items(
                 if !decoded.is_empty() {
                     plain_text = Some(decoded);
                 }
-            }
-            // The page a clip came from says nothing about what the clip is.
-            if source_url.is_none() && rep.uti == SOURCE_URL_UTI {
-                source_url = source_url_from_bytes(&rep.bytes);
             }
             if html.is_none() && rep.uti == "public.html" {
                 html = Some(String::from_utf8_lossy(&rep.bytes).into_owned());
@@ -234,6 +229,15 @@ pub fn ingest_clipboard_items(
             }
         }
     }
+
+    // The page a clip came from says nothing about what the clip is.
+    let source_url = page_address(
+        pasteboard_items
+            .iter()
+            .flatten()
+            .map(|rep| (rep.uti.as_str(), rep.bytes.as_slice())),
+        |bytes| Some(bytes.into()),
+    );
 
     let app_meta = source_app.map(|app| {
         let icon_hash = app

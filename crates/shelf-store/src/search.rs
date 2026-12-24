@@ -196,6 +196,12 @@ fn page_query(
             SqlValue::Text(app.clone()),
         );
     }
+    if let Some(site) = &query.site {
+        filter.add(
+            " AND instr('.' || i.site, ?) > 0",
+            SqlValue::Text(format!(".{site}")),
+        );
+    }
     filter.add_policy(policy);
 
     let wanted = i64::try_from(limit)

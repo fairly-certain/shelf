@@ -11,6 +11,7 @@ description = "Pure domain logic for Shelf: content recognition, search parsing,
 blake3.workspace = true
 serde.workspace = true
 shelf-protocol.workspace = true
+url.workspace = true
 
 [lints]
 workspace = true

@@ -5,12 +5,14 @@
 //! free value when two clips share one. It is also the clip's row number in the search index, so a
 //! search walks matches newest first and stops at one page instead of sorting every match.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
+use crate::address::{page_address, site_of};
 use crate::blobs::BlobStore;
 use crate::db::{item_id_or_digest, lossy_text, migrate_schema};
 use crate::transfer::LEGACY_ORIGIN;
@@ -26,8 +28,6 @@ const UPGRADE_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const ROLE_BLOB: i64 = 0;
 /// `blob_refs.role` for a preview in `thumbs/`.
 pub(crate) const ROLE_THUMB: i64 = 1;
-/// UTI under which Chromium browsers record the page a clip was copied from.
-pub(crate) const SOURCE_URL_UTI: &str = "org.chromium.source-url";
 
 /// Starts a write that must not be lost. While the file is about to be rewritten or is being rewritten
 /// it waits for that, and otherwise no longer than any write.
@@ -95,12 +95,14 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
 
          ALTER TABLE items ADD COLUMN recency INTEGER;
          ALTER TABLE items ADD COLUMN source_url TEXT;
+         -- The site in `source_url`, when that is a page others can open: `Page::site`.
+         ALTER TABLE items ADD COLUMN site TEXT;
          -- Whether the clip came from another device. Its paths then say nothing about files here.
          ALTER TABLE items ADD COLUMN received INTEGER NOT NULL DEFAULT 0;
 
          -- Holds everything a filter looks at, so skipping clips never reads their text.
          CREATE INDEX idx_items_recency ON items
-             (recency, deleted_at_ms, is_local_only, kind, is_saved, source_bundle_id);
+             (recency, deleted_at_ms, is_local_only, kind, is_saved, source_bundle_id, site);
          -- Clips waiting for undo to run out. Nearly always empty.
          CREATE INDEX idx_items_hidden ON items (deleted_at_ms) WHERE deleted_at_ms IS NOT NULL;
 
@@ -128,6 +130,13 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
          -- What was said about a clip before the clip itself arrived. Its own row counts after that.
          ALTER TABLE item_sync_state ADD COLUMN early_saved INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE item_sync_state ADD COLUMN early_used_ms INTEGER NOT NULL DEFAULT 0;
+
+         -- What became of asking a site for its icon. A site is here only while a clip is from it.
+         CREATE TABLE site_icons (
+             site        TEXT PRIMARY KEY,
+             icon_hash   TEXT,
+             retry_at_ms INTEGER
+         ) WITHOUT ROWID;
 
          -- All that is left of an erased clip.
          CREATE TABLE tombstones (
@@ -195,7 +204,7 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
     // Older versions journalled every clip captured here, and wrote `item_sync_state` for every clip
     // that came from elsewhere. Imported clips have neither until they are starred.
     let mut write = tx.prepare(
-        "UPDATE items SET recency = ?1, source_url = ?2, received = NOT is_local_only
+        "UPDATE items SET recency = ?1, source_url = ?2, site = ?5, received = NOT is_local_only
              AND EXISTS (SELECT 1 FROM item_sync_state s WHERE s.item_id = items.id)
              AND NOT EXISTS (SELECT 1 FROM sync_ops o
                  WHERE o.item_id = items.id AND (o.op_kind = 'insert_item' OR origin_device = ?4))
@@ -234,13 +243,13 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
             add_ref(tx, seq, digest, ROLE_THUMB)?;
         }
         let (reps, details) = (reps.unwrap_or_default(), details.ok());
-        let source_url = reps
-            .iter()
-            .find(|rep| rep.uti == SOURCE_URL_UTI)
-            .and_then(|rep| blobs.get_blob(rep.blob_hash).ok().flatten())
-            .and_then(|bytes| source_url_from_bytes(&bytes));
+        let source_url = page_address(
+            reps.iter().map(|rep| (rep.uti.as_str(), rep.blob_hash)),
+            |hash| blobs.get_blob(hash).ok().flatten().map(Cow::Owned),
+        );
+        let site = source_url.as_deref().and_then(site_of);
         last = free_recency(tx, updated_at_ms.max(last.saturating_add(1)))?;
-        write.execute(params![last, source_url, seq, LEGACY_ORIGIN])?;
+        write.execute(params![last, source_url, seq, LEGACY_ORIGIN, site])?;
         add_refs(tx, seq, &reps, details.as_ref())?;
     }
     Ok(())
@@ -258,13 +267,6 @@ fn digests_in(json: &str) -> impl Iterator<Item = ContentHash> {
         bytes?.try_into().ok().map(ContentHash)
     });
     hex.chain(arrays)
-}
-
-/// Reads the page address out of an [`SOURCE_URL_UTI`] representation.
-pub(crate) fn source_url_from_bytes(bytes: &[u8]) -> Option<String> {
-    let url = String::from_utf8_lossy(bytes);
-    let url = url.trim_matches(|c: char| c.is_whitespace() || c == '\0');
-    (!url.is_empty()).then(|| url.to_owned())
 }
 
 /// The first unused `recency` at or after `wanted_ms`, or the nearest before it when there is none.
@@ -331,6 +333,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
+    use crate::address::SOURCE_URL_UTI;
     use crate::{ShelfStore, StoreConfig};
     use shelf_core::{FakeClock, ParsedQuery, classify_text, hash_bytes};
     use shelf_protocol::{DeviceId, Hlc, ImageFormat, ImageMeta, ItemId, SyncOp, SyncOpKind};
@@ -516,6 +519,8 @@ mod tests {
         );
         assert_eq!(one("SELECT count(*) FROM blob_refs WHERE role = 1"), 60);
         assert_eq!(one("SELECT count(source_url) FROM items"), 60);
+        let found = store.search(&ParsedQuery::parse("site:page"), 100, 0);
+        assert_eq!(found.unwrap().items.len(), 60);
 
         // Same order as schema 4 gave, for a word every clip holds.
         let expected: Vec<String> = store

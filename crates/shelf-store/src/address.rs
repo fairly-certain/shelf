@@ -1,0 +1,136 @@
+//! The address of the page a clip was copied from, as the browser put it on the clipboard.
+//!
+//! | Browser | macOS | Linux |
+//! |---|---|---|
+//! | Chromium and apps built on it | [`SOURCE_URL_UTI`] | `chromium/x-source-url` |
+//! | Firefox | nothing | `text/x-moz-url-priv`, the site without the page |
+//! | Safari | inside the web archive it adds to a selection | - |
+//!
+//! `shelf-platform` hands over both Linux types as [`SOURCE_URL_UTI`].
+
+use std::borrow::Cow;
+
+use shelf_core::Page;
+use shelf_core::page::MAX_ADDRESS_BYTES;
+
+/// UTI under which Chromium browsers record the page a clip was copied from.
+pub(crate) const SOURCE_URL_UTI: &str = "org.chromium.source-url";
+const WEB_ARCHIVE_UTI: &str = "com.apple.webarchive";
+
+/// Finds the address among a clip's formats, using `read` for the content of those that may have it.
+pub(crate) fn page_address<'a, K: Copy>(
+    formats: impl Iterator<Item = (&'a str, K)> + Clone,
+    read: impl Fn(K) -> Option<Cow<'a, [u8]>>,
+) -> Option<String> {
+    let content = |uti: &str| {
+        let (_, key) = formats.clone().find(|(name, _)| *name == uti)?;
+        read(key)
+    };
+    let given = content(SOURCE_URL_UTI).and_then(|bytes| {
+        let address = String::from_utf8_lossy(&bytes);
+        let address = address.trim_matches(|c: char| c.is_whitespace() || c == '\0');
+        (!address.is_empty()).then(|| address.to_owned())
+    });
+    given
+        .or_else(|| {
+            // Other apps make archives too, of things that are not pages.
+            let address = archived_address(&content(WEB_ARCHIVE_UTI)?)?;
+            address.starts_with("http").then_some(address)
+        })
+        .filter(|address| address.len() <= MAX_ADDRESS_BYTES)
+}
+
+/// What the `site` column holds for this address.
+pub(crate) fn site_of(address: &str) -> Option<String> {
+    Page::parse(address).map(|page| page.site().to_owned())
+}
+
+/// `WebMainResource.WebResourceURL` in a web archive, which is a binary property list.
+fn archived_address(archive: &[u8]) -> Option<String> {
+    let list = PropertyList::open(archive)?;
+    let main = list.value(list.root, "WebMainResource")?;
+    list.text(list.value(main, "WebResourceURL")?)
+}
+
+/// Just enough of a reader for binary property lists to look a string up in nested dictionaries.
+struct PropertyList<'a> {
+    bytes: &'a [u8],
+    /// Where each object starts.
+    offsets: &'a [u8],
+    offset_size: usize,
+    reference_size: usize,
+    root: usize,
+}
+
+impl<'a> PropertyList<'a> {
+    fn open(bytes: &'a [u8]) -> Option<Self> {
+        let (body, trailer) = bytes.split_last_chunk::<32>()?;
+        if !body.starts_with(b"bplist00") {
+            return None;
+        }
+        Some(Self {
+            bytes: body,
+            offsets: body.get(number(&trailer[24..])?..)?,
+            offset_size: usize::from(trailer[6]),
+            reference_size: usize::from(trailer[7]),
+            root: number(&trailer[16..24])?,
+        })
+    }
+
+    /// The type of object `index`, how many elements it has, and everything from the first of them.
+    fn object(&self, index: usize) -> Option<(u8, usize, &'a [u8])> {
+        let entry = nth(self.offsets, index, self.offset_size)?;
+        let (&marker, rest) = self.bytes.get(number(entry)?..)?.split_first()?;
+        let (kind, count) = (marker >> 4, usize::from(marker & 0xF));
+        if count < 0xF {
+            return Some((kind, count, rest));
+        }
+        let (&marker, rest) = rest.split_first()?;
+        let size = 1usize.checked_shl(u32::from(marker & 0xF))?;
+        Some((kind, number(rest.get(..size)?)?, rest.get(size..)?))
+    }
+
+    fn value(&self, dictionary: usize, key: &str) -> Option<usize> {
+        let (0xD, count, references) = self.object(dictionary)? else {
+            return None;
+        };
+        let reference = |at| number(nth(references, at, self.reference_size)?);
+        let at = (0..count)
+            .map_while(|at| Some((at, reference(at)?)))
+            .find(|(_, name)| self.text(*name).as_deref() == Some(key))?
+            .0;
+        reference(count.checked_add(at)?)
+    }
+
+    fn text(&self, index: usize) -> Option<String> {
+        match self.object(index)? {
+            (0x5, count, rest) => String::from_utf8(rest.get(..count)?.to_vec()).ok(),
+            (0x6, count, rest) => {
+                let units = rest.get(..count.checked_mul(2)?)?.as_chunks::<2>().0;
+                String::from_utf16(
+                    &units
+                        .iter()
+                        .map(|u| u16::from_be_bytes(*u))
+                        .collect::<Vec<_>>(),
+                )
+                .ok()
+            }
+            _ => None,
+        }
+    }
+}
+
+fn nth(entries: &[u8], index: usize, size: usize) -> Option<&[u8]> {
+    let from = index.checked_mul(size)?;
+    entries.get(from..from.checked_add(size)?)
+}
+
+fn number(big_endian: &[u8]) -> Option<usize> {
+    if big_endian.is_empty() || big_endian.len() > 8 {
+        return None;
+    }
+    let value = big_endian
+        .iter()
+        .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
+    usize::try_from(value).ok()
+}

@@ -20,6 +20,7 @@ use shelf_protocol::{
 };
 
 use crate::StoreError;
+use crate::address::site_of;
 use crate::blobs::{BlobStore, StagedFile};
 use crate::erase::is_erased;
 use crate::landing::{self, Landing};
@@ -1284,9 +1285,9 @@ pub(crate) fn insert_item_row(
              id, created_at_ms, updated_at_ms, origin_device, kind, details_json, title,
              preview_text, search_text, content_hash, source_bundle_id, source_name,
              representations_json, is_saved, is_local_only, deleted_at_ms, source_url, recency,
-             received
+             received, site
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-             ?19)",
+             ?19, ?20)",
     )?
     .execute(params![
         item.id.to_string(),
@@ -1308,6 +1309,7 @@ pub(crate) fn insert_item_row(
         item.source_url,
         free_recency(tx, used)?,
         received,
+        item.source_url.as_deref().and_then(site_of),
     ])?;
     Ok(tx.last_insert_rowid())
 }

@@ -1,9 +1,11 @@
-//! Fast search query parser supporting inline filters (`type:`, `app:`, `is:saved`, `after:`,
-//! `before:`, `-term`, `"quoted phrases"`) and safe SQLite FTS5 `MATCH` compilation.
+//! Fast search query parser supporting inline filters (`type:`, `app:`, `site:`, `is:saved`,
+//! `after:`, `before:`, `-term`, `"quoted phrases"`) and safe SQLite FTS5 `MATCH` compilation.
 
 use std::str::FromStr;
 
 use shelf_protocol::ContentKind;
+
+use crate::page::site_filter;
 
 /// Structured representation of a user's search bar input.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -12,6 +14,10 @@ pub struct ParsedQuery {
     pub kind: Option<ContentKind>,
     /// Optional source app substring filter (`app:arc`, `from:safari`).
     pub app: Option<String>,
+    /// Optional filter on the site a clip was copied from (`site:github.com`), as
+    /// [`site_filter`](crate::page::site_filter) returns it. Matches from the start of any part of
+    /// the name, so `github` finds `gist.github.com`.
+    pub site: Option<String>,
     /// Restrict results to Saved / Starred items (`is:saved`, `saved:true`).
     pub saved_only: bool,
     /// Only clips last used at or after this Unix time in milliseconds (`after:monday` includes
@@ -166,6 +172,12 @@ impl ParsedQuery {
                 out.app = Some(rest.to_ascii_lowercase());
                 continue;
             }
+            if let Some(site) = strip_prefix_ci(tok, "site:").map(site_filter)
+                && !site.is_empty()
+            {
+                out.site = Some(site);
+                continue;
+            }
             if tok.eq_ignore_ascii_case("is:saved")
                 || tok.eq_ignore_ascii_case("is:starred")
                 || tok.eq_ignore_ascii_case("is:pinned")
@@ -313,9 +325,12 @@ mod tests {
 
     #[test]
     fn parses_inline_filters_phrases_and_exclusions() {
-        let q = ParsedQuery::parse(r#"type:code app:Zed is:saved "fn main" rust -draft"#);
+        let q = ParsedQuery::parse(
+            r#"type:code app:Zed Site:www.GitHub.com is:saved "fn main" rust -draft"#,
+        );
         assert_eq!(q.kind, Some(ContentKind::Code));
         assert_eq!(q.app.as_deref(), Some("zed"));
+        assert_eq!(q.site.as_deref(), Some("github.com"));
         assert!(q.saved_only);
         assert_eq!(
             q.terms,

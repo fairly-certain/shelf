@@ -20,6 +20,7 @@ use crate::StoreError;
 use crate::blobs::BlobStore;
 use crate::db::{ShelfStore, append_sync_op, to_i64};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB};
+use crate::site_icons::forget_site;
 
 /// How long emptying the write-ahead log waits for other connections to finish reading.
 const READERS_WAIT: Duration = Duration::from_secs(1);
@@ -296,11 +297,11 @@ pub(crate) fn erase_in_tx(
     now_ms: u64,
 ) -> Result<Option<ErasedRow>, StoreError> {
     let id_str = id.to_string();
-    let row: Option<(i64, bool)> = tx
-        .prepare_cached("SELECT seq, is_local_only FROM items WHERE id = ?1")?
-        .query_row(params![id_str], |r| Ok((r.get(0)?, r.get(1)?)))
+    let row: Option<(i64, bool, Option<String>)> = tx
+        .prepare_cached("SELECT seq, is_local_only, site FROM items WHERE id = ?1")?
+        .query_row(params![id_str], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?;
-    let Some((seq, is_local_only)) = row else {
+    let Some((seq, is_local_only, site)) = row else {
         return Ok(None);
     };
 
@@ -316,6 +317,9 @@ pub(crate) fn erase_in_tx(
         .execute(params![seq])?;
     tx.prepare_cached("DELETE FROM items WHERE seq = ?1")?
         .execute(params![seq])?;
+    if let Some(site) = site {
+        forget_site(tx, &site)?;
+    }
     tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind <> 'tombstone_item'")?
         .execute(params![id_str])?;
     tx.prepare_cached("UPDATE agent_audit SET detail = NULL WHERE item_id = ?1")?
@@ -350,7 +354,7 @@ pub(crate) fn is_erased(conn: &Connection, id: &str) -> Result<bool, StoreError>
         .query_row(params![id], |r| r.get(0))?)
 }
 
-/// Whether a clip, or an app icon, still needs this file.
+/// Whether a clip, or an app's or a site's icon, still needs this file.
 pub(crate) fn is_referenced(
     conn: &Connection,
     hash: ContentHash,
@@ -359,7 +363,8 @@ pub(crate) fn is_referenced(
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash = ?1 AND role = ?2)
-                 OR (?2 = 1 AND EXISTS(SELECT 1 FROM apps WHERE icon_hash = ?3))",
+                 OR (?2 = 1 AND (EXISTS(SELECT 1 FROM apps WHERE icon_hash = ?3)
+                     OR EXISTS(SELECT 1 FROM site_icons WHERE icon_hash = ?3)))",
         )?
         .query_row(params![hash.0, role, hash.to_hex()], |r| r.get(0))?)
 }

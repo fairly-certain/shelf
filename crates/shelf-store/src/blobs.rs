@@ -15,8 +15,8 @@ use crate::schema::{ROLE_BLOB, ROLE_THUMB};
 
 /// Maximum width or height in pixels for generated card thumbnails.
 pub const MAX_THUMB_EDGE_PX: u32 = 480;
-/// Compact square dimension for cached source-app icons.
-const APP_ICON_EDGE_PX: u32 = 64;
+/// Longest edge of the icons kept for apps and sites.
+pub(crate) const ICON_EDGE_PX: u32 = 64;
 /// Zstd compression level balancing speed (~400 MB/s) and ratio.
 const ZSTD_LEVEL: i32 = 3;
 
@@ -210,7 +210,7 @@ impl BlobStore {
 
     /// Re-encodes an app's icon at the size cards show it, without touching the disk.
     pub fn stage_app_icon(&self, raw_icon: &[u8]) -> Result<StagedFile, StoreError> {
-        Ok(self.stage_scaled(raw_icon, APP_ICON_EDGE_PX)?.0)
+        Ok(self.stage_scaled(raw_icon, ICON_EDGE_PX)?.0)
     }
 
     fn stage_scaled(

@@ -5,6 +5,7 @@ mod clock;
 mod erase;
 mod receive;
 mod search;
+mod sites;
 
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
