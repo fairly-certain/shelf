@@ -3659,8 +3659,10 @@ dependencies = [
 name = "shelf-store"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "image",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "shelf-core",
@@ -3674,6 +3676,8 @@ dependencies = [
 name = "shelf-sync"
 version = "0.1.0"
 dependencies = [
+ "blake3",
+ "image",
  "iroh",
  "postcard",
  "rustls",

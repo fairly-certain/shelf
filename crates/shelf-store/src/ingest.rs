@@ -164,6 +164,21 @@ pub fn ingest_clipboard_items(
         image_hint: image_hint.as_deref(),
     });
 
+    // What each file looked like when it was copied, so a later fetch can tell an edited one.
+    if let ItemDetails::File(meta) = &mut cls.details {
+        for entry in &mut meta.entries {
+            if let Ok(found) = std::fs::metadata(&entry.path) {
+                entry.is_dir = found.is_dir();
+                entry.byte_size = found.is_file().then_some(found.len());
+                entry.modified_at_ms = found
+                    .modified()
+                    .ok()
+                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+                    .and_then(|since| u64::try_from(since.as_millis()).ok());
+            }
+        }
+    }
+
     if cls.kind == ContentKind::Image
         && let Some(raw_img) = image_bytes.as_deref()
         && let Ok((thumb_hash, orig_w, orig_h)) = store.blobs().generate_image_thumb(raw_img)

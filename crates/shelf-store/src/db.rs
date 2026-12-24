@@ -4,22 +4,23 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OptionalExtension, Transaction, TransactionBehavior, params,
+    types::Value as SqlValue,
+};
 use serde::{Deserialize, Serialize};
 use shelf_core::{
     AgentAction, AgentAuditEntry, AgentPolicy, Clock, MergeOutcome, ParsedQuery, PrivacyPolicy,
     apply_sync_op,
 };
 use shelf_protocol::{
-    ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, ItemPresence,
-    RepresentationMeta, SourceAppMeta, SyncOp, SyncOpKind,
+    ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
+    SourceAppMeta, SyncOp, SyncOpKind,
 };
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
 
-/// Current SQLite schema revision.
-const SCHEMA_VERSION: i64 = 4;
 /// Settings key storing serialized [`AgentPolicy`].
 const SETTING_AGENT_POLICY: &str = "agent_policy";
 
@@ -117,6 +118,34 @@ pub struct SyncPeerRecord {
     pub created_at_ms: u64,
     /// When `true`, all incoming/outgoing connections with this peer are refused.
     pub revoked: bool,
+    /// When a person approved this pairing (Unix ms). `None` is a request still waiting for one,
+    /// and nothing flows in either direction until then.
+    pub approved_at_ms: Option<u64>,
+    /// Why the last contact failed when a person has to do something about it (update Shelf, or
+    /// approve this device on the other machine). Cleared by the next good contact.
+    pub last_error: Option<String>,
+}
+
+impl SyncPeerRecord {
+    /// Whether clips may flow to and from this peer.
+    #[must_use]
+    pub const fn is_active(&self) -> bool {
+        self.approved_at_ms.is_some() && !self.revoked
+    }
+}
+
+/// Whether an item's own content and edits may still be offered to other devices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareState {
+    /// Live and shareable.
+    Active,
+    /// Deleted here but still inside the undo window, so not yet decided.
+    Hidden {
+        /// When it was hidden (Unix ms).
+        since_ms: u64,
+    },
+    /// Deleted for good, local-only, or no longer stored. Only its tombstone may be sent.
+    Never,
 }
 
 /// Outcome of applying a remote [`SyncOp`] via HLC reconciliation.
@@ -151,10 +180,10 @@ pub struct StoreStats {
 /// Local persistence facade combining SQLite WAL + FTS5 with [`BlobStore`].
 #[derive(Debug)]
 pub struct ShelfStore {
-    conn: Connection,
+    pub(crate) conn: Connection,
     blobs: BlobStore,
     db_path: PathBuf,
-    hlc: Hlc,
+    pub(crate) hlc: Hlc,
     op_counter: u64,
 }
 
@@ -673,41 +702,31 @@ impl ShelfStore {
         Ok(max_seq.unwrap_or(0))
     }
 
-    /// Returns `true` if `hash` is referenced by at least one active, non-local-only item (defence
-    /// in depth so `FetchBlob` never serves blobs belonging to `is_local_only` or tombstoned rows).
-    pub fn is_blob_shareable(&self, hash: ContentHash) -> Result<bool, StoreError> {
-        // `representations_json` stores hashes as JSON byte arrays (`ContentHash` is
-        // `serde(transparent)`), so compare against that encoding rather than hex.
-        let as_json = serde_json::to_string(&hash)?;
-        let found: i64 = self.conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1 FROM items, json_each(items.representations_json) AS rep
-                 WHERE is_local_only = 0
-                   AND deleted_at_ms IS NULL
-                   AND json_extract(rep.value, '$.blob_hash') = json(?1)
-             )",
-            params![as_json],
-            |r| r.get(0),
-        )?;
-        Ok(found != 0)
-    }
-
-    /// Whether `item`'s full content is on this device or still on the one that captured it.
-    #[must_use]
-    pub fn item_presence(&self, item: &ClipItem) -> ItemPresence {
-        let missing: Vec<u64> = item
-            .representations
-            .iter()
-            .filter(|rep| !self.blobs.has_blob(rep.blob_hash))
-            .map(|rep| rep.byte_size)
-            .collect();
-        if missing.is_empty() {
-            ItemPresence::Here
-        } else {
-            ItemPresence::Remote {
-                missing_bytes: missing.iter().sum(),
-            }
-        }
+    /// Whether content belonging to `id` may still be offered to other devices.
+    pub fn share_state(&self, id: ItemId) -> Result<ShareState, StoreError> {
+        let id_str = id.to_string();
+        let row: Option<(Option<i64>, bool, bool)> = self
+            .conn
+            .query_row(
+                "SELECT i.deleted_at_ms, i.is_local_only,
+                        EXISTS(SELECT 1 FROM sync_ops o
+                               WHERE o.item_id = i.id AND o.op_kind = 'tombstone_item')
+                        OR EXISTS(SELECT 1 FROM item_sync_state st
+                                  WHERE st.item_id = i.id
+                                    AND st.last_hlc_device != ?2
+                                    AND st.last_hlc_wall >= i.deleted_at_ms)
+                 FROM items i WHERE i.id = ?1",
+                params![id_str, self.hlc.device_id.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(match row {
+            None | Some((_, true, _) | (Some(_), _, true)) => ShareState::Never,
+            Some((None, false, _)) => ShareState::Active,
+            Some((Some(since), false, false)) => ShareState::Hidden {
+                since_ms: u64::try_from(since).unwrap_or(0),
+            },
+        })
     }
 
     /// Hides an item at once while keeping everything needed to bring it back with
@@ -732,7 +751,9 @@ impl ShelfStore {
     /// Permanently removes an item, hidden or not, and records the deletion for other devices.
     pub fn erase_item(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
         self.restore_item(id)?;
-        self.tombstone(id, clock)
+        let erased = self.tombstone(id, clock)?;
+        self.forget_transfers(id)?;
+        Ok(erased)
     }
 
     /// Reconciles a single remote [`SyncOp`] into local SQLite state using deterministic HLC
@@ -789,83 +810,165 @@ impl ShelfStore {
         })
     }
 
-    /// Inserts or updates a paired peer in `sync_peers` (preserving existing cursors on update,
-    /// and resetting cursors when re-pairing a previously revoked peer).
-    pub fn upsert_sync_peer(&self, peer: &SyncPeerRecord) -> Result<(), StoreError> {
+    /// Records a request to pair with `peer` and writes it to the audit log.
+    ///
+    /// A new or previously revoked peer waits for [`Self::approve_peer`]: until a person approves
+    /// it, nothing is sent to it or accepted from it. For a peer that is already approved this only
+    /// refreshes its name and addresses. Returns the stored record.
+    pub fn request_peer(
+        &self,
+        peer: &SyncPeerRecord,
+        actor: &str,
+        clock: &dyn Clock,
+    ) -> Result<SyncPeerRecord, StoreError> {
+        let now = to_i64(clock.now_unix_ms());
         let addrs_json = serde_json::to_string(&peer.addrs)?;
-        self.conn.execute(
-            "INSERT INTO sync_peers (
-                endpoint_id, name, addrs_json, relay_url, last_pulled_seq, last_pushed_seq,
-                last_seen_ms, created_at_ms, revoked
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "DELETE FROM sync_peers WHERE endpoint_id = ?1 AND revoked = 1",
+            params![peer.endpoint_id],
+        )?;
+        tx.execute(
+            "INSERT INTO sync_peers (endpoint_id, name, addrs_json, relay_url, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
              ON CONFLICT(endpoint_id) DO UPDATE SET
                  name = excluded.name,
                  addrs_json = excluded.addrs_json,
-                 relay_url = excluded.relay_url,
-                 last_pulled_seq = CASE WHEN sync_peers.revoked = 1 THEN 0 ELSE sync_peers.last_pulled_seq END,
-                 last_pushed_seq = CASE WHEN sync_peers.revoked = 1 THEN 0 ELSE sync_peers.last_pushed_seq END,
-                 last_seen_ms = CASE WHEN sync_peers.revoked = 1 THEN NULL ELSE sync_peers.last_seen_ms END,
-                 revoked = excluded.revoked",
-            params![
-                peer.endpoint_id,
-                peer.name,
-                addrs_json,
-                peer.relay_url,
-                peer.last_pulled_seq,
-                peer.last_pushed_seq,
-                peer.last_seen_ms.map(to_i64),
-                to_i64(peer.created_at_ms),
-                i64::from(peer.revoked),
-            ],
+                 relay_url = excluded.relay_url",
+            params![peer.endpoint_id, peer.name, addrs_json, peer.relay_url, now],
         )?;
-        Ok(())
+        audit_peer(
+            &tx,
+            now,
+            actor,
+            "pair_request",
+            &peer.endpoint_id,
+            &peer.name,
+        )?;
+        tx.commit()?;
+        self.get_sync_peer(&peer.endpoint_id)?
+            .ok_or_else(|| rusqlite::Error::QueryReturnedNoRows.into())
     }
 
-    /// Fetches a single peer record by `endpoint_id`.
-    pub fn get_sync_peer(&self, endpoint_id: &str) -> Result<Option<SyncPeerRecord>, StoreError> {
-        self.conn
-            .query_row(
-                "SELECT endpoint_id, name, addrs_json, relay_url, last_pulled_seq, last_pushed_seq,
-                        last_seen_ms, created_at_ms, revoked
-                 FROM sync_peers
-                 WHERE endpoint_id = ?1",
-                params![endpoint_id],
-                row_to_sync_peer,
-            )
-            .optional()
-            .map_err(StoreError::from)
-    }
-
-    /// Lists all peers in `sync_peers` (optionally including revoked peers).
-    pub fn list_sync_peers(
+    /// Approves a waiting pairing request on behalf of a person. Returns `false` when there is no
+    /// such request (already approved, rejected, or revoked).
+    pub fn approve_peer(
         &self,
-        include_revoked: bool,
+        endpoint_id: &str,
+        actor: &str,
+        clock: &dyn Clock,
+    ) -> Result<bool, StoreError> {
+        self.decide_peer(
+            "UPDATE sync_peers SET approved_at_ms = ?2
+             WHERE endpoint_id = ?1 AND approved_at_ms IS NULL AND revoked = 0
+             RETURNING name",
+            endpoint_id,
+            actor,
+            "pair_approve",
+            clock,
+        )
+    }
+
+    /// Turns down a waiting pairing request and forgets it. Returns `false` when there is none.
+    pub fn reject_peer(
+        &self,
+        endpoint_id: &str,
+        actor: &str,
+        clock: &dyn Clock,
+    ) -> Result<bool, StoreError> {
+        self.decide_peer(
+            "DELETE FROM sync_peers
+             WHERE endpoint_id = ?1 AND approved_at_ms IS NULL AND revoked = 0 AND ?2 IS NOT NULL
+             RETURNING name",
+            endpoint_id,
+            actor,
+            "pair_reject",
+            clock,
+        )
+    }
+
+    /// Revokes a peer so all future incoming and outgoing sync connections are rejected.
+    pub fn revoke_sync_peer(
+        &self,
+        endpoint_id: &str,
+        actor: &str,
+        clock: &dyn Clock,
+    ) -> Result<bool, StoreError> {
+        self.decide_peer(
+            "UPDATE sync_peers SET revoked = 1
+             WHERE endpoint_id = ?1 AND revoked = 0 AND ?2 IS NOT NULL
+             RETURNING name",
+            endpoint_id,
+            actor,
+            "pair_revoke",
+            clock,
+        )
+    }
+
+    /// Runs one pairing decision and its audit row as a single transaction. `sql` takes the
+    /// endpoint and the time, and returns the peer's name when it changed something.
+    fn decide_peer(
+        &self,
+        sql: &str,
+        endpoint_id: &str,
+        actor: &str,
+        action: &str,
+        clock: &dyn Clock,
+    ) -> Result<bool, StoreError> {
+        let now = to_i64(clock.now_unix_ms());
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let name: Option<String> = tx
+            .query_row(sql, params![endpoint_id, now], |r| r.get(0))
+            .optional()?;
+        if let Some(name) = &name {
+            audit_peer(&tx, now, actor, action, endpoint_id, name)?;
+        }
+        tx.commit()?;
+        Ok(name.is_some())
+    }
+
+    /// Fetches a single peer record by `endpoint_id`, whatever its state.
+    pub fn get_sync_peer(&self, endpoint_id: &str) -> Result<Option<SyncPeerRecord>, StoreError> {
+        Ok(self
+            .peers_where("endpoint_id = ?1", params![endpoint_id])?
+            .pop())
+    }
+
+    /// Lists approved peers, or every peer including waiting and revoked ones.
+    pub fn list_sync_peers(&self, include_all: bool) -> Result<Vec<SyncPeerRecord>, StoreError> {
+        self.peers_where(
+            "?1 OR (approved_at_ms IS NOT NULL AND revoked = 0)",
+            params![include_all],
+        )
+    }
+
+    /// Lists pairing requests waiting for a person.
+    pub fn list_pending_peers(&self) -> Result<Vec<SyncPeerRecord>, StoreError> {
+        self.peers_where("approved_at_ms IS NULL AND revoked = 0", params![])
+    }
+
+    fn peers_where(
+        &self,
+        condition: &str,
+        args: &[&dyn rusqlite::ToSql],
     ) -> Result<Vec<SyncPeerRecord>, StoreError> {
-        let sql = if include_revoked {
+        let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT endpoint_id, name, addrs_json, relay_url, last_pulled_seq, last_pushed_seq,
-                    last_seen_ms, created_at_ms, revoked
-             FROM sync_peers
-             ORDER BY created_at_ms ASC"
-        } else {
-            "SELECT endpoint_id, name, addrs_json, relay_url, last_pulled_seq, last_pushed_seq,
-                    last_seen_ms, created_at_ms, revoked
-             FROM sync_peers
-             WHERE revoked = 0
-             ORDER BY created_at_ms ASC"
-        };
-        let mut stmt = self.conn.prepare(sql)?;
-        let rows = stmt.query_map([], row_to_sync_peer)?;
+                    last_seen_ms, created_at_ms, revoked, approved_at_ms, last_error
+             FROM sync_peers WHERE {condition} ORDER BY created_at_ms ASC"
+        ))?;
+        let rows = stmt.query_map(args, row_to_sync_peer)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
     }
 
-    /// Revokes a paired peer so all future incoming and outgoing sync connections are rejected.
-    pub fn revoke_sync_peer(&self, endpoint_id: &str) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
-            "UPDATE sync_peers SET revoked = 1 WHERE endpoint_id = ?1 AND revoked = 0",
-            params![endpoint_id],
+    /// Records or clears [`SyncPeerRecord::last_error`], writing only when it changed.
+    pub fn set_peer_error(&self, endpoint_id: &str, error: Option<&str>) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE sync_peers SET last_error = ?2 WHERE endpoint_id = ?1 AND last_error IS NOT ?2",
+            params![endpoint_id, error],
         )?;
-        Ok(changed > 0)
+        Ok(())
     }
 
     /// Advances stored pull/push cursors and updates `last_seen_ms` for `endpoint_id`.
@@ -1152,7 +1255,7 @@ fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
         )?;
     }
 
-    if current < SCHEMA_VERSION {
+    if current < 4 {
         conn.execute_batch(
             "BEGIN IMMEDIATE;
              CREATE INDEX IF NOT EXISTS idx_sync_ops_hlc
@@ -1165,6 +1268,47 @@ fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
              COMMIT;",
         )?;
     }
+
+    if current < 5 {
+        // `ADD COLUMN` cannot be repeated, and the app and CLI may open an old store together, so
+        // the version is read again once the write lock is held.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let locked: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if locked < 5 {
+            tx.execute_batch(
+                "ALTER TABLE sync_peers ADD COLUMN approved_at_ms INTEGER;
+                 ALTER TABLE sync_peers ADD COLUMN last_error TEXT;
+                 UPDATE sync_peers SET approved_at_ms = created_at_ms;
+
+                 CREATE TABLE fetched_files (
+                     item_id       TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                     entry_index   INTEGER NOT NULL,
+                     file_name     TEXT NOT NULL,
+                     byte_size     INTEGER NOT NULL,
+                     PRIMARY KEY (item_id, entry_index)
+                 ) WITHOUT ROWID;
+
+                 PRAGMA user_version = 5;",
+            )?;
+        }
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+fn audit_peer(
+    tx: &Transaction<'_>,
+    now_ms: i64,
+    actor: &str,
+    action: &str,
+    endpoint_id: &str,
+    name: &str,
+) -> Result<(), StoreError> {
+    tx.execute(
+        "INSERT INTO agent_audit (timestamp_ms, agent_name, action, detail)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![now_ms, actor, action, format!("{name} {endpoint_id}")],
+    )?;
     Ok(())
 }
 
@@ -1630,6 +1774,8 @@ fn row_to_sync_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncPeerRecord>
     let last_seen_ms: Option<i64> = row.get(6)?;
     let created_at_ms: i64 = row.get(7)?;
     let revoked: i64 = row.get(8)?;
+    let approved_at_ms: Option<i64> = row.get(9)?;
+    let last_error: Option<String> = row.get(10)?;
     let addrs: Vec<String> = serde_json::from_str(&addrs_json).map_err(sql_conv_err)?;
 
     Ok(SyncPeerRecord {
@@ -1642,6 +1788,8 @@ fn row_to_sync_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncPeerRecord>
         last_seen_ms: last_seen_ms.and_then(|v| u64::try_from(v).ok()),
         created_at_ms: u64::try_from(created_at_ms).unwrap_or(0),
         revoked: revoked != 0,
+        approved_at_ms: approved_at_ms.and_then(|v| u64::try_from(v).ok()),
+        last_error,
     })
 }
 
@@ -1894,8 +2042,17 @@ mod tests {
             last_seen_ms: None,
             created_at_ms: clock.now_unix_ms(),
             revoked: false,
+            approved_at_ms: None,
+            last_error: None,
         };
-        store_a.upsert_sync_peer(&peer).unwrap();
+        store_a.request_peer(&peer, "cli", &clock).unwrap();
+        assert!(store_a.list_sync_peers(false).unwrap().is_empty());
+        assert_eq!(store_a.list_pending_peers().unwrap().len(), 1);
+        assert!(
+            store_a
+                .approve_peer("peer-linux-b", "person", &clock)
+                .unwrap()
+        );
         assert_eq!(store_a.list_sync_peers(false).unwrap().len(), 1);
 
         // Insert normal item and local-only item on A.
@@ -1976,8 +2133,75 @@ mod tests {
         );
 
         // Revoking a peer removes it from active peers.
-        assert!(store_a.revoke_sync_peer("peer-linux-b").unwrap());
+        assert!(
+            store_a
+                .revoke_sync_peer("peer-linux-b", "cli", &clock)
+                .unwrap()
+        );
         assert!(store_a.list_sync_peers(false).unwrap().is_empty());
         assert_eq!(store_a.list_sync_peers(true).unwrap().len(), 1);
+
+        // Pairing again after a revoke waits for a person again, and every step was audited.
+        let again = store_a.request_peer(&peer, "cli", &clock).unwrap();
+        assert_eq!(again.approved_at_ms, None);
+        assert!(!again.revoked);
+        assert!(
+            store_a
+                .reject_peer("peer-linux-b", "person", &clock)
+                .unwrap()
+        );
+        assert!(
+            !store_a
+                .approve_peer("peer-linux-b", "person", &clock)
+                .unwrap()
+        );
+        let audited: Vec<String> = store_a
+            .recent_agent_audit(10)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.action)
+            .collect();
+        assert_eq!(
+            audited,
+            [
+                "pair_reject",
+                "pair_request",
+                "pair_revoke",
+                "pair_approve",
+                "pair_request"
+            ]
+        );
+    }
+
+    #[test]
+    fn upgrading_a_version_4_store_keeps_live_pairs_approved() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        let device = DeviceId::new("mac-a");
+        let clock = FakeClock::new(1_766_586_000_000);
+        let item = make_text_item(1, clock.now_unix_ms(), "kept across upgrade", None, false);
+        {
+            let mut store = ShelfStore::open(&config, device.clone()).unwrap();
+            store
+                .insert_item(&item, DedupeMode::BumpExisting, &clock)
+                .unwrap();
+            store
+                .conn
+                .execute_batch(
+                    "DROP TABLE fetched_files;
+                     ALTER TABLE sync_peers DROP COLUMN approved_at_ms;
+                     ALTER TABLE sync_peers DROP COLUMN last_error;
+                     INSERT INTO sync_peers (endpoint_id, name, addrs_json, last_pulled_seq, created_at_ms)
+                     VALUES ('live', 'maybe', '[]', 41, 7);
+                     PRAGMA user_version = 4;",
+                )
+                .unwrap();
+        }
+        let store = ShelfStore::open(&config, device).unwrap();
+        let peers = store.list_sync_peers(false).unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].approved_at_ms, Some(7));
+        assert_eq!(peers[0].last_pulled_seq, 41);
+        assert_eq!(store.get_item(item.id).unwrap(), Some(item));
     }
 }

@@ -727,23 +727,6 @@ pub enum SyncOpKind {
     SetTitle { title: Option<String> },
 }
 
-/// Lazy bulk blob announcement sent over peer sync (Phase 6/7) before transferring large images.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobOffer {
-    pub item_id: ItemId,
-    pub blob_hash: ContentHash,
-    pub mime: String,
-    pub byte_size: u64,
-    pub thumb_hash: Option<ContentHash>,
-}
-
-/// Peer request to fetch a lazily offered blob on demand.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BlobRequest {
-    pub blob_hash: ContentHash,
-    pub max_bytes: u64,
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

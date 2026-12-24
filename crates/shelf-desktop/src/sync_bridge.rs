@@ -2,10 +2,11 @@
 //!
 //! Only spawned when at least one active paired peer exists in `sync_peers`, keeping sync RAM and
 //! CPU overhead strictly zero for local-only installations. Coalesces rapid `SyncNow` nudges, runs
-//! `FetchBlob` concurrently without blocking `Shutdown`, and joins cleanly on `Drop`.
+//! fetches concurrently without blocking `Shutdown`, and joins cleanly on `Drop`.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -14,15 +15,11 @@ use shelf_protocol::{ContentHash, DeviceId, FetchState, ItemId};
 use shelf_sync::{FetchCallback, MutationCallback, SyncNode, SyncNodeConfig};
 use tokio::sync::{Notify, mpsc as async_mpsc, watch};
 
-const BLOB_FETCH_WAIT_TIMEOUT: Duration = Duration::from_millis(2_500);
+/// How often a fetch the user asked for is tried again while the other device is away.
+const OFFLINE_RETRY: Duration = Duration::from_secs(5);
 
 enum SyncRequest {
     SyncNow,
-    FetchBlob {
-        hash: ContentHash,
-        max_bytes: u64,
-        reply: mpsc::Sender<bool>,
-    },
     StartFetch(ItemId),
     CancelFetch(ItemId),
     Shutdown,
@@ -96,35 +93,28 @@ impl SyncBridge {
         drop(self.tx.send(SyncRequest::SyncNow));
     }
 
-    /// Starts pulling everything `id` is missing. Returns at once; progress and the outcome arrive
-    /// through the [`FetchCallback`]. Asking again while a fetch is running does nothing.
+    /// Starts pulling everything `id` is missing. Returns at once. Progress and the outcome arrive
+    /// through the [`FetchCallback`]. Asking again while a fetch is running does nothing, and
+    /// while it waits tries at once.
+    ///
+    /// [`FetchState::Offline`] is reported once and is not the end: the fetch waits and continues
+    /// when the other device is back, until it is cancelled or Shelf quits.
     pub(crate) fn start_fetch(&self, id: ItemId) {
         drop(self.tx.send(SyncRequest::StartFetch(id)));
     }
 
-    /// Cancels a running fetch. Its callback receives [`FetchState::Cancelled`].
+    /// Cancels a running or waiting fetch, keeping the bytes already here. Its callback
+    /// receives [`FetchState::Cancelled`].
     pub(crate) fn cancel_fetch(&self, id: ItemId) {
         drop(self.tx.send(SyncRequest::CancelFetch(id)));
     }
 
-    /// Synchronously requests a missing full-resolution blob from paired peers (called only on
-    /// `shelf-worker`, never on the Metal UI thread).
-    pub(crate) fn fetch_blob(&self, hash: ContentHash, max_bytes: u64) -> bool {
-        let (reply_tx, reply_rx) = mpsc::channel::<bool>();
-        if self
-            .tx
-            .send(SyncRequest::FetchBlob {
-                hash,
-                max_bytes,
-                reply: reply_tx,
-            })
-            .is_err()
-        {
-            return false;
-        }
-        reply_rx
-            .recv_timeout(BLOB_FETCH_WAIT_TIMEOUT)
-            .unwrap_or(false)
+    /// Fetches nothing. It stays only until `worker.rs` stops calling it: preview and paste must use
+    /// [`Self::start_fetch`], which reports what happens instead of blocking the worker. Delete this
+    /// and `shelf_sync::MAX_FETCH_BLOB_BYTES` with those calls.
+    #[expect(clippy::unused_self, reason = "removed together with its callers")]
+    pub(crate) const fn fetch_blob(&self, _hash: ContentHash, _max_bytes: u64) -> bool {
+        false
     }
 
     /// Gracefully shuts down [`SyncNode`] (cancelling any in-flight dials immediately) and joins
@@ -180,7 +170,7 @@ fn run_sync_thread(
         let sync_notify = Arc::new(Notify::new());
 
         // Dedicated coalescing task for immediate `SyncNow` nudges so rapid copies merge into a
-        // single pass and never block `Shutdown` or `FetchBlob`.
+        // single pass and never block `Shutdown` or a fetch.
         let node_nudge = Arc::clone(&node);
         let notify_nudge = Arc::clone(&sync_notify);
         let mut stop_nudge = stop_rx.clone();
@@ -198,42 +188,31 @@ fn run_sync_thread(
             }
         });
 
-        let mut fetches: HashMap<ItemId, tokio::task::JoinHandle<()>> = HashMap::new();
+        let mut fetches: HashMap<ItemId, (tokio::task::JoinHandle<()>, Arc<Notify>)> =
+            HashMap::new();
 
         while let Some(req) = rx.recv().await {
             match req {
                 SyncRequest::SyncNow => {
                     sync_notify.notify_one();
                 }
-                SyncRequest::FetchBlob {
-                    hash,
-                    max_bytes,
-                    reply,
-                } => {
-                    let node_fetch = Arc::clone(&node);
-                    let mut stop_fetch = stop_rx.clone();
-                    tokio::spawn(async move {
-                        let ok = tokio::select! {
-                            _ = stop_fetch.changed() => false,
-                            res = node_fetch.fetch_missing_blob(hash, max_bytes) => {
-                                res.unwrap_or(false)
-                            }
-                        };
-                        let _sent = reply.send(ok).is_ok();
-                    });
-                }
                 SyncRequest::StartFetch(id) => {
-                    fetches.retain(|_, task| !task.is_finished());
+                    fetches.retain(|_, (task, _)| !task.is_finished());
+                    if let Some((_, again)) = fetches.get(&id) {
+                        again.notify_one();
+                        continue;
+                    }
                     let node_fetch = Arc::clone(&node);
                     let on_update = Arc::clone(&on_fetch_update);
-                    fetches.entry(id).or_insert_with(|| {
-                        tokio::spawn(async move {
-                            let _final = node_fetch.fetch_item(id, &on_update).await;
-                        })
+                    let again = Arc::new(Notify::new());
+                    let asked = Arc::clone(&again);
+                    let task = tokio::spawn(async move {
+                        fetch_until_settled(&node_fetch, id, on_update, &asked).await;
                     });
+                    fetches.insert(id, (task, again));
                 }
                 SyncRequest::CancelFetch(id) => {
-                    if let Some(task) = fetches.remove(&id)
+                    if let Some((task, _)) = fetches.remove(&id)
                         && !task.is_finished()
                     {
                         task.abort();
@@ -243,7 +222,7 @@ fn run_sync_thread(
                 SyncRequest::Shutdown => break,
             }
         }
-        for (_, task) in fetches {
+        for (task, _) in fetches.into_values() {
             task.abort();
         }
 
@@ -253,4 +232,32 @@ fn run_sync_thread(
         drop(nudge_task.await);
         node.shutdown().await;
     });
+}
+
+/// Fetches `id`, waiting out the other device being away. `again` asks for a try right now.
+async fn fetch_until_settled(
+    node: &SyncNode,
+    id: ItemId,
+    on_update: FetchCallback,
+    again: &Notify,
+) {
+    // Once "offline" is on screen, only real progress or an outcome replaces it. Otherwise the card
+    // would flicker at every attempt.
+    let offline_shown = Arc::new(AtomicBool::new(false));
+    let shown = Arc::clone(&offline_shown);
+    let steady: FetchCallback = Arc::new(move |id, state| {
+        let is_offline = state == FetchState::Offline;
+        let is_attempt = matches!(state, FetchState::Fetching { total_bytes: 0, .. });
+        if shown.load(Ordering::Relaxed) && (is_offline || is_attempt) {
+            return;
+        }
+        shown.store(is_offline, Ordering::Relaxed);
+        on_update(id, state);
+    });
+    while node.fetch_item(id, &steady).await == FetchState::Offline {
+        tokio::select! {
+            () = tokio::time::sleep(OFFLINE_RETRY) => {}
+            () = again.notified() => offline_shown.store(false, Ordering::Relaxed),
+        }
+    }
 }
