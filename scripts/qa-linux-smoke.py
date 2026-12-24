@@ -79,6 +79,8 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
         )
         put_ok = put.returncode == 0
         put_json = json.loads(put.stdout) if put_ok and put.stdout.strip() else {}
+        put_item = put_json.get("item") if isinstance(put_json.get("item"), dict) else put_json
+        put_kind = put_item.get("kind") if isinstance(put_item, dict) else None
 
         # 2. Search FTS5 for the inserted clip.
         search = subprocess.run(
@@ -130,26 +132,49 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
             check=False,
         )
 
-        # 5. Live X11/Wayland clipboard test if a display server + clipboard tool is available.
-        live_clip: dict[str, Any] = {"skipped": True, "reason": "no display server active"}
+        # 5. Live X11/Wayland clipboard round-trip (uses an isolated ephemeral Xvfb when headless
+        #    so we never touch a developer's desktop clipboard).
+        live_clip: dict[str, Any] = {"skipped": True, "reason": "no display server or xvfb-run"}
         has_x11 = bool(os.environ.get("DISPLAY")) and shutil.which("xclip") is not None
         has_wayland = (
             bool(os.environ.get("WAYLAND_DISPLAY"))
             and shutil.which("wl-copy") is not None
             and shutil.which("wl-paste") is not None
         )
-        if has_x11 or has_wayland:
-            live_dir = Path(tmp) / "live-clip"
-            live_base = [str(cli_bin), "--data-dir", str(live_dir), "--agent", "linux-live"]
-            marker = "shelf-linux-live-roundtrip-ok"
-            p_put = subprocess.run(
-                [*live_base, "put", "--copy"],
-                input=marker,
+        can_xvfb = shutil.which("xvfb-run") is not None and shutil.which("xclip") is not None
+        if can_xvfb:
+            live_dir = Path(tmp) / "live-clip-xvfb"
+            marker = "shelf-linux-xvfb-roundtrip-ok"
+            script = (
+                f"printf %s {marker!r} | {str(cli_bin)!r} --data-dir {str(live_dir)!r} "
+                f"--agent linux-xvfb put --copy >/dev/null && "
+                f"OUT=$(xclip -selection clipboard -o -t text/plain) && "
+                f"test \"$OUT\" = {marker!r} && "
+                f"printf %s 'external-x11-clip' | xclip -selection clipboard -i -t text/plain && "
+                f"{str(cli_bin)!r} --data-dir {str(live_dir)!r} --agent linux-xvfb capture >/dev/null && "
+                f"{str(cli_bin)!r} --data-dir {str(live_dir)!r} --agent linux-xvfb latest --json"
+            )
+            xvfb = subprocess.run(
+                ["xvfb-run", "-a", "bash", "-c", script],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                timeout=20,
                 check=False,
             )
+            captured_ok = False
+            if xvfb.returncode == 0 and xvfb.stdout.strip():
+                latest = json.loads(xvfb.stdout)
+                captured_ok = latest.get("preview_text") == "external-x11-clip"
+            live_clip = {
+                "skipped": False,
+                "backend": "xvfb+xclip",
+                "rc": xvfb.returncode,
+                "captured_external": captured_ok,
+                "passed": xvfb.returncode == 0 and captured_ok,
+            }
+        elif has_x11 or has_wayland:
+            live_dir = Path(tmp) / "live-clip"
+            live_base = [str(cli_bin), "--data-dir", str(live_dir), "--agent", "linux-live"]
             p_status = subprocess.run(
                 [*live_base, "status"],
                 capture_output=True,
@@ -160,14 +185,13 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
             live_clip = {
                 "skipped": False,
                 "backend": "wayland" if has_wayland else "x11",
-                "put_rc": p_put.returncode,
                 "status_rc": p_status.returncode,
-                "passed": p_put.returncode == 0 and p_status.returncode == 0,
+                "passed": p_status.returncode == 0,
             }
 
         passed = (
             put_ok
-            and put_json.get("kind") == "code"
+            and put_kind == "code"
             and search_ok
             and found_count == 1
             and mcp.returncode == 0
@@ -177,7 +201,7 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
         )
         return {
             "passed": passed,
-            "put_kind": put_json.get("kind"),
+            "put_kind": put_kind,
             "search_hits": found_count,
             "mcp_tools": tool_count,
             "watch_rc": watch.returncode,
