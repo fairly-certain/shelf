@@ -280,8 +280,9 @@ def run_copy_app(spec: str) -> None:
 
 
 def run_x11_app(spec: str) -> None:
-    """An X11 app that copies `text` at once, and hands it over as slowly or selectively as `spec`
-    says: `delay` seconds late, and with `only_gnome` to nobody but GNOME itself."""
+    """An X11 app that copies `text` at once, and again after `again` seconds. It hands it over as
+    slowly or selectively as `spec` says: `delay` seconds late, and with `only_gnome` to nobody but
+    GNOME itself. Anyone may have the `html`."""
     from Xlib import X, display
     from Xlib.protocol import event
 
@@ -290,7 +291,8 @@ def run_x11_app(spec: str) -> None:
     window = server.screen().root.create_window(0, 0, 1, 1, 0, server.screen().root_depth)
     clipboard, targets = server.intern_atom("CLIPBOARD"), server.intern_atom("TARGETS")
     offered = ["text/plain;charset=utf-8", "UTF8_STRING", *options.get("markers", [])]
-    offered = [server.intern_atom(name) for name in offered]
+    html = server.intern_atom("text/html")
+    offered = [server.intern_atom(name) for name in offered] + [html] * ("html" in options)
     # GNOME's own windows share every bit outside this mask with the one holding the last copy.
     mask = server.display.info.resource_id_mask
     gnome = server.get_selection_owner(clipboard).id | mask
@@ -299,7 +301,12 @@ def run_x11_app(spec: str) -> None:
     print("copied", flush=True)
 
     waiting: list[tuple[float, Any]] = []
+    again = time.monotonic() + options.get("again", float("inf"))
     while True:
+        if time.monotonic() >= again:
+            again = float("inf")
+            window.set_selection_owner(clipboard, X.CurrentTime)
+            server.flush()
         while server.pending_events():
             if (request := server.next_event()).type == X.SelectionRequest:
                 late = 0 if request.target == targets else options.get("delay", 0)
@@ -309,6 +316,8 @@ def run_x11_app(spec: str) -> None:
             answer = request.property
             if request.target == targets:
                 request.requestor.change_property(answer, server.intern_atom("ATOM"), 32, offered)
+            elif request.target == html:
+                request.requestor.change_property(answer, html, 8, options["html"].encode())
             elif options.get("only_gnome") and request.requestor.id | mask != gnome:
                 answer = X.NONE
             else:
@@ -616,6 +625,49 @@ def run_gnome_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
         time.sleep(1.5)
         checks["a_password_shelf_could_not_read_is_never_stored"] = (
             gnome.paste() == b"qa-unreadable" and not gnome.stores("qa-unreadable")
+        )
+
+        partly = {"text": "qa-partly", "only_gnome": True, "html": "<b>x</b>"}
+        with gnome.x11_app(**partly, markers=[hint[0]]):
+            time.sleep(0.5)
+        time.sleep(1.5)
+        checks["a_password_shelf_could_read_only_part_of_is_never_stored"] = (
+            gnome.paste() == b"qa-partly" and not gnome.stores("qa-partly")
+        )
+
+        # GNOME gives its answer to the first copy when the app closes during the second.
+        with gnome.x11_app(text="from another slow app", delay=1.2):
+            time.sleep(0.2)
+            with gnome.x11_app(text="qa-twice", again=0.05, markers=[hint[0]]):
+                time.sleep(0.052)
+            time.sleep(3)
+        checks["a_password_copied_twice_in_a_row_is_never_stored"] = not gnome.stores("qa-twice")
+
+        with gnome.x11_app(text="from a third slow app", delay=1.5):
+            time.sleep(0.2)
+            with gnome.x11_app(text="qa-before-a-note", markers=[hint[0]]):
+                time.sleep(0.2)
+                with gnome.x11_app(text="a note after a password"):
+                    kept = wait_until(lambda: gnome.stores("a note after a password"))
+        checks["a_copy_during_the_same_read_as_a_password_is_kept"] = kept and not gnome.stores(
+            "qa-before-a-note"
+        )
+
+        with gnome.x11_app(text="qa-asked-later", markers=[hint[0]]):
+            time.sleep(0.5)
+        time.sleep(0.5)
+        gnome.cli("latest", "--live", "--json")
+        checks["a_command_run_later_does_not_store_a_password"] = (
+            gnome.paste() == b"qa-asked-later" and not gnome.stores("qa-asked-later")
+        )
+
+        # Too large for X11 to pass in one piece.
+        before = len(gnome.clips())
+        with gnome.copy_app(picture=("image/png", noise_png(800)), hint=hint):
+            pass
+        time.sleep(1)
+        checks["a_marked_picture_is_never_stored"] = (
+            gnome.offered() == ["image/png"] and len(gnome.clips()) == before
         )
 
         # One format and nothing else, which is also how GNOME keeps a closed app's copy.
