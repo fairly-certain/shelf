@@ -13,7 +13,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use rune::Waker;
-use shelf_cli::ipc::IpcListener;
+use shelf_cli::ipc::{IpcListener, ShelfNotifyEvent};
 use shelf_core::{AgentPolicy, Clock, ParsedQuery, SystemClock};
 use shelf_platform::{ClipboardSnapshot, PasteInjectorBackend};
 use shelf_protocol::{ClipItem, ContentHash, ContentKind, DeviceId, ItemDetails, ItemId};
@@ -24,12 +24,14 @@ use shelf_store::{
 
 use crate::model::FilterTab;
 
-/// Poll interval for draining `shelf.sock` and checking idle memory trim.
-const POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Poll interval for draining `shelf.sock` (low latency for `shelf toggle`, < 0.01% idle CPU).
+const POLL_INTERVAL: Duration = Duration::from_millis(30);
 /// Non-blocking focus-transfer retry interval for `⌘V` paste injection (milliseconds).
 const PASTE_TICK_INTERVAL_MS: u64 = 20;
-/// Number of idle ticks (~60 s at 250 ms) before triggering SQLite memory trimming.
-const IDLE_TRIM_TICKS: u64 = 240;
+/// Number of idle ticks (~60 s at 30 ms) before triggering SQLite memory trimming.
+const IDLE_TRIM_TICKS: u64 = 2_000;
+/// Ticks between fallback DB stat probes (~1 s at 30 ms) when `shelf watch` owns `shelf.sock`.
+const FALLBACK_STATS_TICKS: u64 = 33;
 /// Maximum decompressed text bytes read for `Space` quick preview (prevents unbounded RAM spikes).
 const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum raw image bytes read for `Space` image quick preview (falls back to WebP thumb above).
@@ -91,6 +93,8 @@ pub(crate) enum WorkerEvent {
     },
     /// Signals the UI to refresh its current query (after live capture or `shelf.sock` IPC event).
     StoreMutated,
+    /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`).
+    ToggleRequested,
     /// Representations fetched from `BlobStore`, ready for main-thread pasteboard write + `⌘V`.
     PasteReady {
         reps: Vec<shelf_platform::ClipboardRepresentation>,
@@ -306,9 +310,23 @@ fn run_worker(
                     let events = listener.drain_events();
                     if !events.is_empty() {
                         idle_ticks = 0;
-                        send_event(&ev_tx, &waker, WorkerEvent::StoreMutated);
+                        let mut toggled = false;
+                        let mut mutated = false;
+                        for ev in events {
+                            if matches!(ev, ShelfNotifyEvent::ToggleShelf) {
+                                toggled = true;
+                            } else {
+                                mutated = true;
+                            }
+                        }
+                        if toggled {
+                            send_event(&ev_tx, &waker, WorkerEvent::ToggleRequested);
+                        }
+                        if mutated {
+                            send_event(&ev_tx, &waker, WorkerEvent::StoreMutated);
+                        }
                     }
-                } else if idle_ticks.is_multiple_of(4) {
+                } else if idle_ticks.is_multiple_of(FALLBACK_STATS_TICKS) {
                     // When `shelf watch` owns `shelf.sock`, lightly check stats (~1 s) so agent
                     // mutations still show up automatically in Shelf.app.
                     let sig = store

@@ -24,6 +24,7 @@ pub enum ShelfNotifyEvent {
     ItemSaved { item_id: ItemId, is_saved: bool },
     ItemDeleted { item_id: ItemId },
     ClipboardCopied { item_id: ItemId },
+    ToggleShelf,
 }
 
 /// Returns the canonical path `<data_dir>/shelf.sock`.
@@ -138,7 +139,8 @@ mod tests {
             copied_live: true,
         };
         assert!(notify_listener(dir.path(), &ev));
+        assert!(notify_listener(dir.path(), &ShelfNotifyEvent::ToggleShelf));
         let drained = listener.drain_events();
-        assert_eq!(drained, vec![ev]);
+        assert_eq!(drained, vec![ev, ShelfNotifyEvent::ToggleShelf]);
     }
 }

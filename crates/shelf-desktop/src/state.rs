@@ -216,6 +216,10 @@ impl ShelfState {
                         self.request_query();
                     }
                 }
+                WorkerEvent::ToggleRequested => {
+                    self.toggle_shelf(tx);
+                    changed = true;
+                }
                 WorkerEvent::PasteReady { reps, target_pid } => {
                     if write_pasteboard_and_activate_on_main_thread(&reps, target_pid) {
                         self.pending_paste = Some(PendingPaste {

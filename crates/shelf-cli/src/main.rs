@@ -91,6 +91,27 @@ fn run() -> Result<(), CmdError> {
     };
     let sub = &rest[1..];
 
+    // Fast path: `shelf toggle [--spawn]` talks straight to `shelf.sock` without opening SQLite.
+    if cmd == "toggle" {
+        let spawn_if_stopped = sub.iter().any(|a| a == "--spawn");
+        if shelf_cli::ipc::notify_listener(
+            &data_dir,
+            &shelf_cli::ipc::ShelfNotifyEvent::ToggleShelf,
+        ) {
+            write_stdout("{\"toggled\":true}\n")?;
+            return Ok(());
+        }
+        if spawn_if_stopped {
+            spawn_desktop_app()?;
+            write_stdout("{\"toggled\":false,\"spawned\":true}\n")?;
+            return Ok(());
+        }
+        return Err(CmdError::new(
+            WireErrorCode::ClipboardUnavailable,
+            "no running Shelf desktop listener on shelf.sock (pass --spawn to launch)",
+        ));
+    }
+
     let device_id = DeviceId::new(if cfg!(target_os = "macos") {
         "local:mac"
     } else {
@@ -522,6 +543,30 @@ fn write_stdout(s: &str) -> Result<(), CmdError> {
         .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): detached shelf-desktop launch requested explicitly via `shelf toggle --spawn`"
+)]
+fn spawn_desktop_app() -> Result<(), CmdError> {
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("shelf-desktop")))
+        .filter(|p| p.is_file());
+    let bin = sibling.unwrap_or_else(|| PathBuf::from("shelf-desktop"));
+    std::process::Command::new(bin)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            CmdError::new(
+                WireErrorCode::Internal,
+                format!("failed to spawn shelf-desktop: {e}"),
+            )
+        })?;
+    Ok(())
+}
+
 const HELP_TEXT: &str = "\
 shelf — Fairly Certain agent-first clipboard shelf CLI & MCP server
 
@@ -533,6 +578,7 @@ GLOBAL FLAGS:
   --agent <name>     Tag agent provenance (or set SHELF_AGENT env var)
 
 COMMANDS:
+  toggle [--spawn]                          Toggle running Shelf visual UI (or launch with --spawn)
   latest [--kind K] [--live]                Newest item metadata (--live captures OS clipboard first)
   capture                                   Capture current OS clipboard into Shelf once
   list [--limit N] [--kind K] [--app A] [--saved]
