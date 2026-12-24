@@ -4,7 +4,8 @@ use std::path::Path;
 
 use super::{capture, erase, files_containing, files_under, open, png, rep, text, write};
 use crate::{
-    ContentPart, Grant, Partial, PartialAccess, ShelfStore, StagedFile, StoreError, Unavailable,
+    ContentPart, DedupeMode, Grant, Partial, PartialAccess, ShelfStore, StagedFile, StoreError,
+    Unavailable,
 };
 use shelf_core::{FakeClock, ParsedQuery};
 use shelf_protocol::{ClipItem, ContentHash, DeviceId, Hlc, ItemId, SyncOp, SyncOpKind};
@@ -119,8 +120,8 @@ fn copying_what_a_received_clip_holds_makes_its_content_ours() {
 fn content_and_clip_arrive_together_or_not_at_all() {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let clock = FakeClock::new(1_766_586_000_000);
-    let mut other = open(dirs[0].path(), "other");
-    let mut store = open(dirs[1].path(), "mac");
+    let mut other = open(dirs[0].path(), "mac");
+    let mut store = open(dirs[1].path(), "linux");
     let formats = [vec![text(CANARY), rep("public.png", png(1))]];
     let item = capture(&mut other, &formats, None, &clock);
     let ops = other.sync_ops_since(0, 10).unwrap();
@@ -155,8 +156,8 @@ fn content_and_clip_arrive_together_or_not_at_all() {
 fn a_transfer_that_loses_its_clip_leaves_nothing() {
     let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
     let clock = FakeClock::new(1_766_586_000_000);
-    let mut other = open(dirs[0].path(), "other");
-    let mut store = open(dirs[1].path(), "mac");
+    let mut other = open(dirs[0].path(), "mac");
+    let mut store = open(dirs[1].path(), "linux");
     for stage in 0..4 {
         clock.advance(1_000);
         let body = format!("{CANARY} {stage}");
@@ -236,4 +237,36 @@ fn a_peer_cannot_keep_a_clip_on_top() {
     let refused = store.apply_remote_sync_ops_batch(&[op], &[], &clock);
     assert!(matches!(refused, Err(StoreError::ClockAhead { .. })));
     assert_eq!(store.count_items(None).unwrap(), 5);
+}
+
+#[test]
+fn an_imported_clip_reaches_other_devices_once_it_is_used_or_starred() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut paste = open(dirs[0].path(), "paste");
+    let bodies = ["left alone", "copied again", "starred"].map(|body| [vec![text(body)]]);
+    let old = bodies.each_ref().map(|body| {
+        clock.advance(1_000);
+        capture(&mut paste, body, None, &clock)
+    });
+    let mut store = open(dirs[1].path(), "mac");
+    store
+        .insert_batch(&old, &[], DedupeMode::PreserveHistory, &clock, false)
+        .unwrap();
+    assert_eq!(store.latest_sync_seq().unwrap(), 0);
+
+    clock.advance(1_000);
+    assert_eq!(capture(&mut store, &bodies[1], None, &clock).id, old[1].id);
+    assert!(store.set_saved(old[2].id, true, &clock).unwrap());
+    assert!(store.set_saved(old[1].id, true, &clock).unwrap());
+    let mut other = open(dirs[2].path(), "linux");
+    let ops = store.sync_ops_since(0, 10).unwrap();
+    assert_eq!(ops.len(), 3);
+    other
+        .apply_remote_sync_ops_batch(&ops, &[], &clock)
+        .unwrap();
+    let there = other.search(&ParsedQuery::default(), 10, 0).unwrap().items;
+    let here = store.search(&ParsedQuery::default(), 2, 0).unwrap().items;
+    assert_eq!(there, here);
+    assert!(there.iter().all(|item| item.is_saved));
 }

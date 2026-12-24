@@ -4,22 +4,19 @@
 //! it on, only once that file's bytes arrived for that clip or the same content was captured here.
 
 use rusqlite::{OptionalExtension, Transaction, params};
-use shelf_core::{Clock, MergeOutcome, apply_sync_op};
+use shelf_core::{Clock, Marks};
 use shelf_protocol::{ClipItem, DeviceId, Hlc, RepresentationMeta, SyncOp, SyncOpKind};
 
 use crate::blobs::StagedFile;
 use crate::db::{
     RemoteApplyOutcome, RemoteBatchOutcome, ShelfStore, insert_item_row, item_seq, read_item,
-    record_item_hlc, update_item_row,
+    set_used, to_i64,
 };
 use crate::erase::{erase_in_tx, is_erased, remember_tombstone};
 use crate::landing::{self, Landing};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_ref, has_ref};
 use crate::{BlobStore, StoreError};
 
-/// How far after our own time a received clip may claim to have been used. More than two clocks that
-/// are kept right differ by, and less than anyone would notice at the top of the list.
-const TIME_ALLOWANCE_MS: u64 = 2 * 60 * 1_000;
 /// How far ahead another device's logical clock may run. It never decides where a clip is shown, only
 /// which of two edits is later, so this only has to keep nonsense out.
 const MAX_CLOCK_LEAD_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -63,7 +60,7 @@ impl ShelfStore {
         let mut landing = Landing::plan(&tx, arrived)?;
         for (seq, op) in ops {
             outcome.max_seq = outcome.max_seq.max(*seq);
-            if apply_in_tx(&tx, op, now)? {
+            if apply_in_tx(&tx, &self.hlc.device_id, op, now)? {
                 outcome.applied += 1;
             } else {
                 outcome.ignored += 1;
@@ -90,58 +87,106 @@ impl ShelfStore {
     }
 }
 
-/// Applies one operation. Returns whether anything here changed.
-fn apply_in_tx(tx: &Transaction<'_>, op: &SyncOp, now_ms: u64) -> Result<bool, StoreError> {
+/// Applies one operation. Returns whether anything shown here changed.
+fn apply_in_tx(
+    tx: &Transaction<'_>,
+    own_device: &DeviceId,
+    op: &SyncOp,
+    now_ms: u64,
+) -> Result<bool, StoreError> {
     let id = op.item_id.to_string();
-    let existing = read_item(tx, &id)?;
-    if existing.as_ref().is_some_and(|item| item.is_local_only) || is_erased(tx, &id)? {
+    let row: Option<(i64, bool, bool, u64)> = tx
+        .prepare_cached(
+            "SELECT seq, is_local_only, is_saved, max(updated_at_ms, 0) FROM items WHERE id = ?1",
+        )?
+        .query_row(params![id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .optional()?;
+    if row.is_some_and(|(_, is_local_only, ..)| is_local_only) || is_erased(tx, &id)? {
         return Ok(false);
     }
-    let existing_hlc: Option<Hlc> = tx
-        .query_row(
-            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device
-             FROM item_sync_state WHERE item_id = ?1",
-            params![id],
-            |r| {
-                Ok(Hlc::new(
-                    u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
-                    u16::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                    DeviceId::new(r.get::<_, String>(2)?),
-                ))
-            },
-        )
-        .optional()?;
-
-    let changed = match apply_sync_op(existing.as_ref(), existing_hlc.as_ref(), op) {
-        MergeOutcome::Ignored => return Ok(false),
-        MergeOutcome::Erased => {
+    match &op.kind {
+        SyncOpKind::TombstoneItem { .. } => {
             let erased = erase_in_tx(tx, op.item_id, now_ms)?.is_some();
             if !erased {
                 // The delete overtook the clip. Remember it, so the clip is refused when it comes.
                 remember_tombstone(tx, &id, now_ms)?;
             }
-            erased
+            return Ok(erased);
         }
-        MergeOutcome::Updated(mut next) => {
-            let latest = now_ms.saturating_add(TIME_ALLOWANCE_MS);
-            next.created_at_ms = next.created_at_ms.min(latest);
-            next.updated_at_ms = next.updated_at_ms.min(latest);
+        // What was captured here is already here. Paths in a clip that says otherwise would be taken
+        // for files on this machine.
+        SyncOpKind::InsertItem { item }
+            if item.is_local_only || item.id != op.item_id || item.origin_device == *own_device =>
+        {
+            return Ok(false);
+        }
+        _ => {}
+    }
+
+    let mut marks = tx
+        .prepare_cached(
+            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device, early_saved, early_used_ms
+             FROM item_sync_state WHERE item_id = ?1",
+        )?
+        .query_row(params![id], |r| {
+            Ok(Marks {
+                saved_at: Hlc::new(r.get(0)?, r.get(1)?, DeviceId::new(r.get::<_, String>(2)?)),
+                is_saved: r.get(3)?,
+                used_ms: r.get(4)?,
+            })
+        })
+        .optional()?
+        .unwrap_or_default();
+    if let Some((_, _, is_saved, used_ms)) = row {
+        marks.is_saved = is_saved;
+        marks.used_ms = used_ms;
+    }
+    let was_used_ms = marks.used_ms;
+    let changed = marks.apply(op, now_ms);
+    if changed {
+        tx.prepare_cached(
+            "INSERT OR REPLACE INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter,
+                 last_hlc_device, early_saved, early_used_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?
+        .execute(params![
+            id,
+            to_i64(marks.saved_at.wall_ms),
+            marks.saved_at.counter,
+            marks.saved_at.device_id.as_str(),
+            marks.is_saved,
+            to_i64(marks.used_ms),
+        ])?;
+    }
+    match (row, &op.kind) {
+        (Some((seq, ..)), _) => {
+            if changed {
+                tx.prepare_cached("UPDATE items SET is_saved = ?1 WHERE seq = ?2")?
+                    .execute(params![marks.is_saved, seq])?;
+            }
+            if marks.used_ms != was_used_ms {
+                set_used(tx, seq, to_i64(marks.used_ms))?;
+            }
+            Ok(changed)
+        }
+        (None, SyncOpKind::InsertItem { item }) => {
+            let mut item = ClipItem::clone(item);
+            item.is_saved = marks.is_saved;
+            item.updated_at_ms = marks.used_ms;
+            item.created_at_ms = item.created_at_ms.min(marks.used_ms);
+            item.deleted_at_ms = None;
             // The icon is not here until its bytes are.
-            if let Some(app) = &mut next.source_app {
+            if let Some(app) = &mut item.source_app {
                 app.icon_hash = None;
             }
-            if existing.is_some() {
-                update_item_row(tx, &next)?;
-            } else {
-                insert_item_row(tx, &next)?;
-            }
-            true
+            insert_item_row(tx, &item)?;
+            Ok(true)
         }
-    };
-    if existing_hlc.is_none_or(|current| op.hlc > current) {
-        record_item_hlc(tx, &id, &op.hlc)?;
+        // Kept until the clip itself arrives.
+        (None, _) => Ok(false),
     }
-    Ok(changed)
 }
 
 /// Records which files of a received clip are among `arrived`, and returns the ones it still lacks.

@@ -34,7 +34,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long either side waits for the other's next frame or bytes.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a clip deleted here holds back its unsent operations while the delete can be undone.
-const UNDO_HOLD_MS: u64 = 60_000;
+pub(crate) const UNDO_HOLD_MS: u64 = 60_000;
 
 /// Optional callback invoked when remote sync ops mutate local SQLite state (e.g. ping `shelf.sock`).
 pub type MutationCallback = Arc<dyn Fn() + Send + Sync>;
@@ -211,7 +211,8 @@ async fn handle_bidi_stream(
                     next_seq,
                 } = ctx
                     .with_store(move |store| {
-                        collect_outgoing_batch(store, after_seq, exclude.as_deref(), cap)
+                        let now = SystemClock.now_unix_ms();
+                        collect_outgoing_batch(store, after_seq, exclude.as_deref(), cap, now)
                     })
                     .await?;
                 write_frame(
@@ -412,6 +413,7 @@ async fn exchange_ops(
                     cursor_snap,
                     exclude.as_deref(),
                     MAX_OPS_PER_BATCH as usize,
+                    SystemClock.now_unix_ms(),
                 )
             })
             .await?;
@@ -577,13 +579,13 @@ async fn expect_frame(recv: &mut RecvStream) -> Result<SyncFrame, SyncError> {
         .ok_or_else(|| SyncError::Wire("peer closed stream before responding".into()))
 }
 
-struct OutgoingBatch {
-    ops: Vec<(i64, SyncOp)>,
-    inline_blobs: Vec<InlineBlob>,
-    inline_thumbs: Vec<InlineBlob>,
+pub(crate) struct OutgoingBatch {
+    pub(crate) ops: Vec<(i64, SyncOp)>,
+    pub(crate) inline_blobs: Vec<InlineBlob>,
+    pub(crate) inline_thumbs: Vec<InlineBlob>,
     has_more: bool,
     /// Every operation up to here was sent or deliberately withheld.
-    next_seq: i64,
+    pub(crate) next_seq: i64,
 }
 
 fn encode_ops_json(ops: &[(i64, SyncOp)]) -> Result<Vec<(i64, Vec<u8>)>, SyncError> {
@@ -623,11 +625,12 @@ fn thumb_hashes(item: &ClipItem) -> impl Iterator<Item = ContentHash> {
     [thumb, icon].into_iter().flatten()
 }
 
-fn collect_outgoing_batch(
+pub(crate) fn collect_outgoing_batch(
     store: &ShelfStore,
     after_seq: i64,
     exclude_device: Option<&str>,
     limit: usize,
+    now_ms: u64,
 ) -> Result<OutgoingBatch, SyncError> {
     let candidates = store.sync_ops_for_peer_since(after_seq, exclude_device, limit + 1)?;
     let mut batch = OutgoingBatch {
@@ -647,7 +650,7 @@ fn collect_outgoing_batch(
             match store.share_state(op.item_id)? {
                 ShareState::Active => {}
                 ShareState::Hidden { since_ms }
-                    if SystemClock.now_unix_ms().saturating_sub(since_ms) < UNDO_HOLD_MS =>
+                    if now_ms.saturating_sub(since_ms) < UNDO_HOLD_MS =>
                 {
                     batch.has_more = false;
                     break;
@@ -720,7 +723,7 @@ fn collect_outgoing_batch(
     Ok(batch)
 }
 
-struct ReceivedBatch {
+pub(crate) struct ReceivedBatch {
     applied: u32,
     ignored: u32,
     max_seq: i64,
@@ -751,7 +754,7 @@ fn stage_inline(
         .collect()
 }
 
-fn apply_received_batch(
+pub(crate) fn apply_received_batch(
     store: &mut ShelfStore,
     ops: &[(i64, SyncOp)],
     inline_blobs: &[InlineBlob],

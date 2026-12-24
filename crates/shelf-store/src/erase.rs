@@ -30,13 +30,29 @@ impl ShelfStore {
         Ok(changed > 0)
     }
 
-    /// Brings back an item hidden by [`Self::hide_item`] and not yet erased. Nothing is sent to
-    /// other devices, because hiding never told them.
+    /// Brings back an item hidden by [`Self::hide_item`] and not yet erased.
+    ///
+    /// Sync may have gone past the item's news while it was hidden, so they take their turn again,
+    /// unchanged. A device that already has them makes nothing of it.
     pub fn restore_item(&mut self, id: ItemId) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
+        let id = id.to_string();
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
             "UPDATE items SET deleted_at_ms = NULL WHERE id = ?1 AND deleted_at_ms IS NOT NULL",
-            params![id.to_string()],
+            params![id],
         )?;
+        if changed > 0 {
+            // Replacing a row gives it the next number in the journal.
+            tx.execute(
+                "INSERT OR REPLACE INTO sync_ops (op_id, hlc_wall_ms, hlc_counter, hlc_device,
+                     item_id, op_kind, payload_json, created_at_ms)
+                 SELECT op_id, hlc_wall_ms, hlc_counter, hlc_device,
+                     item_id, op_kind, payload_json, created_at_ms
+                 FROM sync_ops WHERE item_id = ?1 ORDER BY seq",
+                params![id],
+            )?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 

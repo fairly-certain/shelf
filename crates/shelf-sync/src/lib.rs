@@ -37,4 +37,6 @@ pub use wire::{EAGER_MAX_BYTES, WIRE_PROTOCOL_VERSION};
 pub const MAX_FETCH_BLOB_BYTES: u64 = 0;
 
 #[cfg(test)]
+mod convergence;
+#[cfg(test)]
 mod tests;

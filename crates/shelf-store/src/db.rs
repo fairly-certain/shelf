@@ -310,7 +310,8 @@ impl ShelfStore {
             let (_, was_deduped) = if record_sync_ops {
                 insert_item_in_tx(&tx, &mut self.hlc, &mut self.op_counter, item, mode, clock)?
             } else {
-                insert_item_no_op_in_tx(&tx, item, mode)?
+                let (id, placed) = insert_item_no_op_in_tx(&tx, item, mode)?;
+                (id, placed != Placed::New)
             };
             if was_deduped {
                 deduped += 1;
@@ -1039,24 +1040,6 @@ fn audit_peer(
     Ok(())
 }
 
-pub(crate) fn record_item_hlc(conn: &Connection, id: &str, hlc: &Hlc) -> Result<(), StoreError> {
-    conn.prepare_cached(
-        "INSERT INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(item_id) DO UPDATE SET
-             last_hlc_wall = excluded.last_hlc_wall,
-             last_hlc_counter = excluded.last_hlc_counter,
-             last_hlc_device = excluded.last_hlc_device",
-    )?
-    .execute(params![
-        id,
-        to_i64(hlc.wall_ms),
-        i64::from(hlc.counter),
-        hlc.device_id.as_str(),
-    ])?;
-    Ok(())
-}
-
 fn load_latest_hlc(conn: &Connection, device_id: &DeviceId) -> Result<Hlc, StoreError> {
     let op_row: Option<(i64, i64)> = conn
         .query_row(
@@ -1124,27 +1107,61 @@ fn insert_item_in_tx(
     mode: DedupeMode,
     clock: &dyn Clock,
 ) -> Result<(ItemId, bool), StoreError> {
-    let (stored_id, was_deduped) = insert_item_no_op_in_tx(tx, item, mode)?;
-    if !item.is_local_only && !was_deduped {
-        append_sync_op(
-            tx,
-            hlc,
-            op_counter,
-            clock.now_unix_ms(),
-            stored_id,
-            &SyncOpKind::InsertItem {
-                item: Box::new(item.clone()),
-            },
-        )?;
+    let (stored_id, placed) = insert_item_no_op_in_tx(tx, item, mode)?;
+    let op = match placed {
+        _ if item.is_local_only => None,
+        Placed::New => Some(SyncOpKind::InsertItem {
+            item: Box::new(item.clone()),
+        }),
+        Placed::Bumped => {
+            // Only the latest use counts, so the journal need not remember the others.
+            tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind = 'used'")?
+                .execute(params![stored_id.to_string()])?;
+            let at_ms = item.updated_at_ms;
+            Some(clip_or_change(tx, stored_id, SyncOpKind::Used { at_ms })?)
+        }
+        Placed::Known => None,
+    };
+    if let Some(op) = op {
+        append_sync_op(tx, hlc, op_counter, clock.now_unix_ms(), stored_id, &op)?;
     }
-    Ok((stored_id, was_deduped))
+    Ok((stored_id, placed != Placed::New))
+}
+
+/// What to tell other devices about a change to a clip. Imported clips were never announced, so the
+/// first time one is used or starred the others need the whole clip.
+fn clip_or_change(
+    tx: &Transaction<'_>,
+    id: ItemId,
+    change: SyncOpKind,
+) -> Result<SyncOpKind, StoreError> {
+    let id = id.to_string();
+    let announced: bool = tx
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM item_sync_state WHERE item_id = ?1)")?
+        .query_row(params![id], |r| r.get(0))?;
+    Ok(match read_item(tx, &id)? {
+        Some(item) if !announced => SyncOpKind::InsertItem {
+            item: Box::new(item),
+        },
+        _ => change,
+    })
+}
+
+/// Where an inserted item ended up.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placed {
+    New,
+    /// The same content was already here and moved to the top.
+    Bumped,
+    /// Already here, or erased before. Nothing changed.
+    Known,
 }
 
 fn insert_item_no_op_in_tx(
     tx: &Transaction<'_>,
     item: &ClipItem,
     mode: DedupeMode,
-) -> Result<(ItemId, bool), StoreError> {
+) -> Result<(ItemId, Placed), StoreError> {
     if mode == DedupeMode::BumpExisting {
         let existing: Option<(i64, String, i64, String)> = tx
             .prepare_cached(
@@ -1174,13 +1191,12 @@ fn insert_item_no_op_in_tx(
                 upsert_app_in_conn(tx, app, item.updated_at_ms)?;
             }
             let used = to_i64(item.updated_at_ms);
-            if used > last_used {
-                tx.prepare_cached(
-                    "UPDATE items SET updated_at_ms = ?1, recency = ?2 WHERE seq = ?3",
-                )?
-                .execute(params![used, free_recency(tx, used)?, seq])?;
+            let id = ItemId::from_str(&id)?;
+            if used <= last_used {
+                return Ok((id, Placed::Known));
             }
-            return Ok((ItemId::from_str(&id)?, true));
+            set_used(tx, seq, used)?;
+            return Ok((id, Placed::Bumped));
         }
     }
 
@@ -1189,11 +1205,11 @@ fn insert_item_no_op_in_tx(
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1)")?
         .query_row(params![id], |r| r.get(0))?;
     if known || is_erased(tx, &id)? {
-        return Ok((item.id, true));
+        return Ok((item.id, Placed::Known));
     }
     let seq = insert_item_row(tx, item)?;
     add_refs(tx, seq, &item.representations, Some(&item.details))?;
-    Ok((item.id, false))
+    Ok((item.id, Placed::New))
 }
 
 /// Adds a row with its place in the order of use and its index entry, and returns its `seq`. Which
@@ -1233,46 +1249,10 @@ pub(crate) fn insert_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<i
     Ok(tx.last_insert_rowid())
 }
 
-/// Rewrites an existing row from `item`, keeping its place unless it was used more recently.
-pub(crate) fn update_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<(), StoreError> {
-    if let Some(app) = &item.source_app {
-        upsert_app_in_conn(tx, app, item.updated_at_ms)?;
-    }
-    let id = item.id.to_string();
-    let (seq, last_used): (i64, i64) = tx.query_row(
-        "SELECT seq, updated_at_ms FROM items WHERE id = ?1",
-        params![id],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    let used = to_i64(item.updated_at_ms);
-    if used != last_used {
-        tx.execute(
-            "UPDATE items SET updated_at_ms = ?1, recency = ?2 WHERE seq = ?3",
-            params![used, free_recency(tx, used)?, seq],
-        )?;
-    }
-    tx.execute(
-        "UPDATE items SET
-             kind = ?1, details_json = ?2, title = ?3, preview_text = ?4, search_text = ?5,
-             content_hash = ?6, source_bundle_id = ?7, source_name = ?8,
-             representations_json = ?9, is_saved = ?10, deleted_at_ms = ?11, source_url = ?12
-         WHERE seq = ?13",
-        params![
-            item.kind.as_str(),
-            serde_json::to_string(&item.details)?,
-            item.title,
-            item.preview_text,
-            item.search_text,
-            item.content_hash.to_hex(),
-            item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
-            item.source_app.as_ref().map_or("", |a| a.name.as_str()),
-            serde_json::to_string(&item.representations)?,
-            item.is_saved,
-            item.deleted_at_ms.map(to_i64),
-            item.source_url,
-            seq,
-        ],
-    )?;
+/// Moves a clip to where a use at `used_ms` puts it.
+pub(crate) fn set_used(tx: &Transaction<'_>, seq: i64, used_ms: i64) -> Result<(), StoreError> {
+    tx.prepare_cached("UPDATE items SET updated_at_ms = ?1, recency = ?2 WHERE seq = ?3")?
+        .execute(params![used_ms, free_recency(tx, used_ms)?, seq])?;
     Ok(())
 }
 
@@ -1293,14 +1273,8 @@ fn set_saved_in_tx(
         )
         .optional()?;
     if is_local_only == Some(false) {
-        append_sync_op(
-            tx,
-            hlc,
-            op_counter,
-            clock.now_unix_ms(),
-            id,
-            &SyncOpKind::SetSaved { is_saved },
-        )?;
+        let op = clip_or_change(tx, id, SyncOpKind::SetSaved { is_saved })?;
+        append_sync_op(tx, hlc, op_counter, clock.now_unix_ms(), id, &op)?;
     }
     Ok(is_local_only.is_some())
 }
@@ -1365,7 +1339,7 @@ pub(crate) fn append_sync_op(
         SyncOpKind::InsertItem { .. } => "insert_item",
         SyncOpKind::TombstoneItem { .. } => "tombstone_item",
         SyncOpKind::SetSaved { .. } => "set_saved",
-        SyncOpKind::SetTitle { .. } => "set_title",
+        SyncOpKind::Used { .. } => "used",
     };
     let payload_json = serde_json::to_string(&op)?;
 
@@ -1386,7 +1360,27 @@ pub(crate) fn append_sync_op(
         ],
     )?;
 
-    record_item_hlc(tx, &item_id.to_string(), &next_hlc)?;
+    // The clip's own clock belongs to its star.
+    if matches!(
+        kind,
+        SyncOpKind::InsertItem { .. } | SyncOpKind::SetSaved { .. }
+    ) {
+        tx.prepare_cached(
+            "INSERT INTO item_sync_state
+                 (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(item_id) DO UPDATE SET
+                 last_hlc_wall = excluded.last_hlc_wall,
+                 last_hlc_counter = excluded.last_hlc_counter,
+                 last_hlc_device = excluded.last_hlc_device",
+        )?
+        .execute(params![
+            item_id.to_string(),
+            to_i64(next_hlc.wall_ms),
+            i64::from(next_hlc.counter),
+            next_hlc.device_id.as_str(),
+        ])?;
+    }
 
     *hlc = next_hlc;
     Ok(())
@@ -1587,7 +1581,7 @@ mod tests {
         store
             .insert_item(&secret, DedupeMode::BumpExisting, &clock)
             .unwrap();
-        assert_eq!(store.sync_ops_since(0, 50).unwrap().len(), 1);
+        assert_eq!(store.sync_ops_since(0, 50).unwrap().len(), 2);
 
         // Toggle Saved and search with inline filters.
         clock.advance(1_000);
@@ -1605,10 +1599,8 @@ mod tests {
 
         let ops = store.sync_ops_since(0, 50).unwrap();
         assert!(matches!(ops[0].1.kind, SyncOpKind::InsertItem { .. }));
-        assert!(matches!(
-            ops[1].1.kind,
-            SyncOpKind::SetSaved { is_saved: true }
-        ));
+        assert_eq!(ops[1].1.kind, SyncOpKind::Used { at_ms: t2 });
+        assert_eq!(ops[2].1.kind, SyncOpKind::SetSaved { is_saved: true });
 
         // Erasing takes the item's own ops out of the journal and leaves only the deletion.
         clock.advance(1_000);

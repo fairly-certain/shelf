@@ -11,7 +11,7 @@ use shelf_store::{ContentPart, Unavailable};
 use crate::SyncError;
 
 /// Sync wire protocol version.
-pub const WIRE_PROTOCOL_VERSION: u16 = 2;
+pub const WIRE_PROTOCOL_VERSION: u16 = 3;
 /// Hard ceiling on a single postcard frame (16 MiB) checked before allocation.
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Content up to this size (1 MiB) crosses by itself. Larger content is announced as metadata and a

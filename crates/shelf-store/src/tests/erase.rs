@@ -220,17 +220,26 @@ fn a_file_two_clips_share_goes_with_the_last_of_them() {
 }
 
 #[test]
-fn hiding_can_be_undone_silently_and_is_finished_after_a_restart() {
-    let dir = tempfile::tempdir().unwrap();
+fn hiding_can_be_undone_unnoticed_and_is_finished_after_a_restart() {
+    let (dir, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let clock = FakeClock::new(1_766_586_000_000);
     let mut store = open(dir.path(), "mac");
+    let mut other = open(dir_b.path(), "linux");
     let (words, image) = plant(&mut store, &clock, &png(1));
-    let sent_before = store.latest_sync_seq().unwrap();
+    send(&store, &mut other, &mut 0, &clock);
+    let there = other.search(&ParsedQuery::default(), 10, 0).unwrap();
 
     assert!(store.hide_item(words.id, &clock).unwrap());
     assert_eq!(store.count_items(None).unwrap(), 1);
     assert!(store.restore_item(words.id).unwrap());
-    assert_eq!(store.latest_sync_seq().unwrap(), sent_before);
+    // The other device hears of the clip once more and has nothing to do.
+    let ops = store.sync_ops_since(0, 10).unwrap();
+    assert_eq!(ops.len(), 2);
+    let again = other
+        .apply_remote_sync_ops_batch(&ops, &[], &clock)
+        .unwrap();
+    assert_eq!((again.applied, again.still_missing.len()), (0, 0));
+    assert_eq!(other.search(&ParsedQuery::default(), 10, 0).unwrap(), there);
     // Undo puts the clip back where it was, not on top.
     let order: Vec<ItemId> = store
         .search(&ParsedQuery::default(), 10, 0)
@@ -249,12 +258,7 @@ fn hiding_can_be_undone_silently_and_is_finished_after_a_restart() {
     assert_eq!(erased_until(hidden_at - 1), 0);
     assert_eq!(erased_until(hidden_at), 1);
     assert_eq!(store.get_item(words.id).unwrap(), None);
-    let last = store
-        .sync_ops_since(sent_before, 10)
-        .unwrap()
-        .pop()
-        .unwrap()
-        .1;
+    let last = store.sync_ops_since(0, 10).unwrap().pop().unwrap().1;
     assert_eq!(last.item_id, words.id);
     assert!(matches!(last.kind, SyncOpKind::TombstoneItem { .. }));
 }

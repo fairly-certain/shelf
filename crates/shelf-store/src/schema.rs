@@ -104,6 +104,10 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
          ) WITHOUT ROWID;
          CREATE INDEX idx_blob_refs_item ON blob_refs (item_seq);
 
+         -- What was said about a clip before the clip itself arrived. Its own row counts after that.
+         ALTER TABLE item_sync_state ADD COLUMN early_saved INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE item_sync_state ADD COLUMN early_used_ms INTEGER NOT NULL DEFAULT 0;
+
          -- All that is left of an erased clip.
          CREATE TABLE tombstones (
              item_id      TEXT PRIMARY KEY,

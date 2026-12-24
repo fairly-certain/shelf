@@ -726,10 +726,19 @@ pub struct SyncOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum SyncOpKind {
-    InsertItem { item: Box<ClipItem> },
-    TombstoneItem { deleted_at_ms: u64 },
-    SetSaved { is_saved: bool },
-    SetTitle { title: Option<String> },
+    InsertItem {
+        item: Box<ClipItem>,
+    },
+    TombstoneItem {
+        deleted_at_ms: u64,
+    },
+    SetSaved {
+        is_saved: bool,
+    },
+    /// The same content was copied again, which moves the clip to the top.
+    Used {
+        at_ms: u64,
+    },
 }
 
 #[cfg(test)]

@@ -14,7 +14,7 @@ pub use agent::{
 };
 pub use classify::{ClassificationInput, ClassificationResult, classify, hash_bytes};
 pub use clock::{Clock, FakeClock, SystemClock};
-pub use merge::{MergeOutcome, apply_sync_op};
+pub use merge::{Marks, TIME_ALLOWANCE_MS};
 pub use privacy::{CaptureDecision, PrivacyPolicy};
 pub use query::{LocalTime, ParsedQuery, QueryTerm};
 
