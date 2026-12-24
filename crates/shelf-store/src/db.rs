@@ -3,8 +3,11 @@
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params, types::Value as SqlValue};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, params, types::Value as SqlValue,
+};
 use serde::{Deserialize, Serialize};
 use shelf_core::{
     AgentAction, AgentAuditEntry, AgentPolicy, Clock, MergeOutcome, ParsedQuery, PrivacyPolicy,
@@ -260,6 +263,34 @@ impl ShelfStore {
         stmt.query_row(params![id.to_string()], row_to_clip_item)
             .optional()
             .map_err(StoreError::from)
+    }
+
+    /// Finds up to `limit` live items whose ID starts with these lowercase hex digits (no hyphens).
+    pub fn ids_starting_with(&self, digits: &str, limit: usize) -> Result<Vec<ItemId>, StoreError> {
+        let mut from = String::with_capacity(37);
+        for (i, digit) in digits.chars().enumerate() {
+            if matches!(i, 8 | 12 | 16 | 20) {
+                from.push('-');
+            }
+            from.push(digit);
+        }
+        // `g` sorts after every hex digit and the hyphen.
+        let to = format!("{from}g");
+        // The `+` keeps SQLite on the ID index. It prefers one on `deleted_at_ms`, and every row.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM items
+             WHERE id >= ?1 AND id < ?2 AND +deleted_at_ms IS NULL
+             ORDER BY id LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![from, to, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| r.get::<_, String>(0),
+        )?;
+        let mut ids = Vec::new();
+        for id in rows {
+            ids.push(ItemId::from_str(&id?)?);
+        }
+        Ok(ids)
     }
 
     /// Executes an instant filter or FTS5 search query ordered newest-first.
@@ -1003,9 +1034,9 @@ impl ShelfStore {
 
 fn apply_pragmas(conn: &Connection, cache_kib: u32, mmap_bytes: u64) -> Result<(), StoreError> {
     let cache_pragma = -i64::from(cache_kib);
+    switch_to_wal(conn)?;
     conn.execute_batch(&format!(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
+        "PRAGMA synchronous = NORMAL;
          PRAGMA foreign_keys = ON;
          PRAGMA temp_store = MEMORY;
          PRAGMA cache_size = {cache_pragma};
@@ -1013,6 +1044,25 @@ fn apply_pragmas(conn: &Connection, cache_kib: u32, mmap_bytes: u64) -> Result<(
          PRAGMA busy_timeout = 5000;"
     ))?;
     Ok(())
+}
+
+/// Turns on write-ahead logging. SQLite ignores the busy timeout for this one step, so processes
+/// creating a store at the same moment would fail with "database is locked" without the retries.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(sqlite): bounded wait for another process to finish creating the store"
+)]
+fn switch_to_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let mut tries_left = 500;
+    loop {
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(())) {
+            Err(e) if tries_left > 0 && e.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                tries_left -= 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
 }
 
 fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
