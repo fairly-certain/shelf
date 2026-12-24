@@ -1,7 +1,6 @@
 //! Fetching a clip's large content from the device that has it: chunked, resumable, verified, and
 //! with an answer that says why when it cannot be had.
 
-use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +9,8 @@ use iroh::endpoint::SendStream;
 use shelf_protocol::{FetchState, ItemId};
 use shelf_store::transfer::FOLDERS_UNSUPPORTED;
 use shelf_store::{
-    ContentPart, ContentSource, MissingPart, Partial, PartialAccess, SyncPeerRecord, Unavailable,
+    ContentPart, ContentSource, MissingPart, Partial, PartialAccess, StoreError, SyncPeerRecord,
+    Unavailable,
 };
 use tokio::time::{Instant, timeout};
 
@@ -184,7 +184,9 @@ pub(crate) enum PartEnd {
     Busy,
     /// The connection broke. Bytes received so far are kept.
     Lost(SyncError),
-    /// The peer broke the rules, or this device could not store it. Fit to show a person.
+    /// This device could not store it. Worth trying again once that is put right.
+    NotSaved(StoreError),
+    /// The peer broke the rules. Fit to show a person.
     Failed(String),
 }
 
@@ -200,17 +202,15 @@ pub(crate) async fn receive_part(
     receive_part_inner(ctx, session, id, missing, progress)
         .await
         .unwrap_or_else(|err| match err {
-            SyncError::Io(err) => PartEnd::Failed(storage_message(&err)),
-            SyncError::Store(err) => PartEnd::Failed(err.to_string()),
+            SyncError::Io(err) => PartEnd::NotSaved(err.into()),
+            SyncError::Store(err) => PartEnd::NotSaved(err),
             other => PartEnd::Lost(session.explain(other)),
         })
 }
 
-fn storage_message(err: &io::Error) -> String {
-    match err.kind() {
-        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => {
-            "There is not enough free space on this machine".to_owned()
-        }
+fn storage_message(err: &StoreError) -> String {
+    match err {
+        StoreError::DiskFull => "There is not enough free space on this machine".to_owned(),
         _ => format!("Could not save it on this machine: {err}"),
     }
 }
@@ -509,6 +509,11 @@ impl Tally {
             PartEnd::No(Unavailable::Elsewhere) => self.gone |= from_origin,
             PartEnd::No(Unavailable::Refused(message)) | PartEnd::Failed(message) => {
                 self.failure.get_or_insert(message);
+            }
+            PartEnd::NotSaved(err) => {
+                return Some(FetchState::Failed {
+                    message: storage_message(&err),
+                });
             }
             PartEnd::Lost(
                 err @ (SyncError::VersionMismatch { .. } | SyncError::NotApproved { .. }),

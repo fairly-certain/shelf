@@ -331,6 +331,34 @@ async fn text_of_any_size_and_everything_up_to_1_mib_crosses_by_itself() {
     );
 }
 
+/// The text is too long to come with the clip, and this machine cannot save it at first.
+#[tokio::test]
+async fn text_that_could_not_be_saved_is_asked_for_again() {
+    let (mac, linux) = paired().await;
+    let id = mac.copy_text(&"a long log line\n".repeat(2 * MIB / 16));
+    let partial = linux.dir.path().join("partial");
+    write_file(&partial, b"in the way");
+    let failed = linux.node.sync_now(None).await.unwrap_err();
+    assert!(matches!(failed, SyncError::Store(_)), "{failed:?}");
+    let note = |m: &Machine| {
+        m.store().list_sync_peers(false).unwrap()[0]
+            .last_error
+            .clone()
+    };
+    assert!(
+        note(&linux).is_some(),
+        "a person can see that something is wrong"
+    );
+
+    fs::remove_file(&partial).unwrap();
+    linux.sync().await;
+    assert_eq!(
+        linux.store().item_presence(&linux.item(id)),
+        ItemPresence::Here
+    );
+    assert_eq!(note(&linux), None);
+}
+
 #[tokio::test]
 async fn a_killed_transfer_resumes_after_a_restart_without_starting_over() {
     let (mac, linux) = paired().await;

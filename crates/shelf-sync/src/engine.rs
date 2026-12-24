@@ -373,6 +373,7 @@ async fn exchange_ops(
         for (item_id, missing) in batch.eager {
             match receive_part(ctx, session, item_id, &missing, &mut |_, _| {}).await {
                 PartEnd::Lost(err) => return Err(err),
+                PartEnd::NotSaved(err) => return Err(err.into()),
                 // The other transfer may still fail, so do not move past this batch yet.
                 PartEnd::Busy => {
                     return Err(SyncError::Wire("content is already on its way".into()));
