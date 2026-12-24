@@ -1,49 +1,36 @@
 //! Portable OS boundary traits for Shelf (clipboard observation, write-back, frontmost app,
-//! paste injection, display geometry, and file thumbnails), plus an in-memory fake backend for
-//! deterministic tests. Native macOS (Phase 3) and Linux (Phase 5) adapters live here.
+//! paste injection, display geometry, and file previews), plus a deterministic in-memory fake
+//! backend and target-gated native OS adapters (`macos`, future `linux`).
 
-use std::fmt::Debug;
+pub mod fake;
+#[cfg(target_os = "macos")]
+pub mod macos;
+pub mod traits;
 
-/// Logical screen rectangle for docking the bottom shelf on the active display.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ShelfBounds {
-    /// Horizontal origin in logical points.
-    pub x: f32,
-    /// Vertical origin in logical points.
-    pub y: f32,
-    /// Shelf width in logical points.
-    pub width: f32,
-    /// Shelf height in logical points.
-    pub height: f32,
-}
+use thiserror::Error;
 
-/// Deterministic in-memory platform stub used by headless UI and domain tests.
-#[derive(Debug, Default)]
-pub struct FakePlatform {
-    /// Current simulated display bounds.
-    pub bounds: Option<ShelfBounds>,
-}
+pub use fake::FakePlatform;
+#[cfg(target_os = "macos")]
+pub use macos::{MacClipboard, MacDisplayGeometry, MacPasteInjector, MacPlatform, MacWorkspace};
+pub use traits::{
+    ActiveAppBackend, ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
+    DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, MAX_REPRESENTATION_BYTES,
+    PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI, ShelfBounds,
+};
 
-impl FakePlatform {
-    /// Returns the configured shelf bounds or a standard 1440×332 bottom strip fallback.
-    #[must_use]
-    pub fn shelf_bounds(&self) -> ShelfBounds {
-        self.bounds.unwrap_or(ShelfBounds {
-            x: 0.0,
-            y: 0.0,
-            width: 1440.0,
-            height: 332.0,
-        })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fake_platform_provides_default_bottom_strip_bounds() {
-        let p = FakePlatform::default();
-        assert_eq!(p.shelf_bounds().height, 332.0);
-    }
+/// Errors produced by OS clipboard, focus, display, or Accessibility bridges.
+#[derive(Debug, Error)]
+pub enum PlatformError {
+    /// Required OS service or pasteboard is unavailable.
+    #[error("platform service unavailable: {0}")]
+    Unavailable(String),
+    /// Required OS permission (e.g. Accessibility) is missing.
+    #[error("platform permission denied: {0}")]
+    PermissionDenied(String),
+    /// Clipboard or file representation payload was malformed.
+    #[error("invalid platform data: {0}")]
+    InvalidData(String),
+    /// Underlying filesystem error.
+    #[error("platform I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }

@@ -8,6 +8,43 @@ publish.workspace = true
 description = "Portable OS traits and target-gated native platform adapters (macOS, Linux, fake) for Shelf."
 
 [dependencies]
+thiserror.workspace = true
 
-[lints]
-workspace = true
+[target.'cfg(target_os = "macos")'.dependencies]
+rune-objc.workspace = true
+
+# `shelf-platform` is the single workspace crate permitted to isolate OS FFI under `macos/` (and
+# future `linux/`). Every `unsafe` block must carry a `// SAFETY:` justification.
+[lints.rust]
+unsafe_code = "deny"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+needless_collect = "deny"
+manual_memcpy = "deny"
+inefficient_to_string = "deny"
+unnecessary_mut_passed = "deny"
+trivially_copy_pass_by_ref = "deny"
+mutex_atomic = "deny"
+rc_mutex = "deny"
+redundant_clone = "deny"
+cloned_instead_of_copied = "deny"
+flat_map_option = "deny"
+unnecessary_join = "deny"
+collection_is_never_read = "deny"
+zero_sized_map_values = "deny"
+or_fun_call = "deny"
