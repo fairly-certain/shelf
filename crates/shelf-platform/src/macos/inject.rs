@@ -18,7 +18,8 @@ const CG_HID_EVENT_TAP: u32 = 0;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
+    /// CoreFoundation `Boolean` (`unsigned char` / `u8`), non-zero when trusted.
+    fn AXIsProcessTrusted() -> u8;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -46,7 +47,7 @@ impl PasteInjectorBackend for MacPasteInjector {
     fn has_accessibility_permission(&self) -> bool {
         // SAFETY: Pure read-only macOS TCC trust checks (both queried so live System Settings
         // toggles take effect immediately).
-        unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() }
+        unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() }
     }
 
     fn send_paste_shortcut(&self) -> Result<PasteOutcome, PlatformError> {

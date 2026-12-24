@@ -148,11 +148,10 @@ impl ClipboardBackend for MacClipboard {
                         }
                         let bytes = match item.data_for_type(&uti_ns) {
                             Some(data) => {
-                                let raw = data.to_vec();
-                                if raw.len() > MAX_REPRESENTATION_BYTES {
+                                if data.len() > MAX_REPRESENTATION_BYTES {
                                     continue;
                                 }
-                                raw
+                                data.to_vec()
                             }
                             None => Vec::new(),
                         };
@@ -196,12 +195,21 @@ impl ClipboardBackend for MacClipboard {
             for rep in reps {
                 let uti_ns = NSString::from_str(&rep.uti);
                 let data_ns = NSData::with_bytes(&rep.bytes);
-                let _ = item.set_data_for_type(&data_ns, &uti_ns);
+                if !item.set_data_for_type(&data_ns, &uti_ns) {
+                    return Err(PlatformError::Unavailable(format!(
+                        "NSPasteboardItem setData:forType: failed for {}",
+                        rep.uti
+                    )));
+                }
             }
             if mark_internal && !reps.iter().any(|r| r.uti == SHELF_INTERNAL_UTI) {
                 let marker_uti = NSString::from_str(SHELF_INTERNAL_UTI);
                 let empty = NSData::with_bytes(&[]);
-                let _ = item.set_data_for_type(&empty, &marker_uti);
+                if !item.set_data_for_type(&empty, &marker_uti) {
+                    return Err(PlatformError::Unavailable(
+                        "NSPasteboardItem failed to set internal echo-suppression marker".into(),
+                    ));
+                }
             }
 
             let arr = NSMutableArray::with_capacity(1);
