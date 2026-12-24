@@ -28,3 +28,17 @@ impl DisplayGeometryBackend for LinuxDisplayGeometry {
         }
     }
 }
+
+/// Tells the window manager where this process's window belongs. Call it before placing the window
+/// or showing it.
+///
+/// GNOME centres every new window that does not say a person placed it, and takes a hidden window
+/// that is shown again for new. It keeps a window that may not be resized at the size in its hints.
+/// Rune moves and resizes the window but leaves both out of its hints, so without this the first
+/// frames are in the middle of the screen, or as wide as another monitor. GNOME also grows ordinary
+/// windows from nothing. A utility window appears whole.
+pub fn dock(at: ShelfBounds) {
+    #[expect(clippy::cast_possible_truncation, reason = "screen coordinates")]
+    let place = [at.x, at.y, at.width, at.height].map(|points| points.round() as i32);
+    x11::with(|server| server.dock(place));
+}

@@ -51,6 +51,7 @@ shelf-cli = { path = "crates/shelf-cli" }
 # Exact Rune rev shared with `somewhere-desktop` and `plugged-in-desktop` so Ohm's shared build
 # cache (`~/.cache/ohm-build-dir`) reuses compiled Rune artefacts directly.
 rune = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc", features = ["tooling"] }
+rune-dbus = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc" }
 rune-highlights = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc" }
 rune-objc = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc", features = ["app-kit", "core-graphics", "foundation"] }
 rune-notify = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc" }

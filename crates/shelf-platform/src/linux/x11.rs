@@ -1,11 +1,11 @@
-//! The few window-manager questions Shelf asks an X11 server: which window is active, whose it is,
-//! and where the main monitor is. One connection, no helper processes.
+//! The few things Shelf asks an X11 server: which window is active, whose it is, where the main
+//! monitor is, and to show Shelf's own window where it belongs. One connection, no helper processes.
 
 use std::sync::{Mutex, PoisonError};
 
 use rune_x11::XcbConn;
 use rune_x11::randr::MonitorInfo;
-use rune_x11::xproto::{AtomEnum, ClientMessageEvent, EventMask};
+use rune_x11::xproto::{AtomEnum, ClientMessageEvent, EventMask, PropMode};
 
 /// Longest property read, in 32-bit units. Enough for a few thousand windows.
 const PROPERTY_LIMIT: u32 = 4096;
@@ -121,6 +121,42 @@ impl X11 {
             .send_event(false, self.root, to_manager, event)
             .ok()?;
         self.conn.flush().ok()
+    }
+
+    /// See [`crate::linux::dock`].
+    pub(crate) fn dock(&self, place: [i32; 4]) -> Option<()> {
+        // Of WM_SIZE_HINTS, in words: which others count, x and y, the size, then the smallest and
+        // the largest size.
+        const POSITION_BY_PERSON: u32 = 1;
+        let me = i32::try_from(std::process::id()).ok()?;
+        let windows = self.conn.query_tree(self.root).ok()?.reply().ok()?.children;
+        let (window, mut hints) = windows.into_iter().find_map(|window| {
+            // Only a window meant to be seen has these.
+            let hints = self.numbers(window, "WM_NORMAL_HINTS");
+            (hints.len() >= 9 && self.pid(window) == Some(me)).then_some((window, hints))
+        })?;
+        let [x, y, width, height] = place.map(i32::cast_unsigned);
+        hints[0] |= POSITION_BY_PERSON;
+        hints[1..9].copy_from_slice(&[x, y, width, height, width, height, width, height]);
+        let (kind, utility) = (
+            self.atom("_NET_WM_WINDOW_TYPE")?,
+            self.atom("_NET_WM_WINDOW_TYPE_UTILITY")?,
+        );
+        let replace = PropMode::REPLACE;
+        self.conn
+            .change_property32(
+                replace,
+                window,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            )
+            .ok()?;
+        self.conn
+            .change_property32(replace, window, kind, AtomEnum::ATOM, &[utility])
+            .ok()?;
+        // Rune shows the window over a connection of its own, and must not get there first.
+        self.conn.sync().ok()
     }
 
     /// The primary monitor, or the first when none is marked.

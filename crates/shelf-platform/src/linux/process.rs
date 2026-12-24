@@ -1,4 +1,5 @@
-//! Runs the paste tools (`wtype`, `xdotool`, `ydotool`) with a strict time limit.
+//! Runs the paste tools (`wtype`, `xdotool`, `ydotool`) with a strict time limit, and asks the
+//! desktop's settings tools.
 
 use std::process::{Command, Stdio};
 use std::thread;
@@ -42,4 +43,21 @@ pub(crate) fn run_status(program: &str, args: &[&str], timeout: Duration) -> boo
             Err(_) => return false,
         }
     }
+}
+
+/// What `program` printed, when it ran and succeeded.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): settings tools that answer and exit at once"
+)]
+pub(crate) fn output(program: &str, args: &[&str]) -> Option<String> {
+    let done = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    done.status
+        .success()
+        .then(|| String::from_utf8_lossy(&done.stdout).into_owned())
 }
