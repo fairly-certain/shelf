@@ -325,9 +325,10 @@ class Gnome:
             timeout=20,
             check=False,
         )
-        if out.returncode != 0:
+        # 3 is "nothing found", which is still an answer.
+        if out.returncode not in (0, 3):
             raise RuntimeError(f"shelf {args[0]}: {out.stderr.strip()}")
-        return json.loads(out.stdout) if out.stdout.strip() else {}
+        return json.loads(out.stdout) if "--json" in args else None
 
     def clips(self) -> list[dict[str, Any]]:
         return self.cli("list", "--json")["items"]
