@@ -33,7 +33,7 @@ use shelf_protocol::DeviceId;
 use shelf_store::default_data_dir;
 
 use crate::state::{MIN_WIDTH, ShelfState};
-use crate::theme::{DEFAULT_WIDTH, SHELF_HEIGHT};
+use crate::theme::{DEFAULT_WIDTH, PANEL_RADIUS, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
 
 fn spec() -> AppSpec<ShelfState> {
@@ -68,6 +68,7 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
         )
         .on_clipboard_change(|s: &mut ShelfState, _tx| s.capture_clipboard_on_main_thread())
         .on_key_capture(ShelfState::handle_key_capture)
+        .on_modifiers(ui::on_modifiers)
         .on_focus(ShelfState::handle_focus_change)
         .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
         .on_active_trim(|s: &mut ShelfState, _tx| s.trim_memory(false))
@@ -94,7 +95,7 @@ fn main() {
         .linux(|l| l.skip_taskbar(true))
         .macos(|m| {
             m.level(3)
-                .corner_radius(16.0)
+                .corner_radius(PANEL_RADIUS)
                 .shadow(true)
                 .accepts_first_mouse(true)
         });

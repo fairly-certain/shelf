@@ -23,7 +23,7 @@ use shelf_protocol::{
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
-    StoreStats, ingest_clipboard_items,
+    ingest_clipboard_items,
 };
 
 use crate::away::Away;
@@ -125,7 +125,7 @@ pub(crate) enum WorkerCommand {
     LoadFullPreview { id: ItemId },
     /// Persist updated [`AgentPolicy`] into `settings`.
     UpdateAgentPolicy(AgentPolicy),
-    /// Refresh status metrics (Accessibility, store stats, Login Item, policy, IPC state).
+    /// Read what Settings shows.
     RefreshStatus,
     /// Release SQLite scratch pages (`PRAGMA shrink_memory` + passive WAL checkpoint).
     TrimMemory,
@@ -197,12 +197,11 @@ pub(crate) enum WorkerEvent {
     },
     /// Status and policy snapshot for Settings.
     StatusUpdated {
-        stats: StoreStats,
         agent_policy: AgentPolicy,
         accessibility_granted: bool,
         login_item_enabled: bool,
-        ipc_listening: bool,
-        sync_peer_count: usize,
+        /// Names of the devices clips are shared with.
+        peers: Vec<String>,
         sync_active: bool,
         pairing: Vec<PendingPeer>,
     },
@@ -881,19 +880,15 @@ impl Worker {
     }
 
     fn emit_status(&self) {
-        let Ok(stats) = self.store.stats() else {
-            return;
-        };
+        let peers = self.store.list_sync_peers(false).unwrap_or_default();
         self.out.send(WorkerEvent::StatusUpdated {
-            stats,
             agent_policy: self.store.load_agent_policy().unwrap_or_default(),
             accessibility_granted: check_accessibility(),
             login_item_enabled: matches!(
                 rune::login_item::status(),
                 rune::login_item::LoginItemStatus::Enabled
             ),
-            ipc_listening: self.ipc.is_some(),
-            sync_peer_count: self.store.list_sync_peers(false).map_or(0, |l| l.len()),
+            peers: peers.into_iter().map(|p| p.name).collect(),
             sync_active: self.sync.is_some(),
             pairing: self.pending_peers(),
         });

@@ -132,7 +132,7 @@ pub(crate) fn scene_default() -> ShelfState {
 #[must_use]
 pub(crate) fn scene_files_and_tokens() -> ShelfState {
     let mut state = scene_default();
-    state.list.select_index(5);
+    state.list.select_index(4);
     state
 }
 
@@ -160,7 +160,7 @@ pub(crate) fn scene_settings() -> ShelfState {
     state.settings_open = true;
     state.accessibility_granted = true;
     state.login_item_enabled = true;
-    state.sync_peer_count = 1;
+    state.peers = vec!["MacBook".to_owned()];
     state.sync_active = true;
     state
 }

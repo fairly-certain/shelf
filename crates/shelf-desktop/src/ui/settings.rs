@@ -1,0 +1,154 @@
+//! Settings: a few switches in plain words.
+
+use rune::{El, Tx, col, el, row};
+
+use super::{word_button, words};
+use crate::state::ShelfState;
+use crate::theme::{
+    APART, BAR_HEIGHT, EDGE, Look, NEAR, RING, SETTING_HEIGHT, SETTINGS_WIDTH, SNUG, SWITCH_HEIGHT,
+    SWITCH_WIDTH,
+};
+
+pub(super) fn bar(look: &Look) -> El {
+    let p = look.p;
+    let opens = if cfg!(target_os = "macos") {
+        "⌘⇧B opens Shelf"
+    } else {
+        "Ctrl+Shift+B opens Shelf"
+    };
+    row()
+        .key("bar")
+        .w_full()
+        .h(look.with_text(BAR_HEIGHT))
+        .pl(EDGE)
+        .pr(EDGE - NEAR)
+        .gap(APART)
+        .center_y()
+        .child(words("Settings", look.heading(), p.text).role("heading"))
+        .child(words(opens, look.body(), p.tertiary))
+        .child(el().grow(1.0))
+        .child(word_button("done", "Done", p.accent, look).on_press(ShelfState::toggle_settings))
+}
+
+pub(super) fn body(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let agents = &s.agent_policy;
+    let adds = agents.allow_put && agents.allow_live_clipboard_write;
+    col()
+        .key("settings-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(rune::ScrollSpec::default())
+        .child(
+            col()
+                .w_full()
+                .max_w(look.with_text(SETTINGS_WIDTH))
+                .px(EDGE)
+                .pt(NEAR)
+                .child(setting(
+                    "open-at-login",
+                    "Open Shelf when you log in",
+                    s.login_item_enabled,
+                    look,
+                    ShelfState::toggle_login_item,
+                ))
+                .child(setting(
+                    "agents-read",
+                    "Agents can read your clips",
+                    agents.allow_read,
+                    look,
+                    |st, _| st.update_agent_policy(|p| p.allow_read = !p.allow_read),
+                ))
+                .child(setting(
+                    "agents-add",
+                    "Agents can add clips and use the clipboard",
+                    adds,
+                    look,
+                    move |st, _| {
+                        st.update_agent_policy(|p| {
+                            p.allow_put = !adds;
+                            p.allow_live_clipboard_write = !adds;
+                        });
+                    },
+                ))
+                .child(pasting(s, look))
+                .child(line(
+                    "other-computers",
+                    "Shares clips with",
+                    words(peers(s), look.body(), p.secondary),
+                    look,
+                )),
+        )
+}
+
+fn peers(s: &ShelfState) -> String {
+    match (s.peers.is_empty(), s.sync_active) {
+        (true, _) => "No other computer".to_owned(),
+        (false, true) => s.peers.join(", "),
+        (false, false) => format!("{}, but sharing did not start", s.peers.join(", ")),
+    }
+}
+
+/// Whether Shelf may press the paste keys. Only the system can change it, so this is not a switch.
+fn pasting(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let now = if s.accessibility_granted {
+        words("On", look.body(), p.secondary)
+    } else if cfg!(target_os = "macos") {
+        // The word lines up with the values above. The button's own room hangs past the edge.
+        word_button("allow-paste", "Allow", p.accent, look)
+            .mr(-NEAR)
+            .label("Allow pasting straight into apps")
+            .on_press(ShelfState::open_accessibility_settings)
+    } else {
+        words("Needs wtype or xdotool", look.body(), p.secondary)
+    };
+    line("direct-paste", "Paste straight into apps", now, look)
+}
+
+fn line(key: &str, name: &str, value: El, look: &Look) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .h(look.with_text(SETTING_HEIGHT))
+        .gap(APART)
+        .center_y()
+        .child(
+            words(name, look.body(), look.p.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(value)
+}
+
+fn setting(
+    key: &str,
+    name: &str,
+    on: bool,
+    look: &Look,
+    flip: impl Fn(&mut ShelfState, &mut Tx) + 'static,
+) -> El {
+    let p = look.p;
+    let (wide, high) = (look.with_text(SWITCH_WIDTH), look.with_text(SWITCH_HEIGHT));
+    let knob = high - RING - RING;
+    let mut track = row()
+        .size(wide, high)
+        .px(RING)
+        .radius(high * 0.5)
+        .center_y()
+        .fill(if on { p.switch_on } else { p.switch_off });
+    if on {
+        track = track.justify_end();
+    }
+    let track = track.child(el().size(knob, knob).radius(knob * 0.5).fill(p.knob));
+    line(key, name, track.a11y_hidden(), look)
+        .role("switch")
+        .label(name)
+        .checked(on)
+        .focusable(true)
+        .press_on_return()
+        .radius(SNUG)
+        .on_press(flip)
+}

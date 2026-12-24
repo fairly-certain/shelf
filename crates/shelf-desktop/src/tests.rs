@@ -731,3 +731,41 @@ fn a_flash_of_lost_focus_while_opening_does_not_close_the_shelf() {
         assert!(!s.is_open(), "a real loss of focus closes it");
     });
 }
+
+#[test]
+fn a_screen_reader_hears_one_label_a_card_which_is_chosen_and_whether_switches_are_on() {
+    let (other, [_, bravo, _]) = abc();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Right);
+    let options = rig.rt.elements();
+    let cards = options.iter().filter(|e| e.role == "option").count();
+    assert_eq!(cards, 3);
+
+    let tree = format!("{:?}", rig.rt.accessibility_json());
+    for said in ["alpha. Text from Zed", "bravo. Text from Zed"] {
+        assert_eq!(tree.matches(said).count(), 1, "{said} once in {tree}");
+    }
+    let said = rig
+        .rt
+        .find_by_role("option", "bravo. Text from Zed, just now");
+    assert_eq!(
+        said.unwrap().key.as_deref(),
+        Some(bravo.to_string().as_str())
+    );
+
+    rig.command(',');
+    rig.settle();
+    let before = rig.rt.state.agent_policy.allow_read;
+    // The ordinary keys work in settings: Tab to the second switch, Space to flip it.
+    rig.press(Key::Tab);
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    assert_eq!(rig.rt.state.agent_policy.allow_read, !before);
+    rig.press(Key::Escape);
+    rig.press(Key::Escape);
+    assert_eq!(
+        rig.rt.state.panel,
+        Panel::Hidden,
+        "Escape goes back a step at a time"
+    );
+}

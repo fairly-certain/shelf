@@ -5,11 +5,15 @@ use std::rc::Rc;
 use rune::Span;
 use rune_highlights::{Highlighter, Lang};
 use shelf_protocol::{
-    ClipItem, CodeLanguage, ContentHash, ContentKind, ItemDetails, ItemId, TokenHint,
+    ClipItem, CodeLanguage, ContentHash, ContentKind, FileMeta, ItemDetails, ItemId,
 };
 
 use crate::away::Away;
-use crate::theme::{CARD_WIDTH, format_bytes, syntax_color};
+use crate::theme::{
+    BODY_CHAR, CARD_LINES, CARD_MAX_WIDTH, CARD_MIN_WIDTH, CARD_READING_WIDTH, CARD_TEXT_CHARS,
+    CARD_TEXT_LINES, CODE_CHAR, CardWidth, FEW_WORDS, FEW_WORDS_CHAR, INSET, PICTURE_HEIGHT,
+    format_bytes, format_count, syntax_color,
+};
 
 /// Top-bar filter chips.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +106,7 @@ impl FilterTab {
 pub(crate) struct Row {
     pub(crate) id: ItemId,
     pub(crate) recency_ms: u64,
-    pub(crate) width: f32,
+    pub(crate) width: CardWidth,
     pub(crate) card: Option<Box<CardItem>>,
 }
 
@@ -131,17 +135,17 @@ pub(crate) struct CardItem {
     pub(crate) id: ItemId,
     pub(crate) kind: ContentKind,
     pub(crate) details: ItemDetails,
-    /// Bounded preview text displayed inside the card body.
-    pub(crate) body_preview: String,
+    /// The start of the clip's text, a little more than a card shows.
+    pub(crate) excerpt: String,
     pub(crate) code: Option<CodeSpans>,
-    pub(crate) source_name: String,
-    pub(crate) is_agent: bool,
-    pub(crate) accent_argb: Option<u32>,
+    /// The app or agent it was copied from.
+    pub(crate) source: String,
+    /// The one thing worth knowing that the content does not already show.
+    pub(crate) fact: Option<String>,
     pub(crate) icon_hash: Option<ContentHash>,
     pub(crate) thumb_hash: Option<ContentHash>,
     pub(crate) is_saved: bool,
-    pub(crate) footer_badge: String,
-    pub(crate) width: f32,
+    pub(crate) width: CardWidth,
     /// Set when some of its content is on another device.
     pub(crate) away: Option<Away>,
 }
@@ -155,14 +159,9 @@ impl CardItem {
         highlighter: &mut Highlighter,
     ) -> Self {
         let app = item.source_app.as_ref();
-        let thumb_hash = match &item.details {
-            ItemDetails::Image(meta) => meta.thumb_hash,
-            ItemDetails::File(meta) => meta.thumb_hash,
-            _ => None,
-        };
-        let body_preview = clip_card_lines(&item.preview_text, 9, 420);
+        let excerpt = excerpt(&item.preview_text, CARD_TEXT_LINES, CARD_TEXT_CHARS);
         let code = if let ItemDetails::Code(meta) = &item.details {
-            Some(highlight_code(&body_preview, meta.language, highlighter))
+            Some(highlight_code(&excerpt, meta.language, highlighter))
         } else {
             None
         };
@@ -170,27 +169,197 @@ impl CardItem {
             id: item.id,
             kind: item.kind,
             details: item.details.clone(),
-            body_preview,
+            excerpt,
             code,
-            source_name: app.map_or_else(|| "Clipboard".to_owned(), |a| a.name.clone()),
-            is_agent: app.is_some_and(|a| a.bundle_id.starts_with("agent.")),
-            accent_argb: app.and_then(|a| a.accent_argb),
+            source: app.map_or_else(
+                || "Unknown app".to_owned(),
+                |a| {
+                    a.name
+                        .strip_prefix("Agent · ")
+                        .unwrap_or(&a.name)
+                        .to_owned()
+                },
+            ),
+            fact: fact(&item.details),
             icon_hash: app.and_then(|a| a.icon_hash),
-            thumb_hash,
+            thumb_hash: match &item.details {
+                ItemDetails::Image(meta) => meta.thumb_hash,
+                ItemDetails::File(meta) => meta.thumb_hash,
+                _ => None,
+            },
             is_saved: item.is_saved,
-            footer_badge: build_footer_badge(&item.details),
             width: card_width(item),
             away,
         }
     }
+
+    /// One sentence for a screen reader: the content first, then what it is and where it is from.
+    pub(crate) fn spoken(&self, age: &str, away: Option<&str>) -> String {
+        let content = match &self.details {
+            ItemDetails::Link(m) => m.title.clone().unwrap_or_else(|| m.url.clone()),
+            ItemDetails::File(m) => file_names(m).join(", "),
+            ItemDetails::Colour(m) => m.to_hex(),
+            ItemDetails::Image(m) => format!("{} by {} pixels", m.width, m.height),
+            ItemDetails::Text(_) | ItemDetails::Code(_) => excerpt(&self.excerpt, 3, 160),
+        };
+        let kind = match &self.details {
+            ItemDetails::Link(_) => "Link",
+            ItemDetails::File(m) if m.entries.len() > 1 => "Files",
+            ItemDetails::File(_) => "File",
+            ItemDetails::Colour(_) => "Colour",
+            ItemDetails::Image(_) => "Picture",
+            ItemDetails::Code(_) => "Code",
+            ItemDetails::Text(_) => "Text",
+        };
+        let when = if age == "now" {
+            "just now".to_owned()
+        } else {
+            format!("{age} ago")
+        };
+        let mut said = format!("{content}. {kind} from {}, {when}", self.source);
+        if self.is_saved {
+            said.push_str(", starred");
+        }
+        if let Some(away) = away {
+            said.push_str(". ");
+            said.push_str(away);
+        }
+        said
+    }
 }
 
-/// Card width in points at normal text size.
-pub(crate) const fn card_width(_item: &ClipItem) -> f32 {
-    CARD_WIDTH
+/// Card width in points at normal text size. Follows the content, so a short clip takes little room
+/// and a picture keeps its shape.
+pub(crate) fn card_width(item: &ClipItem) -> CardWidth {
+    let around = 2.0 * INSET;
+    let widest = |text: &str, char_width: f32| {
+        let longest = text.lines().map(|l| l.chars().count()).max().unwrap_or(0);
+        longest as f32 * char_width + around
+    };
+    let ideal = match &item.details {
+        ItemDetails::Text(m) if m.token_hint.is_some() => widest(&item.preview_text, CODE_CHAR),
+        ItemDetails::Text(_) => {
+            let text = excerpt(&item.preview_text, CARD_TEXT_LINES, CARD_TEXT_CHARS);
+            let char_width = if is_few_words(&text) {
+                FEW_WORDS_CHAR
+            } else {
+                BODY_CHAR
+            };
+            let one_line = widest(&text, char_width);
+            if one_line <= CARD_READING_WIDTH {
+                one_line
+            } else {
+                // Wide enough that the text fills the card's lines, and no wider.
+                let filled = text.chars().count() as f32 * BODY_CHAR / (CARD_LINES - 1) as f32;
+                (filled + around).max(CARD_READING_WIDTH)
+            }
+        }
+        ItemDetails::Code(_) => widest(
+            &excerpt(&item.preview_text, CARD_TEXT_LINES, CARD_TEXT_CHARS),
+            CODE_CHAR,
+        ),
+        ItemDetails::Link(_) => CARD_READING_WIDTH,
+        ItemDetails::File(m) => {
+            let char_width = if m.entries.len() == 1 {
+                FEW_WORDS_CHAR
+            } else {
+                BODY_CHAR
+            };
+            file_names(m)
+                .iter()
+                .map(|name| widest(name, char_width))
+                .fold(0.0, f32::max)
+                .min(CARD_READING_WIDTH)
+        }
+        ItemDetails::Image(m) if m.width > 0 && m.height > 0 => {
+            PICTURE_HEIGHT * m.width as f32 / m.height as f32
+        }
+        ItemDetails::Image(_) => CARD_READING_WIDTH,
+        ItemDetails::Colour(_) => CARD_MIN_WIDTH,
+    };
+    CardWidth {
+        points: ideal.clamp(CARD_MIN_WIDTH, CARD_MAX_WIDTH).round(),
+        // A picture keeps its shape, and the shelf does not get taller.
+        grows: item.kind != ContentKind::Image,
+    }
 }
 
-fn clip_card_lines(s: &str, max_lines: usize, max_chars: usize) -> String {
+/// Whether `text` is short enough to be set larger.
+pub(crate) fn is_few_words(text: &str) -> bool {
+    text.chars().nth(FEW_WORDS).is_none()
+}
+
+pub(crate) fn file_names(meta: &FileMeta) -> Vec<&str> {
+    meta.entries.iter().map(|e| e.file_name.as_str()).collect()
+}
+
+/// The folder a copied file was in, with the home folder shortened: `~/Desktop`.
+pub(crate) fn folder_of(path: &str) -> String {
+    let folder = path
+        .trim_end_matches('/')
+        .rsplit_once('/')
+        .map_or("", |(folder, _)| folder);
+    for home in ["/Users/", "/home/"] {
+        if let Some(rest) = folder.strip_prefix(home) {
+            return match rest.split_once('/') {
+                Some((_, below)) => format!("~/{below}"),
+                None => "~".to_owned(),
+            };
+        }
+    }
+    folder.to_owned()
+}
+
+fn fact(details: &ItemDetails) -> Option<String> {
+    match details {
+        ItemDetails::Code(m) if m.language != CodeLanguage::Generic => {
+            Some(m.language.label().to_owned())
+        }
+        ItemDetails::Image(m) if m.width > 0 && m.height > 0 => {
+            Some(format!("{} × {}", m.width, m.height))
+        }
+        _ => None,
+    }
+}
+
+/// Everything known about a clip, for its preview.
+pub(crate) fn facts(details: &ItemDetails) -> Vec<String> {
+    let count = |n: usize, one: &str, many: &str| {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        format!("{} {}", format_count(n), if n == 1 { one } else { many })
+    };
+    match details {
+        ItemDetails::Text(m) => {
+            let mut facts = Vec::new();
+            if m.line_count > 1 {
+                facts.push(count(m.line_count as usize, "line", "lines"));
+            }
+            facts.push(count(m.char_count as usize, "character", "characters"));
+            facts
+        }
+        ItemDetails::Code(m) => vec![
+            m.language.label().to_owned(),
+            count(m.line_count as usize, "line", "lines"),
+        ],
+        ItemDetails::Link(_) => Vec::new(),
+        ItemDetails::Image(m) => {
+            let mut facts = vec![m.format.label().to_owned()];
+            facts.extend(fact(details));
+            facts.push(format_bytes(m.byte_size));
+            facts
+        }
+        ItemDetails::File(m) => {
+            let size: Option<u64> = m.entries.iter().map(|e| e.byte_size).sum();
+            let mut facts = vec![count(m.entries.len(), "file", "files")];
+            facts.extend(size.map(format_bytes));
+            facts
+        }
+        ItemDetails::Colour(m) => vec![m.to_rgb_css(), m.to_hsl_css(), m.to_oklch_css()],
+    }
+}
+
+/// The first `max_lines` lines of `s`, up to `max_chars` characters.
+fn excerpt(s: &str, max_lines: usize, max_chars: usize) -> String {
     let mut out = String::new();
     let mut chars_used = 0usize;
     for (idx, line) in s.lines().enumerate() {
@@ -256,66 +425,10 @@ fn code_lang_to_rune(lang: CodeLanguage) -> Option<Lang> {
     Lang::from_name(name)
 }
 
-fn build_footer_badge(details: &ItemDetails) -> String {
-    match details {
-        ItemDetails::Text(m) => {
-            let hint = m.token_hint.map(token_hint_label);
-            match hint {
-                Some(h) => format!("{h} · {} chars", m.char_count),
-                None if m.line_count > 1 => {
-                    format!("{} lines · {} chars", m.line_count, m.char_count)
-                }
-                None => format!("{} chars", m.char_count),
-            }
-        }
-        ItemDetails::Code(m) => format!("{} · {} lines", m.language.label(), m.line_count),
-        ItemDetails::Link(m) => m.host.clone(),
-        ItemDetails::Image(m) => {
-            if m.width > 0 && m.height > 0 {
-                format!(
-                    "{} · {}×{} · {}",
-                    m.format.label(),
-                    m.width,
-                    m.height,
-                    format_bytes(m.byte_size)
-                )
-            } else {
-                format!("{} · {}", m.format.label(), format_bytes(m.byte_size))
-            }
-        }
-        ItemDetails::File(m) => {
-            if m.entries.len() == 1 {
-                let ext = m.entries[0]
-                    .extension
-                    .as_deref()
-                    .map(str::to_ascii_uppercase)
-                    .unwrap_or_else(|| "FILE".to_owned());
-                format!("{ext} · 1 file")
-            } else {
-                format!("{} files", m.entries.len())
-            }
-        }
-        ItemDetails::Colour(m) => m.to_oklch_css(),
-    }
-}
-
-const fn token_hint_label(hint: TokenHint) -> &'static str {
-    match hint {
-        TokenHint::Uuid => "UUID",
-        TokenHint::Jwt => "JWT",
-        TokenHint::Email => "Email",
-        TokenHint::IpAddress => "IP",
-        TokenHint::UnixTimestamp => "Epoch",
-        TokenHint::GitSha => "Git SHA",
-        TokenHint::FilePath => "Path",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fixtures;
-    use crate::theme::{format_bytes, format_count, format_relative_time};
 
     #[test]
     fn filter_tabs_cycle_cleanly_and_map_kinds() {
@@ -332,20 +445,6 @@ mod tests {
     }
 
     #[test]
-    fn formatters_render_human_readable_counts_sizes_and_times() {
-        assert_eq!(format_count(0), "0");
-        assert_eq!(format_count(999), "999");
-        assert_eq!(format_count(23_095), "23,095");
-        assert_eq!(format_count(1_234_567), "1,234,567");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(482_304), "471 KB");
-        assert_eq!(format_bytes(2_202_009), "2.1 MB");
-        assert_eq!(format_relative_time(100_000, 120_000), "Just now");
-        assert_eq!(format_relative_time(0, 180_000), "3m ago");
-        assert_eq!(format_relative_time(0, 7_200_000), "2h ago");
-    }
-
-    #[test]
     fn code_cards_carry_colours_for_both_themes() {
         let state = fixtures::scene_default();
         let code: Vec<_> = state
@@ -359,5 +458,24 @@ mod tests {
             let (dark, light) = slot.spans.as_ref().unwrap();
             assert!(!dark.is_empty() && !light.is_empty());
         }
+    }
+
+    #[test]
+    fn folders_are_written_the_way_people_say_them() {
+        assert_eq!(folder_of("/Users/ana/Desktop/a.pdf"), "~/Desktop");
+        assert_eq!(folder_of("/home/ana/a.pdf"), "~");
+        assert_eq!(folder_of("/tmp/a/b.txt"), "/tmp/a");
+    }
+
+    #[test]
+    fn a_screen_reader_hears_the_clip_first_then_where_it_is_from() {
+        let state = fixtures::scene_default();
+        let card = state.list.selected_card().unwrap();
+        let said = card.spoken("3 min", None);
+        assert!(said.starts_with("pub fn search_fts5"), "{said}");
+        assert!(
+            said.ends_with("Code from Zed, 3 min ago, starred"),
+            "{said}"
+        );
     }
 }

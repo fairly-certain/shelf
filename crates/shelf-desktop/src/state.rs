@@ -11,7 +11,6 @@ use rune::{
 use shelf_core::{AgentPolicy, Clock, SystemClock};
 use shelf_platform::FakePlatform;
 use shelf_protocol::{ContentHash, ContentKind, FetchState, ItemId};
-use shelf_store::StoreStats;
 
 use crate::away::{Away, Whereabouts};
 use crate::desktop::Desktop;
@@ -19,7 +18,7 @@ use crate::list::{PAGE, ResultList, Slot};
 use crate::model::{CodeSpans, FilterTab, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS};
 use crate::pictures::Pictures;
-use crate::theme::{NOTICE_HEIGHT, NOTICE_WIDTH, SHELF_HEIGHT};
+use crate::theme::{NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
 use crate::worker::{
     PasteAnswer, PendingPeer, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
 };
@@ -120,11 +119,9 @@ pub(crate) struct ShelfState {
     pub(crate) preview_image: Option<Image>,
     pub(crate) settings_open: bool,
     pub(crate) agent_policy: AgentPolicy,
-    pub(crate) stats: Option<StoreStats>,
     pub(crate) accessibility_granted: bool,
     pub(crate) login_item_enabled: bool,
-    pub(crate) ipc_listening: bool,
-    pub(crate) sync_peer_count: usize,
+    pub(crate) peers: Vec<String>,
     pub(crate) sync_active: bool,
     pub(crate) notice: Option<Notice>,
     pub(crate) worker: Option<ShelfWorker>,
@@ -147,6 +144,8 @@ pub(crate) struct ShelfState {
     pub(crate) pairing: Vec<PendingPeer>,
     shown_at_ms: u64,
     last_toggle_ms: u64,
+    /// ⌘ is held, so cards show the number that pastes them.
+    pub(crate) shows_numbers: bool,
     has_focus: bool,
     received_focus_since_show: bool,
 }
@@ -190,11 +189,9 @@ impl ShelfState {
             preview_image: None,
             settings_open: false,
             agent_policy: AgentPolicy::default(),
-            stats: None,
             accessibility_granted: true,
             login_item_enabled: false,
-            ipc_listening: true,
-            sync_peer_count: 0,
+            peers: Vec::new(),
             sync_active: false,
             notice: None,
             worker: None,
@@ -213,6 +210,7 @@ impl ShelfState {
             pairing: Vec::new(),
             shown_at_ms: 0,
             last_toggle_ms: 0,
+            shows_numbers: false,
             has_focus: false,
             received_focus_since_show: false,
         }
@@ -245,7 +243,7 @@ impl ShelfState {
             worker.set_waker(waker);
         }
         if self.is_open() {
-            self.place(SHELF_HEIGHT);
+            self.place_panel();
         }
     }
 
@@ -353,21 +351,17 @@ impl ShelfState {
                 true
             }
             WorkerEvent::StatusUpdated {
-                stats,
                 agent_policy,
                 accessibility_granted,
                 login_item_enabled,
-                ipc_listening,
-                sync_peer_count,
+                peers,
                 sync_active,
                 pairing,
             } => {
-                self.stats = Some(stats);
                 self.agent_policy = agent_policy;
                 self.accessibility_granted = accessibility_granted;
                 self.login_item_enabled = login_item_enabled;
-                self.ipc_listening = ipc_listening;
-                self.sync_peer_count = sync_peer_count;
+                self.peers = peers;
                 self.sync_active = sync_active;
                 self.pairing = pairing;
                 true
@@ -599,6 +593,7 @@ impl ShelfState {
 
     pub(crate) fn set_filter(&mut self, tab: FilterTab, tx: &mut Tx) {
         self.active_filter = tab;
+        tx.scroll_into_view_in("filter-scroll", tab.label());
         self.search_if_edited(tx);
     }
 
@@ -951,7 +946,7 @@ impl ShelfState {
     fn show_notice_bar(&mut self, notice: Notice, tx: &mut Tx) {
         self.say(notice);
         self.panel = Panel::NoticeBar;
-        self.place(NOTICE_HEIGHT);
+        self.place_panel();
         if let Some(ref handle) = self.app_handle {
             handle.show();
         }
@@ -1027,7 +1022,7 @@ impl ShelfState {
             // docking on the first focus event after map snaps Shelf flush to the bottom edge.
             #[cfg(target_os = "linux")]
             if first_focus_after_show {
-                self.place(SHELF_HEIGHT);
+                self.place_panel();
             }
             let _ = first_focus_after_show;
             trace_lifecycle("focus gained");
@@ -1075,7 +1070,7 @@ impl ShelfState {
             self.notice = None;
         }
 
-        self.place(SHELF_HEIGHT);
+        self.place_panel();
         if let Some(ref handle) = self.app_handle {
             #[cfg(target_os = "macos")]
             {
@@ -1104,6 +1099,7 @@ impl ShelfState {
         trace_lifecycle("hide_shelf");
         self.panel = Panel::Hidden;
         self.received_focus_since_show = false;
+        self.shows_numbers = false;
         self.paste = None;
         self.paste_on_arrival = None;
         self.close_preview();
@@ -1144,8 +1140,11 @@ impl ShelfState {
 
     /// Closes the quick preview and releases what it had loaded.
     pub(crate) fn close_preview(&mut self) {
-        self.preview_open = false;
-        self.reset_preview_payload();
+        if self.preview_open {
+            self.preview_open = false;
+            self.reset_preview_payload();
+            self.place_panel();
+        }
     }
 
     pub(crate) fn toggle_preview(&mut self) {
@@ -1158,6 +1157,7 @@ impl ShelfState {
         };
         self.preview_open = true;
         self.settings_open = false;
+        self.place_panel();
         if self.preview_needs_bytes(id)
             && matches!(self.whereabouts(id), Whereabouts::Away(away) if away.device.is_some())
         {
@@ -1179,11 +1179,21 @@ impl ShelfState {
         self.preview_image = None;
     }
 
-    pub(crate) fn toggle_settings(&mut self) {
+    pub(crate) fn toggle_settings(&mut self, tx: &mut Tx) {
         self.settings_open = !self.settings_open;
         self.close_preview();
         if self.settings_open {
             self.send(WorkerCommand::RefreshStatus);
+            tx.focus("open-at-login", false);
+        } else {
+            tx.focus("search-input", false);
+        }
+    }
+
+    pub(crate) fn toggle_login_item(&mut self, _tx: &mut Tx) {
+        let next = !self.login_item_enabled;
+        if rune::login_item::set_enabled(next).is_ok() {
+            self.login_item_enabled = next;
         }
     }
 
@@ -1196,10 +1206,14 @@ impl ShelfState {
             return true;
         }
         if ev.is_command(',') {
-            self.toggle_settings();
+            self.toggle_settings(tx);
             return true;
         }
-        if self.settings_open {
+        // Settings and the buttons in the bar use the ordinary keys: Tab, Space and Return.
+        let answers_wanted = self.notice.as_ref().is_some_and(|n| n.action().is_some())
+            || (self.notice.is_none() && !self.pairing.is_empty());
+        let on_a_button = tx.focused().is_some_and(|key| key != "search-input");
+        if self.settings_open || (answers_wanted && (on_a_button || ev.key == Key::Tab)) {
             return false;
         }
         let plain_key = !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && !ev.mods.ctrl;
@@ -1257,7 +1271,7 @@ impl ShelfState {
         if self.preview_open {
             self.close_preview();
         } else if self.settings_open {
-            self.settings_open = false;
+            self.toggle_settings(tx);
         } else if !self.search_edit.text.is_empty() {
             self.clear_search(tx);
         } else if self.active_filter != FilterTab::All {
@@ -1290,11 +1304,17 @@ impl ShelfState {
         self.send(WorkerCommand::UpdateAgentPolicy(self.agent_policy.clone()));
     }
 
-    /// Docks the window at the bottom of the active display: the whole width for the shelf, a
-    /// short centred bar for a notice.
-    fn place(&self, height: f32) {
+    /// Docks the window at the bottom of the active display. The shelf takes the whole width and
+    /// grows upwards for a preview. A notice is a short bar in the middle.
+    fn place_panel(&self) {
         let Some(ref handle) = self.app_handle else {
             return;
+        };
+        let height = match self.panel {
+            Panel::Hidden => return,
+            Panel::NoticeBar => NOTICE_HEIGHT,
+            Panel::Open if self.preview_open => PREVIEW_HEIGHT,
+            Panel::Open => SHELF_HEIGHT,
         };
         let Some(bounds) = active_bounds(height) else {
             return;

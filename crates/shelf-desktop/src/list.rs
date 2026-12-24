@@ -11,6 +11,7 @@ use std::rc::Rc;
 use shelf_protocol::ItemId;
 
 use crate::model::{CardItem, CodeSpans, Row, SharedSpans};
+use crate::theme::CardWidth;
 
 /// Clips asked for at a time.
 pub(crate) const PAGE: usize = 60;
@@ -24,8 +25,7 @@ pub(crate) struct Slot {
     pub(crate) id: ItemId,
     /// The clip's time when it was first listed. Decides where new arrivals go.
     pub(crate) recency_ms: u64,
-    /// Card width in points at normal text size.
-    pub(crate) width: f32,
+    pub(crate) width: CardWidth,
     pub(crate) card: Option<Rc<CardItem>>,
     pub(crate) spans: Option<SharedSpans>,
 }
@@ -346,7 +346,10 @@ mod tests {
         Row {
             id: id(n),
             recency_ms: u64::from(n),
-            width: 200.0,
+            width: CardWidth {
+                points: 200.0,
+                grows: true,
+            },
             card: None,
         }
     }
