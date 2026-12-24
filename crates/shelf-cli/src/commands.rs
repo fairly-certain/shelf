@@ -10,7 +10,7 @@ use shelf_protocol::{CodeMeta, ContentKind};
 use crate::args::{Args, Command};
 use crate::content::{representations, resolve_type};
 use crate::files;
-use crate::ops::{AuditRow, CmdError, ItemSummary, Offer, ShelfOps, StatusResult};
+use crate::ops::{AppStatus, AuditRow, CmdError, ItemSummary, Offer, ShelfOps, StatusResult};
 
 const DEFAULT_LIMIT: u64 = 20;
 const PREVIEW_CHARS: usize = 80;
@@ -324,11 +324,38 @@ fn size(bytes: usize) -> String {
     }
 }
 
+fn app_text(app: &AppStatus) -> String {
+    let running = match (app.pid, &app.program) {
+        (Some(pid), Some(program)) if app.outdated => {
+            format!("an older version is running, process {pid}, {program}")
+        }
+        (Some(pid), Some(program)) => format!("running, process {pid}, {program}"),
+        _ => "not running".to_owned(),
+    };
+    let shortcut = match app.shortcuts.as_slice() {
+        [] => format!("none: {}", app.shortcut_note),
+        keys => format!("{} ({})", keys.join(", "), app.shortcut_note),
+    };
+    let copies = match app.other_copies.as_slice() {
+        [] => String::new(),
+        pids => {
+            let pids: Vec<String> = pids.iter().map(ToString::to_string).collect();
+            format!(
+                "copies     {} more running, process {}, which should not be; restart the service\n",
+                pids.len(),
+                pids.join(" and ")
+            )
+        }
+    };
+    format!("app        {running}\nshortcut   {shortcut}\n{copies}")
+}
+
 fn status_text(status: &StatusResult) -> String {
     let yes = |allowed: bool| if allowed { "yes" } else { "no" };
     let policy = &status.agent_policy;
+    let app = status.app.as_ref().map(app_text).unwrap_or_default();
     format!(
-        "version    {}\ndata       {}\nclips      {} ({} saved)\nclipboard  {}\nagents     read {}, add {}, write the clipboard {}\n",
+        "version    {}\ndata       {}\nclips      {} ({} saved)\nclipboard  {}\nagents     read {}, add {}, write the clipboard {}\n{app}",
         status.version,
         status.data_dir,
         status.stats.active_items,

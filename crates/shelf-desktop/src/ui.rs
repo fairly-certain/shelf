@@ -9,8 +9,8 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::{
-    Color, Cx, El, InputMode, IntoTextStr, LiveRegion, Mods, Span, SystemMaterial, TextStyle, Tx,
-    col, row, text, text_input,
+    Color, Cx, El, InputMode, IntoTextStr, LiveRegion, Span, SystemMaterial, TextStyle, Tx, col,
+    row, text, text_input,
 };
 
 use crate::menu::CardMenu;
@@ -339,9 +339,4 @@ fn nothing_here(s: &ShelfState, look: &Look) -> Vec<El> {
             .truncate(),
         words(way_out, look.body(), look.p.tertiary),
     ]
-}
-
-/// Holding ⌘ shows which number pastes which card.
-pub(crate) fn on_modifiers(s: &mut ShelfState, mods: Mods, _tx: &mut Tx) {
-    s.shows_numbers = mods.cmd && !mods.shift && !mods.alt;
 }

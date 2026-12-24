@@ -154,7 +154,7 @@ pub(crate) enum WorkerCommand {
     /// Release SQLite scratch pages (`PRAGMA shrink_memory` + passive WAL checkpoint).
     TrimMemory,
     /// Another program wrote to `shelf.sock`.
-    FromSocket(ShelfNotifyEvent),
+    FromSocket { event: ShelfNotifyEvent, at_ms: u64 },
     /// Gracefully exit the worker loop.
     Shutdown,
 }
@@ -228,7 +228,12 @@ pub(crate) enum WorkerEvent {
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
     ToggleRequested {
         activation_token: Option<String>,
+        /// When the desktop ran the command, which is when the key went down.
+        asked_at_ms: u64,
     },
+    /// How long a held key waits before it repeats, and how often it does then.
+    #[cfg(target_os = "linux")]
+    KeyRepeat((u64, u64)),
     Content {
         id: ItemId,
         purpose: Purpose,
@@ -383,6 +388,18 @@ impl Outbox {
     }
 }
 
+/// Whether Shelf is started at login. On Linux a systemd unit does that, so that there is only ever
+/// one Shelf.
+fn starts_at_login() -> bool {
+    #[cfg(target_os = "linux")]
+    return shelf_platform::linux::app::starts_at_login();
+    #[cfg(not(target_os = "linux"))]
+    matches!(
+        rune::login_item::status(),
+        rune::login_item::LoginItemStatus::Enabled
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn check_accessibility() -> bool {
     shelf_platform::MacPasteInjector.has_accessibility_permission()
@@ -434,7 +451,11 @@ impl Worker {
                 return None;
             }
         };
-        let to_inbox = move |event| drop(inbox.send(WorkerCommand::FromSocket(event)));
+        let heard = clock.clone();
+        let to_inbox = move |event| {
+            let at_ms = heard.now_unix_ms();
+            drop(inbox.send(WorkerCommand::FromSocket { event, at_ms }));
+        };
         let socket = match IpcListener::bind(&data_dir).and_then(|l| l.spawn(to_inbox)) {
             Ok(thread) => Some(thread),
             Err(err) => {
@@ -463,6 +484,7 @@ impl Worker {
         worker.erase_hidden(worker.clock.now_unix_ms());
         worker.reconcile_sync();
         worker.emit_status();
+        worker.read_key_repeat();
         Some(worker)
     }
 
@@ -551,11 +573,16 @@ impl Worker {
         }
     }
 
-    fn on_socket_event(&mut self, ev: ShelfNotifyEvent) {
+    fn on_socket_event(&mut self, ev: ShelfNotifyEvent, at_ms: u64) {
         match ev {
-            ShelfNotifyEvent::ToggleShelf { activation_token } => {
-                self.out
-                    .send(WorkerEvent::ToggleRequested { activation_token });
+            ShelfNotifyEvent::ToggleShelf {
+                activation_token,
+                asked_ms_ago,
+            } => {
+                self.out.send(WorkerEvent::ToggleRequested {
+                    activation_token,
+                    asked_at_ms: at_ms.saturating_sub(asked_ms_ago),
+                });
                 return;
             }
             ShelfNotifyEvent::SyncUpdated => {
@@ -687,9 +714,10 @@ impl Worker {
             WorkerCommand::RefreshStatus => {
                 self.reconcile_sync();
                 self.emit_status();
+                self.read_key_repeat();
             }
             WorkerCommand::TrimMemory => drop(self.store.trim_memory()),
-            WorkerCommand::FromSocket(event) => self.on_socket_event(event),
+            WorkerCommand::FromSocket { event, at_ms } => self.on_socket_event(event, at_ms),
             WorkerCommand::Shutdown => {}
         }
     }
@@ -998,15 +1026,28 @@ impl Worker {
         }
     }
 
+    /// How the desktop repeats a held key, which tells one from a second press (`press.rs`).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "Linux only"
+        )
+    )]
+    fn read_key_repeat(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(repeat_ms) = shelf_platform::linux::app::key_repeat() {
+            self.out.send(WorkerEvent::KeyRepeat(repeat_ms));
+        }
+    }
+
     fn emit_status(&self) {
         let peers = self.store.list_sync_peers(false).unwrap_or_default();
         self.out.send(WorkerEvent::StatusUpdated {
             agent_policy: self.store.load_agent_policy().unwrap_or_default(),
             accessibility_granted: check_accessibility(),
-            login_item_enabled: matches!(
-                rune::login_item::status(),
-                rune::login_item::LoginItemStatus::Enabled
-            ),
+            login_item_enabled: starts_at_login(),
             peers: peers
                 .into_iter()
                 .map(|p| Peer {
@@ -1097,9 +1138,13 @@ mod tests {
         // The socket wakes it without being polled.
         let event = ShelfNotifyEvent::ToggleShelf {
             activation_token: None,
+            asked_ms_ago: 0,
         };
         assert!(shelf_cli::ipc::notify_listener(dir.path(), &event));
         let woken = commands.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(matches!(woken, WorkerCommand::FromSocket(_)), "{woken:?}");
+        assert!(
+            matches!(woken, WorkerCommand::FromSocket { .. }),
+            "{woken:?}"
+        );
     }
 }

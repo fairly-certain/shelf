@@ -16,6 +16,7 @@ mod menu;
 mod model;
 mod notice;
 mod pictures;
+mod press;
 mod state;
 mod sync_bridge;
 #[cfg(test)]
@@ -40,8 +41,6 @@ use crate::state::{MIN_WIDTH, ShelfState};
 use crate::theme::{DEFAULT_WIDTH, PANEL_RADIUS, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
 
-const APP_ID: &str = "dev.fairlycertain.shelf";
-
 fn spec() -> AppSpec<ShelfState> {
     let mut spec = AppSpec::new(
         "Shelf",
@@ -60,27 +59,16 @@ fn spec() -> AppSpec<ShelfState> {
 /// The app with everything that decides how it behaves. Headless runs use exactly this, so a
 /// script can press keys and be believed.
 fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
-    let shortcut = if cfg!(target_os = "macos") {
-        "cmd+shift+b"
-    } else {
-        "ctrl+shift+b"
-    };
     App::new(spec)
-        .global_shortcut_named(
-            shortcut,
-            "toggle-shelf",
-            "Toggle Shelf clipboard history",
-            ShelfState::toggle_shelf,
-        )
         .on_open_args(|s: &mut ShelfState, launch, tx| {
             // A second launch lands here instead of running: show the shelf, as the first would.
             if !s.is_open() && !launch.args.iter().any(|arg| arg == "--hidden") {
-                s.toggle_shelf(tx);
+                s.toggle_shelf(None, tx);
             }
         })
         .on_clipboard_change(|s: &mut ShelfState, _tx| s.on_clipboard_change())
         .on_key_capture(ShelfState::handle_key_capture)
-        .on_modifiers(ui::on_modifiers)
+        .on_modifiers(ShelfState::handle_modifiers)
         .on_popup_menu(ShelfState::draw_menu)
         .on_focus(ShelfState::handle_focus_change)
         .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
@@ -94,7 +82,7 @@ fn main() {
     shelf_platform::run_helper_if_requested();
     #[cfg(target_os = "linux")]
     shelf_platform::linux::begin();
-    rune::set_app_id(APP_ID);
+    rune::set_app_id("dev.fairlycertain.shelf");
 
     let mut spec = spec();
     if rune::is_headless() {
@@ -103,8 +91,14 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
-    if !rune::single_instance(APP_ID) {
-        return;
+    {
+        use shelf_platform::linux::app::{APP_ID, replace_other_programs, stop_other_copies};
+        // An older version hands over by stopping: its shortcut, sockets and bus name go with it.
+        replace_other_programs();
+        if !rune::single_instance(APP_ID) {
+            return;
+        }
+        stop_other_copies();
     }
 
     let start_hidden = std::env::args().any(|a| a == "--hidden");
@@ -140,6 +134,34 @@ fn main() {
             volatile: 4 * 1024 * 1024,
         }))
         .rest_after(Duration::from_secs(5));
+
+    // On GNOME the installer gives the keys to `shelf toggle` instead. GNOME's shortcut portal
+    // does not say that a key came up when its modifiers came up first, and when it does say so it
+    // keeps that from the window, where the shortcut's own letter then types itself without end.
+    #[cfg(target_os = "linux")]
+    let registers_shortcut = !shelf_platform::linux::is_gnome();
+    #[cfg(not(target_os = "linux"))]
+    let registers_shortcut = true;
+    let app = if registers_shortcut {
+        // Rune passes on one press however long the key is held.
+        app.global_shortcut_hold_named(
+            if cfg!(target_os = "macos") {
+                "cmd+shift+b"
+            } else {
+                "ctrl+shift+b"
+            },
+            "toggle-shelf",
+            "Toggle Shelf clipboard history",
+            |s: &mut ShelfState, event, tx| {
+                if event.phase == rune::ShortcutPhase::Pressed {
+                    let token = tx.activation_token().map(str::to_owned);
+                    s.toggle_shelf(token, tx);
+                }
+            },
+        )
+    } else {
+        app
+    };
 
     #[cfg(not(debug_assertions))]
     let app = app.args([]);

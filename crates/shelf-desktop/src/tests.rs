@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
-use shelf_core::{Clock, FakeClock, PrivacyPolicy};
+use shelf_core::{FakeClock, PrivacyPolicy};
 use shelf_platform::{ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, FakePlatform};
 use shelf_protocol::{ClipItem, DeviceId, FetchState, ItemId};
 use shelf_store::{
@@ -123,7 +123,7 @@ impl Elsewhere {
             .in_window_popup_menus(drawn_menus)
             .init(move || {
                 let mut state = ShelfState::headless_base();
-                state.panel = Panel::Hidden;
+                state.panel = Panel::Closed;
                 state.desktop = Desktop::fake(&fake);
                 state.clock = clock;
                 state.start_capture(Box::new(fake), &worker);
@@ -182,7 +182,7 @@ impl Rig {
 
     fn toggle(&mut self) {
         self.other.clock.advance(1_000);
-        self.rt.update(|s, tx| s.toggle_shelf(tx));
+        self.rt.update(|s, tx| s.toggle_shelf(None, tx));
         self.rt.update(|s, tx| s.handle_focus_change(true, tx));
     }
 
@@ -337,7 +337,7 @@ fn paste_keys_go_at_once_when_the_app_is_in_front_and_shelf_has_left() {
     let (other, _) = abc();
     let mut rig = other.open_shelf();
     rig.press(Key::Enter);
-    rig.until("the panel has gone", |r| r.rt.state.panel == Panel::Hidden);
+    rig.until("the panel has gone", |r| !r.rt.state.is_open());
     assert_eq!(
         rig.desk.paste_count(),
         0,
@@ -389,7 +389,7 @@ fn without_permission_the_clip_is_copied_and_shelf_says_so_after_closing() {
     assert_eq!(rig.desk.paste_count(), 0);
     if cfg!(target_os = "linux") {
         // The Linux backend says it with a desktop notification. Twice would be once too often.
-        assert_eq!(rig.rt.state.panel, Panel::Hidden);
+        assert!(!rig.rt.state.is_open());
         return;
     }
     assert_eq!(rig.rt.state.notice, Some(Notice::MayNotPressKeys));
@@ -856,23 +856,74 @@ fn a_clip_that_is_gone_or_edited_elsewhere_is_not_fetched_again() {
     }
 }
 
+/// The whole life of the panel, as [`Panel`] states it.
 #[test]
-fn a_flash_of_lost_focus_while_opening_does_not_close_the_shelf() {
+fn the_shelf_closes_when_asked_or_when_its_keyboard_is_taken_and_never_otherwise() {
     let (other, _) = abc();
     let mut rig = other.start();
-    let at = rig.other.clock.now_unix_ms() + 10_000;
-    rig.rt.update(move |s, tx| {
-        s.toggle_shelf_at(Some("token".to_owned()), at, tx);
-        assert!(s.is_open());
-        // A shortcut burst, a blur before focus ever came, and one just after it came.
-        s.toggle_shelf_at(None, at + 50, tx);
-        s.handle_focus_change_at(false, at + 60, tx);
-        s.handle_focus_change_at(true, at + 80, tx);
-        s.handle_focus_change_at(false, at + 100, tx);
-        assert!(s.is_open());
-        s.handle_focus_change_at(false, at + 600, tx);
-        assert!(!s.is_open(), "a real loss of focus closes it");
-    });
+    let mut step = |what: &str, now: Panel| {
+        rig.rt.update(|s, tx| match what {
+            "press" => s.toggle_shelf(None, tx),
+            "keyboard comes" => s.handle_focus_change(true, tx),
+            "keyboard goes" => s.handle_focus_change(false, tx),
+            other => panic!("{other}"),
+        });
+        assert_eq!(rig.rt.state.panel, now, "after {what}");
+    };
+    // News about the keyboard from before it was opened.
+    step("keyboard goes", Panel::Closed);
+    step("keyboard comes", Panel::Closed);
+
+    step("press", Panel::Opening);
+    step("keyboard goes", Panel::Opening);
+    step("keyboard comes", Panel::Open);
+    step("keyboard goes", Panel::Closed);
+
+    step("press", Panel::Opening);
+    step("keyboard comes", Panel::Open);
+    step("press", Panel::Closing);
+    step("keyboard comes", Panel::Closing);
+    step("keyboard goes", Panel::Closed);
+
+    // Opened again before the keyboard had gone. That loss is the old one.
+    step("press", Panel::Opening);
+    step("keyboard comes", Panel::Open);
+    step("press", Panel::Closing);
+    step("press", Panel::Opening);
+    step("keyboard goes", Panel::Opening);
+    step("keyboard comes", Panel::Open);
+    step("press", Panel::Closing);
+    step("keyboard goes", Panel::Closed);
+
+    // Where the keyboard never comes, a press still closes it.
+    step("press", Panel::Opening);
+    step("press", Panel::Closed);
+}
+
+#[test]
+fn a_command_repeated_by_a_held_key_toggles_once() {
+    let (other, _) = abc();
+    let mut rig = other.start();
+    let ask = |rig: &mut Rig, ms_ago: u64| {
+        let event = shelf_cli::ipc::ShelfNotifyEvent::ToggleShelf {
+            activation_token: None,
+            asked_ms_ago: ms_ago,
+        };
+        assert!(shelf_cli::ipc::notify_listener(
+            rig.other.dir.path(),
+            &event
+        ));
+        rig.settle();
+    };
+    ask(&mut rig, 0);
+    assert!(rig.rt.state.is_open());
+    // The first repeat arrives late on a busy machine, and says when it was asked for.
+    rig.other.clock.advance(700);
+    ask(&mut rig, 200);
+    assert!(rig.rt.state.is_open(), "still the same press");
+    rig.other.clock.advance(400);
+    ask(&mut rig, 0);
+    assert!(!rig.rt.state.is_open(), "a second press");
 }
 
 #[test]
@@ -906,11 +957,7 @@ fn a_screen_reader_hears_one_label_a_card_which_is_chosen_and_whether_switches_a
     assert_eq!(rig.rt.state.agent_policy.allow_read, !before);
     rig.press(Key::Escape);
     rig.press(Key::Escape);
-    assert_eq!(
-        rig.rt.state.panel,
-        Panel::Hidden,
-        "Escape goes back a step at a time"
-    );
+    assert!(!rig.rt.state.is_open(), "Escape goes back a step at a time");
 }
 
 /// Every scene at every size, theme and text size: nothing pressable off the edge or squashed, no
@@ -1026,7 +1073,7 @@ fn shelf_says_when_a_copy_was_too_large_to_keep_and_leaves_secrets_alone() {
     if !cfg!(target_os = "macos") {
         // A window shown now could take the keyboard, so it is said at the next open.
         rig.settle();
-        assert_eq!(rig.rt.state.panel, Panel::Hidden);
+        assert!(!rig.rt.state.is_open());
         rig.toggle();
     }
     rig.until("Shelf says so", |r| {

@@ -2,7 +2,7 @@
 //! and stdio MCP server (`mcp serve`).
 
 use std::io::{ErrorKind, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -278,20 +278,39 @@ fn read_stdin() -> Result<Vec<u8>, CmdError> {
 
 /// Shows or hides the running app, forwarding any compositor activation token
 /// (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`) so Wayland and X11 let it take focus.
+///
+/// With `--spawn`, an app that is not running is started first, and then asked the same way.
 fn toggle(data_dir: &Path, spawn_if_stopped: bool) -> Result<u8, CmdError> {
     let activation_token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
         .into_iter()
         .filter_map(|name| std::env::var(name).ok())
         .find(|token| !token.trim().is_empty());
-    if notify_listener(
-        data_dir,
-        &ShelfNotifyEvent::ToggleShelf { activation_token },
-    ) {
+    let ask = || {
+        let event = ShelfNotifyEvent::ToggleShelf {
+            activation_token: activation_token.clone(),
+            asked_ms_ago: asked_ms_ago(),
+        };
+        notify_listener(data_dir, &event)
+    };
+    if ask() {
         return print_json(&json!({ "toggled": true }));
     }
     if spawn_if_stopped {
-        spawn_desktop_app()?;
-        return print_json(&json!({ "toggled": false, "spawned": true }));
+        let deadline = SystemClock.now_unix_ms() + START_WITHIN_MS;
+        while SystemClock.now_unix_ms() < deadline {
+            // Again each time round: a copy that is just quitting still counts as running at first.
+            start_app()?;
+            for _ in 0..ASKS_PER_START {
+                if ask() {
+                    return print_json(&json!({ "toggled": true, "spawned": true }));
+                }
+                std::thread::park_timeout(Duration::from_millis(20));
+            }
+        }
+        return Err(CmdError::new(
+            WireErrorCode::Internal,
+            "the Shelf app was started but does not answer",
+        ));
     }
     Err(CmdError::new(
         WireErrorCode::Internal,
@@ -318,16 +337,36 @@ fn print(bytes: &[u8]) -> Result<u8, CmdError> {
     }
 }
 
+/// How long the app may take to listen once it has been started.
+const START_WITHIN_MS: u64 = 10_000;
+const ASKS_PER_START: u32 = if cfg!(target_os = "linux") { 50 } else { 500 };
+
+/// How long ago the desktop started this command, which is when its shortcut was pressed.
+fn asked_ms_ago() -> u64 {
+    #[cfg(target_os = "linux")]
+    return shelf_platform::linux::app::started_ms_ago().unwrap_or(0);
+    #[cfg(not(target_os = "linux"))]
+    0
+}
+
+/// On Linux only the desktop's service manager starts the app, so there is never a second one.
+#[cfg(target_os = "linux")]
+fn start_app() -> Result<(), CmdError> {
+    shelf_platform::linux::app::start()
+        .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))
+}
+
+#[cfg(not(target_os = "linux"))]
 #[expect(
     clippy::disallowed_methods,
     reason = "home(process): detached shelf-desktop launch requested explicitly via `shelf toggle --spawn`"
 )]
-fn spawn_desktop_app() -> Result<(), CmdError> {
+fn start_app() -> Result<(), CmdError> {
     let sibling = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("shelf-desktop")))
         .filter(|p| p.is_file());
-    let bin = sibling.unwrap_or_else(|| PathBuf::from("shelf-desktop"));
+    let bin = sibling.unwrap_or_else(|| "shelf-desktop".into());
     std::process::Command::new(bin)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
