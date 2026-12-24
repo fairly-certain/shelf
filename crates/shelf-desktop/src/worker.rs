@@ -522,7 +522,7 @@ fn handle_command(
                     WorkerEvent::QueryResult {
                         request_id,
                         items: page.items,
-                        total_active: page.total_active,
+                        total_active: store.count_items(None).unwrap_or(0),
                         now_ms: clock.now_unix_ms(),
                         thumb_bytes,
                         icon_bytes,
@@ -630,7 +630,7 @@ fn handle_command(
             }
         }
         WorkerCommand::DeleteItem { id } => {
-            if store.tombstone(id, clock).is_ok() {
+            if store.erase_item(id, clock).is_ok() {
                 if let Some(ref sb) = *sync {
                     sb.trigger_sync_now();
                 }

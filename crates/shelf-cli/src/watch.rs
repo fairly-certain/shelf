@@ -110,7 +110,7 @@ pub fn run_watch_loop(
                         Ok(IngestOutcome::SkippedByPrivacy) => {
                             stats.skipped_privacy += 1;
                         }
-                        Ok(IngestOutcome::Empty) | Err(_) => {}
+                        Ok(IngestOutcome::Empty | IngestOutcome::Unreadable { .. }) | Err(_) => {}
                     }
                 }
             }

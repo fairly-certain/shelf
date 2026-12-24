@@ -69,6 +69,7 @@ mod tests {
             search_text: cls.search_text,
             content_hash: blob_hash,
             source_app: agent.map(agent_source_app),
+            source_url: None,
             representations: vec![RepresentationMeta {
                 uti: "public.utf8-plain-text".into(),
                 mime: "text/plain".into(),
@@ -181,6 +182,7 @@ mod tests {
                 // Real captures hash every representation together, so this never equals a blob hash.
                 content_hash: hash_bytes(&large_hash.0),
                 source_app: None,
+                source_url: None,
                 representations: vec![RepresentationMeta {
                     uti: "public.png".into(),
                     mime: "image/png".into(),
@@ -287,7 +289,7 @@ mod tests {
             )
             .unwrap();
             let clock = FakeClock::new(1_766_586_010_000);
-            assert!(mac_store.tombstone(mac_code_id, &clock).unwrap());
+            assert!(mac_store.erase_item(mac_code_id, &clock).unwrap());
         }
         let catchup = node_linux.sync_now(None).await.unwrap();
         assert_eq!(catchup[0].pulled_applied, 1);
