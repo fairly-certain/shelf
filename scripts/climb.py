@@ -236,7 +236,7 @@ def collect(rounds: list[dict]) -> dict:
 def show(result: dict) -> None:
     old_from = result["compared_with"]
     print(
-        f"{result['area']} on {result['machine']}, {result['set']} history, "
+        f"{result['area']} on {result['machine']}, {result['set']}, "
         f"{result['rounds']} rounds, load {result['load'][0]:.1f} to {result['load'][1]:.1f}, "
         f"{result['answers_checked']} answers checked"
     )
@@ -264,8 +264,13 @@ def show(result: dict) -> None:
 def wakeups(pid: int) -> int:
     """Times the process has woken since it started."""
     if sys.platform == "darwin":
-        out = call("top", "-l", "1", "-pid", pid, "-stats", "pid,idlew")
-        return int(out.split()[-1].rstrip("+-"))
+        # Each wake is a context switch. `idlew` counts only those that woke a whole core.
+        out = call("top", "-l", "1", "-pid", pid, "-stats", "pid,csw")
+        rows = [line.split() for line in out.splitlines()]
+        counts = [row[1] for row in rows if row[:1] == [str(pid)]]
+        if not counts:
+            raise SystemExit(f"no process {pid}")
+        return int(counts[0].rstrip("+-"))
     total = 0
     for task in pathlib.Path(f"/proc/{pid}/task").iterdir():
         for line in (task / "status").read_text().splitlines():
