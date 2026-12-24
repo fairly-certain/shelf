@@ -66,7 +66,14 @@ impl LinuxClipboard {
         }
         let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
         let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+        let prefer_x11_bridge = should_prefer_x11_over_wl_clipboard(
+            std::env::var("WINIT_UNIX_BACKEND").ok().as_deref(),
+            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+        );
 
+        if prefer_x11_bridge && has_x11 && command_exists("xclip") {
+            return Ok(BackendKind::X11);
+        }
         if has_wayland && command_exists("wl-paste") && command_exists("wl-copy") {
             return Ok(BackendKind::Wayland);
         }
@@ -360,9 +367,37 @@ fn fnv1a_hash_str(s: &str) -> u64 {
     fingerprint_payload("meta", s.as_bytes())
 }
 
+/// On GNOME Wayland (which lacks `zwlr_data_control_manager_v1`), `wl-paste` creates a temporary
+/// surface that steals keyboard focus from the active window on every call. Preferring XWayland
+/// `xclip` on GNOME or explicit `WINIT_UNIX_BACKEND=x11` reads the exact same Mutter-bridged
+/// clipboard with zero focus stealing.
+fn should_prefer_x11_over_wl_clipboard(
+    winit_backend: Option<&str>,
+    xdg_current_desktop: Option<&str>,
+) -> bool {
+    if winit_backend.is_some_and(|b| b.eq_ignore_ascii_case("x11")) {
+        return true;
+    }
+    xdg_current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("gnome"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefers_x11_xclip_on_gnome_and_x11_backend_but_keeps_wayland_on_hyprland() {
+        assert!(should_prefer_x11_over_wl_clipboard(
+            None,
+            Some("ubuntu:GNOME")
+        ));
+        assert!(should_prefer_x11_over_wl_clipboard(
+            Some("x11"),
+            Some("Hyprland")
+        ));
+        assert!(!should_prefer_x11_over_wl_clipboard(None, Some("Hyprland")));
+        assert!(!should_prefer_x11_over_wl_clipboard(None, Some("KDE")));
+    }
 
     #[test]
     fn fingerprint_normalises_utf8_mime_aliases() {

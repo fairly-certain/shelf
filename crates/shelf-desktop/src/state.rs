@@ -177,8 +177,15 @@ impl ShelfState {
         }
     }
 
-    /// Called by Rune's `App::on_clipboard_change` strictly on the main AppKit thread.
+    /// Called by Rune's `App::on_clipboard_change` strictly on the main thread.
     pub(crate) fn capture_clipboard_on_main_thread(&mut self) {
+        // On Linux, never spawn a clipboard helper while Shelf itself is visible and focused:
+        // on compositors without data-control, `wl-paste` creates a temporary popup that steals
+        // focus from Shelf and bounces `on_focus(false)` back to us.
+        #[cfg(target_os = "linux")]
+        if self.visible {
+            return;
+        }
         if let Some(snap) = read_live_clipboard_on_main_thread()
             && let Some(ref worker) = self.worker
         {
@@ -385,9 +392,17 @@ impl ShelfState {
 
     pub(crate) fn handle_focus_change_at(&mut self, focused: bool, now_ms: u64, tx: &mut Tx) {
         if focused {
+            let first_focus_after_show = self.visible && !self.received_focus_since_show;
             if self.visible {
                 self.received_focus_since_show = true;
             }
+            // On Linux/XWayland, GNOME Mutter re-centers newly mapped windows; re-applying bottom
+            // docking on the first focus event after map snaps Shelf flush to the bottom edge.
+            #[cfg(target_os = "linux")]
+            if first_focus_after_show {
+                self.position_on_active_display();
+            }
+            let _ = first_focus_after_show;
             trace_lifecycle("focus gained");
             return;
         }

@@ -149,32 +149,38 @@ tmp_files+=("$tmp_cli")
 install -m 0755 "$CLI_BIN" "$tmp_cli"
 mv -f -- "$tmp_cli" "$BIN_DIR/shelf"
 
-# Guard against /opt/amdgpu libdrm shadowing system Mesa on Ubuntu hosts.
+# Install the desktop binary into `~/.local/share/shelf/shelf-desktop` behind a tiny wrapper at
+# `~/.local/bin/shelf-desktop` that:
+# 1. Guards against `/opt/amdgpu` libdrm shadowing system Mesa on Ubuntu hosts.
+# 2. Selects XWayland (`WINIT_UNIX_BACKEND=x11`) on GNOME sessions when DISPLAY is active so Shelf
+#    can dock flush to the bottom edge of the monitor and skip the taskbar cleanly.
 SYSTEM_LIB="/usr/lib/x86_64-linux-gnu"
-if [[ -d /opt/amdgpu && -f "$SYSTEM_LIB/libdrm_amdgpu.so.1" ]]; then
-  LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/shelf"
-  mkdir -p "$LIB_DIR"
-  tmp_bin="$(mktemp "$LIB_DIR/.shelf-desktop.tmp-XXXXXX")"
-  tmp_files+=("$tmp_bin")
-  install -m 0755 "$DESKTOP_BIN" "$tmp_bin"
-  mv -f -- "$tmp_bin" "$LIB_DIR/shelf-desktop"
+LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/shelf"
+mkdir -p "$LIB_DIR"
+tmp_bin="$(mktemp "$LIB_DIR/.shelf-desktop.tmp-XXXXXX")"
+tmp_files+=("$tmp_bin")
+install -m 0755 "$DESKTOP_BIN" "$tmp_bin"
+mv -f -- "$tmp_bin" "$LIB_DIR/shelf-desktop"
 
-  tmp_wrap="$(mktemp "$BIN_DIR/.shelf-desktop.tmp-XXXXXX")"
-  tmp_files+=("$tmp_wrap")
-  cat >"$tmp_wrap" <<EOF
+tmp_wrap="$(mktemp "$BIN_DIR/.shelf-desktop.tmp-XXXXXX")"
+tmp_files+=("$tmp_wrap")
+cat >"$tmp_wrap" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
-export LD_LIBRARY_PATH="${SYSTEM_LIB}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+if [[ -d /opt/amdgpu && -f "${SYSTEM_LIB}/libdrm_amdgpu.so.1" ]]; then
+  export LD_LIBRARY_PATH="${SYSTEM_LIB}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+fi
+if [[ -z "\${WINIT_UNIX_BACKEND:-}" && -n "\${DISPLAY:-}" ]]; then
+  case "\${XDG_CURRENT_DESKTOP:-}" in
+    *GNOME*|*gnome*)
+      export WINIT_UNIX_BACKEND=x11
+      ;;
+  esac
+fi
 exec "${LIB_DIR}/shelf-desktop" "\$@"
 EOF
-  chmod 0755 "$tmp_wrap"
-  mv -f -- "$tmp_wrap" "$BIN_DIR/shelf-desktop"
-else
-  tmp_bin="$(mktemp "$BIN_DIR/.shelf-desktop.tmp-XXXXXX")"
-  tmp_files+=("$tmp_bin")
-  install -m 0755 "$DESKTOP_BIN" "$tmp_bin"
-  mv -f -- "$tmp_bin" "$BIN_DIR/shelf-desktop"
-fi
+chmod 0755 "$tmp_wrap"
+mv -f -- "$tmp_wrap" "$BIN_DIR/shelf-desktop"
 
 # Install freedesktop desktop entry.
 DESKTOP_FILE="$APP_DIR/dev.fairlycertain.shelf.desktop"

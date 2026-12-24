@@ -79,6 +79,7 @@ fn main() {
     let opts = WindowOptions::launcher_panel()
         .visible(!start_hidden)
         .always_on_top(true)
+        .linux(|l| l.skip_taskbar(true))
         .macos(|m| {
             m.level(3)
                 .corner_radius(16.0)
