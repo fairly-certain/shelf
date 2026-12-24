@@ -24,5 +24,8 @@ shelf-sync.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
+[dev-dependencies]
+rusqlite.workspace = true
+
 [lints]
 workspace = true

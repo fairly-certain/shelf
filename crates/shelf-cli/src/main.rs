@@ -162,7 +162,8 @@ fn execute(
             "ticks": stats.ticks,
             "captures": stats.captures,
             "skipped_internal": stats.skipped_internal,
-            "skipped_privacy": stats.skipped_privacy
+            "skipped_privacy": stats.skipped_privacy,
+            "failed": stats.failed
         }));
     }
 
