@@ -27,11 +27,12 @@ pub fn apply_sync_op(
 
     match &op.kind {
         SyncOpKind::InsertItem { item } => {
-            if item.is_local_only {
+            if item.is_local_only || item.id != op.item_id {
                 return MergeOutcome::Ignored;
             }
             if let Some(existing) = current
                 && existing.deleted_at_ms.is_some()
+                && current_hlc.is_none()
                 && existing.updated_at_ms >= item.updated_at_ms
             {
                 return MergeOutcome::Ignored;

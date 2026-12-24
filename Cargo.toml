@@ -11,6 +11,7 @@ members = [
     "crates/shelf-core",
     "crates/shelf-store",
     "crates/shelf-platform",
+    "crates/shelf-sync",
     "crates/shelf-cli",
     "crates/shelf-migrate",
     "crates/shelf-desktop",
@@ -44,6 +45,7 @@ shelf-protocol = { path = "crates/shelf-protocol" }
 shelf-core = { path = "crates/shelf-core" }
 shelf-store = { path = "crates/shelf-store" }
 shelf-platform = { path = "crates/shelf-platform" }
+shelf-sync = { path = "crates/shelf-sync" }
 shelf-cli = { path = "crates/shelf-cli" }
 
 # Exact Rune rev shared with `somewhere-desktop` and `plugged-in-desktop` so Ohm's shared build
@@ -57,13 +59,17 @@ base64 = "0.23"
 blake3 = "1"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
+iroh = { version = "1.6", default-features = false, features = ["tls-aws-lc-rs"] }
 lzfse_rust = "0.2"
 plist = "1"
+postcard = { version = "1", features = ["alloc"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
 zstd = "0.13"
 
 [workspace.lints.rust]

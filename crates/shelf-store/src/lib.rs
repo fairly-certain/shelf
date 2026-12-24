@@ -10,7 +10,10 @@ pub mod ingest;
 use thiserror::Error;
 
 pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX};
-pub use db::{DedupeMode, SearchPage, ShelfStore, StoreConfig, StoreStats, default_data_dir};
+pub use db::{
+    DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, SearchPage, ShelfStore, StoreConfig,
+    StoreStats, SyncPeerRecord, default_data_dir,
+};
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };

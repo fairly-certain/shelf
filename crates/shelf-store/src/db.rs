@@ -6,7 +6,10 @@ use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
-use shelf_core::{AgentAction, AgentAuditEntry, AgentPolicy, Clock, ParsedQuery, PrivacyPolicy};
+use shelf_core::{
+    AgentAction, AgentAuditEntry, AgentPolicy, Clock, MergeOutcome, ParsedQuery, PrivacyPolicy,
+    apply_sync_op,
+};
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
     SourceAppMeta, SyncOp, SyncOpKind,
@@ -16,7 +19,7 @@ use crate::StoreError;
 use crate::blobs::BlobStore;
 
 /// Current SQLite schema revision.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 4;
 /// Settings key storing serialized [`AgentPolicy`].
 const SETTING_AGENT_POLICY: &str = "agent_policy";
 
@@ -91,6 +94,47 @@ pub enum DedupeMode {
 pub struct SearchPage {
     pub items: Vec<ClipItem>,
     pub total_active: u64,
+}
+
+/// Paired remote sync peer persisted in `sync_peers`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncPeerRecord {
+    /// Iroh Ed25519 endpoint identifier (canonical peer authentication identity).
+    pub endpoint_id: String,
+    /// Human-friendly peer label (e.g. `"macbook"`, `"actuallymaybe-linux"`).
+    pub name: String,
+    /// Direct socket addresses (`ip:port`) advertised by the peer (LAN / Tailscale).
+    pub addrs: Vec<String>,
+    /// Optional operator-owned custom relay URL.
+    pub relay_url: Option<String>,
+    /// Highest remote `sync_ops.seq` pulled from this peer.
+    pub last_pulled_seq: i64,
+    /// Highest local `sync_ops.seq` pushed to this peer.
+    pub last_pushed_seq: i64,
+    /// Last successful contact timestamp (Unix ms).
+    pub last_seen_ms: Option<u64>,
+    /// Pairing creation timestamp (Unix ms).
+    pub created_at_ms: u64,
+    /// When `true`, all incoming/outgoing connections with this peer are refused.
+    pub revoked: bool,
+}
+
+/// Outcome of applying a remote [`SyncOp`] via HLC reconciliation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteApplyOutcome {
+    /// Remote op inserted or updated local item state (without echoing a duplicate `sync_op`).
+    Applied,
+    /// Remote op was stale, duplicate, or refused (`is_local_only`).
+    Ignored,
+}
+
+/// Outcome of applying a batch of remote [`SyncOp`]s inside a single SQLite transaction.
+#[derive(Debug, Clone)]
+pub struct RemoteBatchOutcome {
+    pub applied: u32,
+    pub ignored: u32,
+    pub max_seq: i64,
+    pub applied_items: Vec<ClipItem>,
 }
 
 /// Aggregate storage diagnostics.
@@ -574,26 +618,239 @@ impl ShelfStore {
         Ok(changed > 0)
     }
 
-    /// Reads append-only `sync_ops` rows after `after_seq` for Phase 6 peer sync.
+    /// Reads append-only `sync_ops` rows after `after_seq` for Phase 7 peer sync.
     pub fn sync_ops_since(
         &self,
         after_seq: i64,
         limit: usize,
     ) -> Result<Vec<(i64, SyncOp)>, StoreError> {
+        self.sync_ops_for_peer_since(after_seq, None, limit)
+    }
+
+    /// Reads append-only `sync_ops` rows after `after_seq`, optionally skipping ops whose HLC
+    /// device matches `exclude_device` and defensively refusing any `is_local_only` item in SQL
+    /// and Rust so `LIMIT` is never starved by local-only rows.
+    pub fn sync_ops_for_peer_since(
+        &self,
+        after_seq: i64,
+        exclude_device: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(i64, SyncOp)>, StoreError> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, payload_json FROM sync_ops WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
+            "SELECT seq, payload_json
+             FROM sync_ops
+             WHERE seq > ?1
+               AND (?2 IS NULL OR hlc_device != ?2)
+               AND coalesce(json_extract(payload_json, '$.kind.item.is_local_only'), 0) = 0
+             ORDER BY seq ASC
+             LIMIT ?3",
         )?;
         let rows = stmt.query_map(
-            params![after_seq, i64::try_from(limit).unwrap_or(256)],
+            params![
+                after_seq,
+                exclude_device,
+                i64::try_from(limit).unwrap_or(256)
+            ],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
         )?;
         let mut out = Vec::new();
         for row in rows {
             let (seq, json) = row?;
             let op: SyncOp = serde_json::from_str(&json)?;
+            if matches!(&op.kind, SyncOpKind::InsertItem { item } if item.is_local_only) {
+                continue;
+            }
             out.push((seq, op));
         }
         Ok(out)
+    }
+
+    /// Returns the highest local `sync_ops.seq` (or `0` if empty).
+    pub fn latest_sync_seq(&self) -> Result<i64, StoreError> {
+        let max_seq: Option<i64> =
+            self.conn
+                .query_row("SELECT max(seq) FROM sync_ops", [], |r| r.get(0))?;
+        Ok(max_seq.unwrap_or(0))
+    }
+
+    /// Returns `true` if `hash` is referenced by at least one active, non-local-only item (defence
+    /// in depth so `FetchBlob` never serves blobs belonging to `is_local_only` or tombstoned rows).
+    pub fn is_blob_shareable(&self, hash: ContentHash) -> Result<bool, StoreError> {
+        let hex = hash.to_hex();
+        let found: i64 = self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM items
+                 WHERE is_local_only = 0
+                   AND deleted_at_ms IS NULL
+                   AND (
+                       content_hash = ?1
+                       OR EXISTS (
+                           SELECT 1 FROM json_each(representations_json)
+                           WHERE json_extract(value, '$.blob_hash') = ?1
+                       )
+                   )
+             )",
+            params![hex],
+            |r| r.get(0),
+        )?;
+        Ok(found != 0)
+    }
+
+    /// Reconciles a single remote [`SyncOp`] into local SQLite state using deterministic HLC
+    /// ordering without appending a duplicate `sync_ops` row (preventing peer echo loops).
+    pub fn apply_remote_sync_op(
+        &mut self,
+        op: &SyncOp,
+        clock: &dyn Clock,
+    ) -> Result<RemoteApplyOutcome, StoreError> {
+        let now = clock.now_unix_ms();
+        let tx = self.conn.transaction()?;
+        let outcome = apply_remote_sync_op_in_tx(&tx, op)?;
+        tx.commit()?;
+        self.hlc = self.hlc.merge(now, &op.hlc);
+        Ok(if outcome.is_some() {
+            RemoteApplyOutcome::Applied
+        } else {
+            RemoteApplyOutcome::Ignored
+        })
+    }
+
+    /// Reconciles a batch of remote `(seq, SyncOp)` pairs inside ONE SQLite transaction without
+    /// echoing duplicate `sync_ops` rows.
+    pub fn apply_remote_sync_ops_batch(
+        &mut self,
+        ops: &[(i64, SyncOp)],
+        clock: &dyn Clock,
+    ) -> Result<RemoteBatchOutcome, StoreError> {
+        let now = clock.now_unix_ms();
+        let tx = self.conn.transaction()?;
+        let mut applied = 0u32;
+        let mut ignored = 0u32;
+        let mut max_seq = 0i64;
+        let mut applied_items = Vec::new();
+        for (seq, op) in ops {
+            max_seq = max_seq.max(*seq);
+            match apply_remote_sync_op_in_tx(&tx, op)? {
+                Some(item) => {
+                    applied += 1;
+                    applied_items.push(item);
+                }
+                None => ignored += 1,
+            }
+        }
+        tx.commit()?;
+        for (_, op) in ops {
+            self.hlc = self.hlc.merge(now, &op.hlc);
+        }
+        Ok(RemoteBatchOutcome {
+            applied,
+            ignored,
+            max_seq,
+            applied_items,
+        })
+    }
+
+    /// Inserts or updates a paired peer in `sync_peers` (preserving existing cursors on update,
+    /// and resetting cursors when re-pairing a previously revoked peer).
+    pub fn upsert_sync_peer(&self, peer: &SyncPeerRecord) -> Result<(), StoreError> {
+        let addrs_json = serde_json::to_string(&peer.addrs)?;
+        self.conn.execute(
+            "INSERT INTO sync_peers (
+                endpoint_id, name, addrs_json, relay_url, last_pulled_seq, last_pushed_seq,
+                last_seen_ms, created_at_ms, revoked
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+             ON CONFLICT(endpoint_id) DO UPDATE SET
+                 name = excluded.name,
+                 addrs_json = excluded.addrs_json,
+                 relay_url = excluded.relay_url,
+                 last_pulled_seq = CASE WHEN sync_peers.revoked = 1 THEN 0 ELSE sync_peers.last_pulled_seq END,
+                 last_pushed_seq = CASE WHEN sync_peers.revoked = 1 THEN 0 ELSE sync_peers.last_pushed_seq END,
+                 last_seen_ms = CASE WHEN sync_peers.revoked = 1 THEN NULL ELSE sync_peers.last_seen_ms END,
+                 revoked = excluded.revoked",
+            params![
+                peer.endpoint_id,
+                peer.name,
+                addrs_json,
+                peer.relay_url,
+                peer.last_pulled_seq,
+                peer.last_pushed_seq,
+                peer.last_seen_ms.map(to_i64),
+                to_i64(peer.created_at_ms),
+                i64::from(peer.revoked),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Fetches a single peer record by `endpoint_id`.
+    pub fn get_sync_peer(&self, endpoint_id: &str) -> Result<Option<SyncPeerRecord>, StoreError> {
+        self.conn
+            .query_row(
+                "SELECT endpoint_id, name, addrs_json, relay_url, last_pulled_seq, last_pushed_seq,
+                        last_seen_ms, created_at_ms, revoked
+                 FROM sync_peers
+                 WHERE endpoint_id = ?1",
+                params![endpoint_id],
+                row_to_sync_peer,
+            )
+            .optional()
+            .map_err(StoreError::from)
+    }
+
+    /// Lists all peers in `sync_peers` (optionally including revoked peers).
+    pub fn list_sync_peers(
+        &self,
+        include_revoked: bool,
+    ) -> Result<Vec<SyncPeerRecord>, StoreError> {
+        let sql = if include_revoked {
+            "SELECT endpoint_id, name, addrs_json, relay_url, last_pulled_seq, last_pushed_seq,
+                    last_seen_ms, created_at_ms, revoked
+             FROM sync_peers
+             ORDER BY created_at_ms ASC"
+        } else {
+            "SELECT endpoint_id, name, addrs_json, relay_url, last_pulled_seq, last_pushed_seq,
+                    last_seen_ms, created_at_ms, revoked
+             FROM sync_peers
+             WHERE revoked = 0
+             ORDER BY created_at_ms ASC"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        let rows = stmt.query_map([], row_to_sync_peer)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Revokes a paired peer so all future incoming and outgoing sync connections are rejected.
+    pub fn revoke_sync_peer(&self, endpoint_id: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE sync_peers SET revoked = 1 WHERE endpoint_id = ?1 AND revoked = 0",
+            params![endpoint_id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Advances stored pull/push cursors and updates `last_seen_ms` for `endpoint_id`.
+    pub fn update_peer_cursors(
+        &self,
+        endpoint_id: &str,
+        last_pulled_seq: Option<i64>,
+        last_pushed_seq: Option<i64>,
+        last_seen_ms: u64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "UPDATE sync_peers SET
+                 last_pulled_seq = max(last_pulled_seq, coalesce(?1, last_pulled_seq)),
+                 last_pushed_seq = max(last_pushed_seq, coalesce(?2, last_pushed_seq)),
+                 last_seen_ms = ?3
+             WHERE endpoint_id = ?4",
+            params![
+                last_pulled_seq,
+                last_pushed_seq,
+                to_i64(last_seen_ms),
+                endpoint_id,
+            ],
+        )?;
+        Ok(())
     }
 
     /// Reads a JSON-encoded preference value from the `settings` table.
@@ -812,7 +1069,7 @@ fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
         )?;
     }
 
-    if current < SCHEMA_VERSION {
+    if current < 2 {
         conn.execute_batch(
             "BEGIN IMMEDIATE;
              CREATE TABLE IF NOT EXISTS agent_audit (
@@ -828,18 +1085,230 @@ fn migrate_schema(conn: &Connection) -> Result<(), StoreError> {
              COMMIT;",
         )?;
     }
+
+    if current < 3 {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE TABLE IF NOT EXISTS sync_peers (
+                 endpoint_id     TEXT PRIMARY KEY,
+                 name            TEXT NOT NULL,
+                 addrs_json      TEXT NOT NULL,
+                 relay_url       TEXT,
+                 last_pulled_seq INTEGER NOT NULL DEFAULT 0,
+                 last_pushed_seq INTEGER NOT NULL DEFAULT 0,
+                 last_seen_ms    INTEGER,
+                 created_at_ms   INTEGER NOT NULL,
+                 revoked         INTEGER NOT NULL DEFAULT 0
+             );
+
+             CREATE TABLE IF NOT EXISTS item_sync_state (
+                 item_id          TEXT PRIMARY KEY,
+                 last_hlc_wall    INTEGER NOT NULL,
+                 last_hlc_counter INTEGER NOT NULL,
+                 last_hlc_device  TEXT NOT NULL
+             );
+
+             PRAGMA user_version = 3;
+             COMMIT;",
+        )?;
+    }
+
+    if current < SCHEMA_VERSION {
+        conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             CREATE INDEX IF NOT EXISTS idx_sync_ops_hlc
+                 ON sync_ops (hlc_wall_ms DESC, hlc_counter DESC);
+             CREATE INDEX IF NOT EXISTS idx_item_sync_state_hlc
+                 ON item_sync_state (last_hlc_wall DESC, last_hlc_counter DESC);
+             CREATE INDEX IF NOT EXISTS idx_items_content_hash
+                 ON items (content_hash);
+             PRAGMA user_version = 4;
+             COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
-fn load_latest_hlc(conn: &Connection, device_id: &DeviceId) -> Result<Hlc, StoreError> {
-    let row: Option<(i64, i64)> = conn
+fn apply_remote_sync_op_in_tx(
+    tx: &Transaction<'_>,
+    op: &SyncOp,
+) -> Result<Option<ClipItem>, StoreError> {
+    if matches!(&op.kind, SyncOpKind::InsertItem { item } if item.is_local_only || item.id != op.item_id)
+    {
+        return Ok(None);
+    }
+
+    let id_str = op.item_id.to_string();
+    let existing = tx
         .query_row(
-            "SELECT hlc_wall_ms, hlc_counter FROM sync_ops ORDER BY seq DESC LIMIT 1",
+            "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
+                    i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
+                    i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
+                    i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
+             FROM items i
+             LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
+             WHERE i.id = ?1",
+            params![id_str],
+            row_to_clip_item,
+        )
+        .optional()?;
+
+    if existing.as_ref().is_some_and(|item| item.is_local_only) {
+        return Ok(None);
+    }
+
+    let existing_hlc: Option<Hlc> = tx
+        .query_row(
+            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device
+             FROM item_sync_state WHERE item_id = ?1",
+            params![id_str],
+            |r| {
+                Ok(Hlc::new(
+                    u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0),
+                    u16::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                    DeviceId::new(r.get::<_, String>(2)?),
+                ))
+            },
+        )
+        .optional()?;
+
+    // Record out-of-order tombstones in `item_sync_state` even before `InsertItem` arrives so a
+    // belated older `InsertItem` can never resurrect an already-deleted clip.
+    if existing.is_none() && matches!(&op.kind, SyncOpKind::TombstoneItem { .. }) {
+        if existing_hlc.as_ref().is_none_or(|cur| &op.hlc > cur) {
+            tx.execute(
+                "INSERT INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(item_id) DO UPDATE SET
+                     last_hlc_wall = excluded.last_hlc_wall,
+                     last_hlc_counter = excluded.last_hlc_counter,
+                     last_hlc_device = excluded.last_hlc_device",
+                params![
+                    id_str,
+                    to_i64(op.hlc.wall_ms),
+                    i64::from(op.hlc.counter),
+                    op.hlc.device_id.as_str(),
+                ],
+            )?;
+        }
+        return Ok(None);
+    }
+
+    let MergeOutcome::Updated(next) = apply_sync_op(existing.as_ref(), existing_hlc.as_ref(), op)
+    else {
+        return Ok(None);
+    };
+
+    if let Some(app) = &next.source_app {
+        upsert_app_in_conn(tx, app, next.updated_at_ms)?;
+    }
+
+    let details_json = serde_json::to_string(&next.details)?;
+    let reps_json = serde_json::to_string(&next.representations)?;
+    let source_bundle = next.source_app.as_ref().map(|a| a.bundle_id.as_str());
+    let source_name = next.source_app.as_ref().map_or("", |a| a.name.as_str());
+
+    if existing.is_some() {
+        tx.execute(
+            "UPDATE items SET
+                updated_at_ms = ?1,
+                kind = ?2,
+                details_json = ?3,
+                title = ?4,
+                preview_text = ?5,
+                search_text = ?6,
+                content_hash = ?7,
+                source_bundle_id = ?8,
+                source_name = ?9,
+                representations_json = ?10,
+                is_saved = ?11,
+                deleted_at_ms = ?12
+             WHERE id = ?13",
+            params![
+                to_i64(next.updated_at_ms),
+                next.kind.as_str(),
+                details_json,
+                next.title,
+                next.preview_text,
+                next.search_text,
+                next.content_hash.to_hex(),
+                source_bundle,
+                source_name,
+                reps_json,
+                i64::from(next.is_saved),
+                next.deleted_at_ms.map(to_i64),
+                id_str,
+            ],
+        )?;
+    } else {
+        tx.execute(
+            "INSERT INTO items (
+                id, created_at_ms, updated_at_ms, origin_device, kind, details_json, title,
+                preview_text, search_text, content_hash, source_bundle_id, source_name,
+                representations_json, is_saved, is_local_only, deleted_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, 0, ?15)",
+            params![
+                id_str,
+                to_i64(next.created_at_ms),
+                to_i64(next.updated_at_ms),
+                next.origin_device.as_str(),
+                next.kind.as_str(),
+                details_json,
+                next.title,
+                next.preview_text,
+                next.search_text,
+                next.content_hash.to_hex(),
+                source_bundle,
+                source_name,
+                reps_json,
+                i64::from(next.is_saved),
+                next.deleted_at_ms.map(to_i64),
+            ],
+        )?;
+    }
+
+    tx.execute(
+        "INSERT INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(item_id) DO UPDATE SET
+             last_hlc_wall = excluded.last_hlc_wall,
+             last_hlc_counter = excluded.last_hlc_counter,
+             last_hlc_device = excluded.last_hlc_device",
+        params![
+            id_str,
+            to_i64(op.hlc.wall_ms),
+            i64::from(op.hlc.counter),
+            op.hlc.device_id.as_str(),
+        ],
+    )?;
+
+    Ok(Some(*next))
+}
+
+fn load_latest_hlc(conn: &Connection, device_id: &DeviceId) -> Result<Hlc, StoreError> {
+    let op_row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT hlc_wall_ms, hlc_counter FROM sync_ops
+             ORDER BY hlc_wall_ms DESC, hlc_counter DESC LIMIT 1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    match row {
+    let state_row: Option<(i64, i64)> = conn
+        .query_row(
+            "SELECT last_hlc_wall, last_hlc_counter FROM item_sync_state
+             ORDER BY last_hlc_wall DESC, last_hlc_counter DESC LIMIT 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let best = match (op_row, state_row) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    match best {
         Some((wall, counter)) => Ok(Hlc::new(
             u64::try_from(wall).unwrap_or(0),
             u16::try_from(counter).unwrap_or(0),
@@ -966,6 +1435,23 @@ fn insert_item_no_op_in_tx(
     Ok((item.id, inserted == 0))
 }
 
+fn os_random_10_bytes(counter: u64) -> [u8; 10] {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u64(counter);
+    let a = h1.finish().to_be_bytes();
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u32(std::process::id());
+    h2.write_u64(counter.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let b = h2.finish().to_be_bytes();
+    let mut out = [0u8; 10];
+    out[..8].copy_from_slice(&a);
+    out[8..10].copy_from_slice(&b[..2]);
+    out
+}
+
 fn append_sync_op(
     tx: &Transaction<'_>,
     hlc: &mut Hlc,
@@ -974,12 +1460,13 @@ fn append_sync_op(
     item_id: ItemId,
     kind: &SyncOpKind,
 ) -> Result<(), StoreError> {
-    let next_hlc = hlc.tick(now_ms);
+    // Re-synchronise with the highest persisted HLC inside the write transaction so concurrent
+    // local processes (CLI + desktop) remain strictly monotonic without colliding.
+    let db_hlc = load_latest_hlc(tx, &hlc.device_id)?;
+    let merged = hlc.merge(now_ms, &db_hlc);
+    let next_hlc = merged.tick(now_ms);
     *op_counter = op_counter.wrapping_add(1);
-    let mut rand_bytes = [0u8; 10];
-    rand_bytes[..8].copy_from_slice(&op_counter.to_be_bytes());
-    rand_bytes[8..10].copy_from_slice(&next_hlc.counter.to_be_bytes());
-    let op_id = ItemId::from_unix_ms(next_hlc.wall_ms, rand_bytes);
+    let op_id = ItemId::from_unix_ms(next_hlc.wall_ms, os_random_10_bytes(*op_counter));
 
     let op = SyncOp {
         op_id,
@@ -1009,6 +1496,21 @@ fn append_sync_op(
             op_kind,
             payload_json,
             to_i64(now_ms),
+        ],
+    )?;
+
+    tx.execute(
+        "INSERT INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(item_id) DO UPDATE SET
+             last_hlc_wall = excluded.last_hlc_wall,
+             last_hlc_counter = excluded.last_hlc_counter,
+             last_hlc_device = excluded.last_hlc_device",
+        params![
+            item_id.to_string(),
+            to_i64(next_hlc.wall_ms),
+            i64::from(next_hlc.counter),
+            next_hlc.device_id.as_str(),
         ],
     )?;
 
@@ -1076,6 +1578,31 @@ fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
         is_saved: is_saved != 0,
         is_local_only: is_local_only != 0,
         deleted_at_ms: deleted_at_ms.and_then(|v| u64::try_from(v).ok()),
+    })
+}
+
+fn row_to_sync_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncPeerRecord> {
+    let endpoint_id: String = row.get(0)?;
+    let name: String = row.get(1)?;
+    let addrs_json: String = row.get(2)?;
+    let relay_url: Option<String> = row.get(3)?;
+    let last_pulled_seq: i64 = row.get(4)?;
+    let last_pushed_seq: i64 = row.get(5)?;
+    let last_seen_ms: Option<i64> = row.get(6)?;
+    let created_at_ms: i64 = row.get(7)?;
+    let revoked: i64 = row.get(8)?;
+    let addrs: Vec<String> = serde_json::from_str(&addrs_json).map_err(sql_conv_err)?;
+
+    Ok(SyncPeerRecord {
+        endpoint_id,
+        name,
+        addrs,
+        relay_url,
+        last_pulled_seq,
+        last_pushed_seq,
+        last_seen_ms: last_seen_ms.and_then(|v| u64::try_from(v).ok()),
+        created_at_ms: u64::try_from(created_at_ms).unwrap_or(0),
+        revoked: revoked != 0,
     })
 }
 
@@ -1299,5 +1826,119 @@ mod tests {
             p99_us < 15_000,
             "expected fast FTS5 search across 25k items (target < 5 ms; generous CI guard 15 ms), got {p99_us} us"
         );
+    }
+
+    #[test]
+    fn sync_peers_and_remote_merge_work_without_echo_loops() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+
+        let mut store_a = ShelfStore::open(
+            &StoreConfig::new(dir_a.path().to_path_buf()),
+            DeviceId::new("mac-a"),
+        )
+        .unwrap();
+        let mut store_b = ShelfStore::open(
+            &StoreConfig::new(dir_b.path().to_path_buf()),
+            DeviceId::new("linux-b"),
+        )
+        .unwrap();
+
+        let peer = SyncPeerRecord {
+            endpoint_id: "peer-linux-b".into(),
+            name: "maybe".into(),
+            addrs: vec!["192.168.0.50:47831".into()],
+            relay_url: None,
+            last_pulled_seq: 0,
+            last_pushed_seq: 0,
+            last_seen_ms: None,
+            created_at_ms: clock.now_unix_ms(),
+            revoked: false,
+        };
+        store_a.upsert_sync_peer(&peer).unwrap();
+        assert_eq!(store_a.list_sync_peers(false).unwrap().len(), 1);
+
+        // Insert normal item and local-only item on A.
+        let normal = make_text_item(
+            1,
+            clock.now_unix_ms(),
+            "hello cross-device sync",
+            Some(("dev.zed.Zed", "Zed")),
+            false,
+        );
+        let (id, _) = store_a
+            .insert_item(&normal, DedupeMode::BumpExisting, &clock)
+            .unwrap();
+        let secret = make_text_item(2, clock.advance(1_000), "secret-local-only", None, true);
+        store_a
+            .insert_item(&secret, DedupeMode::BumpExisting, &clock)
+            .unwrap();
+
+        let ops_from_a = store_a.sync_ops_for_peer_since(0, None, 100).unwrap();
+        assert_eq!(ops_from_a.len(), 1);
+
+        // Apply on B: item appears in FTS5 search AND sync_ops on B stays 0 (no echo loop).
+        let outcome = store_b
+            .apply_remote_sync_op(&ops_from_a[0].1, &clock)
+            .unwrap();
+        assert_eq!(outcome, RemoteApplyOutcome::Applied);
+        assert_eq!(store_b.latest_sync_seq().unwrap(), 0);
+        assert_eq!(
+            store_b
+                .search(&ParsedQuery::parse("cross-device"), 10, 0)
+                .unwrap()
+                .items
+                .len(),
+            1
+        );
+
+        // Re-applying identical op is idempotent (Ignored).
+        assert_eq!(
+            store_b
+                .apply_remote_sync_op(&ops_from_a[0].1, &clock)
+                .unwrap(),
+            RemoteApplyOutcome::Ignored
+        );
+
+        // Forged local-only remote op is strictly ignored.
+        let forged = SyncOp {
+            op_id: ItemId::from_unix_ms(clock.advance(500), [9; 10]),
+            hlc: Hlc::new(clock.now_unix_ms(), 1, DeviceId::new("mac-a")),
+            item_id: secret.id,
+            kind: SyncOpKind::InsertItem {
+                item: Box::new(secret),
+            },
+        };
+        assert_eq!(
+            store_b.apply_remote_sync_op(&forged, &clock).unwrap(),
+            RemoteApplyOutcome::Ignored
+        );
+
+        // Tombstone propagates cleanly.
+        clock.advance(1_000);
+        assert!(store_a.tombstone(id, &clock).unwrap());
+        let tomb_ops = store_a
+            .sync_ops_for_peer_since(ops_from_a[0].0, None, 100)
+            .unwrap();
+        assert_eq!(tomb_ops.len(), 1);
+        assert_eq!(
+            store_b
+                .apply_remote_sync_op(&tomb_ops[0].1, &clock)
+                .unwrap(),
+            RemoteApplyOutcome::Applied
+        );
+        assert!(
+            store_b
+                .search(&ParsedQuery::parse("cross-device"), 10, 0)
+                .unwrap()
+                .items
+                .is_empty()
+        );
+
+        // Revoking a peer removes it from active peers.
+        assert!(store_a.revoke_sync_peer("peer-linux-b").unwrap());
+        assert!(store_a.list_sync_peers(false).unwrap().is_empty());
+        assert_eq!(store_a.list_sync_peers(true).unwrap().len(), 1);
     }
 }
