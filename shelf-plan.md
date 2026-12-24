@@ -176,7 +176,7 @@ Any local agent on the machine should be able to inspect recent copies, pull a c
   - Mutually paired `macbook` (`192.168.0.12:47831` / Tailscale `100.92.224.39:47831`) ↔ `maybe-linux` (`192.168.0.65:47831` / Tailscale `100.77.124.101:47831`) over live `shelf.sock` without restarting either app.
   - Verified automatic background Linux → Mac clip sync (`<= 2 s`) and Mac → Linux tombstone propagation (`<= 1 s`), `0600` key permissions on both hosts, idle `30 MB` `phys_footprint` (`0.0%` CPU) on macOS, and `14.0 MB` memory (`14.8 MB` peak) on Linux `shelf.service`.
 
-### Phase 8: iOS & Android Companion Apps (`mobile/`) — Next
+### Phase 8: iOS & Android Companion Apps (`mobile/`) (Deferred, see [frontier-plan.md](frontier-plan.md) F7)
 - Add excluded `mobile/ffi` workspace (`shelf-app-ffi` via UniFFI) wrapping `shelf-protocol`, `shelf-core`, `shelf-store`, and `shelf-sync`.
 - Add `mobile/ios` (SwiftUI + Share Extension / Pasteboard bridge + Secure Enclave signer) and `mobile/android` (Kotlin + ClipboardManager / Quick Settings tile + Keystore StrongBox/TEE signer), mirroring `somewhere-desktop/mobile/`.
 - **Testable outcome**: Paired iPhone / Android device exchanges text, links, and lazy images with macOS and Linux Shelf instances end-to-end encrypted.
@@ -185,4 +185,9 @@ Any local agent on the machine should be able to inspect recent copies, pull a c
 
 ## 6. What's Next
 
-1. Proceed to **Phase 8** (`mobile/ffi` UniFFI + iOS SwiftUI + Android Kotlin companions) to bring sovereign E2EE Shelf sharing to iPhone and Android.
+Work continues in [frontier-plan.md](frontier-plan.md):
+
+1. **F0**: fix paste, delete, large-clip sync, Linux background capture and the slow open. Set MCP and the CLI up for every agent.
+2. **Five crude trials** that decide what gets built after that, including the first phone experiment.
+
+Phase 8 waits for that experiment. iOS and Android block background clipboard reads, so native apps come only if Shortcuts and a web page fall short.

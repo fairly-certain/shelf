@@ -8,7 +8,7 @@
 
 A clipboard manager keeps a longer list. Shelf keeps the thread. It has to *feel* like a hand: instant, where you are looking, never wrong. Feel earns daily use. The thread is why it is still worth having when Apple ships a good clipboard history.
 
-**This is a bet, and there is evidence against it.** 87% of clips with 30 days of follow-up were never touched again. Real copying fell from about 84 a day to 50 over the last three weeks, as more text moves through agents. A stronger agent may find most sources without us. What it can never recover is an observation nobody made: *this* paste came from *that* clip at that minute. So the record is cheap and safe to build. Every feature on top must beat an ordinary agent with a shell.
+**This is a bet, and there is evidence against it.** 87% of clips with 30 days of follow-up were never touched again. On the other side, volume more than doubled: a median of 55 clips a day over the year, 127 a day over the last 30 days. A stronger agent may find most sources without us. What it can never recover is an observation nobody made: *this* paste came from *that* clip at that minute. So the record is cheap and safe to build. Every feature on top must beat an ordinary agent with a shell.
 
 ## Where Shelf is today
 
@@ -26,7 +26,7 @@ A clipboard manager keeps a longer list. Shelf keeps the thread. It has to *feel
 | Several copied files paste as one | Both | Mac keeps the last, Linux the first |
 | `shelf sync pair` has no human step, policy check or audit row | Both | A tricked agent can quietly send every future clip elsewhere. Proved on a throwaway store |
 | Delete only hides | Both | Text stays in the row, index, log and blob, and reaches devices paired later. Proved |
-| MCP `out_path` and `file_path` take any path | Both | If an agent has it configured, it can read or overwrite your files. Proved. None on this Mac has it configured |
+| MCP `out_path` and `file_path` take any path | Both | A tricked agent could read or overwrite files through Shelf. Proved on a test folder. Fix before setting MCP up for every agent |
 | The merge rule does not converge (study, not re-read) | Both | Two machines can disagree for ever about a clip |
 | Imported history has no sync records | Both | Mac 23,140 clips, Linux 46 |
 | Only 60 clips are reachable for any query | Both | The rest needs a lucky search word |
@@ -34,15 +34,20 @@ A clipboard manager keeps a longer list. Shelf keeps the thread. It has to *feel
 
 **The old plan's speed and memory figures do not hold.** Hidden footprint moved between 46 and 219 MB today, against a claimed 28. Searching for "the" takes 26 ms, against a claimed worst of 3.6. Hotkey to first frame is an estimated 150 to 290 ms. Most of the cause is a few lines of Shelf.
 
+## The clipboard is the filter
+
+**If it reached the pasteboard, it is a clip.** Dictation from Hex, an agent's output and text you selected are all the same kind of thing: same list, same order, same search, same sync. Shelf shows which app a clip came from and never uses that to hide, demote or drop it. The one exception is the standard marker that password managers set themselves.
+
+So: no side lanes, no "looks dictated" rule, and no holding back text that looks like a key.
+
 ## What a year of use says
 
 23,095 clips, read as counts.
 
-- **A tool is flooding the list.** 64% of new clips in the last three weeks look like dictation and are almost never touched again. Hiding them moves "the thing I re-used was first" from 17% to 39%. The source is inferred. Check Hex first.
+- **Dictation is now a big part of use.** About 64% of new clips in the last three weeks look like Hex. They are clips like any other. A fuller list makes fast stepping, search and scrolling past 60 matter more.
 - **Recency is the ranker, for now.** Two learned models gained 0.3 to 0.4 points, which is noise. Frecency did worse, though true use counts did not survive the import.
 - **There are two jobs.** 64% of re-use is within an hour and 15% is after a month. 37% of re-uses sit below the tenth clip, at a median position of 934.
 - **Provenance is partly there already.** 10,398 clips (45%) carry a source address, 8,695 of them text. How many still open is unknown. Shelf uses it only when a clip has no text.
-- **Secrets are in there.** 41 clips hold near-certain vendor keys. None is marked.
 
 ## Tar pits and the bitter lesson
 
@@ -64,22 +69,18 @@ Being the only user removes market risk. It does not remove maintenance, securit
 
 ## This week
 
-### You, today
-1. **Encrypt the Time Machine disk, or exclude Shelf's folder and `~/Backups` from it.** macOS last recorded it as not encrypted. Both folders are included.
-2. **Pause sync** until F2. Live text already crosses, but large items paste wrongly, deletes leak and anyone can pair. Use `ssh` with `shelf get` meanwhile and count how often you reach for it.
-3. The Linux box shows no disk encryption. Decide on that before any history goes there.
-
-### F0. Stop the harm (local only)
+### F0. Fix what is wrong
+Sync stays on throughout. Its faults are fixed in place.
 - Select by clip, not position. Hold Return until its own query answers. Undo for delete.
 - Never paste a preview as content. Never paste after failed focus checks. Several files in, several files out.
 - Ask for the process ID only. Newest-first search, no needless counts, load past 60. Clipboard reads off the main thread.
-- Delete erases: row, index, log, blob, thumbnail. Old backups may keep it, and Shelf says so.
-- Recognisable keys never reach disk. One sweep of the 41.
+- Large clips sync: compare blob hashes in the same format, and test with clips made by real capture.
+- Delete erases on both machines: row, index, log, blob, thumbnail.
 - Pairing needs a click in the app.
-- Linux hears a copy with Shelf hidden: Rune's native watcher, one instance. Keep the password hint, which Rune's format list may hide.
-- Delete all nine MCP tools. `put` accepts binary. `get --out` will not overwrite.
+- Linux hears a copy with Shelf hidden, without bringing back the `wl-paste` focus loop fixed in `174b3c6`. Rune's X11 watcher is the first thing to try, since the app already runs under XWayland on GNOME.
+- **MCP and CLI set up for every agent** on both machines (Claude Code, Codex, OpenCode, Gemini, Amp, T3 Code), with one short skill. Before that: MCP writes exports only to Shelf's own folder, `put` accepts binary, `get --out` will not overwrite.
 
-**Passes when**, by script in a release build: a native Wayland copy raises the count with Shelf hidden; three files in, three out; a planted string is in no file under Shelf's folders after delete; no callback after the first frame exceeds 8 ms over 200 opens.
+**Passes when**, by script in a release build: a native Wayland copy raises the count with Shelf hidden; three files in, three out; a clip over 64 KiB arrives byte-identical on the other machine; each agent can read the latest clip and put one back; a planted string is in no file under Shelf's folders after delete; no callback after the first frame exceeds 8 ms over 200 opens.
 
 ### Five crude trials, a day each at most
 They decide the rest of the plan, so they come before the engine.
@@ -99,7 +100,6 @@ Then **one delusional idea every Friday**, from the list below. Keep, kill or re
 ### F1. Start the record
 - One event per copy, repeat copy, paste through Shelf, search, give-up and agent read: item, time, source, target, position shown, what was on screen. Kept in its own file, on this machine, erased by one command.
 - Never text around a selection, keystrokes, screenshots or window titles by default.
-- Origin on every clip: person, tool or agent. For dictation choose one: skip it, or keep it in a side lane. Not both.
 - `after:` and `before:` in search. "Yes, like that" runs in shadow from day one.
 
 **Passes when** 50 scripted actions give 50 correct rows. **Thread at risk if** under a quarter of copies have a recorded landing after two weeks.
@@ -108,10 +108,10 @@ Then **one delusional idea every Friday**, from the list below. Keep, kill or re
 - **Facts:** each copy as it happened, item structure intact, including "too large" and "timed out".
 - **State:** one clock per field: copied, starred, title, deleted, expires. Merges in any order. Syncing this record *is* the protocol, so old history moves with no migration and any machine can relay. Origin travels with the clip.
 - **Cache:** kind, preview, thumbnail, text, vectors, keyed by content, maker and version.
-- One writer, one change stream, nothing polls. Re-import from the Paste backup to recover multi-file grouping, then delete that backup.
+- One writer, one change stream, nothing polls. Re-import from the Paste backup to recover multi-file grouping.
 - The *live* clipboard stays with Plugged In, which already carries it. Shelf carries history.
 
-**Starts only if** the SSH fortnight shows you cross machines, the sweep is done, and Linux encryption is decided. **Passes when** three simulated devices always converge and the sets of eligible hashes match. **Stop and patch if** the store grows over 20%, the recent list passes 1 ms, or convergence needs special cases.
+**Passes when** three simulated devices always converge, and the Mac and Linux hold the same set of clips, imported history included. **Stop and patch if** the store grows over 20%, the recent list passes 1 ms, or convergence needs special cases.
 
 ### F3. The form, drawn once
 The strip is the wrong shape for the common job. The candidates are one object at two sizes, and both have working mocks.
@@ -120,7 +120,7 @@ The strip is the wrong shape for the common job. The candidates are one object a
 - Build it always drawn: rendered while hidden, thumbnails ready, search in memory on the same frame as the keystroke (first 60 hits in 0.005 ms, prototype).
 - Reduce Motion and Reduce Transparency are on on this Mac, so the still, opaque version is the main design.
 
-The re-use data puts 61 to 65% in the last ten, which leans towards the river first. The caret probe and two weeks of F1 decide. On Linux, plan for no caret position and no hold gesture.
+The re-use data puts 59 to 63% in the last ten, which leans towards the river first. The caret probe and two weeks of F1 decide. On Linux, plan for no caret position and no hold gesture.
 
 | Moment | Today | Target, p99 |
 |---|---|---|
@@ -133,11 +133,11 @@ The re-use data puts 61 to 65% in the last ten, which leans towards the river fi
 **Passes when** those numbers hold over 200 real opens, and the river beats a plain list on ten find-that-thing tasks. Then delete the strip.
 
 ### F4. Hand it over
-Six verbs: `put`, `get`, `find`, `wait`, `ask`, `why`. Short handles, one line per clip (330 tokens for twenty, against 3,785), real exit codes, one short skill for every agent.
+Six verbs, the same in the CLI and MCP and backed by one parser: `put`, `get`, `find`, `wait`, `ask`, `why`. They replace today's nine tools, and MCP moves to the current protocol revision. Short handles, one line per clip (330 tokens for twenty, against 3,785), real exit codes, one short skill for every agent.
 - Start with **`wait`** and one notification. **`ask`** is for what an agent cannot reach: your phone, a paper letter, a machine it has no access to, your opinion. Your next copy answers and one key releases it. One open ask at a time.
 - **`lend`** gives a rented or client box a narrow slot over SSH, with a stand-in `xclip` so image paste works today. Delete the stand-in when terminals support kitty's clipboard protocol.
 - **Receipts** are automatic: folder, commit, file hash, session, machine. `why` says whether a clip is stale.
-- Agents see 24 hours by default. That is a courtesy. Any program running as you can still read the file.
+- Agents can read the whole history. The existing switch in Settings turns that off.
 - `ask --pick`, ten results side by side, waits until ten real choices were slower in Finder.
 
 **Passes when** a week's hand tally shows it saved time and you answered more asks than you dismissed. Otherwise keep `wait` and drop the prompt.
@@ -183,7 +183,7 @@ The seam is the system clipboard, pipes and four rules: keep markers when relayi
 - **Somewhere:** pipe files to `shelf put`, once F0 lands binary input.
 - **Same Again:** test whether agents use Shelf well. The audit log helps but is not proof, since agents name themselves.
 - **Refused:** a shared identity or transport crate, Plugged In depending on Shelf, pushes into Shelf, `shelf://` item links.
-- **Cut:** client lanes. On one account they do not stop an agent with a shell. The real boundary is a separate account or machine, which is Somewhere's job. If client material matters, do not sync the work Mac's history to a personal box.
+- **Cut:** client lanes. On one account they do not stop an agent with a shell. The real boundary is a separate account or machine, which is Somewhere's job.
 
 ## Stop rules, 1 March 2027
 
@@ -198,4 +198,4 @@ Judged one at a time. Each stream stops alone.
 
 ## What's Next
 
-The three things under "You, today". Then F0 and the five trials.
+F0 and the five trials.
