@@ -1,6 +1,7 @@
 //! SQLite WAL + external-content FTS5 store, source-app cache, settings, and append-only
 //! `sync_ops` journal (designated `home(sqlite)` for workspace lints).
 
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -20,6 +21,7 @@ use crate::StoreError;
 use crate::blobs::{BlobStore, StagedFile};
 use crate::erase::is_erased;
 use crate::landing::{self, Landing};
+use crate::remote::heard_so_far;
 use crate::schema::{self, SCHEMA_VERSION, add_refs, free_recency};
 
 /// Settings key storing serialized [`AgentPolicy`].
@@ -764,10 +766,10 @@ impl ShelfStore {
     /// Returns all active image items whose `thumb_hash` is currently unset.
     pub fn list_images_missing_thumbs(&self) -> Result<Vec<ClipItem>, StoreError> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-             WHERE i.deleted_at_ms IS NULL
+            "{} WHERE i.deleted_at_ms IS NULL
                AND i.kind = 'image'
-               AND i.details_json LIKE '%\"thumb_hash\":null%'"
+               AND i.details_json LIKE '%\"thumb_hash\":null%'",
+            select_items()
         ))?;
         let rows = stmt.query_map([], row_to_clip_item)?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -1066,18 +1068,16 @@ fn insert_item_in_tx(
 ) -> Result<(ItemId, bool), StoreError> {
     let (stored_id, placed) = insert_item_no_op_in_tx(tx, item, mode)?;
     let op = match placed {
+        Placed::Known => None,
         _ if item.is_local_only => None,
-        Placed::New => Some(SyncOpKind::InsertItem {
-            item: Box::new(item.clone()),
-        }),
+        Placed::New => announcement(tx, stored_id)?,
         Placed::Bumped => {
             // Only the latest use counts, so the journal need not remember the others.
             tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind = 'used'")?
                 .execute(params![stored_id.to_string()])?;
             let at_ms = item.updated_at_ms;
-            Some(clip_or_change(tx, stored_id, SyncOpKind::Used { at_ms })?)
+            Some(announcement(tx, stored_id)?.unwrap_or(SyncOpKind::Used { at_ms }))
         }
-        Placed::Known => None,
     };
     if let Some(op) = op {
         append_sync_op(tx, device, clock.now_unix_ms(), stored_id, op)?;
@@ -1085,22 +1085,33 @@ fn insert_item_in_tx(
     Ok((stored_id, placed != Placed::New))
 }
 
-/// What to tell other devices about a change to a clip. Imported clips were never announced, so the
-/// first time one is used or starred the others need the whole clip.
-fn clip_or_change(
-    tx: &Transaction<'_>,
-    id: ItemId,
-    change: SyncOpKind,
-) -> Result<SyncOpKind, StoreError> {
+/// The whole clip, for a clip of this device that others have not been told of: a new one, or an
+/// imported one used or starred for the first time.
+///
+/// A clip from another device is never announced here. What is in the journal counts as captured on
+/// this machine, and its files may be read. Neither is one this build can read only in part, because
+/// the others would take what is left for all there is.
+fn announcement(tx: &Transaction<'_>, id: ItemId) -> Result<Option<SyncOpKind>, StoreError> {
     let id = id.to_string();
-    let announced: bool = tx
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM item_sync_state WHERE item_id = ?1)")?
-        .query_row(params![id], |r| r.get(0))?;
-    Ok(match read_item(tx, &id)? {
-        Some(item) if !announced => SyncOpKind::InsertItem {
+    let untold: Option<bool> = tx
+        .prepare_cached(
+            "SELECT NOT received AND NOT EXISTS (
+                 SELECT 1 FROM sync_ops WHERE item_id = ?1 AND op_kind = 'insert_item')
+             FROM items WHERE id = ?1",
+        )?
+        .query_row(params![id], |r| r.get(0))
+        .optional()?;
+    if untold != Some(true) {
+        return Ok(None);
+    }
+    let read = tx
+        .prepare_cached(&format!("{} WHERE i.id = ?1", select_items()))?
+        .query_row(params![id], read_row)?;
+    Ok(match read {
+        (item, true) => Some(SyncOpKind::InsertItem {
             item: Box::new(item),
-        },
-        _ => change,
+        }),
+        (_, false) => None,
     })
 }
 
@@ -1122,9 +1133,10 @@ fn insert_item_no_op_in_tx(
     if mode == DedupeMode::BumpExisting {
         let existing: Option<(i64, String, i64, String)> = tx
             .prepare_cached(
+                // The same path on another machine is another file.
                 "SELECT seq, id, updated_at_ms, representations_json FROM items
                  WHERE content_hash = ?1 AND kind = ?2 AND is_local_only = ?3
-                   AND deleted_at_ms IS NULL
+                   AND deleted_at_ms IS NULL AND NOT (received AND kind = 'file')
                  ORDER BY updated_at_ms DESC LIMIT 1",
             )?
             .query_row(
@@ -1164,14 +1176,25 @@ fn insert_item_no_op_in_tx(
     if known || is_erased(tx, &id)? {
         return Ok((item.id, Placed::Known));
     }
-    let seq = insert_item_row(tx, item)?;
+    let mut item = Cow::Borrowed(item);
+    if let Some(heard) = heard_so_far(tx, &id)? {
+        let item = item.to_mut();
+        item.is_saved = heard.star_or(item.is_saved);
+        item.updated_at_ms = item.updated_at_ms.max(heard.used_ms);
+    }
+    let seq = insert_item_row(tx, &item, false)?;
     add_refs(tx, seq, &item.representations, Some(&item.details))?;
     Ok((item.id, Placed::New))
 }
 
 /// Adds a row with its place in the order of use and its index entry, and returns its `seq`. Which
-/// files it needs is recorded separately, once they are known to be here.
-pub(crate) fn insert_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<i64, StoreError> {
+/// files it needs is recorded separately, once they are known to be here. `received` says that the
+/// clip came from another device, and is never taken from anything that device said.
+pub(crate) fn insert_item_row(
+    tx: &Transaction<'_>,
+    item: &ClipItem,
+    received: bool,
+) -> Result<i64, StoreError> {
     if let Some(app) = &item.source_app {
         upsert_app_in_conn(tx, app, item.updated_at_ms)?;
     }
@@ -1180,8 +1203,10 @@ pub(crate) fn insert_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<i
         "INSERT INTO items (
              id, created_at_ms, updated_at_ms, origin_device, kind, details_json, title,
              preview_text, search_text, content_hash, source_bundle_id, source_name,
-             representations_json, is_saved, is_local_only, deleted_at_ms, source_url, recency
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+             representations_json, is_saved, is_local_only, deleted_at_ms, source_url, recency,
+             received
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+             ?19)",
     )?
     .execute(params![
         item.id.to_string(),
@@ -1202,6 +1227,7 @@ pub(crate) fn insert_item_row(tx: &Transaction<'_>, item: &ClipItem) -> Result<i
         item.deleted_at_ms.map(to_i64),
         item.source_url,
         free_recency(tx, used)?,
+        received,
     ])?;
     Ok(tx.last_insert_rowid())
 }
@@ -1229,20 +1255,17 @@ fn set_saved_in_tx(
         )
         .optional()?;
     if is_local_only == Some(false) {
-        let op = clip_or_change(tx, id, SyncOpKind::SetSaved { is_saved })?;
+        let op = announcement(tx, id)?.unwrap_or(SyncOpKind::SetSaved { is_saved });
         append_sync_op(tx, device, clock.now_unix_ms(), id, op)?;
     }
     Ok(is_local_only.is_some())
 }
 
 pub(crate) fn read_item(conn: &Connection, id: &str) -> Result<Option<ClipItem>, StoreError> {
-    conn.prepare_cached(&format!(
-        "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-         WHERE i.id = ?1"
-    ))?
-    .query_row(params![id], row_to_clip_item)
-    .optional()
-    .map_err(StoreError::from)
+    conn.prepare_cached(&format!("{} WHERE i.id = ?1", select_items()))?
+        .query_row(params![id], row_to_clip_item)
+        .optional()
+        .map_err(StoreError::from)
 }
 
 pub(crate) fn item_seq(conn: &Connection, id: &str) -> Result<Option<i64>, StoreError> {
@@ -1343,9 +1366,21 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.created_at_ms, i.updated_at_ms, i
     i.source_bundle_id, a.name, a.accent_argb, a.icon_hash, i.representations_json, i.is_saved,
     i.is_local_only, i.deleted_at_ms, i.source_url";
 
+/// The start of a statement that reads whole clips with [`row_to_clip_item`].
+fn select_items() -> String {
+    format!(
+        "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id"
+    )
+}
+
 /// Reads a clip. A row that another version wrote, or that was damaged, is still a clip: whatever
 /// cannot be read is left out, and what is left is shown as plain text.
 pub(crate) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
+    Ok(read_row(row)?.0)
+}
+
+/// [`row_to_clip_item`], and whether all of the clip could be read.
+fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ClipItem, bool)> {
     let time = |i| -> rusqlite::Result<u64> {
         Ok(u64::try_from(row.get_ref(i)?.as_i64().unwrap_or(0)).unwrap_or(0))
     };
@@ -1360,6 +1395,11 @@ pub(crate) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip
     let search_text = lossy_text(row, 8)?;
     let details: Option<ItemDetails> = serde_json::from_str(&lossy_text(row, 5)?).ok();
     let kind = ContentKind::from_str(&lossy_text(row, 4)?).ok();
+    let hash = ContentHash::from_str(&content_hash).ok();
+    let representations_json = lossy_text(row, 14)?;
+    let representations: Option<Vec<RepresentationMeta>> =
+        serde_json::from_str(&representations_json).ok();
+    let whole = kind.is_some() && details.is_some() && hash.is_some() && representations.is_some();
     let (kind, details) = match (kind, details) {
         (Some(kind), Some(details)) => (kind, details),
         (None, Some(details)) => (details.kind(), details),
@@ -1368,23 +1408,18 @@ pub(crate) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip
             ItemDetails::Text(plain_meta(&search_text)),
         ),
     };
-    let representations = lossy_text(row, 14)?;
-    let representations = serde_json::from_str(&representations).unwrap_or_else(|_| {
+    let representations = representations.unwrap_or_else(|| {
         let each: Vec<serde_json::Value> =
-            serde_json::from_str(&representations).unwrap_or_default();
+            serde_json::from_str(&representations_json).unwrap_or_default();
         each.into_iter()
             .filter_map(|rep| serde_json::from_value(rep).ok())
             .collect()
     });
     let app_name = optional(11)?;
 
-    Ok(ClipItem {
+    let item = ClipItem {
         // Digests stand in for an ID or hash that cannot be read, so that two such clips differ.
-        id: ItemId::from_str(&id).unwrap_or_else(|_| {
-            let mut bytes = [0; 16];
-            bytes.copy_from_slice(&hash_bytes(id.as_bytes()).0[..16]);
-            ItemId(bytes)
-        }),
+        id: item_id_or_digest(&id),
         created_at_ms: time(1)?,
         updated_at_ms: time(2)?,
         origin_device: DeviceId::new(lossy_text(row, 3)?),
@@ -1393,8 +1428,7 @@ pub(crate) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip
         title: optional(6)?,
         preview_text: lossy_text(row, 7)?,
         search_text,
-        content_hash: ContentHash::from_str(&content_hash)
-            .unwrap_or_else(|_| hash_bytes(content_hash.as_bytes())),
+        content_hash: hash.unwrap_or_else(|| hash_bytes(content_hash.as_bytes())),
         source_app: optional(10)?.map(|bundle_id| SourceAppMeta {
             name: app_name.unwrap_or_else(|| bundle_id.clone()),
             bundle_id,
@@ -1415,6 +1449,16 @@ pub(crate) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Clip
             ValueRef::Null => None,
             _ => Some(time(17)?),
         },
+    };
+    Ok((item, whole))
+}
+
+/// The ID in `text`, or one made from it when it is not an ID.
+pub(crate) fn item_id_or_digest(text: &str) -> ItemId {
+    text.parse().unwrap_or_else(|_| {
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&hash_bytes(text.as_bytes()).0[..16]);
+        ItemId(bytes)
     })
 }
 

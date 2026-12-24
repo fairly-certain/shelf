@@ -3,7 +3,7 @@
 //! Naming a file gives a peer nothing. A received clip is recorded as needing a file, and may pass
 //! it on, only once that file's bytes arrived for that clip or the same content was captured here.
 
-use rusqlite::{OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use shelf_core::{Clock, Marks};
 use shelf_protocol::{ClipItem, DeviceId, Hlc, RepresentationMeta, SyncOp, SyncOpKind};
 
@@ -103,8 +103,7 @@ fn apply_in_tx(
             }
             return Ok(erased);
         }
-        // What was captured here is already here. Paths in a clip that says otherwise would be taken
-        // for files on this machine.
+        // What was captured here is already here.
         SyncOpKind::InsertItem { item }
             if item.is_local_only
                 || item.id != op.item_id
@@ -117,20 +116,7 @@ fn apply_in_tx(
         _ => {}
     }
 
-    let mut marks = tx
-        .prepare_cached(
-            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device, early_saved, early_used_ms
-             FROM item_sync_state WHERE item_id = ?1",
-        )?
-        .query_row(params![id], |r| {
-            Ok(Marks {
-                saved_at: Hlc::new(r.get(0)?, r.get(1)?, DeviceId::new(r.get::<_, String>(2)?)),
-                is_saved: r.get(3)?,
-                used_ms: r.get(4)?,
-            })
-        })
-        .optional()?
-        .unwrap_or_default();
+    let mut marks = heard_so_far(tx, &id)?.unwrap_or_default();
     if let Some((_, _, is_saved, used_ms)) = row {
         marks.is_saved = is_saved;
         marks.used_ms = used_ms;
@@ -165,6 +151,7 @@ fn apply_in_tx(
         }
         (None, SyncOpKind::InsertItem { item }) => {
             let mut item = ClipItem::clone(item);
+            item.kind = item.details.kind();
             item.is_saved = marks.is_saved;
             item.updated_at_ms = marks.used_ms;
             item.created_at_ms = item.created_at_ms.min(marks.used_ms);
@@ -177,12 +164,30 @@ fn apply_in_tx(
             if let Some(app) = &mut item.source_app {
                 app.icon_hash = None;
             }
-            insert_item_row(tx, &item)?;
+            insert_item_row(tx, &item, true)?;
             Ok(true)
         }
         // Kept until the clip itself arrives.
         (None, _) => Ok(false),
     }
+}
+
+/// What was said about a clip so far. The clip's own row counts for more once there is one, except
+/// for which edit decided the star.
+pub(crate) fn heard_so_far(conn: &Connection, id: &str) -> Result<Option<Marks>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device, early_saved, early_used_ms
+             FROM item_sync_state WHERE item_id = ?1",
+        )?
+        .query_row(params![id], |r| {
+            Ok(Marks {
+                saved_at: Hlc::new(r.get(0)?, r.get(1)?, DeviceId::new(r.get::<_, String>(2)?)),
+                is_saved: r.get(3)?,
+                used_ms: r.get(4)?,
+            })
+        })
+        .optional()?)
 }
 
 /// Records which files of a received clip are among `arrived`, and returns the ones it still lacks.

@@ -36,6 +36,16 @@ impl Default for Marks {
 }
 
 impl Marks {
+    /// The star, or `unheard` when nobody has said anything about it yet.
+    #[must_use]
+    pub fn star_or(&self, unheard: bool) -> bool {
+        if self.saved_at == Self::default().saved_at {
+            unheard
+        } else {
+            self.is_saved
+        }
+    }
+
     /// Takes in one operation, heard at `now_ms`. The result is the same for any order and any
     /// number of repeats. Returns whether anything changed.
     ///

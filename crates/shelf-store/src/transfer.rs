@@ -146,14 +146,16 @@ impl ShelfStore {
             .collect()
     }
 
+    /// Whether the clip was captured or imported on this device, so that its paths lead to files here.
     fn was_copied_here(&self, item: &ClipItem) -> bool {
-        item.origin_device == self.device_id
-            || item.origin_device.as_str() == LEGACY_ORIGIN
-            || matches!(self.captured_here(item.id), Ok(Some(_)))
+        self.conn
+            .prepare_cached("SELECT NOT received FROM items WHERE id = ?1")
+            .and_then(|mut stmt| stmt.query_row(params![item.id.to_string()], |r| r.get(0)))
+            .unwrap_or(false)
     }
 
-    /// The clip exactly as this device captured it. Only local captures are ever journalled, so a
-    /// peer cannot forge or rewrite this.
+    /// The clip exactly as this device captured it, once other devices were told of it. Clips they
+    /// sent are never journalled, so a peer cannot forge or rewrite this.
     fn captured_here(&self, id: ItemId) -> Result<Option<ClipItem>, StoreError> {
         let payload: Option<String> = self
             .conn

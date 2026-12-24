@@ -744,6 +744,11 @@ pub(crate) fn collect_outgoing_batch(
             for rep in item.representations.iter().filter(|rep| {
                 rep.byte_size <= EAGER_MAX_BYTES && !seen_blobs.contains(&rep.blob_hash)
             }) {
+                // The clip names this content. Whether it may pass it on is for the store to say.
+                let part = ContentPart::Blob(rep.blob_hash);
+                if store.grant(op.item_id, part)?.is_err() {
+                    continue;
+                }
                 let size = usize::try_from(rep.byte_size).unwrap_or(usize::MAX);
                 match budget.checked_sub(size.saturating_add(40)) {
                     Some(left) => {

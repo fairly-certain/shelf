@@ -12,7 +12,8 @@ use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
-use crate::db::{lossy_text, migrate_schema};
+use crate::db::{item_id_or_digest, lossy_text, migrate_schema};
+use crate::transfer::LEGACY_ORIGIN;
 
 /// Schema revision this build writes.
 pub(crate) const SCHEMA_VERSION: i64 = 6;
@@ -79,6 +80,8 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
 
          ALTER TABLE items ADD COLUMN recency INTEGER;
          ALTER TABLE items ADD COLUMN source_url TEXT;
+         -- Whether the clip came from another device. Its paths then say nothing about files here.
+         ALTER TABLE items ADD COLUMN received INTEGER NOT NULL DEFAULT 0;
 
          -- Holds everything a filter looks at, so skipping clips never reads their text.
          CREATE INDEX idx_items_recency ON items
@@ -173,12 +176,33 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut read =
-        tx.prepare("SELECT representations_json, details_json FROM items WHERE seq = ?1")?;
-    let mut write = tx.prepare("UPDATE items SET recency = ?1, source_url = ?2 WHERE seq = ?3")?;
+        tx.prepare("SELECT representations_json, details_json, id FROM items WHERE seq = ?1")?;
+    // Older versions journalled every clip captured here, and wrote `item_sync_state` for every clip
+    // that came from elsewhere. Imported clips have neither until they are starred.
+    let mut write = tx.prepare(
+        "UPDATE items SET recency = ?1, source_url = ?2, received = NOT is_local_only
+             AND EXISTS (SELECT 1 FROM item_sync_state s WHERE s.item_id = items.id)
+             AND NOT EXISTS (SELECT 1 FROM sync_ops o
+                 WHERE o.item_id = items.id AND (o.op_kind = 'insert_item' OR origin_device = ?4))
+         WHERE seq = ?3",
+    )?;
+    let mut rename = [
+        tx.prepare("UPDATE OR IGNORE items SET id = ?1 WHERE id = ?2")?,
+        tx.prepare("UPDATE OR IGNORE item_sync_state SET item_id = ?1 WHERE item_id = ?2")?,
+        tx.prepare("UPDATE sync_ops SET item_id = ?1 WHERE item_id = ?2")?,
+    ];
     let mut last = i64::MIN;
     for (seq, updated_at_ms) in rows {
-        let (reps_json, details_json) =
-            read.query_row(params![seq], |r| Ok((lossy_text(r, 0)?, lossy_text(r, 1)?)))?;
+        let (reps_json, details_json, id) = read.query_row(params![seq], |r| {
+            Ok((lossy_text(r, 0)?, lossy_text(r, 1)?, lossy_text(r, 2)?))
+        })?;
+        // A clip whose ID cannot be read is known by another from now on, so it can be deleted.
+        let readable_id = item_id_or_digest(&id).to_string();
+        if readable_id != id {
+            for table in &mut rename {
+                table.execute(params![readable_id, id])?;
+            }
+        }
         let reps: Result<Vec<RepresentationMeta>, _> = serde_json::from_str(&reps_json);
         let details: Result<ItemDetails, _> = serde_json::from_str(&details_json);
         // A row this build cannot read keeps its place, its text and every file it names.
@@ -201,7 +225,7 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
             .and_then(|rep| blobs.get_blob(rep.blob_hash).ok().flatten())
             .and_then(|bytes| source_url_from_bytes(&bytes));
         last = free_recency(tx, updated_at_ms.max(last.saturating_add(1)))?;
-        write.execute(params![last, source_url, seq])?;
+        write.execute(params![last, source_url, seq, LEGACY_ORIGIN])?;
         add_refs(tx, seq, &reps, details.as_ref())?;
     }
     Ok(())
@@ -294,7 +318,7 @@ mod tests {
     use super::*;
     use crate::{ShelfStore, StoreConfig};
     use shelf_core::{FakeClock, ParsedQuery, classify_text, hash_bytes};
-    use shelf_protocol::{DeviceId, ImageFormat, ImageMeta, ItemId};
+    use shelf_protocol::{DeviceId, Hlc, ImageFormat, ImageMeta, ItemId, SyncOp, SyncOpKind};
 
     const CANARY: &str = "zebrafinch7731";
 
@@ -632,11 +656,13 @@ mod tests {
             [],
         )
         .unwrap();
+        set(14, "id", "not an id");
         conn.execute(
             "INSERT INTO sync_ops (op_id, hlc_wall_ms, hlc_counter, hlc_device, item_id, op_kind,
                  payload_json, created_at_ms)
              VALUES ('x', 1, 1, 'mac', 'x', 'new_kind', '{', 1),
-                    ('y', 1, 1, 'mac', 'y', 'new_kind', '{\"op\":1}', 1)",
+                    ('y', 1, 1, 'mac', 'y', 'new_kind', '{\"op\":1}', 1),
+                    ('z', 1, 1, 'mac', 'not an id', 'insert_item', '{\"text\":1}', 1)",
             [],
         )
         .unwrap();
@@ -646,7 +672,7 @@ mod tests {
         let all = store.search(&ParsedQuery::default(), 100, 0).unwrap().items;
         assert_eq!(all.len(), 39);
         let clock = FakeClock::new(1_766_586_000_000);
-        for seq in 10..14 {
+        for seq in 10..15 {
             let id: String = store
                 .conn
                 .query_row("SELECT id FROM items WHERE seq = ?1", [seq], |r| r.get(0))
@@ -657,24 +683,117 @@ mod tests {
             let found = store.search(&ParsedQuery::parse(&format!("{}", seq - 1)), 50, 0);
             assert!(found.unwrap().items.contains(item));
         }
-        // What cannot be read is not sent, and does not stop what can be.
-        store.set_saved(all[0].id, true, &clock).unwrap();
-        assert_eq!(store.sync_ops_since(0, 10).unwrap().len(), 1);
-
-        let erase = |store: &mut ShelfStore, seq: i64| {
+        // What cannot be read is not sent, and does not stop what can be. A clip read only in part is
+        // not passed off as the whole one.
+        let id_of = |store: &ShelfStore, seq: i64| -> ItemId {
             let id: String = store
                 .conn
                 .query_row("SELECT id FROM items WHERE seq = ?1", [seq], |r| r.get(0))
                 .unwrap();
-            let report = store.erase_item(id.parse().unwrap(), &clock).unwrap();
+            id.parse().unwrap()
+        };
+        for seq in [10, 11, 12, 13, 30] {
+            let id = id_of(&store, seq);
+            assert!(store.set_saved(id, true, &clock).unwrap());
+            let last = store.sync_ops_since(0, 10).unwrap().pop().unwrap().1;
+            assert_eq!(last.item_id, id);
+            let announced = matches!(last.kind, SyncOpKind::InsertItem { .. });
+            assert_eq!(announced, seq == 30, "{seq}");
+        }
+
+        let erase = |store: &mut ShelfStore, seq: i64| {
+            let report = store.erase_item(id_of(store, seq), &clock).unwrap();
             assert_eq!((report.erased, report.unfinished), (1, None));
         };
+        let journalled = |store: &ShelfStore| -> i64 {
+            let sql = "SELECT count(*) FROM sync_ops WHERE payload_json LIKE '%text%'";
+            store.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        let before = journalled(&store);
+        erase(&mut store, 14);
+        assert_eq!(journalled(&store), before - 1);
         for (i, hash) in shared.into_iter().enumerate() {
             erase(&mut store, 20 + i as i64);
             assert!(store.blobs().has_blob(hash), "{i}");
             erase(&mut store, 10 + i as i64);
             assert!(!store.blobs().has_blob(hash), "{i}");
         }
+    }
+
+    /// Schema 4 kept nothing that says outright where a clip came from.
+    #[test]
+    fn an_upgraded_store_knows_which_clips_came_from_another_device() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        build_v4(dirs[0].path(), 20);
+        let conn = raw(dirs[0].path());
+        let id_of = |seq: i64| -> ItemId {
+            let sql = "SELECT id FROM items WHERE seq = ?1";
+            let id: String = conn.query_row(sql, [seq], |r| r.get(0)).unwrap();
+            id.parse().unwrap()
+        };
+        let state = |seq: i64, origin: &str, by: &str| {
+            let id = id_of(seq).to_string();
+            conn.execute(
+                "UPDATE items SET origin_device = ?1 WHERE seq = ?2",
+                params![origin, seq],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO item_sync_state VALUES (?1, 9, 0, ?2)",
+                params![id, by],
+            )
+            .unwrap();
+        };
+        let star = |seq: i64| {
+            let op = SyncOp {
+                op_id: ItemId::from_unix_ms(9, [seq as u8; 10]),
+                hlc: Hlc::new(9, 0, DeviceId::new("mac")),
+                item_id: id_of(seq),
+                kind: SyncOpKind::SetSaved { is_saved: true },
+            };
+            conn.execute(
+                "INSERT INTO sync_ops (op_id, hlc_wall_ms, hlc_counter, hlc_device, item_id,
+                     op_kind, payload_json, created_at_ms)
+                 VALUES (?1, 9, 0, 'mac', ?2, 'set_saved', ?3, 9)",
+                params![
+                    op.op_id.to_string(),
+                    op.item_id.to_string(),
+                    serde_json::to_string(&op).unwrap()
+                ],
+            )
+            .unwrap();
+        };
+        // Imported and then starred here, received, and received and then starred here.
+        state(10, LEGACY_ORIGIN, "mac");
+        star(10);
+        state(12, "linux:1", "linux:1");
+        state(13, "linux:1", "mac");
+        star(13);
+        // Received from a machine that went by the same name as this one.
+        state(14, LEGACY_ORIGIN, "mac:2");
+        let ids = [10, 12, 13, 14].map(id_of);
+        drop(conn);
+
+        let mut store = open(dirs[0].path());
+        let clock = FakeClock::new(1_766_586_000_000);
+        for id in ids {
+            store.set_saved(id, false, &clock).unwrap();
+            store.set_saved(id, true, &clock).unwrap();
+        }
+        let ops = store.sync_ops_since(0, 100).unwrap();
+        let announced: Vec<ItemId> = ops
+            .iter()
+            .filter(|(_, op)| matches!(op.kind, SyncOpKind::InsertItem { .. }))
+            .map(|(_, op)| op.item_id)
+            .collect();
+        assert_eq!(announced, [ids[0]]);
+        let config = StoreConfig::new(dirs[1].path().to_path_buf());
+        let mut other = ShelfStore::open(&config, DeviceId::new("linux")).unwrap();
+        other
+            .apply_remote_sync_ops_batch(&ops, &[], &clock)
+            .unwrap();
+        let there = other.get_item(ids[0]).unwrap();
+        assert!(there.is_some_and(|item| item.is_saved));
     }
 
     #[test]
