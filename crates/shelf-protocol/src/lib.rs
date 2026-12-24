@@ -151,38 +151,34 @@ impl Hlc {
     #[must_use]
     pub fn tick(&self, now_ms: u64) -> Self {
         if now_ms > self.wall_ms {
-            Self {
-                wall_ms: now_ms,
-                counter: 0,
-                device_id: self.device_id.clone(),
-            }
+            Self::new(now_ms, 0, self.device_id.clone())
         } else {
-            Self {
-                wall_ms: self.wall_ms,
-                counter: self.counter.saturating_add(1),
-                device_id: self.device_id.clone(),
-            }
+            self.after(self.counter)
         }
     }
 
     /// Merges a received remote HLC with the local clock at `now_ms`.
     #[must_use]
     pub fn merge(&self, now_ms: u64, remote: &Self) -> Self {
-        let max_wall = now_ms.max(self.wall_ms).max(remote.wall_ms);
-        let counter = if max_wall == self.wall_ms && max_wall == remote.wall_ms {
-            self.counter.max(remote.counter).saturating_add(1)
-        } else if max_wall == self.wall_ms {
-            self.counter.saturating_add(1)
-        } else if max_wall == remote.wall_ms {
-            remote.counter.saturating_add(1)
-        } else {
-            0
-        };
-        Self {
-            wall_ms: max_wall,
-            counter,
-            device_id: self.device_id.clone(),
+        let latest = self.wall_ms.max(remote.wall_ms);
+        if now_ms > latest {
+            return Self::new(now_ms, 0, self.device_id.clone());
         }
+        let used = [self, remote]
+            .into_iter()
+            .filter(|clock| clock.wall_ms == latest)
+            .map(|clock| clock.counter);
+        Self::new(latest, 0, self.device_id.clone()).after(used.max().unwrap_or(0))
+    }
+
+    /// The next reading in the same millisecond, or in the one after it when the counter is full:
+    /// two events must never get the same reading, or one of them is ignored elsewhere.
+    fn after(&self, counter: u16) -> Self {
+        let (wall_ms, counter) = match counter.checked_add(1) {
+            Some(next) => (self.wall_ms, next),
+            None => (self.wall_ms.saturating_add(1), 0),
+        };
+        Self::new(wall_ms, counter, self.device_id.clone())
     }
 }
 
@@ -779,6 +775,10 @@ mod tests {
         assert_eq!(merged.counter, 6);
         assert!(merged > remote);
         assert!(merged > c2);
+
+        let full = Hlc::new(1000, u16::MAX, DeviceId::new("dev-b"));
+        assert!(full.tick(1000) > full);
+        assert!(merged.merge(1000, &full) > full);
     }
 
     #[test]

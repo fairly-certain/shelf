@@ -9,7 +9,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use iroh::{Endpoint, EndpointId};
 use shelf_core::{Clock, SystemClock};
 use shelf_protocol::{DeviceId, FetchState, ItemId};
-use shelf_store::{ShelfStore, StoreConfig, SyncPeerRecord};
+use shelf_store::{ShelfStore, StoreConfig, StoreError, SyncPeerRecord};
 use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 
@@ -380,9 +380,13 @@ async fn sync_and_note(
     let result = sync_with_peer(endpoint, peer, ctx).await;
     let note = match &result {
         Ok(_) => None,
-        Err(err @ (SyncError::VersionMismatch { .. } | SyncError::NotApproved { .. })) => {
-            Some(err.to_string())
-        }
+        Err(
+            err @ (SyncError::VersionMismatch { .. }
+            | SyncError::NotApproved { .. }
+            | SyncError::Store(StoreError::DiskFull | StoreError::Io(_))
+            | SyncError::Store(StoreError::ClockAhead { .. })
+            | SyncError::Io(_)),
+        ) => Some(err.to_string()),
         // Being offline is normal and says nothing new.
         Err(_) => return result,
     };

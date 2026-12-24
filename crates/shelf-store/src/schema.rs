@@ -7,7 +7,7 @@
 
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
@@ -194,18 +194,20 @@ pub(crate) fn source_url_from_bytes(bytes: &[u8]) -> Option<String> {
     (!url.is_empty()).then(|| url.to_owned())
 }
 
-/// The first unused `recency` at or after `wanted_ms`. Call inside a write transaction.
+/// The first unused `recency` at or after `wanted_ms`, or the nearest before it when there is none.
+/// Call inside a write transaction.
 pub(crate) fn free_recency(conn: &Connection, wanted_ms: i64) -> Result<i64, StoreError> {
-    let mut stmt = conn
-        .prepare_cached("SELECT recency FROM items WHERE recency >= ?1 ORDER BY recency LIMIT 1")?;
-    let mut slot = wanted_ms;
-    loop {
-        let taken: Option<i64> = stmt.query_row(params![slot], |r| r.get(0)).optional()?;
-        if taken != Some(slot) {
-            return Ok(slot);
+    let mut taken = conn.prepare_cached("SELECT EXISTS(SELECT 1 FROM items WHERE recency = ?1)")?;
+    for step in [1, -1] {
+        let mut slot = Some(wanted_ms);
+        while let Some(at) = slot {
+            if !taken.query_row(params![at], |r| r.get::<_, bool>(0))? {
+                return Ok(at);
+            }
+            slot = at.checked_add(step);
         }
-        slot += 1;
     }
+    Err(rusqlite::Error::IntegralValueOutOfRange(0, wanted_ms).into())
 }
 
 /// Records that clip `item_seq` needs these files, and that they are its own to hand out. Call in
@@ -312,8 +314,13 @@ mod tests {
             params![
                 id.to_string(),
                 i,
-                // Several clips share a time, and later rows are not always later in time.
-                (i / 3 * 7919) % 100_000,
+                // Several clips share a time, and later rows are not always later in time. A few
+                // have the last time there is.
+                if i % 1_000 == 7 {
+                    i64::MAX
+                } else {
+                    i64::try_from((i / 3 * 7919) % 100_000).unwrap()
+                },
                 details.kind().as_str(),
                 serde_json::to_string(&details).unwrap(),
                 cls.title,
@@ -441,8 +448,9 @@ mod tests {
         let expected: Vec<String> = store
             .conn
             .prepare(
+                // Clips with the last time there is can only be told apart downwards from it.
                 "SELECT id FROM items WHERE deleted_at_ms IS NULL
-                 ORDER BY updated_at_ms DESC, seq DESC",
+                 ORDER BY updated_at_ms DESC, iif(updated_at_ms = 9223372036854775807, seq, -seq)",
             )
             .unwrap()
             .query_map([], |r| r.get(0))
@@ -453,14 +461,17 @@ mod tests {
         let found: Vec<String> = found.items.iter().map(|i| i.id.to_string()).collect();
         assert_eq!(found, expected);
 
-        let (recency, first) = (one("SELECT sum(recency) FROM items"), schema(&store.conn));
+        let (recency, first) = (
+            one("SELECT sum(recency % 1000003) FROM items"),
+            schema(&store.conn),
+        );
         drop(store);
         let again = open(dir.path());
         assert_eq!(dump_v4_columns(&again.conn), before);
         assert_eq!(schema(&again.conn), first);
         let sum: i64 = again
             .conn
-            .query_row("SELECT sum(recency) FROM items", [], |r| r.get(0))
+            .query_row("SELECT sum(recency % 1000003) FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(sum, recency);
     }

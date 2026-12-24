@@ -17,6 +17,13 @@ use crate::landing::{self, Landing};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_ref, has_ref};
 use crate::{BlobStore, StoreError};
 
+/// How far after our own time a received clip may claim to have been used. More than two clocks that
+/// are kept right differ by, and less than anyone would notice at the top of the list.
+const TIME_ALLOWANCE_MS: u64 = 2 * 60 * 1_000;
+/// How far ahead another device's logical clock may run. It never decides where a clip is shown, only
+/// which of two edits is later, so this only has to keep nonsense out.
+const MAX_CLOCK_LEAD_MS: u64 = 24 * 60 * 60 * 1_000;
+
 impl ShelfStore {
     /// [`Self::apply_remote_sync_ops_batch`] for one operation that brought no content.
     pub fn apply_remote_sync_op(
@@ -45,6 +52,12 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<RemoteBatchOutcome, StoreError> {
         let now = clock.now_unix_ms();
+        for (_, op) in ops {
+            let by_ms = op.hlc.wall_ms.saturating_sub(now);
+            if by_ms > MAX_CLOCK_LEAD_MS {
+                return Err(StoreError::ClockAhead { by_ms });
+            }
+        }
         let mut outcome = RemoteBatchOutcome::default();
         let tx = self.conn.transaction()?;
         let mut landing = Landing::plan(&tx, arrived)?;
@@ -110,6 +123,9 @@ fn apply_in_tx(tx: &Transaction<'_>, op: &SyncOp, now_ms: u64) -> Result<bool, S
             erased
         }
         MergeOutcome::Updated(mut next) => {
+            let latest = now_ms.saturating_add(TIME_ALLOWANCE_MS);
+            next.created_at_ms = next.created_at_ms.min(latest);
+            next.updated_at_ms = next.updated_at_ms.min(latest);
             // The icon is not here until its bytes are.
             if let Some(app) = &mut next.source_app {
                 app.icon_hash = None;
