@@ -224,7 +224,15 @@ impl IpcListener {
     pub fn drain_events(&self) -> Vec<ShelfNotifyEvent> {
         let mut events = Vec::new();
         while let Ok((stream, _)) = self.listener.accept() {
-            drop(stream.set_read_timeout(Some(Duration::from_millis(50))));
+            // On macOS a client starts out non-blocking because the listener is, and an event that
+            // is still on its way would be missed.
+            if stream.set_nonblocking(false).is_err()
+                || stream
+                    .set_read_timeout(Some(Duration::from_millis(50)))
+                    .is_err()
+            {
+                continue;
+            }
             let mut reader = BufReader::new((&stream).take(MAX_IPC_CONNECTION_BYTES));
             let mut line = String::new();
             loop {
@@ -373,17 +381,18 @@ mod tests {
 
         // The loop the desktop worker still has.
         let listener = IpcListener::bind(dir.path()).unwrap();
-        let events = std::thread::scope(|threads| {
-            let sender =
-                threads.spawn(|| notify_listener(dir.path(), &ShelfNotifyEvent::SyncUpdated));
+        for _ in 0..200 {
             let mut events = Vec::new();
-            while events.is_empty() {
-                events = listener.drain_events();
-            }
-            assert!(sender.join().unwrap());
-            events
-        });
-        assert_eq!(events, [ShelfNotifyEvent::SyncUpdated]);
+            std::thread::scope(|threads| {
+                let sender =
+                    threads.spawn(|| notify_listener(dir.path(), &ShelfNotifyEvent::SyncUpdated));
+                while !sender.is_finished() {
+                    events.extend(listener.drain_events());
+                }
+                assert!(sender.join().unwrap());
+            });
+            assert_eq!(events, [ShelfNotifyEvent::SyncUpdated]);
+        }
     }
 
     #[test]
