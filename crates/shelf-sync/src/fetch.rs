@@ -421,7 +421,9 @@ pub(crate) async fn fetch_item(
         return FetchState::Done;
     }
     if let shelf_protocol::ItemDetails::File(meta) = &item.details
-        && meta.entries.iter().any(|entry| entry.is_dir)
+        && (0u32..).zip(&meta.entries).any(|(index, entry)| {
+            entry.is_dir && missing.iter().any(|m| m.part == ContentPart::File(index))
+        })
     {
         return FetchState::Failed {
             message: FOLDERS_UNSUPPORTED.to_owned(),

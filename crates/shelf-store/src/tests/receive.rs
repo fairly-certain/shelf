@@ -129,7 +129,7 @@ fn a_peer_can_introduce_an_app_but_not_change_one_known_here() {
         icon_png: Some(png(icon)),
     };
     let mine = capture(&mut store, &[vec![text("mine")]], Some(&browser()), &clock);
-    let known = mine.source_app.clone().unwrap();
+    let known = mine.source_app.unwrap();
     let icons = || files_under(&dirs[1].path().join("thumbs")).len();
     assert_eq!(icons(), 1);
 

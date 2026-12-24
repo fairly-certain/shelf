@@ -352,17 +352,18 @@ pub(crate) fn add_ref(
     Ok(())
 }
 
-/// Whether this blob arrived for clip `item_seq` or was captured with it.
+/// Whether this file arrived for clip `item_seq` or was captured with it.
 pub(crate) fn has_ref(
     conn: &Connection,
     item_seq: i64,
     hash: ContentHash,
+    role: i64,
 ) -> Result<bool, StoreError> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash = ?1 AND role = ?2 AND item_seq = ?3)",
         )?
-        .query_row(params![hash.0, ROLE_BLOB, item_seq], |r| r.get(0))?)
+        .query_row(params![hash.0, role, item_seq], |r| r.get(0))?)
 }
 
 #[cfg(test)]

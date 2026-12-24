@@ -1,7 +1,7 @@
 //! After a delete, nothing of the clip is left in any file, here or on the other device.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
@@ -391,10 +391,17 @@ fn only_one_of_two_processes_rewrites_the_file() {
         store.conn.query_row(sql, [], |r| r.get(0)).unwrap()
     };
     let before = rewrites(&store);
-    store
-        .conn
-        .execute_batch("INSERT INTO pending_erase VALUES ('vacuum', ''); BEGIN IMMEDIATE")
-        .unwrap();
+    let queued = "INSERT INTO pending_erase VALUES ('vacuum', '')";
+    store.conn.execute(queued, []).unwrap();
+    // While another is at it, this one leaves it alone and says that it is not done.
+    let other = File::open(dir.path()).unwrap();
+    other.try_lock().unwrap();
+    let waiting = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(waiting.unfinished, Some(Unfinished::InUse));
+    assert_eq!(rewrites(&store), before);
+    drop(other);
+
+    store.conn.execute_batch("BEGIN IMMEDIATE").unwrap();
     std::thread::scope(|scope| {
         for _ in 0..2 {
             scope.spawn(|| {

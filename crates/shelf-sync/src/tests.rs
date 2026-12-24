@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use shelf_core::{Clock, PrivacyPolicy, SystemClock, agent_source_app, hash_bytes};
+use shelf_core::{Clock, FakeClock, PrivacyPolicy, SystemClock, agent_source_app, hash_bytes};
 use shelf_protocol::{
     ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence, SyncOpKind,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
-    ingest_clipboard_items,
+    DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore,
+    StoreConfig, ingest_clipboard_items,
 };
 use tokio::sync::Notify;
 
@@ -743,6 +743,57 @@ async fn what_this_device_lost_comes_back_from_another_or_is_gone() {
     }
     assert_eq!(mac.fetch(ids[0].0).await, FetchState::Done);
     assert_eq!(mac.fetch(ids[1].0).await, FetchState::Gone);
+
+    // The folder itself is still here. Only the note of where it is was lost.
+    let folder = mac.copy_file(mac.dir.path());
+    let hash = mac.item(folder).representations[0].blob_hash;
+    fs::remove_file(mac.store().blobs().blob_path(hash)).unwrap();
+    assert_eq!(mac.fetch(folder).await, FetchState::Gone);
+}
+
+/// Two clips can hold the same picture, one of them kept to this device.
+#[test]
+fn a_preview_is_sent_only_with_a_clip_that_has_it() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [mut lost, mut mac] = [&dirs[0], &dirs[1]].map(|dir| {
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        ShelfStore::open(&config, DeviceId::new("mac")).unwrap()
+    });
+    let mut png = Cursor::new(Vec::new());
+    image::RgbImage::new(40, 30)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let copied = [vec![RawRepresentation {
+        uti: "public.png".into(),
+        bytes: png.into_inner(),
+    }]];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let capture = |store: &mut ShelfStore, force_local_only| {
+        let options = IngestOptions {
+            force_local_only,
+            ..Default::default()
+        };
+        let (policy, device) = (PrivacyPolicy::default(), DeviceId::new("mac"));
+        clock.advance(1);
+        let stored =
+            ingest_clipboard_items(store, &copied, None, &policy, &device, &clock, &options);
+        let IngestOutcome::Stored { item, .. } = stored.unwrap() else {
+            panic!("not stored");
+        };
+        *item
+    };
+    let item = capture(&mut lost, false);
+    assert!(item.details.thumb_hash().is_some());
+    let sent = |store: &ShelfStore| {
+        let batch = collect_outgoing_batch(store, 0, None, 10).unwrap();
+        (batch.ops.len(), batch.inline_thumbs.len())
+    };
+    assert_eq!(sent(&lost), (1, 1));
+    // The same clip on a store that lost its files.
+    mac.insert_batch(&[item], &[], DedupeMode::PreserveHistory, &clock, true)
+        .unwrap();
+    capture(&mut mac, true);
+    assert_eq!(sent(&mac), (1, 0));
 }
 
 #[test]

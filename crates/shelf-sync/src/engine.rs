@@ -11,10 +11,7 @@ use iroh::Endpoint;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use serde::{Deserialize, Serialize};
 use shelf_core::{Clock, SystemClock};
-use shelf_protocol::{
-    ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, RepresentationMeta, SyncOp,
-    SyncOpKind,
-};
+use shelf_protocol::{DeviceId, FetchState, ItemId, RepresentationMeta, SyncOp, SyncOpKind};
 use shelf_store::{
     ContentPart, MissingPart, ShareState, ShelfStore, StagedFile, StoreError, SyncPeerRecord,
 };
@@ -667,16 +664,6 @@ fn crosses_by_itself(rep: &RepresentationMeta) -> bool {
     rep.byte_size <= EAGER_MAX_BYTES || (is_text && rep.byte_size <= EAGER_TEXT_MAX_BYTES)
 }
 
-fn thumb_hashes(item: &ClipItem) -> impl Iterator<Item = ContentHash> {
-    let thumb = match &item.details {
-        ItemDetails::Image(meta) => meta.thumb_hash,
-        ItemDetails::File(meta) => meta.thumb_hash,
-        _ => None,
-    };
-    let icon = item.source_app.as_ref().and_then(|app| app.icon_hash);
-    [thumb, icon].into_iter().flatten()
-}
-
 pub(crate) fn collect_outgoing_batch(
     store: &ShelfStore,
     after_seq: i64,
@@ -716,7 +703,13 @@ pub(crate) fn collect_outgoing_batch(
         let mut blobs = Vec::new();
         let mut thumbs = Vec::new();
         if let SyncOpKind::InsertItem { item } = &op.kind {
-            for hash in thumb_hashes(item).filter(|hash| !seen_thumbs.contains(hash)) {
+            let preview = match item.details.thumb_hash() {
+                Some(hash) if store.has_preview(op.item_id, hash)? => Some(hash),
+                _ => None,
+            };
+            let icon = item.source_app.as_ref().and_then(|app| app.icon_hash);
+            let pictures = preview.into_iter().chain(icon);
+            for hash in pictures.filter(|hash| !seen_thumbs.contains(hash)) {
                 if let Some(bytes) = store.blobs().get_thumb(hash)?
                     && bytes.len() as u64 <= EAGER_MAX_BYTES
                 {

@@ -219,7 +219,7 @@ fn receive_content(
     let mut missing = Vec::new();
     for rep in item.representations {
         if !has_arrived(rep.blob_hash, ROLE_BLOB)
-            && !(has_ref(tx, seq, rep.blob_hash)? && blobs.has_blob(rep.blob_hash))
+            && !(has_ref(tx, seq, rep.blob_hash, ROLE_BLOB)? && blobs.has_blob(rep.blob_hash))
         {
             missing.push(rep);
         }
