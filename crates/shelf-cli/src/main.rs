@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shelf_cli::args::{Args, Command, Globals, Invocation, parse_cli};
+use shelf_cli::args::{Args, Command, Globals, Invocation, Surface, parse_cli};
 use shelf_cli::commands::{Reply, put_bytes, run};
 use shelf_cli::files::{sweep_exports, write_out};
 use shelf_cli::ipc::{ShelfNotifyEvent, notify_listener};
@@ -192,7 +192,7 @@ fn execute(
             put_bytes(&mut ops, args, read_stdin()?, None)?
         }
         "put" => {
-            let mut reply = run(&mut ops, command, args)?;
+            let mut reply = run(&mut ops, command, args, Surface::Cli)?;
             if let Some(text) = args.text("text")
                 && !text.contains('\n')
                 && Path::new(text).is_file()
@@ -203,7 +203,7 @@ fn execute(
             }
             reply
         }
-        _ => run(&mut ops, command, args)?,
+        _ => run(&mut ops, command, args, Surface::Cli)?,
     };
     show(&reply, json)
 }

@@ -17,7 +17,7 @@ use shelf_store::{
     ingest::decode_text, ingest_clipboard_items,
 };
 
-use crate::content::resolve_type;
+use crate::content::{resolve_type, type_name};
 use crate::files;
 use crate::ipc::{ShelfNotifyEvent, notify_listener};
 
@@ -266,7 +266,10 @@ impl ShelfOps<'_> {
             IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy => Ok(None),
             IngestOutcome::Unreadable { utis } => Err(CmdError::new(
                 WireErrorCode::ClipboardUnavailable,
-                format!("the app that copied did not hand over {}", utis.join(", ")),
+                format!(
+                    "the app that copied did not hand over {}",
+                    type_names(utis.iter().map(String::as_str))
+                ),
             )),
         }
     }
@@ -300,11 +303,10 @@ impl ShelfOps<'_> {
         limit: usize,
         offset: usize,
         audit_action: AgentAction,
-        raw_query_detail: Option<&str>,
     ) -> Result<ListResult, CmdError> {
         let policy = self.reading_policy()?;
         let page = self.store.search_for_agent(query, &policy, limit, offset)?;
-        self.record(audit_action, None, raw_query_detail);
+        self.record(audit_action, None, None);
         let items = page
             .items
             .iter()
@@ -331,19 +333,14 @@ impl ShelfOps<'_> {
         let item = self.resolve_item(target, &policy)?;
         let uti = wanted.map(resolve_type).transpose()?;
         let Some(rep) = select_representation(&item, uti) else {
-            let has: Vec<&str> = item
-                .representations
-                .iter()
-                .map(|r| r.uti.as_str())
-                .collect();
             return Err(not_found(format!(
                 "clip {} has no {}; it has {}",
                 item.id,
                 wanted.unwrap_or("content"),
-                if has.is_empty() {
+                if item.representations.is_empty() {
                     "no stored formats".to_owned()
                 } else {
-                    has.join(", ")
+                    type_names(item.representations.iter().map(|r| r.uti.as_str()))
                 }
             )));
         };
@@ -574,14 +571,27 @@ impl ShelfOps<'_> {
         self.summary(&updated)
     }
 
-    /// Erases an item, and any export of it. Returns its ID.
-    pub fn delete(&mut self, target: &str) -> Result<String, CmdError> {
+    /// Takes a clip, and any export of it, off the shelf and returns its ID.
+    ///
+    /// `target` must be an ID, because `latest` may be another clip by the time it is looked up.
+    /// Without `at_once` the clip is only hidden, so a person can still bring it back. The app or
+    /// `shelf watch` erases it later, and paired devices hear of it then.
+    pub fn delete(&mut self, target: &str, at_once: bool) -> Result<String, CmdError> {
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
             return Err(denied("agents may not delete clips (Shelf settings)"));
         }
+        if is_latest(target) {
+            return Err(invalid(
+                "delete needs a clip ID; latest may be another clip by now",
+            ));
+        }
         let item = self.resolve_item(target, &policy)?;
-        let _ = self.store.erase_item(item.id, self.clock)?;
+        let _ = if at_once {
+            self.store.erase_item(item.id, self.clock)?
+        } else {
+            self.store.hide_item(item.id, self.clock)?
+        };
         files::sweep_exports(self.store, &self.data_dir, self.clock.now_unix_ms());
         self.record(AgentAction::Delete, Some(item.id), None);
         let _ = notify_listener(
@@ -638,7 +648,7 @@ impl ShelfOps<'_> {
         self.store.blobs().get_blob(rep.blob_hash)?.ok_or_else(|| {
             not_found(format!(
                 "the {} of that clip ({} bytes) is not on this device; `shelf sync fetch {}` asks the others for it",
-                rep.uti, rep.byte_size, item.id
+                type_name(&rep.uti), rep.byte_size, item.id
             ))
         })
     }
@@ -718,14 +728,13 @@ impl ShelfOps<'_> {
     }
 
     fn resolve_item(&self, target: &str, policy: &AgentPolicy) -> Result<ClipItem, CmdError> {
-        let trimmed = target.trim();
-        if trimmed.eq_ignore_ascii_case("latest") {
+        if is_latest(target) {
             return self
                 .store
                 .latest_item(None, Some(policy))?
                 .ok_or_else(|| not_found("the shelf is empty"));
         }
-        let id = self.resolve_id(trimmed)?;
+        let id = self.resolve_id(target.trim())?;
         let item = self
             .store
             .get_item(id)?
@@ -739,6 +748,14 @@ impl ShelfOps<'_> {
         }
         Ok(item)
     }
+}
+
+fn is_latest(target: &str) -> bool {
+    target.trim().eq_ignore_ascii_case("latest")
+}
+
+fn type_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    names.map(type_name).collect::<Vec<_>>().join(", ")
 }
 
 fn invalid(message: impl Into<String>) -> CmdError {
@@ -961,7 +978,7 @@ pub(crate) mod tests {
         assert_eq!(ops.describe("hello").unwrap_err().exit_code(), 2);
         assert_eq!(ops.describe(&one.id[..4]).unwrap_err().exit_code(), 2);
 
-        ops.delete(&two.id).unwrap();
+        ops.delete(&two.id, true).unwrap();
         assert_eq!(ops.describe(&one.short_id).unwrap().id, one.id);
     }
 
@@ -1054,7 +1071,7 @@ pub(crate) mod tests {
         let second = ops.put(offer(b"%PDF-1.7", None)).unwrap().item.id;
         let first_file = ops.get(&first, None).unwrap().path.unwrap();
         let second_file = ops.get(&second, None).unwrap().path.unwrap();
-        ops.delete(&first).unwrap();
+        ops.delete(&first, false).unwrap();
         assert!(!first_file.exists() && second_file.exists());
 
         bench.clock.advance(23 * 3_600_000);
@@ -1138,7 +1155,7 @@ pub(crate) mod tests {
             "readable older item"
         );
         let list = ops
-            .search(&ParsedQuery::default(), 10, 0, AgentAction::List, None)
+            .search(&ParsedQuery::default(), 10, 0, AgentAction::List)
             .unwrap();
         assert_eq!(list.count, 1);
 
@@ -1154,7 +1171,7 @@ pub(crate) mod tests {
             ops.read("latest", None).unwrap_err(),
             ops.put(offer(b"x", None)).unwrap_err(),
             ops.copy("latest", false).unwrap_err(),
-            ops.delete("latest").unwrap_err(),
+            ops.delete("latest", true).unwrap_err(),
         ] {
             assert_eq!(err.exit_code(), 4);
         }

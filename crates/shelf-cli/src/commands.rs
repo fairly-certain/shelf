@@ -7,8 +7,8 @@ use serde_json::Value;
 use shelf_core::{AgentAction, ParsedQuery, WireErrorCode};
 use shelf_protocol::{CodeMeta, ContentKind};
 
-use crate::args::{Args, Command};
-use crate::content::{representations, resolve_type};
+use crate::args::{Args, Command, Surface};
+use crate::content::{representations, resolve_type, type_name};
 use crate::files;
 use crate::ops::{AuditRow, CmdError, ItemSummary, Offer, ShelfOps, StatusResult};
 
@@ -20,9 +20,12 @@ const PREVIEW_CHARS: usize = 80;
 pub struct Reply {
     /// Everything, for `--json`.
     pub json: Value,
-    /// Short lines for stdout. Empty for a clip whose content is in `body`.
+    /// Shelf's own words, printed on stdout. Never holds anything a clip says.
     pub text: String,
-    /// Clip content, exactly as stored.
+    /// What clips say, printed after `text`: the content of one, or lines and JSON that describe
+    /// some. A list cannot part each preview from the ID beside it without making the reader match
+    /// them up again, and a slip there copies or deletes the wrong clip. Instead [`one_line`] keeps
+    /// a preview from starting a line or a column of its own.
     pub body: Option<String>,
     /// Things the caller should know that are not the answer. The CLI prints them on stderr.
     pub notes: Vec<String>,
@@ -40,19 +43,30 @@ impl Reply {
             exit_code: 0,
         })
     }
+
+    fn about_clips(result: &impl Serialize, lines: String) -> Result<Self, CmdError> {
+        let mut reply = Self::new(result, String::new())?;
+        reply.body = Some(lines);
+        Ok(reply)
+    }
 }
 
-/// Runs any command that needs only a store and a clipboard.
-pub fn run(ops: &mut ShelfOps<'_>, command: &Command, args: &Args) -> Result<Reply, CmdError> {
+/// Runs any command that needs only a store and a clipboard. `asked_by` is where it came from.
+pub fn run(
+    ops: &mut ShelfOps<'_>,
+    command: &Command,
+    args: &Args,
+    asked_by: Surface,
+) -> Result<Reply, CmdError> {
     let now = ops.clock.now_unix_ms();
     let id = args.text("id").unwrap_or("latest");
     match command.name {
         "latest" => {
             let item = ops.latest(args.kind(), args.switch("live"))?;
-            Reply::new(&item, line(&item, now))
+            Reply::about_clips(&item, line(&item, now))
         }
         "capture" => match ops.capture_live()? {
-            Some(item) => Reply::new(&item, line(&item, now)),
+            Some(item) => Reply::about_clips(&item, line(&item, now)),
             None => Err(CmdError::new(
                 WireErrorCode::NotFound,
                 "nothing captured: the clipboard is empty, marked private, or was filled by Shelf",
@@ -63,7 +77,7 @@ pub fn run(ops: &mut ShelfOps<'_>, command: &Command, args: &Args) -> Result<Rep
         "get" if args.switch("meta") => {
             let item = ops.describe(id)?;
             let mut reply = Reply::new(&item, String::new())?;
-            reply.text = format!("{}\n", reply.json);
+            reply.body = Some(format!("{}\n", reply.json));
             Ok(reply)
         }
         "get" => get(ops, args, id),
@@ -79,7 +93,7 @@ pub fn run(ops: &mut ShelfOps<'_>, command: &Command, args: &Args) -> Result<Rep
             Reply::new(&item, format!("{word} {}\n", item.id))
         }
         "delete" => {
-            let id = ops.delete(id)?;
+            let id = ops.delete(id, asked_by == Surface::Cli)?;
             Reply::new(
                 &serde_json::json!({ "deleted_id": id }),
                 format!("deleted {id}\n"),
@@ -132,9 +146,8 @@ fn find(
         count("limit", DEFAULT_LIMIT),
         count("offset", 0),
         action,
-        Some(words).filter(|w| !w.is_empty()),
     )?;
-    let mut reply = Reply::new(
+    let mut reply = Reply::about_clips(
         &found,
         found.items.iter().map(|item| line(item, now)).collect(),
     )?;
@@ -170,9 +183,10 @@ fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError>
             ));
         } else {
             reply.text = format!("{path}\n");
-            reply
-                .notes
-                .push(format!("{} of {}, kept there for a day", size, got.mime));
+            reply.notes.push(format!(
+                "{size} of {}, kept there for a day",
+                type_name(&got.mime)
+            ));
         }
     }
     reply.body = got.text;
@@ -224,10 +238,9 @@ pub fn put_bytes(
     })?;
     let mut reply = Reply::new(&done, format!("{}\n", done.item.id))?;
     if done.deduplicated {
-        reply.notes.push(match &done.first_source_app {
-            Some(first) => format!("already on the shelf, first from {first}; moved to the top"),
-            None => "already on the shelf; moved to the top".to_owned(),
-        });
+        reply
+            .notes
+            .push("already on the shelf; moved to the top".to_owned());
     }
     if let Some(why) = &done.copy_error {
         reply.notes.push(format!(
