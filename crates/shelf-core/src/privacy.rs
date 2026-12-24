@@ -15,8 +15,11 @@ pub const SENSITIVE_UTIS: &[&str] = &[
     "Pasteboard generator type",
 ];
 
-/// Default macOS password/keychain bundle identifiers ignored out of the box (matching your Paste
-/// preferences plus common password managers).
+/// Password managers ignored out of the box (matching your Paste preferences plus common ones):
+/// macOS bundle IDs, then the same apps as Linux names them, which is `linux.` and the window class
+/// in lower case. A native Wayland window reports its application ID instead of the X11 class.
+///
+/// GNOME does not say which Wayland app is in front, so there only a marker keeps a password out.
 pub const DEFAULT_IGNORED_BUNDLES: &[&str] = &[
     "com.apple.Passwords",
     "com.apple.keychainaccess",
@@ -24,6 +27,12 @@ pub const DEFAULT_IGNORED_BUNDLES: &[&str] = &[
     "com.agilebits.onepassword7",
     "com.bitwarden.desktop",
     "org.keepassxc.keepassxc",
+    "linux.1password",
+    "linux.com.onepassword.onepassword",
+    "linux.bitwarden",
+    "linux.com.bitwarden.desktop",
+    "linux.keepassxc",
+    "linux.org.keepassxc.keepassxc",
 ];
 
 /// Outcome of evaluating a pasteboard snapshot against [`PrivacyPolicy`].
@@ -136,6 +145,20 @@ mod tests {
             policy.evaluate(Some("com.apple.Safari"), &["public.utf8-plain-text"]),
             CaptureDecision::Record
         );
+    }
+
+    #[test]
+    fn password_managers_are_ignored_by_their_linux_names_and_nothing_else_is() {
+        let policy = PrivacyPolicy::default();
+        let decide = |app| policy.evaluate(Some(app), &["public.utf8-plain-text"]);
+        for app in [
+            "linux.com.onepassword.onepassword",
+            "linux.bitwarden",
+            "linux.keepassxc",
+        ] {
+            assert_eq!(decide(app), CaptureDecision::Skip, "{app}");
+        }
+        assert_eq!(decide("linux.firefox"), CaptureDecision::Record);
     }
 
     #[test]
