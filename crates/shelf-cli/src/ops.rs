@@ -1,6 +1,6 @@
 //! Core testable command handlers shared by the `shelf` CLI and `shelf mcp serve` stdio MCP server.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use serde::Serialize;
@@ -13,11 +13,11 @@ use shelf_protocol::{
     ClipItem, ContentKind, DeviceId, FileMeta, ImageMeta, ItemDetails, ItemId, RepresentationMeta,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreStats,
-    Unfinished, ingest::decode_text, ingest_clipboard_items,
+    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreError,
+    StoreStats, Unfinished, ingest::decode_text, ingest_clipboard_items,
 };
 
-use crate::content::resolve_type;
+use crate::content::{resolve_type, type_name};
 use crate::files;
 use crate::ipc::{ShelfNotifyEvent, notify_listener};
 
@@ -25,6 +25,8 @@ use crate::ipc::{ShelfNotifyEvent, notify_listener};
 /// these twelve, so a short ID printed now stays unique unless a clip is made in the same
 /// millisecond. Fewer digits would clash with the next clip a minute later.
 const SHORT_ID_DIGITS: usize = 12;
+/// How long a clip an agent deleted can still be brought back.
+pub(crate) const UNDO_TIME_MS: u64 = 10 * 60_000;
 /// Fewest digits accepted, so a stray word or number is not taken for a clip.
 const MIN_ID_DIGITS: usize = 6;
 
@@ -266,7 +268,10 @@ impl ShelfOps<'_> {
             IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy => Ok(None),
             IngestOutcome::Unreadable { utis } => Err(CmdError::new(
                 WireErrorCode::ClipboardUnavailable,
-                format!("the app that copied did not hand over {}", utis.join(", ")),
+                format!(
+                    "the app that copied did not hand over {}",
+                    type_names(utis.iter().map(String::as_str))
+                ),
             )),
         }
     }
@@ -331,19 +336,14 @@ impl ShelfOps<'_> {
         let item = self.resolve_item(target, &policy)?;
         let uti = wanted.map(resolve_type).transpose()?;
         let Some(rep) = select_representation(&item, uti) else {
-            let has: Vec<&str> = item
-                .representations
-                .iter()
-                .map(|r| r.uti.as_str())
-                .collect();
             return Err(not_found(format!(
                 "clip {} has no {}; it has {}",
                 item.id,
                 wanted.unwrap_or("content"),
-                if has.is_empty() {
+                if item.representations.is_empty() {
                     "no stored formats".to_owned()
                 } else {
-                    has.join(", ")
+                    type_names(item.representations.iter().map(|r| r.uti.as_str()))
                 }
             )));
         };
@@ -578,22 +578,52 @@ impl ShelfOps<'_> {
         self.summary(&updated)
     }
 
-    /// Erases an item, and any export of it. Returns its ID, and why traces of it are still on disk
-    /// if some are.
-    pub fn delete(&mut self, target: &str) -> Result<(String, Option<Unfinished>), CmdError> {
+    /// Takes a clip, and any export of it, off the shelf. Returns its ID, and why
+    /// traces of it are still on disk if some are.
+    ///
+    /// `target` must be a whole ID or a short one as printed. `latest`, and a shorter start of an
+    /// ID, may be another clip by the time it is looked up, and surely is when a caller asks twice.
+    /// Without `at_once` the clip is only hidden, so a person can still bring it back. [`tidy`]
+    /// erases it later, and paired devices hear of it then. With `at_once` that need not be waited
+    /// for: a hidden clip is erased as well.
+    pub fn delete(
+        &mut self,
+        target: &str,
+        at_once: bool,
+    ) -> Result<(String, Option<Unfinished>), CmdError> {
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
             return Err(denied("agents may not delete clips (Shelf settings)"));
         }
-        let item = self.resolve_item(target, &policy)?;
-        let report = self.store.erase_item(item.id, self.clock)?;
+        let digits = id_digits(target);
+        if digits.as_ref().is_none_or(|d| d.len() < SHORT_ID_DIGITS) {
+            return Err(invalid(format!(
+                "delete needs a clip ID as shelf list prints it, at least {SHORT_ID_DIGITS} characters; latest or a shorter start may be another clip by now"
+            )));
+        }
+        let id = self.resolve_id(target, ShelfStore::ids_ever_starting_with)?;
+        let Some(item) = self.readable(id, &policy)? else {
+            let digits = id.to_string().replace('-', "");
+            return if self.store.ids_ever_starting_with(&digits, 1)?.is_empty() {
+                Err(not_found(format!("no clip {id}")))
+            } else {
+                // Erased before. Saying so again is what whoever asks twice needs.
+                Ok((id.to_string(), None))
+            };
+        };
+        let unfinished = if at_once {
+            self.store.erase_item(item.id, self.clock)?.unfinished
+        } else {
+            let _ = self.store.hide_item(item.id, self.clock)?;
+            None
+        };
         files::sweep_exports(self.store, &self.data_dir, self.clock.now_unix_ms());
         self.record(AgentAction::Delete, Some(item.id), None);
         let _ = notify_listener(
             &self.data_dir,
             &ShelfNotifyEvent::ItemDeleted { item_id: item.id },
         );
-        Ok((item.id.to_string(), report.unfinished))
+        Ok((item.id.to_string(), unfinished))
     }
 
     /// Returns store health, Accessibility status, live clipboard generation, and active policy.
@@ -642,11 +672,8 @@ impl ShelfOps<'_> {
     fn blob(&self, item: &ClipItem, rep: &RepresentationMeta) -> Result<Vec<u8>, CmdError> {
         self.store.blobs().get_blob(rep.blob_hash)?.ok_or_else(|| {
             not_found(format!(
-                "the {} of clip {} ({} bytes) is not on this device; `shelf sync fetch {}` asks the others for it",
-                rep.uti,
-                item.id,
-                rep.byte_size,
-                rep.blob_hash.to_hex()
+                "that clip's content ({}, {} bytes) is not on this device; `shelf sync fetch {}` asks the others for it",
+                type_name(&rep.uti), rep.byte_size, item.id
             ))
         })
     }
@@ -689,29 +716,34 @@ impl ShelfOps<'_> {
         })
     }
 
-    /// The first [`SHORT_ID_DIGITS`] of the ID, or all of it when another clip shares them.
+    /// The first [`SHORT_ID_DIGITS`] of the ID, or all of it when another clip shares them or did.
     fn short_id(&self, id: ItemId) -> Result<String, CmdError> {
         let full = id.to_string();
         let mut short = full.replace('-', "");
         short.truncate(SHORT_ID_DIGITS);
-        Ok(if self.store.ids_starting_with(&short, 2)?.len() > 1 {
+        Ok(if self.store.ids_ever_starting_with(&short, 2)?.len() > 1 {
             full
         } else {
             short
         })
     }
 
-    fn resolve_id(&self, given: &str) -> Result<ItemId, CmdError> {
-        let digits = given.replace('-', "").to_ascii_lowercase();
-        if digits.len() < MIN_ID_DIGITS || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(invalid(format!(
+    /// `find` looks up the clips a start of an ID could mean.
+    fn resolve_id(
+        &self,
+        given: &str,
+        find: fn(&ShelfStore, &str, usize) -> Result<Vec<ItemId>, StoreError>,
+    ) -> Result<ItemId, CmdError> {
+        let given = given.trim();
+        let digits = id_digits(given).ok_or_else(|| {
+            invalid(format!(
                 "{given} is not a clip ID; use one from shelf list, at least its first {MIN_ID_DIGITS} characters, or latest"
-            )));
-        }
+            ))
+        })?;
         if let Ok(id) = ItemId::from_str(&digits) {
             return Ok(id);
         }
-        let found = self.store.ids_starting_with(&digits, 5)?;
+        let found = find(self.store, &digits, 5)?;
         match found.as_slice() {
             [] => Err(not_found(format!("no clip {given}"))),
             [id] => Ok(*id),
@@ -726,27 +758,57 @@ impl ShelfOps<'_> {
     }
 
     fn resolve_item(&self, target: &str, policy: &AgentPolicy) -> Result<ClipItem, CmdError> {
-        let trimmed = target.trim();
-        if trimmed.eq_ignore_ascii_case("latest") {
+        if is_latest(target) {
             return self
                 .store
                 .latest_item(None, Some(policy))?
                 .ok_or_else(|| not_found("the shelf is empty"));
         }
-        let id = self.resolve_id(trimmed)?;
-        let item = self
-            .store
-            .get_item(id)?
+        let id = self.resolve_id(target, ShelfStore::ids_starting_with)?;
+        self.readable(id, policy)?
             .filter(|item| item.deleted_at_ms.is_none())
-            .ok_or_else(|| not_found(format!("no clip {id}")))?;
-        if !policy.can_read_item(
-            item.is_local_only,
-            item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
-        ) {
+            .ok_or_else(|| not_found(format!("no clip {id}")))
+    }
+
+    /// The clip, deleted a moment ago or not, if agents may know of it.
+    fn readable(&self, id: ItemId, policy: &AgentPolicy) -> Result<Option<ClipItem>, CmdError> {
+        let item = self.store.get_item(id)?;
+        if item.as_ref().is_some_and(|item| {
+            let app = item.source_app.as_ref().map(|a| a.bundle_id.as_str());
+            !policy.can_read_item(item.is_local_only, app)
+        }) {
             return Err(denied("that clip is hidden from agents"));
         }
         Ok(item)
     }
+}
+
+/// Erases clips that agents deleted a while ago, and exports nobody needs any more.
+///
+/// Every long-running part of `shelf` calls it now and then, and so does every short command, so
+/// a deleted clip goes for good whether or not the app is running. What fails now, such as on a
+/// busy store, is tried again next time.
+pub fn tidy(store: &mut ShelfStore, data_dir: &Path, clock: &dyn Clock) {
+    let now = clock.now_unix_ms();
+    drop(store.erase_hidden_older_than(now.saturating_sub(UNDO_TIME_MS), clock));
+    files::sweep_exports(store, data_dir, now);
+}
+
+/// The hex digits of an ID or the start of one, or `None` if `given` is something else.
+fn id_digits(given: &str) -> Option<String> {
+    let digits = given.trim().replace('-', "").to_ascii_lowercase();
+    (digits.len() >= MIN_ID_DIGITS && digits.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then_some(digits)
+}
+
+fn is_latest(target: &str) -> bool {
+    target.trim().eq_ignore_ascii_case("latest")
+}
+
+fn type_names<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let mut names: Vec<&str> = names.map(type_name).collect();
+    names.dedup();
+    names.join(", ")
 }
 
 fn invalid(message: impl Into<String>) -> CmdError {
@@ -813,7 +875,6 @@ fn is_textual(mime: &str) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::path::Path;
 
     use crate::content::representations;
     use shelf_core::FakeClock;
@@ -825,7 +886,7 @@ pub(crate) mod tests {
         dir: tempfile::TempDir,
         store: ShelfStore,
         pub(crate) fake: FakePlatform,
-        clock: FakeClock,
+        pub(crate) clock: FakeClock,
     }
 
     impl Bench {
@@ -969,8 +1030,46 @@ pub(crate) mod tests {
         assert_eq!(ops.describe("hello").unwrap_err().exit_code(), 2);
         assert_eq!(ops.describe(&one.id[..4]).unwrap_err().exit_code(), 2);
 
-        ops.delete(&two.id).unwrap();
+        ops.delete(&two.id, true).unwrap();
         assert_eq!(ops.describe(&one.short_id).unwrap().id, one.id);
+    }
+
+    #[test]
+    fn repeating_a_delete_never_takes_another_clip() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let unwanted = ops.put(offer(b"unwanted", None)).unwrap().item;
+        // The clock stands still, so this one starts with the same millisecond.
+        let twin = ops.put(offer(b"twin", None)).unwrap().item;
+        for at_once in [false, false, true, true] {
+            assert_eq!(ops.delete(&unwanted.id, at_once).unwrap().0, unwanted.id);
+            // Once meant the other one too, so it must not come to mean only this one.
+            let short = ops.delete(&unwanted.short_id, at_once);
+            assert_eq!(short.unwrap_err().exit_code(), 2);
+            assert_eq!(ops.describe(&twin.id).unwrap().short_id, twin.id);
+        }
+
+        let mut ops = bench.ops("codex");
+        let next = ops.put(offer(b"copied a second later", None)).unwrap().item;
+        // Every clip of the last few minutes starts like this.
+        assert_eq!(ops.delete(&next.id[..8], true).unwrap_err().exit_code(), 2);
+        ops.delete(&next.short_id, false).unwrap();
+        assert_eq!(ops.delete(&next.short_id, false).unwrap().0, next.id);
+        assert!(ops.describe(&twin.id).is_ok());
+        let nobody = ItemId::from_unix_ms(1, [1; 10]).to_string();
+        assert_eq!(ops.delete(&nobody, true).unwrap_err().exit_code(), 3);
+    }
+
+    #[test]
+    fn a_person_can_erase_what_an_agent_deleted() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let id = ops.put(offer(b"hunter2", None)).unwrap().item.id;
+        ops.delete(&id, false).unwrap();
+        let stored = |ops: &ShelfOps<'_>| ops.store.get_item(id.parse().unwrap()).unwrap();
+        assert!(stored(&ops).is_some());
+        ops.delete(&id, true).unwrap();
+        assert!(stored(&ops).is_none());
     }
 
     #[test]
@@ -1049,7 +1148,7 @@ pub(crate) mod tests {
             ops.copy(&id, false).unwrap_err(),
         ] {
             assert_eq!(err.exit_code(), 3);
-            assert!(err.message.contains("not on this device"));
+            assert!(err.message.contains(&format!("`shelf sync fetch {id}`")));
         }
         assert_eq!(bench.fake.change_count().unwrap(), 1);
     }
@@ -1062,7 +1161,7 @@ pub(crate) mod tests {
         let second = ops.put(offer(b"%PDF-1.7", None)).unwrap().item.id;
         let first_file = ops.get(&first, None).unwrap().path.unwrap();
         let second_file = ops.get(&second, None).unwrap().path.unwrap();
-        ops.delete(&first).unwrap();
+        ops.delete(&first, false).unwrap();
         assert!(!first_file.exists() && second_file.exists());
 
         bench.clock.advance(23 * 3_600_000);
@@ -1162,7 +1261,7 @@ pub(crate) mod tests {
             ops.read("latest", None).unwrap_err(),
             ops.put(offer(b"x", None)).unwrap_err(),
             ops.copy("latest", false).unwrap_err(),
-            ops.delete("latest").unwrap_err(),
+            ops.delete("latest", true).unwrap_err(),
         ] {
             assert_eq!(err.exit_code(), 4);
         }

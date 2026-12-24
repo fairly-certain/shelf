@@ -68,10 +68,33 @@ pub struct Command {
     pub name: &'static str,
     pub words: Words,
     pub about: &'static str,
-    /// MCP description. `None` keeps the command off MCP.
-    pub tool: Option<&'static str>,
-    pub read_only: bool,
+    /// `None` keeps the command off MCP.
+    pub tool: Option<Tool>,
     pub params: &'static [Param],
+}
+
+/// How a command is offered over MCP. Clients use the three answers to decide whether to ask the
+/// user first, so each describes the worst the tool can do.
+#[derive(Debug, Clone, Copy)]
+pub struct Tool {
+    pub about: &'static str,
+    /// Changes no clip and not the clipboard. Audit rows and the files `get` answers with, in
+    /// Shelf's own folder, do not count.
+    pub reads_only: bool,
+    /// Can take something away: a clip, or what was on the clipboard.
+    pub destroys: bool,
+    /// Asking again in the same words changes nothing more. Not so for a tool that changes a clip
+    /// and takes `latest`, which may be another clip by then.
+    pub repeatable: bool,
+}
+
+const fn reads(about: &'static str) -> Option<Tool> {
+    Some(Tool {
+        about,
+        reads_only: true,
+        destroys: false,
+        repeatable: true,
+    })
 }
 
 const fn param(
@@ -144,8 +167,12 @@ pub const COMMANDS: &[Command] = &[
         name: "latest",
         words: Words::None,
         about: "Show the newest clip",
-        tool: Some("Newest clip, as one line. live=true captures the clipboard first."),
-        read_only: false,
+        tool: Some(Tool {
+            about: "Newest clip, as one line. live=true captures the clipboard first.",
+            reads_only: false,
+            destroys: false,
+            repeatable: false,
+        }),
         params: &[
             KIND,
             param(
@@ -160,20 +187,18 @@ pub const COMMANDS: &[Command] = &[
         name: "list",
         words: Words::None,
         about: "Recent clips, newest first, one per line",
-        tool: Some(
+        tool: reads(
             "Recent clips, newest first. One line each: ID, age, kind (* = saved), app, preview.",
         ),
-        read_only: true,
         params: &[KIND, APP, SAVED, LIMIT, OFFSET],
     },
     Command {
         name: "search",
         words: Words::Joined("query"),
         about: "Find clips by word",
-        tool: Some(
+        tool: reads(
             "Find clips by word. Same lines as shelf_list. In query, -word excludes, \"a phrase\" is exact, and after:tuesday or before:2026-12-01 bound the time.",
         ),
-        read_only: true,
         params: &[
             param(
                 "query",
@@ -192,10 +217,9 @@ pub const COMMANDS: &[Command] = &[
         name: "get",
         words: Words::One("id"),
         about: "Read a clip (default: latest). Pictures and long text go to a file and its path is printed",
-        tool: Some(
+        tool: reads(
             "Read a clip (default latest). Text comes back inline. Pictures, other binary and text over 32 KiB are written to a file in Shelf's own folder, kept for a day, and the path returned.",
         ),
-        read_only: true,
         params: &[
             ID,
             TYPE,
@@ -229,8 +253,12 @@ pub const COMMANDS: &[Command] = &[
         name: "put",
         words: Words::One("text"),
         about: "Add a clip from stdin, text or a file, and print its ID",
-        tool: Some("Add a clip and return its ID. Give exactly one of text, path or base64."),
-        read_only: false,
+        tool: Some(Tool {
+            about: "Add a clip and return its ID. Give exactly one of text, path or base64.",
+            reads_only: false,
+            destroys: true,
+            repeatable: false,
+        }),
         params: &[
             param("text", Accepts::Text, Surface::Both, "the text itself"),
             param(
@@ -267,8 +295,12 @@ pub const COMMANDS: &[Command] = &[
         name: "copy",
         words: Words::One("id"),
         about: "Put an existing clip on the clipboard",
-        tool: Some("Put an existing clip on the user's clipboard, ready to paste."),
-        read_only: false,
+        tool: Some(Tool {
+            about: "Put an existing clip on the user's clipboard, ready to paste.",
+            reads_only: false,
+            destroys: true,
+            repeatable: false,
+        }),
         params: &[
             required(ID),
             param("plain", Accepts::Switch, Surface::Both, "text only"),
@@ -278,8 +310,12 @@ pub const COMMANDS: &[Command] = &[
         name: "save",
         words: Words::One("id"),
         about: "Mark a clip as saved",
-        tool: Some("Mark a clip as saved, or not with saved=false."),
-        read_only: false,
+        tool: Some(Tool {
+            about: "Mark a clip as saved, or not with saved=false.",
+            reads_only: false,
+            destroys: false,
+            repeatable: false,
+        }),
         params: &[
             required(ID),
             param("saved", Accepts::Switch, Surface::Mcp, "default true"),
@@ -290,31 +326,37 @@ pub const COMMANDS: &[Command] = &[
         words: Words::One("id"),
         about: "Remove the saved mark",
         tool: None,
-        read_only: false,
         params: &[required(ID)],
     },
     Command {
         name: "delete",
         words: Words::One("id"),
-        about: "Delete a clip for good, here and on paired devices",
-        tool: Some("Delete a clip for good, here and on paired devices."),
-        read_only: false,
-        params: &[required(ID)],
+        about: "Delete a clip for good at once, here and on paired devices",
+        tool: Some(Tool {
+            about: "Delete a clip. It is gone from Shelf at once, and soon after for good, here and on paired devices.",
+            reads_only: false,
+            destroys: true,
+            repeatable: true,
+        }),
+        params: &[required(param(
+            "id",
+            Accepts::Text,
+            Surface::Both,
+            "clip ID as a list prints it",
+        ))],
     },
     Command {
         name: "capture",
         words: Words::None,
         about: "Store what is on the clipboard now",
         tool: None,
-        read_only: false,
         params: &[],
     },
     Command {
         name: "status",
         words: Words::None,
         about: "Where the data is, how many clips, and what agents may do",
-        tool: Some("Where the data is, how many clips, and what agents may do."),
-        read_only: true,
+        tool: reads("Where the data is, how many clips, and what agents may do."),
         params: &[],
     },
     Command {
@@ -322,7 +364,6 @@ pub const COMMANDS: &[Command] = &[
         words: Words::None,
         about: "What agents read and wrote, newest first",
         tool: None,
-        read_only: true,
         params: &[param(
             "limit",
             Accepts::Count { min: 1, max: 500 },
@@ -335,7 +376,6 @@ pub const COMMANDS: &[Command] = &[
         words: Words::None,
         about: "Show or hide the running app",
         tool: None,
-        read_only: false,
         params: &[param(
             "spawn",
             Accepts::Switch,
@@ -348,7 +388,6 @@ pub const COMMANDS: &[Command] = &[
         words: Words::None,
         about: "Capture the clipboard until stopped, for machines without the app",
         tool: None,
-        read_only: false,
         params: &[
             param(
                 "interval-ms",
@@ -375,7 +414,6 @@ pub const COMMANDS: &[Command] = &[
         words: Words::Raw("status | ticket | pair | unpair | peers | now | fetch | serve"),
         about: "Pair devices and sync clips between them",
         tool: None,
-        read_only: false,
         params: &[],
     },
     Command {
@@ -383,7 +421,6 @@ pub const COMMANDS: &[Command] = &[
         words: Words::One("serve"),
         about: "`shelf mcp serve` runs the MCP server on stdin and stdout",
         tool: None,
-        read_only: false,
         params: &[param("serve", Accepts::Text, Surface::Cli, "")],
     },
 ];
@@ -832,8 +869,8 @@ fn command_help(cmd: &'static Command) -> String {
 pub fn tool_definitions() -> Vec<Value> {
     COMMANDS
         .iter()
-        .filter_map(|c| c.tool.map(|about| (c, about)))
-        .map(|(c, about)| {
+        .filter_map(|c| c.tool.map(|tool| (c, tool)))
+        .map(|(c, tool)| {
             let mut properties = Map::new();
             let mut needed = Vec::new();
             for p in c.params.iter().filter(|p| p.surface != Surface::Cli) {
@@ -850,15 +887,18 @@ pub fn tool_definitions() -> Vec<Value> {
             if !needed.is_empty() {
                 input["required"] = json!(needed);
             }
-            let mut tool = json!({
+            json!({
                 "name": format!("shelf_{}", c.name),
-                "description": about,
-                "inputSchema": input
-            });
-            if c.read_only {
-                tool["annotations"] = json!({ "readOnlyHint": true });
-            }
-            tool
+                "description": tool.about,
+                "inputSchema": input,
+                "annotations": {
+                    "readOnlyHint": tool.reads_only,
+                    "destructiveHint": tool.destroys,
+                    "idempotentHint": tool.repeatable,
+                    // Everything stays between this user's own devices.
+                    "openWorldHint": false
+                }
+            })
         })
         .collect()
 }

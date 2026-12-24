@@ -11,9 +11,11 @@ use shelf_store::{
     StoreConfig, ingest_clipboard_items,
 };
 
-use crate::engine::{UNDO_HOLD_MS, apply_received_batch, collect_outgoing_batch};
+use crate::engine::{apply_received_batch, collect_outgoing_batch};
 
 const DEVICES: usize = 3;
+/// Roughly how long a delete can be undone.
+const UNDO_MS: u64 = 60_000;
 const START_MS: u64 = 1_766_586_000_000;
 
 /// Repeatable random numbers.
@@ -128,7 +130,7 @@ impl Device {
                 );
             }
             _ => {
-                let cutoff = self.clock.now_unix_ms() - dice.below(2 * UNDO_HOLD_MS);
+                let cutoff = self.clock.now_unix_ms() - dice.below(2 * UNDO_MS);
                 let report = self.store.erase_hidden_older_than(cutoff, &self.clock);
                 assert_eq!(report.unwrap().unfinished, None);
             }
@@ -147,9 +149,7 @@ fn deliver(
 ) -> bool {
     let after = devices[to].heard[from][by];
     let reader = devices[to].id.as_str().to_owned();
-    let now = devices[from].clock.now_unix_ms();
-    let batch =
-        collect_outgoing_batch(&devices[from].store, after, Some(&reader), limit, now).unwrap();
+    let batch = collect_outgoing_batch(&devices[from].store, after, Some(&reader), limit).unwrap();
     let target = &mut devices[to];
     apply_received_batch(
         &mut target.store,
@@ -184,7 +184,7 @@ fn run(seed: u64) {
     };
     for _ in 0..120 {
         let pause = if dice.below(12) == 0 {
-            UNDO_HOLD_MS + 1
+            UNDO_MS + 1
         } else {
             1 + dice.below(4_000)
         };

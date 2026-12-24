@@ -747,15 +747,17 @@ fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
         panic!("not a file clip: {item:?}")
     };
     files.entries[0].path = "/home/ana/a report.txt".to_owned();
-    for rep in &item.representations {
-        let bytes = other
-            .store
-            .blobs()
-            .get_blob(rep.blob_hash)
-            .unwrap()
-            .unwrap();
-        far.store.blobs().put_blob(&bytes).unwrap();
-    }
+    let content: Vec<_> = item
+        .representations
+        .iter()
+        .map(|rep| {
+            let bytes = other.store.blobs().get_blob(rep.blob_hash);
+            far.store
+                .blobs()
+                .stage_blob(&bytes.unwrap().unwrap())
+                .unwrap()
+        })
+        .collect();
     let op = shelf_protocol::SyncOp {
         op_id: ItemId::from_unix_ms(1, [9; 10]),
         hlc: shelf_protocol::Hlc {
@@ -769,7 +771,9 @@ fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
         },
     };
     let clock = far.clock.clone();
-    far.store.apply_remote_sync_op(&op, clock.as_ref()).unwrap();
+    far.store
+        .apply_remote_sync_ops_batch(&[(1, op)], &content, clock.as_ref())
+        .unwrap();
 
     let asked = |far: &Elsewhere| {
         let worker = far.worker();
@@ -794,11 +798,13 @@ fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
     assert_eq!(asked(&far), Content::NotHere, "only the path is here");
 
     let part = shelf_store::ContentPart::File(0);
-    let mut partial = shelf_store::Partial::open(far.store.partial_path(id, part))
-        .unwrap()
-        .unwrap();
+    let shelf_store::PartialAccess::Open(partial) = far.store.open_partial(id, part).unwrap()
+    else {
+        panic!("the transfer could not start")
+    };
+    let mut partial = partial.read().unwrap();
     partial.append(b"the report").unwrap();
-    let received = partial.finish(part).unwrap();
+    let received = partial.finish().unwrap();
     assert!(far.store.publish(id, &received).unwrap());
     let landed = far.store.local_file_paths(&far.item(id));
     let Content::Ready(items) = asked(&far) else {
@@ -1235,7 +1241,10 @@ fn a_right_click_menu_acts_on_the_clip_it_was_opened_on() {
     rig.right_click(charlie);
     assert_eq!(rig.menu_titles()[2], "Unstar");
     rig.rt.resolve_popup(Some("Delete")).unwrap();
-    rig.until("it is hidden", |r| !r.other.is_listed(charlie));
+    rig.until("it is hidden", |r| {
+        !r.other.is_listed(charlie) && !r.order().contains(&charlie)
+    });
+    rig.settle();
 
     // Dismissed because the person went elsewhere: the shelf closes as usual.
     rig.right_click(bravo);
@@ -1350,6 +1359,7 @@ fn timings_over_a_long_history() {
         .store
         .insert_batch(
             &items,
+            &[],
             shelf_store::DedupeMode::PreserveHistory,
             clock.as_ref(),
             false,

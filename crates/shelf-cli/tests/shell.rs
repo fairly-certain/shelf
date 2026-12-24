@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
+use shelf_protocol::DeviceId;
 use shelf_store::durable::write_atomic;
+use shelf_store::{ShelfStore, StoreConfig};
 
 struct Shell(tempfile::TempDir);
 
@@ -125,6 +127,20 @@ fn exit_codes_tell_failures_apart_and_help_does_nothing() {
         assert!(help.starts_with(&format!("shelf {command}")), "{help}");
     }
     assert_eq!(sh.count(), 1);
+}
+
+#[test]
+fn delete_takes_an_id_and_erases_at_once() {
+    let sh = Shell::new();
+    let id = sh.ok(&["put", "unwanted"], b"");
+    for vague in ["latest", &id[..8]] {
+        assert_eq!(sh.run(&["delete", vague]).status.code(), Some(2));
+    }
+    assert_eq!(sh.count(), 1);
+    sh.ok(&["delete", &id], b"");
+    let config = StoreConfig::new(sh.0.path().join("store"));
+    let store = ShelfStore::open(&config, DeviceId::new("test")).unwrap();
+    assert_eq!(store.get_item(id.parse().unwrap()).unwrap(), None);
 }
 
 #[test]

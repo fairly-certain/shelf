@@ -331,17 +331,33 @@ impl ShelfStore {
         read_item(&self.conn, &id.to_string())
     }
 
+    /// Like [`Self::ids_starting_with`], but also finds hidden and erased items. Use it to act on a
+    /// start of an ID that someone was given earlier: after the item they meant is gone, the same
+    /// start must not come to mean another one.
+    pub fn ids_ever_starting_with(
+        &self,
+        digits: &str,
+        limit: usize,
+    ) -> Result<Vec<ItemId>, StoreError> {
+        let (from, to) = id_range(digits);
+        let ids: Vec<String> = self
+            .conn
+            .prepare_cached(
+                "SELECT id FROM items WHERE id >= ?1 AND id < ?2
+                 UNION SELECT item_id FROM tombstones WHERE item_id >= ?1 AND item_id < ?2
+                 LIMIT ?3",
+            )?
+            .query_map(
+                params![from, to, i64::try_from(limit).unwrap_or(i64::MAX)],
+                |r| r.get(0),
+            )?
+            .collect::<Result<_, _>>()?;
+        Ok(ids.iter().filter_map(|id| id.parse().ok()).collect())
+    }
+
     /// Finds up to `limit` live items whose ID starts with these lowercase hex digits (no hyphens).
     pub fn ids_starting_with(&self, digits: &str, limit: usize) -> Result<Vec<ItemId>, StoreError> {
-        let mut from = String::with_capacity(37);
-        for (i, digit) in digits.chars().enumerate() {
-            if matches!(i, 8 | 12 | 16 | 20) {
-                from.push('-');
-            }
-            from.push(digit);
-        }
-        // `g` sorts after every hex digit and the hyphen.
-        let to = format!("{from}g");
+        let (from, to) = id_range(digits);
         // The `+` keeps SQLite on the ID index. It prefers one on `deleted_at_ms`, and every row.
         let mut stmt = self.conn.prepare_cached(
             "SELECT id FROM items
@@ -840,6 +856,20 @@ fn apply_pragmas(conn: &Connection, cache_kib: u32, mmap_bytes: u64) -> Result<(
          PRAGMA mmap_size = {mmap_bytes};"
     ))?;
     Ok(())
+}
+
+/// Bounds for IDs that start with these lowercase hex digits (no hyphens).
+fn id_range(digits: &str) -> (String, String) {
+    let mut from = String::with_capacity(37);
+    for (i, digit) in digits.chars().enumerate() {
+        if matches!(i, 8 | 12 | 16 | 20) {
+            from.push('-');
+        }
+        from.push(digit);
+    }
+    // `g` sorts after every hex digit and the hyphen.
+    let to = format!("{from}g");
+    (from, to)
 }
 
 /// Turns on write-ahead logging. SQLite ignores the busy timeout for this one step, so processes

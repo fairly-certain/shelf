@@ -26,7 +26,7 @@ use shelf_protocol::{
 };
 use shelf_store::{
     DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor,
-    ShelfStore, StoreConfig, StoreError, ingest_clipboard_items,
+    ShelfStore, StoreConfig, StoreError, Unfinished, ingest_clipboard_items,
 };
 
 use shelf_sync::{PairingRequest, pending_pairings};
@@ -44,6 +44,8 @@ const WATCH_STORE_MS: u64 = 1_000;
 const HOUSEKEEP_MS: u64 = 60_000;
 /// Grace after the undo window, so a last-moment ⌘Z always wins.
 const ERASE_GRACE_MS: u64 = 1_000;
+/// How soon to try again when another program was reading the history.
+const ERASE_RETRY_MS: u64 = 2_000;
 /// Who the audit log says decided a pairing.
 const PAIRING_ACTOR: &str = "person";
 /// Clips read from the store at a time when more than a page is wanted. Bounds memory.
@@ -730,16 +732,30 @@ impl Worker {
     }
 
     fn erase_hidden(&mut self, cutoff_ms: u64) {
-        match self
+        let report = match self
             .store
             .erase_hidden_older_than(cutoff_ms, self.clock.as_ref())
         {
-            Ok(0) => {}
-            Ok(_) => {
-                self.sync_soon();
-                sweep_exports(&self.store, &self.data_dir, self.clock.now_unix_ms());
+            Ok(report) => report,
+            Err(err) => {
+                eprintln!("shelf-desktop: could not erase deleted clips ({err})");
+                return;
             }
-            Err(err) => eprintln!("shelf-desktop: could not finish erasing ({err})"),
+        };
+        if report.erased > 0 {
+            self.sync_soon();
+        }
+        if let Some(unfinished) = report.unfinished {
+            // Traces stay queued in the store, so keep asking until they are gone.
+            let wait = match unfinished {
+                Unfinished::InUse => ERASE_RETRY_MS,
+                Unfinished::Failed(reason) => {
+                    eprintln!("shelf-desktop: could not finish erasing ({reason})");
+                    HOUSEKEEP_MS
+                }
+            };
+            self.erase_at
+                .push(self.clock.now_unix_ms().saturating_add(wait));
         }
     }
 

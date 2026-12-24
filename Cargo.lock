@@ -3597,6 +3597,8 @@ name = "shelf-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "shelf-core",

@@ -34,8 +34,6 @@ use crate::wire::{
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long either side waits for the other's next frame or bytes.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long a clip deleted here holds back its unsent operations while the delete can be undone.
-pub(crate) const UNDO_HOLD_MS: u64 = 60_000;
 
 /// Optional callback invoked when remote sync ops mutate local SQLite state (e.g. ping `shelf.sock`).
 pub type MutationCallback = Arc<dyn Fn() + Send + Sync>;
@@ -218,8 +216,7 @@ async fn handle_bidi_stream(
                     next_seq,
                 } = ctx
                     .with_store(move |store| {
-                        let now = SystemClock.now_unix_ms();
-                        collect_outgoing_batch(store, after_seq, exclude.as_deref(), cap, now)
+                        collect_outgoing_batch(store, after_seq, exclude.as_deref(), cap)
                     })
                     .await?;
                 write_frame(
@@ -457,7 +454,6 @@ async fn exchange_ops(
                     cursor_snap,
                     exclude.as_deref(),
                     MAX_OPS_PER_BATCH as usize,
-                    SystemClock.now_unix_ms(),
                 )
             })
             .await?;
@@ -686,7 +682,6 @@ pub(crate) fn collect_outgoing_batch(
     after_seq: i64,
     exclude_device: Option<&str>,
     limit: usize,
-    now_ms: u64,
 ) -> Result<OutgoingBatch, SyncError> {
     let candidates = store.sync_ops_for_peer_since(after_seq, exclude_device, limit + 1)?;
     let mut batch = OutgoingBatch {
@@ -703,18 +698,11 @@ pub(crate) fn collect_outgoing_batch(
     for (seq, op) in candidates.into_iter().take(limit) {
         // Once a clip is deleted, the deletion is all another device may learn about it.
         if !matches!(op.kind, SyncOpKind::TombstoneItem { .. }) {
-            match store.share_state(op.item_id)? {
-                ShareState::Active => {}
-                ShareState::Hidden { since_ms }
-                    if now_ms.saturating_sub(since_ms) < UNDO_HOLD_MS =>
-                {
-                    batch.has_more = false;
-                    break;
-                }
-                ShareState::Hidden { .. } | ShareState::Never => {
-                    batch.next_seq = seq;
-                    continue;
-                }
+            // A delete that can still be undone holds nothing up: undoing it gives these
+            // operations a new place at the end of the journal.
+            if store.share_state(op.item_id)? != ShareState::Active {
+                batch.next_seq = seq;
+                continue;
             }
         }
 
