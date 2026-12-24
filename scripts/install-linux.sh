@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
-# Build and install Shelf (`shelf-desktop` and `shelf` CLI) on Linux.
+# Build and install Shelf (`shelf-desktop` and `shelf` CLI) on Linux, and start it.
 #
 # Usage:
 #   scripts/install-linux.sh [--profile release|dev] [--no-deps]
+#
+# One systemd user service runs Shelf. Login, the app grid and every shortcut go through it, so
+# there is never a second copy. The service stops any older copy that is still running.
 
 set -euo pipefail
 
@@ -16,8 +19,16 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 
 PROFILE="${PROFILE:-release}"
+APP_ID="dev.fairlycertain.shelf"
+# The desktop reads the app's name out of the unit's.
+UNIT="app-$APP_ID.service"
 BIN_DIR="${HOME}/.local/bin"
-APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+LIB_DIR="$DATA_HOME/shelf"
+# Over SSH these can be missing.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 INSTALL_DEPS=1
 
 while [[ $# -gt 0 ]]; do
@@ -31,7 +42,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,6p' "${BASH_SOURCE[0]}"
+      sed -n '2,8p' "${BASH_SOURCE[0]}"
       exit 0
       ;;
     *)
@@ -134,59 +145,115 @@ if [[ ! -x "$CLI_BIN" ]]; then
   exit 1
 fi
 
-mkdir -p "$BIN_DIR" "$APP_DIR"
-tmp_files=()
-cleanup_tmp() {
-  for p in "${tmp_files[@]:-}"; do
-    [[ -n "$p" ]] && rm -rf -- "$p"
-  done
+# Puts what comes in on standard input, or the file given third, in place in one step.
+place() {
+  local mode="$1" target="$2" from="${3:-/dev/stdin}" tmp
+  mkdir -p "$(dirname "$target")"
+  tmp="$(mktemp "$(dirname "$target")/.shelf.tmp-XXXXXX")"
+  cat "$from" >"$tmp"
+  chmod "$mode" "$tmp"
+  mv -f -- "$tmp" "$target"
 }
-trap cleanup_tmp EXIT
 
-# Atomic install for both binaries.
-tmp_cli="$(mktemp "$BIN_DIR/.shelf.tmp-XXXXXX")"
-tmp_files+=("$tmp_cli")
-install -m 0755 "$CLI_BIN" "$tmp_cli"
-mv -f -- "$tmp_cli" "$BIN_DIR/shelf"
+place 0755 "$BIN_DIR/shelf" "$CLI_BIN"
+place 0755 "$LIB_DIR/shelf-desktop" "$DESKTOP_BIN"
 
-# Install the desktop binary into `~/.local/share/shelf/shelf-desktop` behind a tiny wrapper at
-# `~/.local/bin/shelf-desktop` that keeps `/opt/amdgpu` libdrm from shadowing system Mesa on Ubuntu
-# hosts. Shelf itself chooses between Wayland and X11 (`shelf_platform::linux::begin`).
+# On Ubuntu, AMD's own driver package has a libdrm that must not come before the system's.
 SYSTEM_LIB="/usr/lib/x86_64-linux-gnu"
-LIB_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/shelf"
-mkdir -p "$LIB_DIR"
-tmp_bin="$(mktemp "$LIB_DIR/.shelf-desktop.tmp-XXXXXX")"
-tmp_files+=("$tmp_bin")
-install -m 0755 "$DESKTOP_BIN" "$tmp_bin"
-mv -f -- "$tmp_bin" "$LIB_DIR/shelf-desktop"
-
-tmp_wrap="$(mktemp "$BIN_DIR/.shelf-desktop.tmp-XXXXXX")"
-tmp_files+=("$tmp_wrap")
-cat >"$tmp_wrap" <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-if [[ -d /opt/amdgpu && -f "${SYSTEM_LIB}/libdrm_amdgpu.so.1" ]]; then
-  export LD_LIBRARY_PATH="${SYSTEM_LIB}\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}"
+environment=""
+if [[ -d /opt/amdgpu && -f "$SYSTEM_LIB/libdrm_amdgpu.so.1" ]]; then
+  environment="Environment=LD_LIBRARY_PATH=$SYSTEM_LIB"
 fi
-exec "${LIB_DIR}/shelf-desktop" "\$@"
-EOF
-chmod 0755 "$tmp_wrap"
-mv -f -- "$tmp_wrap" "$BIN_DIR/shelf-desktop"
 
-# Install freedesktop desktop entry.
-DESKTOP_FILE="$APP_DIR/dev.fairlycertain.shelf.desktop"
-tmp_desktop="$(mktemp "$APP_DIR/.shelf.desktop.tmp-XXXXXX")"
-tmp_files+=("$tmp_desktop")
-cat >"$tmp_desktop" <<EOF
+place 0644 "$CONFIG_HOME/systemd/user/$UNIT" <<EOF
+[Unit]
+Description=Shelf clipboard history
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=exec
+ExecStart=$LIB_DIR/shelf-desktop --hidden
+Restart=on-failure
+RestartSec=2
+$environment
+
+[Install]
+WantedBy=graphical-session.target
+EOF
+
+# Asking the session bus for Shelf starts that unit. `shelf toggle --spawn` does.
+place 0644 "$DATA_HOME/dbus-1/services/$APP_ID.service" <<EOF
+[D-BUS Service]
+Name=$APP_ID
+Exec=$LIB_DIR/shelf-desktop --hidden
+SystemdService=$UNIT
+EOF
+
+place 0644 "$DATA_HOME/applications/$APP_ID.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Shelf
 Comment=Fast native clipboard shelf and agent-first pasteboard
-Exec=${BIN_DIR}/shelf-desktop
+Exec=$BIN_DIR/shelf toggle --spawn
 Terminal=false
 Categories=Utility;
 StartupNotify=false
 EOF
-mv -f -- "$tmp_desktop" "$DESKTOP_FILE"
 
-echo "Installed $BIN_DIR/shelf-desktop, $BIN_DIR/shelf, and $DESKTOP_FILE ($PROFILE)"
+# Gives a key to `shelf toggle`, unless GNOME Settings already has that shortcut, perhaps with
+# another key by now. $1 is its name in the settings, $2 the key.
+gnome_shortcut() {
+  local keys="org.gnome.settings-daemon.plugins.media-keys"
+  local path="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/$1/"
+  local entry="$keys.custom-keybinding:$path" all
+  all="$(gsettings get "$keys" custom-keybindings)"
+  gsettings set "$entry" command "$BIN_DIR/shelf toggle --spawn"
+  if [[ "$all" != *"'$path'"* ]]; then
+    gsettings set "$entry" name "Shelf"
+    gsettings set "$entry" binding "$2"
+    all="${all#@as }"
+    all="${all%]}"
+    [[ "$all" == "[" ]] || all+=", "
+    gsettings set "$keys" custom-keybindings "$all'$path']"
+  fi
+}
+if gsettings list-schemas 2>/dev/null | grep -qx org.gnome.settings-daemon.plugins.media-keys; then
+  gnome_shortcut shelf "<Control><Shift>b"
+  # Command+Shift+B on a Mac keyboard, whenever no remapper such as Toshy turns it into another.
+  gnome_shortcut shelf-super "<Shift><Super>b"
+fi
+
+# Earlier versions had a unit of another name, a wrapper, and an autostart entry, each of which
+# could start a copy of its own.
+systemctl --user disable --now shelf.service 2>/dev/null || true
+rm -f -- "$CONFIG_HOME/systemd/user/shelf.service" "$BIN_DIR/shelf-desktop" \
+  "$CONFIG_HOME/autostart/$APP_ID.desktop"
+systemctl --user stop "app-$APP_ID@*.service" 2>/dev/null || true
+systemctl --user daemon-reload
+gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+  --method org.freedesktop.DBus.ReloadConfig >/dev/null
+systemctl --user enable "$UNIT"
+# Any other copy still running is stopped by the one this starts.
+systemctl --user restart "$UNIT"
+
+# Say it worked only if it did.
+in_order() {
+  local status
+  status="$("$BIN_DIR/shelf" status --json 2>&1)" &&
+    [[ "$status" == *"\"program\": \"$LIB_DIR/shelf-desktop\""* ]] &&
+    [[ "$status" == *'"outdated": false'* && "$status" == *'"other_copies": []'* ]] &&
+    [[ "$status" != *'"shortcuts": []'* ]]
+}
+for _ in $(seq 50); do
+  if in_order; then
+    "$BIN_DIR/shelf" status
+    echo "Installed Shelf ($PROFILE) and started $UNIT."
+    exit 0
+  fi
+  sleep 0.2
+done
+echo "Shelf is installed, but not in order:" >&2
+"$BIN_DIR/shelf" status >&2 || true
+echo "See: journalctl --user -u $UNIT" >&2
+exit 1
