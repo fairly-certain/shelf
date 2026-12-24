@@ -12,7 +12,7 @@ use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
-use crate::db::migrate_schema;
+use crate::db::{lossy_text, migrate_schema};
 
 /// Schema revision this build writes.
 pub(crate) const SCHEMA_VERSION: i64 = 6;
@@ -174,11 +174,24 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
     let mut write = tx.prepare("UPDATE items SET recency = ?1, source_url = ?2 WHERE seq = ?3")?;
     let mut last = i64::MIN;
     for (seq, updated_at_ms) in rows {
-        let (reps_json, details_json): (String, String) =
-            read.query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        // A row this build cannot read still keeps its place and its text.
-        let reps: Vec<RepresentationMeta> = serde_json::from_str(&reps_json).unwrap_or_default();
-        let details: Option<ItemDetails> = serde_json::from_str(&details_json).ok();
+        let (reps_json, details_json) =
+            read.query_row(params![seq], |r| Ok((lossy_text(r, 0)?, lossy_text(r, 1)?)))?;
+        let reps: Result<Vec<RepresentationMeta>, _> = serde_json::from_str(&reps_json);
+        let details: Result<ItemDetails, _> = serde_json::from_str(&details_json);
+        // A row this build cannot read keeps its place, its text and every file it names.
+        let unread = [
+            reps.is_err().then_some(&reps_json),
+            details.is_err().then_some(&details_json),
+        ];
+        for digest in unread
+            .into_iter()
+            .flatten()
+            .flat_map(|json| digests_in(json))
+        {
+            add_ref(tx, seq, digest, ROLE_BLOB)?;
+            add_ref(tx, seq, digest, ROLE_THUMB)?;
+        }
+        let (reps, details) = (reps.unwrap_or_default(), details.ok());
         let source_url = reps
             .iter()
             .find(|rep| rep.uti == SOURCE_URL_UTI)
@@ -189,6 +202,20 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
         add_refs(tx, seq, &reps, details.as_ref())?;
     }
     Ok(())
+}
+
+/// Finds the content digests in JSON of any shape, complete or not: 64 hex digits, or the array of 32
+/// numbers that [`ContentHash`] is stored as.
+fn digests_in(json: &str) -> impl Iterator<Item = ContentHash> {
+    let hex = json
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .filter_map(|word| word.parse().ok());
+    let arrays = json.split('[').filter_map(|rest| {
+        let numbers = rest.split(']').next()?.split(',');
+        let bytes: Option<Vec<u8>> = numbers.map(|n| n.trim().parse().ok()).collect();
+        bytes?.try_into().ok().map(ContentHash)
+    });
+    hex.chain(arrays)
 }
 
 /// Reads the page address out of an [`SOURCE_URL_UTI`] representation.
@@ -540,6 +567,111 @@ mod tests {
         let store = open(crashed.path());
         assert_eq!(dump_v4_columns(&store.conn), before);
         check_index(&store.conn);
+    }
+
+    /// Rows as another version, or a damaged disk, might have left them.
+    #[test]
+    fn clips_this_build_cannot_read_are_listed_and_keep_their_files() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 40);
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let conn = raw(dir.path());
+        let keep = |body: &str| -> ContentHash {
+            let staged = blobs.stage_blob(body.as_bytes()).unwrap();
+            crate::durable::write_atomic(&staged.path, &staged.bytes).unwrap();
+            staged.hash
+        };
+        let set = |seq: i64, column: &str, value: &str| {
+            conn.execute(
+                &format!("UPDATE items SET {column} = ?1 WHERE seq = ?2"),
+                params![value, seq],
+            )
+            .unwrap();
+        };
+        let numbers = |hash: ContentHash| serde_json::to_string(&hash).unwrap();
+        let shared = [keep("one"), keep("two"), keep("three")];
+        // Another clip needs each of the files too.
+        for (i, hash) in shared.iter().enumerate() {
+            let rep = RepresentationMeta {
+                uti: "public.utf8-plain-text".into(),
+                mime: "text/plain".into(),
+                blob_hash: *hash,
+                byte_size: 3,
+                item_index: 0,
+            };
+            let reps = serde_json::to_string(&[rep]).unwrap();
+            set(20 + i as i64, "representations_json", &reps);
+        }
+        set(10, "details_json", r#"{"kind":"hologram","depth":3}"#);
+        set(
+            10,
+            "representations_json",
+            &format!(
+                r#"[{{"format":"new","blob_hash":"{}"}}]"#,
+                shared[0].to_hex()
+            ),
+        );
+        set(11, "kind", "hologram");
+        let half = format!(
+            r#"[{{"uti":"a","blob_hash":{},"byte_si"#,
+            numbers(shared[1])
+        );
+        set(11, "representations_json", &half);
+        set(
+            12,
+            "details_json",
+            &format!("{{\"thumb_hash\":{}", numbers(shared[2])),
+        );
+        set(12, "representations_json", "");
+        set(13, "content_hash", "?");
+        conn.execute(
+            "UPDATE items SET preview_text = CAST(x'6869ff' AS TEXT) WHERE seq = 13",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sync_ops (op_id, hlc_wall_ms, hlc_counter, hlc_device, item_id, op_kind,
+                 payload_json, created_at_ms)
+             VALUES ('x', 1, 1, 'mac', 'x', 'new_kind', '{', 1),
+                    ('y', 1, 1, 'mac', 'y', 'new_kind', '{\"op\":1}', 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let mut store = open(dir.path());
+        let all = store.search(&ParsedQuery::default(), 100, 0).unwrap().items;
+        assert_eq!(all.len(), 39);
+        let clock = FakeClock::new(1_766_586_000_000);
+        for seq in 10..14 {
+            let id: String = store
+                .conn
+                .query_row("SELECT id FROM items WHERE seq = ?1", [seq], |r| r.get(0))
+                .unwrap();
+            let item = all.iter().find(|item| item.id.to_string() == id).unwrap();
+            assert!(item.search_text.contains("note number"));
+            assert!(!item.preview_text.is_empty());
+            let found = store.search(&ParsedQuery::parse(&format!("{}", seq - 1)), 50, 0);
+            assert!(found.unwrap().items.contains(item));
+        }
+        // What cannot be read is not sent, and does not stop what can be.
+        store.set_saved(all[0].id, true, &clock).unwrap();
+        assert_eq!(store.sync_ops_since(0, 10).unwrap().len(), 1);
+
+        let erase = |store: &mut ShelfStore, seq: i64| {
+            let id: String = store
+                .conn
+                .query_row("SELECT id FROM items WHERE seq = ?1", [seq], |r| r.get(0))
+                .unwrap();
+            let report = store.erase_item(id.parse().unwrap(), &clock).unwrap();
+            assert_eq!((report.erased, report.unfinished), (1, None));
+        };
+        for (i, hash) in shared.into_iter().enumerate() {
+            erase(&mut store, 20 + i as i64);
+            assert!(store.blobs().has_blob(hash), "{i}");
+            erase(&mut store, 10 + i as i64);
+            assert!(!store.blobs().has_blob(hash), "{i}");
+        }
     }
 
     #[test]

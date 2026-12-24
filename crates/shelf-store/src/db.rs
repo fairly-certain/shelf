@@ -5,14 +5,15 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
 
+use rusqlite::types::ValueRef;
 use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
-use shelf_core::{AgentAction, AgentAuditEntry, AgentPolicy, Clock, PrivacyPolicy};
+use shelf_core::{AgentAction, AgentAuditEntry, AgentPolicy, Clock, PrivacyPolicy, hash_bytes};
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
-    SourceAppMeta, SyncOp, SyncOpKind,
+    SourceAppMeta, SyncOp, SyncOpKind, TextMeta,
 };
 
 use crate::StoreError;
@@ -350,11 +351,11 @@ impl ShelfStore {
             params![from, to, i64::try_from(limit).unwrap_or(i64::MAX)],
             |r| r.get::<_, String>(0),
         )?;
-        let mut ids = Vec::new();
-        for id in rows {
-            ids.push(ItemId::from_str(&id?)?);
-        }
-        Ok(ids)
+        let ids = rows.collect::<Result<Vec<_>, _>>()?;
+        Ok(ids
+            .iter()
+            .filter_map(|id| ItemId::from_str(id).ok())
+            .collect())
     }
 
     /// Loads [`PrivacyPolicy`] merging default password-manager ignores with any user-configured
@@ -483,7 +484,9 @@ impl ShelfStore {
              FROM sync_ops
              WHERE seq > ?1
                AND (?2 IS NULL OR hlc_device != ?2)
-               AND coalesce(json_extract(payload_json, '$.kind.item.is_local_only'), 0) = 0
+               AND CASE WHEN json_valid(payload_json)
+                   THEN coalesce(json_extract(payload_json, '$.kind.item.is_local_only'), 0) = 0
+                   ELSE 0 END
              ORDER BY seq ASC
              LIMIT ?3",
         )?;
@@ -498,7 +501,10 @@ impl ShelfStore {
         let mut out = Vec::new();
         for row in rows {
             let (seq, json) = row?;
-            let op: SyncOp = serde_json::from_str(&json)?;
+            // One operation that another version wrote must not hold up all the others for good.
+            let Ok(op) = serde_json::from_str::<SyncOp>(&json) else {
+                continue;
+            };
             if matches!(&op.kind, SyncOpKind::InsertItem { item } if item.is_local_only) {
                 continue;
             }
@@ -1392,69 +1398,101 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.created_at_ms, i.updated_at_ms, i
     i.source_bundle_id, a.name, a.accent_argb, a.icon_hash, i.representations_json, i.is_saved,
     i.is_local_only, i.deleted_at_ms, i.source_url";
 
+/// Reads a clip. A row that another version wrote, or that was damaged, is still a clip: whatever
+/// cannot be read is left out, and what is left is shown as plain text.
 pub(crate) fn row_to_clip_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClipItem> {
-    let id_str: String = row.get(0)?;
-    let created_at_ms: i64 = row.get(1)?;
-    let updated_at_ms: i64 = row.get(2)?;
-    let origin_device: String = row.get(3)?;
-    let kind_str: String = row.get(4)?;
-    let details_json: String = row.get(5)?;
-    let title: Option<String> = row.get(6)?;
-    let preview_text: String = row.get(7)?;
-    let search_text: String = row.get(8)?;
-    let content_hash_str: String = row.get(9)?;
-    let source_bundle_id: Option<String> = row.get(10)?;
-    let app_name: Option<String> = row.get(11)?;
-    let app_accent: Option<i64> = row.get(12)?;
-    let app_icon_hash: Option<String> = row.get(13)?;
-    let reps_json: String = row.get(14)?;
-    let is_saved: i64 = row.get(15)?;
-    let is_local_only: i64 = row.get(16)?;
-    let deleted_at_ms: Option<i64> = row.get(17)?;
-    let source_url: Option<String> = row.get(18)?;
-
-    let id = ItemId::from_str(&id_str).map_err(sql_conv_err)?;
-    let kind = ContentKind::from_str(&kind_str).map_err(sql_conv_err)?;
-    let details: ItemDetails = serde_json::from_str(&details_json).map_err(sql_conv_err)?;
-    let content_hash = ContentHash::from_str(&content_hash_str).map_err(sql_conv_err)?;
-    let representations: Vec<RepresentationMeta> =
-        serde_json::from_str(&reps_json).map_err(sql_conv_err)?;
-
-    let source_app = match source_bundle_id {
-        Some(bundle_id) => {
-            let icon_hash = app_icon_hash
-                .as_deref()
-                .map(ContentHash::from_str)
-                .transpose()
-                .map_err(sql_conv_err)?;
-            Some(SourceAppMeta {
-                name: app_name.unwrap_or_else(|| bundle_id.clone()),
-                bundle_id,
-                accent_argb: app_accent.and_then(|v| u32::try_from(v).ok()),
-                icon_hash,
-            })
-        }
-        None => None,
+    let time = |i| -> rusqlite::Result<u64> {
+        Ok(u64::try_from(row.get_ref(i)?.as_i64().unwrap_or(0)).unwrap_or(0))
     };
+    let optional = |i| -> rusqlite::Result<Option<String>> {
+        Ok(match row.get_ref(i)? {
+            ValueRef::Null => None,
+            _ => Some(lossy_text(row, i)?),
+        })
+    };
+    let id = lossy_text(row, 0)?;
+    let content_hash = lossy_text(row, 9)?;
+    let search_text = lossy_text(row, 8)?;
+    let details: Option<ItemDetails> = serde_json::from_str(&lossy_text(row, 5)?).ok();
+    let kind = ContentKind::from_str(&lossy_text(row, 4)?).ok();
+    let (kind, details) = match (kind, details) {
+        (Some(kind), Some(details)) => (kind, details),
+        (None, Some(details)) => (details.kind(), details),
+        (_, None) => (
+            ContentKind::Text,
+            ItemDetails::Text(plain_meta(&search_text)),
+        ),
+    };
+    let representations = lossy_text(row, 14)?;
+    let representations = serde_json::from_str(&representations).unwrap_or_else(|_| {
+        let each: Vec<serde_json::Value> =
+            serde_json::from_str(&representations).unwrap_or_default();
+        each.into_iter()
+            .filter_map(|rep| serde_json::from_value(rep).ok())
+            .collect()
+    });
+    let app_name = optional(11)?;
 
     Ok(ClipItem {
-        id,
-        created_at_ms: u64::try_from(created_at_ms).unwrap_or(0),
-        updated_at_ms: u64::try_from(updated_at_ms).unwrap_or(0),
-        origin_device: DeviceId::new(origin_device),
+        // Digests stand in for an ID or hash that cannot be read, so that two such clips differ.
+        id: ItemId::from_str(&id).unwrap_or_else(|_| {
+            let mut bytes = [0; 16];
+            bytes.copy_from_slice(&hash_bytes(id.as_bytes()).0[..16]);
+            ItemId(bytes)
+        }),
+        created_at_ms: time(1)?,
+        updated_at_ms: time(2)?,
+        origin_device: DeviceId::new(lossy_text(row, 3)?),
         kind,
         details,
-        title,
-        preview_text,
+        title: optional(6)?,
+        preview_text: lossy_text(row, 7)?,
         search_text,
-        content_hash,
-        source_app,
-        source_url,
+        content_hash: ContentHash::from_str(&content_hash)
+            .unwrap_or_else(|_| hash_bytes(content_hash.as_bytes())),
+        source_app: optional(10)?.map(|bundle_id| SourceAppMeta {
+            name: app_name.unwrap_or_else(|| bundle_id.clone()),
+            bundle_id,
+            accent_argb: row
+                .get_ref(12)
+                .ok()
+                .and_then(|v| u32::try_from(v.as_i64().ok()?).ok()),
+            icon_hash: optional(13)
+                .ok()
+                .flatten()
+                .and_then(|hash| ContentHash::from_str(&hash).ok()),
+        }),
+        source_url: optional(18)?,
         representations,
-        is_saved: is_saved != 0,
-        is_local_only: is_local_only != 0,
-        deleted_at_ms: deleted_at_ms.and_then(|v| u64::try_from(v).ok()),
+        is_saved: time(15)? != 0,
+        is_local_only: time(16)? != 0,
+        deleted_at_ms: match row.get_ref(17)? {
+            ValueRef::Null => None,
+            _ => Some(time(17)?),
+        },
     })
+}
+
+/// Reads any column as text, whatever is in it.
+pub(crate) fn lossy_text(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<String> {
+    Ok(match row.get_ref(column)? {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        ValueRef::Integer(number) => number.to_string(),
+        ValueRef::Real(number) => number.to_string(),
+        ValueRef::Null => String::new(),
+    })
+}
+
+fn plain_meta(text: &str) -> TextMeta {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    TextMeta {
+        char_count: count(text.chars().count()),
+        word_count: count(text.split_whitespace().count()),
+        line_count: count(text.lines().count()),
+        token_hint: None,
+    }
 }
 
 fn row_to_sync_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncPeerRecord> {
@@ -1497,7 +1535,7 @@ pub(crate) fn to_i64(v: u64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shelf_core::{ClassificationInput, FakeClock, ParsedQuery, classify, hash_bytes};
+    use shelf_core::{ClassificationInput, FakeClock, ParsedQuery, classify};
 
     fn make_text_item(
         seq: u64,

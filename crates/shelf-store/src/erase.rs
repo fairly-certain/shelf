@@ -77,10 +77,7 @@ impl ShelfStore {
             )?
             .query_map(params![to_i64(cutoff_ms)], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        let ids = ids
-            .iter()
-            .map(|id| ItemId::from_str(id))
-            .collect::<Result<Vec<_>, _>>()?;
+        let ids: Vec<ItemId> = ids.iter().filter_map(|id| id.parse().ok()).collect();
         self.erase_items(&ids, clock)
     }
 
