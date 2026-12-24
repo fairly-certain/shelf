@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use rune::Span;
 use rune_highlights::{Highlighter, Lang};
+use shelf_core::Page;
 use shelf_protocol::{
     ClipItem, CodeLanguage, ContentHash, ContentKind, FileMeta, ItemDetails, ItemId,
     RepresentationMeta,
@@ -130,6 +131,16 @@ impl CodeSpans {
     }
 }
 
+/// The web page a clip was copied from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CardPage {
+    /// `github.com`
+    pub(crate) site: String,
+    /// `/fairly-certain/rune`, or nothing for a front page.
+    pub(crate) path: String,
+    pub(crate) icon: Option<ContentHash>,
+}
+
 /// What a card draws. Built on the worker so highlighting never runs on the main thread.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct CardItem {
@@ -141,6 +152,13 @@ pub(crate) struct CardItem {
     pub(crate) code: Option<CodeSpans>,
     /// The app or agent it was copied from.
     pub(crate) source: String,
+    pub(crate) page: Option<CardPage>,
+    /// The app is a site in a window of its own, so it says more than the site's name would.
+    pub(crate) is_site_app: bool,
+    /// When it was copied: `Today at 14:32`.
+    pub(crate) copied: String,
+    /// The device it was copied on. `None` while only one shares this history.
+    pub(crate) machine: Option<String>,
     /// The one thing worth knowing that the content does not already show.
     pub(crate) fact: Option<String>,
     pub(crate) icon_hash: Option<ContentHash>,
@@ -162,6 +180,7 @@ impl CardItem {
         highlighter: &mut Highlighter,
     ) -> Self {
         let app = item.source_app.as_ref();
+        let page = item.source_url.as_deref().and_then(Page::parse);
         let excerpt = excerpt(&item.preview_text, CARD_TEXT_LINES, CARD_TEXT_CHARS);
         let code = if let ItemDetails::Code(meta) = &item.details {
             Some(highlight_code(&excerpt, meta.language, highlighter))
@@ -183,6 +202,17 @@ impl CardItem {
                         .to_owned()
                 },
             ),
+            is_site_app: page
+                .as_ref()
+                .zip(app)
+                .is_some_and(|(page, app)| page.is_app(&app.name)),
+            page: page.map(|page| CardPage {
+                site: page.site().to_owned(),
+                path: page.path(),
+                icon: None,
+            }),
+            copied: String::new(),
+            machine: None,
             fact: fact(&item.details),
             icon_hash: app.and_then(|a| a.icon_hash),
             thumb_hash: match &item.details {
@@ -199,6 +229,11 @@ impl CardItem {
             width: card_width(item),
             away,
         }
+    }
+
+    /// The page that says best where this came from. `None` when the app does.
+    pub(crate) fn named_page(&self) -> Option<&CardPage> {
+        self.page.as_ref().filter(|_| !self.is_site_app)
     }
 
     /// One sentence for a screen reader: the content first, then what it is and where it is from.
@@ -224,7 +259,8 @@ impl CardItem {
         } else {
             format!("{age} ago")
         };
-        let mut said = format!("{content}. {kind} from {}, {when}", self.source);
+        let source = self.named_page().map_or(&self.source, |page| &page.site);
+        let mut said = format!("{content}. {kind} from {source}, {when}");
         if self.is_saved {
             said.push_str(", starred");
         }

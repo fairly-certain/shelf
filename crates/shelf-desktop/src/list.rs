@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
-use shelf_protocol::ItemId;
+use shelf_protocol::{ContentHash, ItemId};
 use shelf_store::SearchCursor;
 
 use crate::model::{CardItem, CodeSpans, Row, SharedSpans};
@@ -127,6 +127,18 @@ impl ResultList {
             .and_then(|s| s.card.as_mut())
         {
             edit(Rc::make_mut(card));
+        }
+    }
+
+    /// Puts a site's icon on every loaded card from there.
+    pub(crate) fn set_site_icon(&mut self, site: &str, icon: ContentHash) {
+        let cards = self.slots.iter_mut().filter_map(|s| s.card.as_mut());
+        for card in cards {
+            if card.page.as_ref().is_some_and(|page| page.site == site)
+                && let Some(page) = &mut Rc::make_mut(card).page
+            {
+                page.icon = Some(icon);
+            }
         }
     }
 

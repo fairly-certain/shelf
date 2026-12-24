@@ -8,7 +8,7 @@ use shelf_protocol::{ColourMeta, FileMeta, ImageMeta, ItemDetails, LinkMeta};
 use super::{spans_for, words};
 use crate::away::Whereabouts;
 use crate::list::Slot;
-use crate::model::{CardItem, file_names, folder_of, is_few_words};
+use crate::model::{CardItem, CardPage, file_names, folder_of, is_few_words};
 use crate::state::ShelfState;
 use crate::theme::{
     APP_ICON, APP_ICON_RADIUS, AWAY_DIM, CARD_RADIUS, HAIRLINE, INSET, Look, NEAR, RING, RING_GAP,
@@ -98,16 +98,16 @@ fn origin(
         );
     } else {
         let mut from = row().grow(1.0).shrink().gap(NEAR).center_y();
-        if let Some(icon) = item.icon_hash.and_then(|h| s.icons.get(h)) {
-            let side = look.with_text(APP_ICON);
-            from = from.child(
-                el().size(side, side)
-                    .radius(APP_ICON_RADIUS)
-                    .pixels_fit(icon.pixels(), SurfaceFit::Fit),
-            );
-        }
+        let source = if let Some(page) = item.named_page() {
+            from = from.child(site_icon(s, page, APP_ICON, look));
+            page.site.as_str()
+        } else {
+            let icon = item.icon_hash.and_then(|h| s.icons.get(h));
+            from = from.children(icon.map(|icon| icon_of(icon, look.with_text(APP_ICON))));
+            item.source.as_str()
+        };
         from = from.child(
-            words(item.source.as_str(), look.detail(), p.secondary)
+            words(source, look.detail(), p.secondary)
                 .shrink()
                 .truncate(),
         );
@@ -128,6 +128,30 @@ fn origin(
         Some(n) => words(format!("{keys}{n}"), look.detail(), p.text),
         None => words(age.to_owned(), look.detail(), p.tertiary),
     })
+}
+
+fn icon_of(icon: &Image, side: f32) -> El {
+    el().size(side, side)
+        .radius(APP_ICON_RADIUS)
+        .pixels_fit(icon.pixels(), SurfaceFit::Fit)
+}
+
+/// A site's own icon, or its first letter on a quiet tile while there is none.
+pub(super) fn site_icon(s: &ShelfState, page: &CardPage, size: f32, look: &Look) -> El {
+    let side = look.with_text(size);
+    let held = page.icon.filter(|_| s.show_site_icons);
+    if let Some(icon) = held.and_then(|h| s.icons.get(h)) {
+        return icon_of(icon, side);
+    }
+    let letter = page.site.chars().find(|c| c.is_alphanumeric());
+    let letter: String = letter.into_iter().flat_map(char::to_uppercase).collect();
+    row()
+        .size(side, side)
+        .radius(APP_ICON_RADIUS)
+        .center()
+        .fill(look.p.control)
+        .a11y_hidden()
+        .child(words(letter, look.tile_letter(size), look.p.secondary))
 }
 
 fn content(

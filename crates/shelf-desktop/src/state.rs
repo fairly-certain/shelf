@@ -39,6 +39,8 @@ const FIRST_SCREEN: usize = 14;
 /// How often, and how many times, to look again for the app being pasted into.
 const PASTE_CHECK_MS: u64 = 20;
 const PASTE_CHECKS: u8 = 10;
+/// How long cards stay in view before anyone can be said to be looking at them.
+const LOOK_MS: u64 = 400;
 /// How long the keyboard may take to come back from a system menu.
 const MENU_CLOSE_GRACE_MS: u64 = 200;
 /// Grace period after showing before `on_focus(false)` may auto-hide the shelf.
@@ -144,6 +146,8 @@ pub(crate) struct ShelfState {
     pub(crate) login_item_enabled: bool,
     pub(crate) peers: Vec<Peer>,
     pub(crate) sync_active: bool,
+    /// Websites are asked for their icons, and the icons are shown.
+    pub(crate) show_site_icons: bool,
     pub(crate) notice: Option<Notice>,
     pub(crate) worker: Option<ShelfWorker>,
     capture: Option<Capture>,
@@ -168,6 +172,8 @@ pub(crate) struct ShelfState {
     paste_on_arrival: Option<(ItemId, bool, u64)>,
     copying: Option<Copying>,
     copies_heard: u64,
+    /// Counts changes to what is on screen.
+    views: u64,
     pub(crate) menu: Option<CardMenu>,
     pub(crate) pairing: Vec<PairingRequest>,
     shown_at_ms: u64,
@@ -221,6 +227,7 @@ impl ShelfState {
             login_item_enabled: false,
             peers: Vec::new(),
             sync_active: false,
+            show_site_icons: true,
             notice: None,
             worker: None,
             capture: None,
@@ -241,6 +248,7 @@ impl ShelfState {
             paste_on_arrival: None,
             copying: None,
             copies_heard: 0,
+            views: 0,
             menu: None,
             pairing: Vec::new(),
             shown_at_ms: 0,
@@ -362,6 +370,18 @@ impl ShelfState {
                 }
                 self.is_open()
             }
+            WorkerEvent::SiteIcon { site, icon } => {
+                self.list.set_site_icon(&site, icon);
+                self.load_pictures();
+                self.is_open()
+            }
+            WorkerEvent::Page { address } => {
+                // Whatever was after the site and path may be secret, so no log gets it.
+                if self.is_open() && tx.open_url_redacted(&address).is_ok() {
+                    self.hide_shelf(tx);
+                }
+                true
+            }
             WorkerEvent::StoreMutated => {
                 self.refresh();
                 false
@@ -390,6 +410,12 @@ impl ShelfState {
                     self.hide_shelf(tx);
                 }
                 true
+            }
+            WorkerEvent::Due(Timer::LookedAt(view)) => {
+                if self.is_open() && view == self.views {
+                    self.want_site_icons();
+                }
+                false
             }
             WorkerEvent::Due(Timer::PasteCheck) => {
                 self.finish_paste(true, tx);
@@ -423,6 +449,7 @@ impl ShelfState {
                 login_item_enabled,
                 peers,
                 sync_active,
+                show_site_icons,
                 pairing,
             } => {
                 self.agent_policy = agent_policy;
@@ -430,6 +457,7 @@ impl ShelfState {
                 self.login_item_enabled = login_item_enabled;
                 self.peers = peers;
                 self.sync_active = sync_active;
+                self.show_site_icons = show_site_icons;
                 self.pairing = pairing;
                 true
             }
@@ -507,8 +535,31 @@ impl ShelfState {
             self.send(WorkerCommand::LoadCards { ids });
         }
         self.load_pictures();
+        self.look_again();
         if self.on_screen.end + PAGE / 2 >= self.list.len() {
             self.load_more(PAGE);
+        }
+    }
+
+    /// Something else is on screen, so wait and see whether it stays there.
+    fn look_again(&mut self) {
+        self.views += 1;
+        if self.is_open() && self.show_site_icons {
+            self.start_timer(Timer::LookedAt(self.views), LOOK_MS);
+        }
+    }
+
+    fn want_site_icons(&self) {
+        let end = self.on_screen.end.min(self.list.len());
+        let start = self.on_screen.start.min(end);
+        let ids: Vec<ItemId> = self.list.slots()[start..end]
+            .iter()
+            .filter_map(|slot| slot.card.as_ref())
+            .filter(|card| card.page.as_ref().is_some_and(|page| page.icon.is_none()))
+            .map(|card| card.id)
+            .collect();
+        if !ids.is_empty() {
+            self.send(WorkerCommand::WantSiteIcons { ids });
         }
     }
 
@@ -532,7 +583,10 @@ impl ShelfState {
         };
         (
             cards().filter_map(|c| c.thumb_hash).collect(),
-            cards().filter_map(|c| c.icon_hash).collect(),
+            cards()
+                .flat_map(|c| [c.icon_hash, c.page.as_ref().and_then(|p| p.icon)])
+                .flatten()
+                .collect(),
         )
     }
 
@@ -997,6 +1051,9 @@ impl ShelfState {
             Some(Action::PastePlain) => self.paste_clip(id, true, tx),
             Some(Action::Copy) => self.copy_clip(id, false),
             Some(Action::CopyPlain) => self.copy_clip(id, true),
+            Some(Action::OpenPage) => {
+                self.open_page(id);
+            }
             Some(Action::Star) => self.set_saved(id, true),
             Some(Action::Unstar) => self.set_saved(id, false),
             Some(Action::Delete) => self.delete(id, tx),
@@ -1007,6 +1064,15 @@ impl ShelfState {
         if self.is_open() && !self.has_focus {
             self.start_timer(Timer::MenuClosed, MENU_CLOSE_GRACE_MS);
         }
+    }
+
+    /// Opens the page a clip was copied from, at the copied words. Returns whether it has one.
+    pub(crate) fn open_page(&self, id: ItemId) -> bool {
+        let has_page = self.list.card(id).is_some_and(|card| card.page.is_some());
+        if has_page {
+            self.send(WorkerCommand::LoadPage { id });
+        }
+        has_page
     }
 
     // Clips whose content is on another device.
@@ -1525,6 +1591,9 @@ impl ShelfState {
             Key::Command(digit @ '1'..='9') if !ev.mods.shift => {
                 self.paste_choice(Choice::Place(digit as usize - '1' as usize), false, tx);
             }
+            Key::Command('o') if !ev.mods.shift => {
+                return self.list.selected().is_some_and(|id| self.open_page(id));
+            }
             Key::Command('s') => self.toggle_saved_selected(),
             Key::Command('z') if !ev.mods.shift => return self.undo_delete(tx),
             Key::Text(ref t)
@@ -1602,6 +1671,12 @@ impl ShelfState {
     pub(crate) fn update_agent_policy(&mut self, edit: impl FnOnce(&mut AgentPolicy)) {
         edit(&mut self.agent_policy);
         self.send(WorkerCommand::UpdateAgentPolicy(self.agent_policy.clone()));
+    }
+
+    pub(crate) fn toggle_site_icons(&mut self, _tx: &mut Tx) {
+        self.show_site_icons = !self.show_site_icons;
+        self.send(WorkerCommand::ShowSiteIcons(self.show_site_icons));
+        self.look_again();
     }
 
     /// Docks the window at the bottom of the active display. The shelf takes the whole width and

@@ -16,6 +16,8 @@ use shelf_store::{
 use crate::away::{Away, Whereabouts};
 use crate::desktop::Desktop;
 use crate::notice::{Notice, WhyNot};
+use crate::site_icons::tests::Sites;
+use crate::site_icons::{Lookup, Net};
 use crate::state::{Panel, ShelfState};
 use crate::worker::{Content, Purpose, ShelfWorker, WorkerCommand, WorkerEvent};
 
@@ -33,6 +35,7 @@ struct Elsewhere {
     dir: tempfile::TempDir,
     store: ShelfStore,
     clock: Arc<FakeClock>,
+    net: Net,
 }
 
 impl Elsewhere {
@@ -43,6 +46,11 @@ impl Elsewhere {
             dir,
             store,
             clock: Arc::new(FakeClock::new(1_766_586_000_000)),
+            net: Net {
+                // No test reaches a real website.
+                lookup: Lookup::Fixed(Arc::new(|_| None)),
+                ..Net::real()
+            },
         }
     }
 
@@ -100,7 +108,8 @@ impl Elsewhere {
     }
 
     fn worker(&self) -> ShelfWorker {
-        ShelfWorker::spawn(self.dir.path().into(), device(), self.clock.clone()).unwrap()
+        let dir = self.dir.path().into();
+        ShelfWorker::spawn(dir, device(), self.clock.clone(), self.net.clone()).unwrap()
     }
 
     /// Starts the app on this store with the shelf open and settled.
@@ -351,7 +360,8 @@ fn paste_keys_go_at_once_when_the_app_is_in_front_and_shelf_has_left() {
 fn paste_keys_are_not_sent_to_the_wrong_app() {
     let (other, _) = abc();
     let mut rig = other.open_shelf();
-    rig.press(Key::Enter);
+    // No frame yet, so the answer cannot have arrived.
+    rig.key(Key::Enter, Mods::default());
     // Another app takes the front as the panel closes.
     rig.desk.set_frontmost_app(Some(ActiveAppInfo {
         bundle_id: "com.example.other".to_owned(),
@@ -905,7 +915,8 @@ fn a_screen_reader_hears_one_label_a_card_which_is_chosen_and_whether_switches_a
     rig.command(',');
     rig.settle();
     let before = rig.rt.state.agent_policy.allow_read;
-    // The ordinary keys work in settings: Tab to the second switch, Space to flip it.
+    // The ordinary keys work in settings: Tab to the third switch, Space to flip it.
+    rig.press(Key::Tab);
     rig.press(Key::Tab);
     rig.press(Key::Text(" ".to_owned()));
     rig.settle();
@@ -1433,4 +1444,162 @@ fn hundreds_of_clips_arriving_at_once_leave_no_hole() {
     let true_order: Vec<ItemId> = all.items.iter().map(|i| i.id).collect();
     assert_eq!(rig.order(), true_order);
     assert_eq!(rig.selected(), chosen);
+}
+
+const PAGE: &str = "org.chromium.source-url";
+
+/// Copies `text` in a browser that says it is on `page`.
+fn copy_in_browser(rig: &mut Rig, text: &str, page: &str) {
+    let rep = |uti: &str, bytes: &str| ClipboardRepresentation {
+        uti: uti.to_owned(),
+        bytes: bytes.as_bytes().to_vec(),
+    };
+    let app = ActiveAppInfo {
+        bundle_id: "com.brave.Browser".to_owned(),
+        name: "Brave Browser".to_owned(),
+        pid: 77,
+        icon_png: None,
+    };
+    rig.other.clock.advance(1_000);
+    rig.desk
+        .simulate_user_copy(vec![rep(TEXT, text), rep(PAGE, page)], Some(app));
+    rig.rt.update(|s, _| s.on_clipboard_change());
+}
+
+fn card_of<'a>(rig: &'a Rig, text: &str) -> Option<&'a crate::model::CardItem> {
+    let slots = rig.rt.state.list.slots();
+    slots
+        .iter()
+        .filter_map(|s| s.card.as_deref())
+        .find(|card| card.excerpt == text)
+}
+
+fn has_icon(rig: &Rig, text: &str) -> bool {
+    let icon = card_of(rig, text).and_then(|card| card.page.as_ref()?.icon);
+    icon.is_some_and(|icon| rig.rt.state.icons.get(icon).is_some())
+}
+
+fn shows(rig: &Rig, words: &str) -> bool {
+    rig.rt
+        .elements()
+        .iter()
+        .any(|el| el.text.as_deref() == Some(words))
+}
+
+#[test]
+fn a_clip_from_a_page_shows_its_site_and_leads_back_to_the_words() {
+    let sites = Sites::open();
+    let mut other = Elsewhere::new();
+    other.net = sites.net.clone();
+    let mut rig = other.start();
+    // The person has just been there, so its icon is there before they open the shelf.
+    let page = "https://www.good.example/a%20b?token=secret";
+    copy_in_browser(&mut rig, "Fish & chips", page);
+    rig.until("the icon has come", |r| has_icon(r, "Fish & chips"));
+    assert_eq!(sites.heard(), ["www.good.example/favicon.ico"]);
+
+    rig.toggle();
+    rig.settle();
+    assert!(shows(&rig, "good.example") && !shows(&rig, "Brave Browser"));
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    assert!(shows(&rig, "/a b") && shows(&rig, "Brave Browser"));
+    let all = rig
+        .rt
+        .elements()
+        .iter()
+        .filter_map(|el| el.text.clone())
+        .collect::<String>();
+    assert!(!all.contains("secret"));
+
+    rig.command('o');
+    rig.until("Shelf makes way for the page", |r| !r.rt.state.is_open());
+    let opened = rig.rt.take_url_requests();
+    assert_eq!(opened, [format!("{page}#:~:text=Fish%20%26%20chips")]);
+}
+
+#[test]
+fn an_older_clip_has_its_site_asked_only_once_someone_is_looking() {
+    let sites = Sites::open();
+    let mut other = Elsewhere::new();
+    other.net = sites.net.clone();
+    let mut from = |text: &str, page: &str| {
+        other.copy(&[&[(TEXT, text.as_bytes()), (PAGE, page.as_bytes())]]);
+    };
+    from("private", "https://wiki.private.example/");
+    from("nothing there", "https://none.example/");
+    from("public", "https://good.example/");
+    for n in 0..60 {
+        from(&format!("filler {n}"), "chrome://newtab");
+    }
+    from("last", "https://moved.example/");
+    let mut rig = other.start();
+    rig.settle();
+    assert_eq!(sites.heard(), [""; 0], "nobody has looked");
+    rig.toggle();
+    rig.settle();
+    rig.pass(500);
+    rig.until("the one in view has its icon", |r| has_icon(r, "last"));
+    assert!(sites.heard().iter().all(|h| !h.contains("good")));
+
+    rig.press(Key::End);
+    rig.settle();
+    assert_eq!(sites.heard(), [""; 0], "they may only be passing by");
+    rig.pass(500);
+    rig.until("an old clip has its icon", |r| has_icon(r, "public"));
+    rig.until("the site without one has answered", |r| {
+        let known = r.other.store.site_icon("none.example").unwrap();
+        matches!(known, shelf_store::SiteIcon::NotUntil(_))
+    });
+    let heard = sites.heard();
+    assert!(heard.contains(&"good.example/favicon.ico".to_owned()));
+    assert!(!heard.iter().any(|h| h.contains("private")), "{heard:?}");
+
+    // Known to have none, so it is left alone for a while.
+    rig.press(Key::Home);
+    rig.settle();
+    rig.press(Key::End);
+    rig.settle();
+    rig.pass(500);
+    rig.settle();
+    assert_eq!(sites.heard(), [""; 0]);
+}
+
+#[test]
+fn no_website_hears_from_shelf_once_that_is_switched_off() {
+    let sites = Sites::open();
+    let mut other = Elsewhere::new();
+    other.net = sites.net.clone();
+    let mut rig = other.open_shelf();
+    rig.rt.update(|s, tx| s.toggle_site_icons(tx));
+    copy_in_browser(&mut rig, "quiet", "https://good.example/");
+    rig.until("it is listed", |r| card_of(r, "quiet").is_some());
+    rig.settle();
+    rig.pass(500);
+    rig.settle();
+    assert_eq!(sites.heard(), [""; 0]);
+    assert!(
+        shows(&rig, "good.example"),
+        "it still says where it is from"
+    );
+    let kept: Option<bool> = rig.other.store.get_setting("show_site_icons").unwrap();
+    assert_eq!(kept, Some(false));
+}
+
+#[test]
+fn what_cannot_be_opened_offers_no_way_to() {
+    let mut rig = Elsewhere::new().open_shelf();
+    copy_in_browser(&mut rig, "a password page", "chrome://settings/passwords");
+    rig.until("it is listed", |r| card_of(r, "a password page").is_some());
+    assert!(shows(&rig, "Brave Browser"));
+    let menu = |rig: &Rig| {
+        let card = card_of(rig, "a password page").unwrap();
+        crate::menu::CardMenu::new(card, Whereabouts::Here).actions
+    };
+    assert!(!menu(&rig).contains(&crate::menu::Action::OpenPage));
+    rig.press(Key::Text(" ".to_owned()));
+    rig.command('o');
+    rig.settle();
+    assert!(rig.rt.state.is_open() && !shows(&rig, "Open page"));
+    assert_eq!(rig.rt.take_url_requests(), [""; 0]);
 }

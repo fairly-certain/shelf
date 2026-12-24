@@ -81,9 +81,8 @@ impl Page {
     /// last word: see [`is_public_ip`].
     #[must_use]
     pub fn may_be_public(&self) -> bool {
-        const PRIVATE: [&str; 11] = [
-            "local", "internal", "intranet", "lan", "home", "corp", "private", "test", "example",
-            "invalid", "arpa",
+        const PRIVATE: [&str; 9] = [
+            "local", "internal", "intranet", "lan", "home", "corp", "private", "test", "arpa",
         ];
         match self.url.host() {
             Some(Host::Domain(name)) => {

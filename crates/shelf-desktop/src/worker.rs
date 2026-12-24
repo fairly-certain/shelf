@@ -16,7 +16,7 @@ use rune::Waker;
 use rune_highlights::Highlighter;
 use shelf_cli::files::sweep_exports;
 use shelf_cli::ipc::{IpcListener, IpcThread, ShelfNotifyEvent};
-use shelf_core::{AgentPolicy, Clock, ParsedQuery};
+use shelf_core::{AgentPolicy, Clock, Page, ParsedQuery};
 use shelf_platform::{
     ClipboardRepresentation, ClipboardSnapshot, MissingReason, PasteInjectorBackend,
 };
@@ -26,7 +26,7 @@ use shelf_protocol::{
 };
 use shelf_store::{
     DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor,
-    ShelfStore, StoreConfig, StoreError, Unfinished, ingest_clipboard_items,
+    ShelfStore, SiteIcon, StoreConfig, StoreError, Unfinished, ingest_clipboard_items,
 };
 
 use shelf_sync::{PairingRequest, pending_pairings};
@@ -36,7 +36,9 @@ use crate::model::{
     CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code, plain_text_of,
 };
 use crate::notice::UNDO_WINDOW_MS;
+use crate::site_icons::{Answer, Ask, Net, SiteIcons};
 use crate::sync_bridge::SyncBridge;
+use crate::theme::format_when;
 
 /// How often the database is checked for outside changes when `shelf watch` owns the socket.
 const WATCH_STORE_MS: u64 = 1_000;
@@ -46,6 +48,11 @@ const HOUSEKEEP_MS: u64 = 60_000;
 const ERASE_GRACE_MS: u64 = 1_000;
 /// How soon to try again when another program was reading the history.
 const ERASE_RETRY_MS: u64 = 2_000;
+/// How long to leave a site alone that has no icon, and one that could not be reached.
+const NO_ICON_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+const NO_ANSWER_MS: u64 = 60 * 60 * 1_000;
+/// Settings key for whether websites are asked for their icons.
+const SETTING_SITE_ICONS: &str = "show_site_icons";
 /// Who the audit log says decided a pairing.
 const PAIRING_ACTOR: &str = "person";
 /// Clips read from the store at a time when more than a page is wanted. Bounds memory.
@@ -101,6 +108,8 @@ pub(crate) enum Timer {
     NoticeDone(u64),
     /// The menu on a card closed a moment ago.
     MenuClosed,
+    /// The cards on screen have been still since this many changes.
+    LookedAt(u64),
 }
 
 /// Requests sent from the UI thread to the background [`ShelfWorker`].
@@ -123,6 +132,14 @@ pub(crate) enum WorkerCommand {
         thumbs: Vec<ContentHash>,
         icons: Vec<ContentHash>,
     },
+    /// Someone is looking at these clips. Find the icons of the sites they are from.
+    WantSiteIcons { ids: Vec<ItemId> },
+    /// A site answered.
+    SiteAnswered { site: String, answer: Answer },
+    /// Whether to show and ask for the icons of sites.
+    ShowSiteIcons(bool),
+    /// Work out the address that leads back to the page `id` was copied from.
+    LoadPage { id: ItemId },
     /// Ingest a raw clipboard snapshot.
     IngestSnapshot(ClipboardSnapshot),
     /// Load everything needed to put `id` on the clipboard.
@@ -221,6 +238,15 @@ pub(crate) enum WorkerEvent {
         thumbs: Vec<(ContentHash, Option<Arc<[u8]>>)>,
         icons: Vec<(ContentHash, Option<Arc<[u8]>>)>,
     },
+    /// A site's icon has arrived.
+    SiteIcon {
+        site: String,
+        icon: ContentHash,
+    },
+    /// Where [`WorkerCommand::LoadPage`] leads.
+    Page {
+        address: String,
+    },
     /// Clips changed for a reason other than a command from the UI.
     StoreMutated,
     /// Something was copied that Shelf could not keep, or not all of it.
@@ -255,6 +281,7 @@ pub(crate) enum WorkerEvent {
         login_item_enabled: bool,
         peers: Vec<Peer>,
         sync_active: bool,
+        show_site_icons: bool,
         pairing: Vec<PairingRequest>,
     },
     /// Progress or outcome of pulling a large clip from another device.
@@ -292,6 +319,7 @@ impl ShelfWorker {
         data_dir: PathBuf,
         device_id: DeviceId,
         clock: Arc<dyn Clock>,
+        net: Net,
     ) -> std::io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
@@ -306,7 +334,9 @@ impl ShelfWorker {
                     tx: ev_tx,
                     waker: waker_bg,
                 };
-                if let Some(mut worker) = Worker::open(data_dir, device_id, clock, outbox, inbox) {
+                if let Some(mut worker) =
+                    Worker::open(data_dir, device_id, clock, outbox, inbox, net)
+                {
                     worker.run(&cmd_rx);
                 }
             })?;
@@ -410,6 +440,8 @@ struct Worker {
     /// Hands socket events to the inbox. `None` when `shelf watch` owns the socket.
     socket: Option<IpcThread>,
     sync: Option<SyncBridge>,
+    site_icons: SiteIcons,
+    show_site_icons: bool,
     highlighter: Highlighter,
     timers: Vec<(u64, Timer)>,
     /// When each hidden clip stops being recoverable.
@@ -426,6 +458,7 @@ impl Worker {
         clock: Arc<dyn Clock>,
         out: Outbox,
         inbox: Sender<WorkerCommand>,
+        net: Net,
     ) -> Option<Self> {
         let store = match ShelfStore::open(&StoreConfig::new(data_dir.clone()), device_id.clone()) {
             Ok(store) => store,
@@ -436,6 +469,10 @@ impl Worker {
                 return None;
             }
         };
+        let answers = inbox.clone();
+        let site_icons = SiteIcons::new(net, move |site, answer| {
+            drop(answers.send(WorkerCommand::SiteAnswered { site, answer }));
+        });
         let to_inbox = move |event| drop(inbox.send(WorkerCommand::FromSocket(event)));
         let socket = match IpcListener::bind(&data_dir).and_then(|l| l.spawn(to_inbox)) {
             Ok(thread) => Some(thread),
@@ -448,6 +485,12 @@ impl Worker {
         };
         let mut worker = Self {
             last_counts: counts(&store),
+            show_site_icons: store
+                .get_setting(SETTING_SITE_ICONS)
+                .ok()
+                .flatten()
+                .unwrap_or(true),
+            site_icons,
             store,
             data_dir,
             device_id,
@@ -493,6 +536,7 @@ impl Worker {
         if let Some(mut sync) = self.sync.take() {
             sync.shutdown();
         }
+        self.site_icons.stop();
         drop(self.store.trim_memory());
     }
 
@@ -622,6 +666,23 @@ impl Worker {
                     thumbs: read(thumbs),
                     icons: read(icons),
                 });
+            }
+            WorkerCommand::WantSiteIcons { ids } => {
+                for id in ids {
+                    if let Ok(Some(item)) = self.store.get_item(id) {
+                        self.want_site_icon(&item, false);
+                    }
+                }
+            }
+            WorkerCommand::SiteAnswered { site, answer } => self.on_site_answer(site, answer),
+            WorkerCommand::ShowSiteIcons(show) => {
+                self.show_site_icons = show;
+                drop(self.store.set_setting(SETTING_SITE_ICONS, &show));
+            }
+            WorkerCommand::LoadPage { id } => {
+                if let Some(address) = self.way_back(id) {
+                    self.out.send(WorkerEvent::Page { address });
+                }
             }
             WorkerCommand::IngestSnapshot(snap) => self.ingest(snap),
             WorkerCommand::LoadContent {
@@ -767,7 +828,80 @@ impl Worker {
                 missing_bytes,
             }),
         };
-        CardItem::from_clip(item, away, &mut self.highlighter)
+        let mut card = CardItem::from_clip(item, away, &mut self.highlighter);
+        if let Some(page) = &mut card.page
+            && let Ok(SiteIcon::Here(icon)) = self.store.site_icon(&page.site)
+        {
+            page.icon = Some(icon);
+        }
+        let read = |unix_ms| self.store.local_time(unix_ms).ok();
+        if let (Some(then), Some(now)) = (read(item.created_at_ms), read(self.clock.now_unix_ms()))
+        {
+            card.copied = format_when(then, now);
+        }
+        card.machine = self.machine(item);
+        card
+    }
+
+    /// The device a clip was copied on, once there is more than one it could be.
+    fn machine(&self, item: &ClipItem) -> Option<String> {
+        const HERE: &str = if cfg!(target_os = "macos") {
+            "this Mac"
+        } else {
+            "this computer"
+        };
+        let there = self.device_name(&item.origin_device);
+        if self.store.is_received(item.id).unwrap_or(false) {
+            return Some(there.unwrap_or_else(|| "another computer".to_owned()));
+        }
+        there.map(|_| HERE.to_owned())
+    }
+
+    /// Asks a site for its icon unless it is held, was not to be had a while ago, or nobody wants it.
+    fn want_site_icon(&mut self, item: &ClipItem, was_just_there: bool) {
+        let page = item.source_url.as_deref().and_then(Page::parse);
+        let Some(page) = page.filter(|_| self.show_site_icons) else {
+            return;
+        };
+        let is_due = match self.store.site_icon(page.site()) {
+            Ok(SiteIcon::Unknown) => true,
+            Ok(SiteIcon::NotUntil(at_ms)) => at_ms <= self.clock.now_unix_ms(),
+            Ok(SiteIcon::Here(_)) | Err(_) => false,
+        };
+        if is_due {
+            self.site_icons.ask(Ask {
+                page,
+                was_just_there,
+            });
+        }
+    }
+
+    fn on_site_answer(&mut self, site: String, answer: Answer) {
+        self.site_icons.answered(&site, &answer);
+        let now = self.clock.now_unix_ms();
+        let icon = match answer {
+            Answer::Icon(picture) => Ok(picture),
+            Answer::Nothing => Err(now.saturating_add(NO_ICON_MS)),
+            Answer::Unreachable => Err(now.saturating_add(NO_ANSWER_MS)),
+            Answer::Private => return,
+        };
+        if let Ok(Some(icon)) = self.store.save_site_icon(&site, icon) {
+            self.out.send(WorkerEvent::SiteIcon { site, icon });
+        }
+    }
+
+    /// The address of the page `id` was copied from, leading to the copied words where it has any.
+    fn way_back(&self, id: ItemId) -> Option<String> {
+        let item = self.store.get_item(id).ok()??;
+        let page = Page::parse(item.source_url.as_deref()?)?;
+        let is_words = matches!(item.kind, ContentKind::Text | ContentKind::Code);
+        let words = plain_text_of(&item.representations)
+            .filter(|_| is_words)
+            .and_then(|rep| {
+                let bytes = self.store.blobs().get_blob(rep.blob_hash).ok().flatten()?;
+                Some(shelf_store::ingest::decode_text(&rep.uti, &bytes))
+            });
+        Some(page.link(words.as_deref()))
     }
 
     /// What the person called the device `id` was derived from. With one paired device there is
@@ -845,7 +979,8 @@ impl Worker {
             &IngestOptions::default(),
         );
         let trouble = match outcome {
-            Ok(IngestOutcome::Stored { .. }) => {
+            Ok(IngestOutcome::Stored { item, .. }) => {
+                self.want_site_icon(&item, true);
                 self.sync_soon();
                 self.out.send(WorkerEvent::StoreMutated);
                 lost
@@ -1031,6 +1166,7 @@ impl Worker {
                 })
                 .collect(),
             sync_active: self.sync.is_some(),
+            show_site_icons: self.show_site_icons,
             pairing: pending_pairings(&self.store, &self.data_dir).unwrap_or_default(),
         });
     }
@@ -1097,6 +1233,7 @@ mod tests {
             clock.clone(),
             out,
             inbox,
+            Net::real(),
         )
         .unwrap();
         assert_eq!(worker.next_deadline(), None);

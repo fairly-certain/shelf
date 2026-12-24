@@ -1,14 +1,16 @@
 //! A clip shown as large as it needs to be, above the strip it came from.
 
-use rune::{El, ScrollSpec, col, el, row};
-use shelf_protocol::{ItemDetails, LinkMeta};
+use rune::{El, MiddleTruncateOptions, ScrollSpec, col, el, row};
+use shelf_protocol::{ItemDetails, ItemId, LinkMeta};
 
-use super::card::{address, picture, sized, swatch};
-use super::{spans_for, words};
-use crate::model::{CardItem, facts};
+use super::card::{address, picture, site_icon, sized, swatch};
+use super::{spans_for, word_button, words};
+use crate::menu::Action;
+use crate::model::{CardItem, CardPage, facts};
 use crate::state::ShelfState;
 use crate::theme::{
-    APART, CARD_RADIUS, EDGE, HAIRLINE, INSET, Look, NEAR, PREVIEW_MEASURE, STRIP_FADE, format_age,
+    APART, CARD_RADIUS, EDGE, HAIRLINE, INSET, Look, NEAR, PAGE_ICON, PREVIEW_MEASURE, SNUG,
+    STRIP_FADE,
 };
 
 /// The preview and what is known about the clip. Takes the space it is given.
@@ -117,30 +119,70 @@ fn reading(lines: Vec<El>) -> El {
         )
 }
 
-/// Everything known about the clip, said once, on one line.
+/// Everything known about where the clip came from, said once: the page and the way back to it, then
+/// the app, the machine, what it is, and when it was copied.
 fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     let p = look.p;
-    let copied_at = s
-        .list
-        .selected_index()
-        .map_or(0, |at| s.list.slots()[at].recency_ms);
+    let quiet = |said: String| words(said, look.detail(), p.secondary);
+    let app = match &item.machine {
+        Some(machine) => format!("{} on {machine}", item.source),
+        None => item.source.clone(),
+    };
     let mut line = row()
         .key("preview-facts")
         .w_full()
-        .px(INSET)
-        .pt(APART)
-        .pb(INSET - HAIRLINE)
         .gap(APART)
-        .child(words(item.source.as_str(), look.detail(), p.secondary));
+        .child(quiet(app).shrink().truncate());
     for fact in facts(&item.details) {
-        line = line.child(words(fact, look.detail(), p.secondary));
+        line = line.child(quiet(fact));
     }
     if let Some(away) = s.whereabouts(item.id).line() {
         line = line.child(words(away, look.detail(), p.text));
     }
-    line.child(el().grow(1.0)).child(words(
-        format_age(copied_at, s.now_ms),
-        look.detail(),
-        p.tertiary,
-    ))
+    let copied = words(item.copied.as_str(), look.detail(), p.tertiary);
+    line = line.child(el().grow(1.0)).child(copied);
+
+    let mut known = col()
+        .w_full()
+        .px(INSET)
+        .pt(APART)
+        .pb(INSET - HAIRLINE)
+        .gap(SNUG);
+    if let Some(page) = &item.page {
+        known = known.child(way_back(s, item.id, page, look));
+    }
+    known.child(line)
+}
+
+/// The page, and a button that opens it.
+fn way_back(s: &ShelfState, id: ItemId, page: &CardPage, look: &Look) -> El {
+    let p = look.p;
+    let open = Action::OpenPage;
+    let mut button = word_button("open-page", open.title(), p.accent, look)
+        // The words line up with what is below them. The button's own room hangs past the edge.
+        .mr(-NEAR)
+        .on_press(move |st: &mut ShelfState| {
+            st.open_page(id);
+        });
+    if let Some(keys) = open.keys() {
+        button = button.description(keys.menu_display());
+    }
+    row()
+        .key("preview-page")
+        .w_full()
+        .gap(NEAR)
+        .center_y()
+        .child(site_icon(s, page, PAGE_ICON, look))
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .child(words(page.site.as_str(), look.site(), p.text))
+                .child(
+                    words(page.path.as_str(), look.body(), p.tertiary)
+                        .shrink()
+                        .truncate_middle_options(MiddleTruncateOptions::new().path()),
+                ),
+        )
+        .child(button)
 }

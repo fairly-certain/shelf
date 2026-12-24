@@ -6,6 +6,7 @@
 use rune::{Color, Cx, TextStyle};
 use rune_highlights::Token;
 use shelf_protocol::ColourMeta;
+use shelf_store::WallTime;
 
 // Space. Things that belong together sit SNUG or NEAR. Groups are at least twice as far apart.
 pub(crate) const SNUG: f32 = 4.0;
@@ -51,6 +52,8 @@ pub(crate) const SETTING_HEIGHT: f32 = 40.0;
 pub(crate) const MENU_WIDTH: f32 = 230.0;
 pub(crate) const APP_ICON: f32 = 14.0;
 pub(crate) const APP_ICON_RADIUS: f32 = 3.0;
+/// The site's icon beside its address in a preview.
+pub(crate) const PAGE_ICON: f32 = 16.0;
 pub(crate) const SWITCH_WIDTH: f32 = 34.0;
 pub(crate) const SWITCH_HEIGHT: f32 = 20.0;
 pub(crate) const HAIRLINE: f32 = 1.0;
@@ -148,6 +151,16 @@ impl Look {
     /// Where it came from and when. Digits keep their width so ages line up.
     pub(crate) fn detail(&self) -> TextStyle {
         self.style(11.0, 16.0, REGULAR).features("'tnum' 1")
+    }
+
+    /// The first letter of a site that has no icon, on a tile as wide as `side`.
+    pub(crate) fn tile_letter(&self, side: f32) -> TextStyle {
+        self.style(side * 0.65, side, STRONG)
+    }
+
+    /// The site in an address.
+    pub(crate) fn site(&self) -> TextStyle {
+        self.style(13.0, 18.0, STRONG)
     }
 
     /// A colour's value on its swatch.
@@ -312,6 +325,53 @@ pub(crate) fn format_age(then_ms: u64, now_ms: u64) -> String {
         2_592_000..31_536_000 => several(secs / (30 * DAY), "month", "months"),
         _ => several(secs / (365 * DAY), "year", "years"),
     }
+}
+
+/// When something was copied, the way people say it: `Today at 14:32`, `Tuesday at 9:05`,
+/// `12 March 2025 at 14:32`.
+#[must_use]
+pub(crate) fn format_when(then: WallTime, now: WallTime) -> String {
+    const DAYS: [&str; 7] = [
+        "Saturday",
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+    ];
+    const MONTHS: [&str; 12] = [
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ];
+    let named = |names: &'static [&str], at: u32| {
+        let at = usize::try_from(at).unwrap_or(usize::MAX);
+        names.get(at).copied().unwrap_or_default()
+    };
+    let day = match now.day_number.checked_sub(then.day_number) {
+        Some(0) => "Today".to_owned(),
+        Some(1) => "Yesterday".to_owned(),
+        Some(2..7) => named(&DAYS, then.day_number % 7).to_owned(),
+        _ => {
+            let month = named(&MONTHS, then.month.wrapping_sub(1));
+            if then.year == now.year {
+                format!("{} {month}", then.day)
+            } else {
+                format!("{} {month} {}", then.day, then.year)
+            }
+        }
+    };
+    format!("{day} at {}:{:02}", then.hour, then.minute)
 }
 
 /// Formats an integer with thousands commas (`23095` -> `"23,095"`).

@@ -12,17 +12,19 @@ pub(crate) enum Action {
     PastePlain,
     Copy,
     CopyPlain,
+    OpenPage,
     Star,
     Unstar,
     Delete,
 }
 
 impl Action {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::Paste,
         Self::PastePlain,
         Self::Copy,
         Self::CopyPlain,
+        Self::OpenPage,
         Self::Star,
         Self::Unstar,
         Self::Delete,
@@ -34,6 +36,7 @@ impl Action {
             Self::PastePlain => "Paste as plain text",
             Self::Copy => "Copy",
             Self::CopyPlain => "Copy as plain text",
+            Self::OpenPage => "Open page",
             Self::Star => "Star",
             Self::Unstar => "Unstar",
             Self::Delete => "Delete",
@@ -51,6 +54,7 @@ impl Action {
             Self::PastePlain => "shift+enter",
             Self::Copy => "mod+c",
             Self::CopyPlain => return None,
+            Self::OpenPage => "mod+o",
             Self::Star | Self::Unstar => "mod+s",
             // Works with or without a search in the box.
             Self::Delete => "mod+shift+backspace",
@@ -58,9 +62,13 @@ impl Action {
         keys.parse().ok()
     }
 
-    /// Whether a line goes above this one: using a clip, keeping it, and losing it are apart.
+    /// Whether a line goes above this one: using a clip, going back to where it came from, keeping
+    /// it, and losing it are apart.
     pub(crate) const fn starts_group(self) -> bool {
-        matches!(self, Self::Copy | Self::Star | Self::Unstar | Self::Delete)
+        matches!(
+            self,
+            Self::Copy | Self::OpenPage | Self::Star | Self::Unstar | Self::Delete
+        )
     }
 }
 
@@ -88,6 +96,7 @@ impl CardMenu {
             .filter(|action| match action {
                 Action::Paste | Action::Copy => reachable,
                 Action::PastePlain | Action::CopyPlain => reachable && card.plain_differs,
+                Action::OpenPage => card.page.is_some(),
                 Action::Star => !card.is_saved,
                 Action::Unstar => card.is_saved,
                 Action::Delete => true,

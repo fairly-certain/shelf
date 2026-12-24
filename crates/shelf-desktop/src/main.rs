@@ -16,6 +16,7 @@ mod menu;
 mod model;
 mod notice;
 mod pictures;
+mod site_icons;
 mod state;
 mod sync_bridge;
 #[cfg(test)]
@@ -36,6 +37,7 @@ use shelf_core::SystemClock;
 use shelf_protocol::DeviceId;
 use shelf_store::default_data_dir;
 
+use crate::site_icons::Net;
 use crate::state::{MIN_WIDTH, ShelfState};
 use crate::theme::{DEFAULT_WIDTH, PANEL_RADIUS, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
@@ -155,7 +157,7 @@ fn main() {
             "local:linux"
         })
     });
-    let worker = ShelfWorker::spawn(data_dir, device_id, Arc::new(SystemClock))
+    let worker = ShelfWorker::spawn(data_dir, device_id, Arc::new(SystemClock), Net::real())
         .unwrap_or_else(|e| panic!("failed to spawn shelf-worker: {e}"));
 
     app.init(move || ShelfState::live(worker, handle, !start_hidden))

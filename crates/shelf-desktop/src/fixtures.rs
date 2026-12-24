@@ -11,6 +11,7 @@ use shelf_protocol::{
     ItemId, SourceAppMeta,
 };
 
+use shelf_store::WallTime;
 use shelf_sync::PairingRequest;
 
 use crate::away::{Away, Whereabouts};
@@ -18,6 +19,7 @@ use crate::menu::{Action, CardMenu};
 use crate::model::{CardItem, Row, card_width};
 use crate::notice::Notice;
 use crate::state::{Panel, ShelfState};
+use crate::theme::format_when;
 use crate::worker::Peer;
 
 const FIXTURE_NOW_MS: u64 = 1_766_586_000_000;
@@ -47,6 +49,13 @@ pub(crate) const SCENES: &[Scene] = &[
     ("undo", |s| *s = scene_undo()),
     ("menu", |s| *s = scene_menu()),
     ("no-permission", |s| *s = scene_no_permission()),
+    ("pages", |s| *s = scene_pages(None)),
+    ("page", |s| *s = scene_pages(Some(0))),
+    ("page-no-icon", |s| *s = scene_pages(Some(1))),
+    ("page-long", |s| *s = scene_pages(Some(2))),
+    ("page-app", |s| *s = scene_pages(Some(3))),
+    ("page-elsewhere", |s| *s = scene_pages(Some(4))),
+    ("page-picture", |s| *s = scene_pages(Some(5))),
 ];
 
 /// Puts `cards` on the strip, newest first.
@@ -54,16 +63,33 @@ fn show(state: &mut ShelfState, cards: Vec<ClipItem>) {
     let mut hl = Highlighter::new();
     let rows = cards
         .iter()
-        .map(|item| Row {
-            id: item.id,
-            recency_ms: item.updated_at_ms,
-            width: card_width(item),
-            card: Some(Box::new(CardItem::from_clip(item, None, &mut hl))),
+        .map(|item| {
+            let mut card = CardItem::from_clip(item, None, &mut hl);
+            card.copied = format_when(wall_time(item.created_at_ms), wall_time(FIXTURE_NOW_MS));
+            Row {
+                id: item.id,
+                recency_ms: item.updated_at_ms,
+                width: card_width(item),
+                card: Some(Box::new(card)),
+            }
         })
         .collect();
     state.list.replace(rows, None);
     state.list.select_first();
     state.now_ms = FIXTURE_NOW_MS;
+}
+
+/// The clock on 24 December 2025, in Dublin.
+fn wall_time(unix_ms: u64) -> WallTime {
+    let minutes = u32::try_from(unix_ms / 60_000).unwrap_or(0);
+    WallTime {
+        year: 2025,
+        month: 12,
+        day: 24,
+        hour: minutes / 60 % 24,
+        minute: minutes % 60,
+        day_number: minutes / (24 * 60),
+    }
 }
 
 /// Builds the default rich showcase scene with every card type (Code, Colour, Image, Link,
@@ -326,6 +352,122 @@ fn scene_menu() -> ShelfState {
     state
 }
 
+/// Clips from web pages: from a site with an icon, one without, one with a very long address, a site
+/// that is an app of its own, and the other machine. The one at `previewed` is in quick preview.
+#[must_use]
+fn scene_pages(previewed: Option<usize>) -> ShelfState {
+    const BRAVE: (&str, &str) = ("com.brave.Browser", "Brave Browser");
+    let from = |mut clip: ClipItem, address: &str| {
+        clip.source_url = Some(address.to_owned());
+        clip
+    };
+    let text = |seq: u8, minutes: u64, (bundle, name): (&str, &str), text: &str| {
+        let at = FIXTURE_NOW_MS - minutes * 60_000;
+        make_fixture_card(seq, at, text, app(bundle, name), false)
+    };
+    let mut state = ShelfState::headless_base();
+    let (thumb_hash, thumb) = synthetic_preview_image();
+    state.thumbs.insert(thumb_hash, thumb);
+    let mut picture = make_image_card(6, FIXTURE_NOW_MS - 200 * 60_000, thumb_hash);
+    picture.source_app = app(BRAVE.0, BRAVE.1);
+    let clips = vec![
+        from(
+            text(
+                1,
+                3,
+                BRAVE,
+                "Thumbnails are decoded once, when the clip arrives, so opening the shelf never waits for a picture.",
+            ),
+            "https://github.com/fairly-certain/rune/blob/main/docs/pictures.md?plain=1#thumbnails",
+        ),
+        from(
+            text(
+                2,
+                26,
+                BRAVE,
+                "Names are the cheapest documentation you will ever write.",
+            ),
+            "https://www.smallwebletters.ie/2025/11/names",
+        ),
+        from(
+            text(
+                3,
+                95,
+                BRAVE,
+                "let page = Page::parse(address)?;\nlet site = page.site();",
+            ),
+            &format!(
+                "https://developer.documentation.engineering.somewhere-quite-long.example.com/{}/index.html?session=0123456789",
+                [
+                    "reference",
+                    "platform",
+                    "clipboard",
+                    "formats",
+                    "browser-provenance",
+                    "chromium",
+                    "internals",
+                    "source-address",
+                    "linux",
+                    "wayland",
+                    "data-control"
+                ]
+                .join("/")
+            ),
+        ),
+        from(
+            text(
+                4,
+                130,
+                ("com.tinyspeck.slackmacgap", "Slack"),
+                "Can you look at the numbers before stand-up?",
+            ),
+            "https://app.slack.com/client/T024BE7LD/C024BE91L",
+        ),
+        from(
+            text(
+                5,
+                170,
+                BRAVE,
+                "The clipboard was popularised by the Apple Lisa in 1983.",
+            ),
+            "https://en.wikipedia.org/wiki/Clipboard_(computing)",
+        ),
+        from(picture, "https://unsplash.com/photos/a-blue-field-7f3KQ"),
+    ];
+    show(&mut state, clips);
+    let icons = [
+        (0, [32, 36, 42], [250, 250, 250]),
+        (3, [97, 31, 105], [236, 178, 46]),
+        (4, [245, 245, 243], [40, 40, 40]),
+        (5, [20, 20, 20], [250, 250, 250]),
+    ];
+    let slack = synthetic_icon([97, 31, 105], [54, 197, 240]);
+    for (at, tile, mark) in icons {
+        let icon = synthetic_icon(tile, mark);
+        let id = state.list.slots()[at].id;
+        state.list.edit_card(id, |card| {
+            if let Some(page) = &mut card.page {
+                page.icon = Some(icon.0);
+            }
+            card.icon_hash = Some(slack.0);
+        });
+        state.icons.insert(icon.0, icon.1);
+    }
+    state.icons.insert(slack.0, slack.1);
+    for at in 0..state.list.len() {
+        let id = state.list.slots()[at].id;
+        let machine = if at == 4 { "MacBook" } else { "this computer" };
+        let machine = Some(machine.to_owned());
+        state.list.edit_card(id, |card| card.machine = machine);
+    }
+    state.total_active = 23_095;
+    if let Some(at) = previewed {
+        state.list.select_index(at);
+        state.preview_open = true;
+    }
+    state
+}
+
 /// The bar shown after pasting when the system has not allowed Shelf to press keys.
 #[must_use]
 fn scene_no_permission() -> ShelfState {
@@ -510,6 +652,22 @@ fn make_image_card(seq: u8, ts: u64, thumb_hash: ContentHash) -> ClipItem {
         is_local_only: false,
         deleted_at_ms: None,
     }
+}
+
+/// A round mark on a tile, as many sites have.
+fn synthetic_icon(tile: [u8; 3], mark: [u8; 3]) -> (ContentHash, Image) {
+    const SIDE: u32 = 32;
+    let rgba: Vec<u8> = (0..SIDE * SIDE)
+        .flat_map(|at| {
+            let from_middle = |v: u32| (v as f32 + 0.5 - SIDE as f32 / 2.0).powi(2);
+            let is_mark = from_middle(at % SIDE) + from_middle(at / SIDE) < 90.0;
+            let [r, g, b] = if is_mark { mark } else { tile };
+            [r, g, b, 255]
+        })
+        .collect();
+    let cache = rune::ImageCache::new(Arc::new(|| {}));
+    let hash = hash_bytes(&rgba);
+    (hash, cache.rgba(SIDE, SIDE, Arc::<[u8]>::from(rgba)))
 }
 
 fn synthetic_preview_image() -> (ContentHash, Image) {

@@ -54,6 +54,13 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                     ShelfState::toggle_login_item,
                 ))
                 .child(setting(
+                    "site-icons",
+                    "Show website icons",
+                    s.show_site_icons,
+                    look,
+                    ShelfState::toggle_site_icons,
+                ))
+                .child(setting(
                     "agents-read",
                     "Agents can read your clips",
                     agents.allow_read,
