@@ -79,13 +79,14 @@ fn top_bar(s: &ShelfState, p: Palette) -> El {
 
     let search_style = TextStyle::new(13.5, 400.0);
 
-    let search_box = row()
+    let mut search_box = row()
         .key("search-wrap")
         .w(372.0)
         .h(32.0)
         .radius(9.0)
         .px(11.0)
         .py(5.0)
+        .gap(6.0)
         .fill(p.search_bg)
         .border(1.0, p.search_border)
         .center_y()
@@ -93,17 +94,33 @@ fn top_bar(s: &ShelfState, p: Palette) -> El {
             text_input(&s.search_edit, search_style)
                 .key("search-input")
                 .label("Search clipboard history")
-                .w_full()
+                .grow(1.0)
+                .shrink()
                 .color(p.text)
                 .single_line()
                 .input_mode(InputMode::Search)
                 .placeholder(placeholder_text, p.text_muted)
                 .on_edit(|st: &mut ShelfState| &mut st.search_edit)
-                .on_input_change(|st: &mut ShelfState, _tx: &mut Tx| {
-                    st.selected_idx = 0;
-                    st.request_query();
+                .on_input_change(|st: &mut ShelfState, tx: &mut Tx| {
+                    st.on_search_changed(tx);
                 }),
         );
+
+    if !s.search_edit.text.is_empty() {
+        search_box = search_box.child(
+            el().key("btn-clear-search")
+                .label("Clear search")
+                .size(18.0, 18.0)
+                .radius(9.0)
+                .center()
+                .fill(p.pill_bg)
+                .on_press(|st: &mut ShelfState, tx: &mut Tx| {
+                    st.clear_search(tx);
+                    tx.focus("search-input", false);
+                })
+                .child(sans("×", 12.0, 600.0, p.text_secondary)),
+        );
+    }
 
     let mut chips = row().key("filter-chips").gap(6.0).center_y();
     for &tab in FilterTab::ALL {

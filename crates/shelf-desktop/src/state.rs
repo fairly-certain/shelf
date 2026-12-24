@@ -61,6 +61,9 @@ pub(crate) struct ShelfState {
     pub(crate) status_toast: Option<String>,
     pub(crate) worker: Option<ShelfWorker>,
     pub(crate) app_handle: Option<AppHandle<Self>>,
+    last_queried_text: String,
+    last_queried_filter: FilterTab,
+    pending_scroll_reset: bool,
     pending_paste: Option<PendingPaste>,
 }
 
@@ -119,6 +122,9 @@ impl ShelfState {
             status_toast: None,
             worker: None,
             app_handle: None,
+            last_queried_text: String::new(),
+            last_queried_filter: FilterTab::All,
+            pending_scroll_reset: false,
             pending_paste: None,
         }
     }
@@ -163,6 +169,12 @@ impl ShelfState {
 
     /// Drains background worker events on each Rune poll tick without blocking.
     pub(crate) fn poll(&mut self, _t: f64, tx: &mut Tx) -> bool {
+        if self.visible
+            && (self.search_edit.text != self.last_queried_text
+                || self.active_filter != self.last_queried_filter)
+        {
+            self.on_search_changed(tx);
+        }
         let Some(events) = self.worker.as_ref().map(ShelfWorker::drain_events) else {
             return false;
         };
@@ -193,6 +205,10 @@ impl ShelfState {
                         self.selected_idx = 0;
                     }
                     self.load_images_into_cache(thumb_bytes, icon_bytes);
+                    if self.pending_scroll_reset {
+                        self.pending_scroll_reset = false;
+                        tx.scroll_to_instant("strip", 0.0, 0.0);
+                    }
                     changed = true;
                 }
                 WorkerEvent::StoreMutated => {
@@ -303,8 +319,8 @@ impl ShelfState {
         }
     }
 
-    /// Captures previous active PID, docks & resizes to the active display's bottom edge, focuses
-    /// search, and refreshes cards.
+    /// Captures previous active PID, resets search/filter back to latest clips, docks & resizes to
+    /// the active display's bottom edge, focuses search, and refreshes cards.
     pub(crate) fn show_shelf(&mut self, tx: &mut Tx) {
         self.previous_app_pid = frontmost_pid_on_main_thread();
         self.pending_paste = None;
@@ -312,13 +328,17 @@ impl ShelfState {
         self.close_preview();
         self.settings_open = false;
         self.status_toast = None;
+        self.search_edit = TextEdit::new("");
+        self.active_filter = FilterTab::All;
         self.selected_idx = 0;
+        self.pending_scroll_reset = true;
 
         self.position_on_active_display();
         if let Some(ref handle) = self.app_handle {
             handle.show();
             handle.focus();
         }
+        tx.scroll_to_instant("strip", 0.0, 0.0);
         tx.focus("search-input", false);
         tx.haptic(Haptic::Selection);
         self.request_query();
@@ -362,10 +382,27 @@ impl ShelfState {
         false
     }
 
+    /// Resets selection and horizontal scroll to the newest matching clip and triggers a fresh
+    /// query whenever the search text changes or is cleared.
+    pub(crate) fn on_search_changed(&mut self, tx: &mut Tx) {
+        self.selected_idx = 0;
+        self.pending_scroll_reset = true;
+        tx.scroll_to_instant("strip", 0.0, 0.0);
+        self.request_query();
+    }
+
+    /// Clears the search box and returns immediately to the latest clips.
+    pub(crate) fn clear_search(&mut self, tx: &mut Tx) {
+        self.search_edit = TextEdit::new("");
+        self.on_search_changed(tx);
+    }
+
     /// Enqueues a debounced latest-wins search query to [`ShelfWorker`].
     pub(crate) fn request_query(&mut self) {
         self.search_request_id = self.search_request_id.wrapping_add(1);
         let raw_query = self.search_edit.text.clone();
+        self.last_queried_text.clone_from(&raw_query);
+        self.last_queried_filter = self.active_filter;
         if let Some(ref worker) = self.worker {
             worker.send(WorkerCommand::Query {
                 request_id: self.search_request_id,
@@ -381,6 +418,8 @@ impl ShelfState {
         if self.active_filter != tab {
             self.active_filter = tab;
             self.selected_idx = 0;
+            self.pending_scroll_reset = true;
+            tx.scroll_to_instant("strip", 0.0, 0.0);
             tx.haptic(Haptic::Selection);
             self.request_query();
         }
@@ -521,9 +560,11 @@ impl ShelfState {
                 return true;
             }
             if !self.search_edit.text.is_empty() {
-                self.search_edit = TextEdit::new("");
-                self.selected_idx = 0;
-                self.request_query();
+                self.clear_search(tx);
+                return true;
+            }
+            if self.active_filter != FilterTab::All {
+                self.set_filter(FilterTab::All, tx);
                 return true;
             }
             self.hide_shelf(tx);
@@ -573,7 +614,14 @@ impl ShelfState {
             return true;
         }
         if ev.key == Key::Backspace && ev.mods.cmd {
-            self.delete_selected(tx);
+            if !ev.mods.shift && !self.search_edit.text.is_empty() {
+                // Match macOS text-field expectation: ⌘⌫ clears an active search back to latest
+                // clips instead of deleting a history item. Use ⌘⌫ on an empty search (or ⌘⇧⌫)
+                // to delete the selected clip.
+                self.clear_search(tx);
+            } else {
+                self.delete_selected(tx);
+            }
             return true;
         }
         if let Key::Command(ch) = ev.key
@@ -756,5 +804,40 @@ mod tests {
         assert_eq!(command_slot_index('('), Some(8));
         assert_eq!(command_slot_index('0'), None);
         assert_eq!(command_slot_index('s'), None);
+    }
+
+    #[test]
+    fn search_clear_and_fresh_open_reset_selection_filter_and_query_state() {
+        let mut state = crate::fixtures::scene_default();
+        let initial_len = state.items.len();
+        state.active_filter = FilterTab::Code;
+        state.selected_idx = 3;
+        state.search_edit = TextEdit::new("rust");
+
+        let mut tx = Tx::default();
+        // ⌘⌫ while search is non-empty clears the search instead of deleting a clip.
+        let cmd_bs = KeyEvent {
+            key: Key::Backspace,
+            mods: rune::Mods {
+                cmd: true,
+                ..rune::Mods::default()
+            },
+        };
+        assert!(state.handle_key_capture(&cmd_bs, &mut tx));
+        assert!(state.search_edit.text.is_empty());
+        assert_eq!(state.selected_idx, 0);
+        assert_eq!(state.items.len(), initial_len);
+        assert!(state.pending_scroll_reset);
+        assert_eq!(state.last_queried_text, "");
+
+        // Fresh show_shelf resets filter, search, and selection back to latest.
+        state.active_filter = FilterTab::Images;
+        state.search_edit = TextEdit::new("screenshot");
+        state.selected_idx = 2;
+        state.show_shelf(&mut tx);
+        assert_eq!(state.active_filter, FilterTab::All);
+        assert!(state.search_edit.text.is_empty());
+        assert_eq!(state.selected_idx, 0);
+        assert!(state.pending_scroll_reset);
     }
 }
