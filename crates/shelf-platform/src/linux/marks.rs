@@ -39,6 +39,25 @@ pub(crate) struct Arrival {
     by_gnome: bool,
     /// GNOME put it there because an X11 app had just closed.
     is_put_back: bool,
+    /// It may be what is left of a copy whose app closed before it said what types it offered, and
+    /// so before anyone could see a marker.
+    may_be_unheard: bool,
+}
+
+impl Arrival {
+    /// Whether GNOME may have put this there because the app that copied `earlier` closed. For a
+    /// Wayland app it does not say.
+    const fn may_replace(self, earlier: Self) -> bool {
+        self.is_put_back || (self.by_gnome && earlier.by_gnome)
+    }
+
+    /// Whether this, offering `types`, is what GNOME kept of `earlier`, which offered `offered` and
+    /// came just before it. A Wayland app that copies the same thing as one type looks the same.
+    pub(crate) fn is_left_of(self, earlier: Self, types: &[String], offered: &[String]) -> bool {
+        self.serial == earlier.serial + 1
+            && self.may_replace(earlier)
+            && is_all_that_is_left(types, offered)
+    }
 }
 
 /// A copy that was marked as a password or as throwaway.
@@ -67,6 +86,8 @@ pub(crate) enum Verdict {
 pub(crate) struct Marks {
     pub(crate) key: [u8; 32],
     pub(crate) now: Arrival,
+    /// The last copy that said what types it offered.
+    heard: u64,
     secret: Option<Secret>,
     server: Option<Arc<Server>>,
     asked: u32,
@@ -87,7 +108,9 @@ impl Marks {
             serial: 0,
             by_gnome: false,
             is_put_back: false,
+            may_be_unheard: false,
         },
+        heard: 0,
         secret: None,
         server: None,
         asked: 0,
@@ -123,6 +146,7 @@ impl Marks {
     /// What a Shelf that starts now should know.
     pub(crate) fn shown(&self) -> Vec<u8> {
         match &self.secret {
+            _ if self.now.may_be_unheard => UNREAD.to_vec(),
             Some(Secret {
                 hash: Some(hash), ..
             }) => [self.key, *hash.as_bytes()].concat(),
@@ -138,17 +162,21 @@ impl Marks {
     }
 
     fn arrived(&mut self, by_gnome: bool, is_put_back: bool) -> Arrival {
+        let before = self.now;
         self.now = Arrival {
-            serial: self.now.serial + 1,
+            serial: before.serial + 1,
             by_gnome,
             is_put_back,
+            may_be_unheard: false,
         };
+        self.now.may_be_unheard = self.heard < before.serial && self.now.may_replace(before);
         self.now
     }
 
     /// Records the types `arrival` offered. Returns whether they mark it.
     pub(crate) fn offered(&mut self, arrival: Arrival, types: Vec<String>) -> bool {
         let is_marked = types.iter().any(|name| is_concealed(name));
+        self.heard = self.heard.max(arrival.serial);
         match &mut self.secret {
             Some(secret) if secret.arrival.serial >= arrival.serial => {}
             Some(secret) if !is_marked => {
@@ -167,12 +195,14 @@ impl Marks {
         is_marked
     }
 
-    /// Records what the marked copy `arrival` holds.
-    fn handed_over(&mut self, arrival: Arrival, hash: Hash) {
+    /// Records what the marked copy `arrival` holds. Nothing is not an answer: an app may refuse
+    /// Shelf that way and still give GNOME the password.
+    fn handed_over(&mut self, arrival: Arrival, content: &Hasher) {
         if let Some(secret) = &mut self.secret
             && secret.arrival == arrival
+            && content.count() > 0
         {
-            secret.hash = Some(hash);
+            secret.hash = Some(content.finalize());
         }
     }
 
@@ -185,16 +215,22 @@ impl Marks {
         hashes: impl IntoIterator<Item = Hash>,
     ) -> Verdict {
         // One marked after `arrival` says nothing about it, and is still to come.
-        let Some(secret) = self
+        let secret = self
             .secret
             .as_ref()
-            .filter(|secret| secret.arrival.serial < arrival.serial)
-        else {
+            .filter(|secret| secret.arrival.serial < arrival.serial);
+        let known = secret.and_then(|secret| secret.hash);
+        if hashes.into_iter().any(|hash| known == Some(hash)) {
+            return Verdict::Secret;
+        }
+        if arrival.may_be_unheard && only_type(types).is_some() {
+            return Verdict::CannotTell;
+        }
+        let Some(secret) = secret else {
             return Verdict::Ordinary;
         };
-        let is_known = hashes.into_iter().any(|hash| secret.hash == Some(hash));
-        if is_known || (secret.may_have_become(arrival) && is_all_that_is_left(types, secret)) {
-            return if secret.hash.is_none() && secret.arrival.serial == 0 {
+        if secret.may_have_become(arrival) && is_all_that_is_left(types, &secret.types) {
+            return if known.is_none() && secret.arrival.serial == 0 {
                 Verdict::CannotTell
             } else {
                 Verdict::Secret
@@ -209,25 +245,26 @@ impl Marks {
 impl Secret {
     /// Whether `arrival` can be this copy after its app closed, going by where it came from.
     fn may_have_become(&self, arrival: Arrival) -> bool {
-        // GNOME does not say when a Wayland app closes. Then only the content can tell, and this
-        // is for when that is not known.
-        let is_gnomes = self.hash.is_none() && self.arrival.by_gnome && arrival.by_gnome;
-        (arrival.is_put_back || is_gnomes)
+        // Of a Wayland app only the content can tell. The rest is for when that is not known.
+        (arrival.is_put_back || (self.hash.is_none() && arrival.may_replace(self.arrival)))
             && self
                 .followed_by
                 .is_none_or(|serial| serial == arrival.serial)
     }
 }
 
-/// Whether `types` is what GNOME keeps of a closed app: one of the types it offered, alone. Names
-/// without a slash (`UTF8_STRING`) are X11's for text that is also listed under its MIME type.
-fn is_all_that_is_left(types: &[String], secret: &Secret) -> bool {
+/// The type in `types` if there is one alone, as in what GNOME keeps of a closed app. Names without
+/// a slash (`UTF8_STRING`) are X11's for text that is also listed under its MIME type.
+fn only_type(types: &[String]) -> Option<&String> {
     let mut left = types.iter().filter(|name| name.contains('/'));
-    let (Some(one), None) = (left.next(), left.next()) else {
-        return false;
-    };
+    left.next().filter(|_| left.next().is_none())
+}
+
+/// Whether `types` is what GNOME keeps of a closed app that `offered` these: one of them, alone.
+fn is_all_that_is_left(types: &[String], offered: &[String]) -> bool {
     let is_text = |name: &String| is_plain_text(name);
-    secret.types.contains(one) || (is_text(one) && secret.types.iter().any(is_text))
+    only_type(types)
+        .is_some_and(|one| offered.contains(one) || (is_text(one) && offered.iter().any(is_text)))
 }
 
 /// The copy that is on the clipboard now, once the watching thread has seen every copy made before
@@ -533,7 +570,7 @@ impl Watcher {
 
 fn hand_over(arrival: Arrival, content: &Hasher) {
     let mut marks = marks();
-    marks.handed_over(arrival, content.finalize());
+    marks.handed_over(arrival, content);
     marks.show();
 }
 
@@ -557,7 +594,7 @@ impl Marks {
         if types.is_some_and(|types| self.offered(arrival, types))
             && let Some(content) = content
         {
-            self.handed_over(arrival, blake3::keyed_hash(&self.key, content));
+            self.handed_over(arrival, Hasher::new_keyed(&self.key).update(content));
         }
     }
 }
