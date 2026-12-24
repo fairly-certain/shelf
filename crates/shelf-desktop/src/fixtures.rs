@@ -7,12 +7,14 @@ use rune::Image;
 use rune_highlights::Highlighter;
 use shelf_core::{ClassificationInput, agent_source_app, classify, hash_bytes};
 use shelf_protocol::{
-    ClipItem, ContentHash, ContentKind, DeviceId, ImageFormat, ImageMeta, ItemDetails, ItemId,
-    SourceAppMeta,
+    ClipItem, ContentHash, ContentKind, DeviceId, FetchState, ImageFormat, ImageMeta, ItemDetails,
+    ItemId, SourceAppMeta,
 };
 
+use crate::away::Away;
 use crate::model::{CardItem, Row, card_width};
 use crate::state::ShelfState;
+use crate::worker::PendingPeer;
 
 const FIXTURE_NOW_MS: u64 = 1_766_586_000_000;
 
@@ -26,6 +28,12 @@ pub(crate) const SCENES: &[Scene] = &[
     ("preview-image", |s| *s = scene_preview_image()),
     ("settings", |s| *s = scene_settings()),
     ("empty", |s| *s = scene_empty()),
+    ("away", |s| *s = scene_away(None)),
+    ("coming", |s| *s = scene_away(Some(coming(18)))),
+    ("offline", |s| *s = scene_away(Some(FetchState::Offline))),
+    ("gone", |s| *s = scene_away(Some(FetchState::Gone))),
+    ("changed", |s| *s = scene_away(Some(FetchState::Changed))),
+    ("pairing", |s| *s = scene_pairing()),
 ];
 
 /// Puts `cards` on the strip, newest first.
@@ -37,7 +45,7 @@ fn show(state: &mut ShelfState, cards: Vec<ClipItem>) {
             id: item.id,
             recency_ms: item.updated_at_ms,
             width: card_width(item),
-            card: Some(Box::new(CardItem::from_clip(item, &mut hl))),
+            card: Some(Box::new(CardItem::from_clip(item, None, &mut hl))),
         })
         .collect();
     state.list.replace(rows, true);
@@ -163,6 +171,48 @@ pub(crate) fn scene_empty() -> ShelfState {
     let mut state = ShelfState::headless_base();
     state.total_active = 23_095;
     state.search_edit = rune::TextEdit::new("nonexistent-query");
+    state
+}
+
+const MB: u64 = 1024 * 1024;
+
+fn coming(received_mb: u64) -> FetchState {
+    FetchState::Fetching {
+        received_bytes: received_mb * MB,
+        total_bytes: 42 * MB,
+    }
+}
+
+/// A picture and two files copied on another device, with the picture selected and in `fetch`.
+#[must_use]
+fn scene_away(fetch: Option<FetchState>) -> ShelfState {
+    let mut state = scene_default();
+    for (place, mb) in [(3, 42), (5, 310)] {
+        let id = state.list.slots()[place].id;
+        state.list.edit_card(id, |card| {
+            card.away = Some(Away {
+                device: Some("MacBook".to_owned()),
+                missing_bytes: mb * MB,
+            });
+        });
+    }
+    if let Some(id) = state.list.select_index(3)
+        && let Some(fetch) = fetch
+    {
+        state.on_fetch_for_scene(id, fetch);
+    }
+    state
+}
+
+/// Another device asking to share this history.
+#[must_use]
+fn scene_pairing() -> ShelfState {
+    let mut state = scene_default();
+    state.pairing.push(PendingPeer {
+        endpoint_id: "f1x7u2e".to_owned(),
+        name: "MacBook".to_owned(),
+        code: "482 913".to_owned(),
+    });
     state
 }
 

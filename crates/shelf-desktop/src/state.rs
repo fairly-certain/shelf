@@ -1,6 +1,6 @@
 //! What Shelf is showing and what each key, click, clip and answer does to it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -10,16 +10,19 @@ use rune::{
 };
 use shelf_core::{AgentPolicy, Clock, SystemClock};
 use shelf_platform::FakePlatform;
-use shelf_protocol::{ContentHash, ItemId};
+use shelf_protocol::{ContentHash, ContentKind, FetchState, ItemId};
 use shelf_store::StoreStats;
 
+use crate::away::{Away, Whereabouts};
 use crate::desktop::Desktop;
 use crate::list::{PAGE, ResultList, Slot};
 use crate::model::{CodeSpans, FilterTab, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS};
 use crate::pictures::Pictures;
 use crate::theme::{NOTICE_HEIGHT, NOTICE_WIDTH, SHELF_HEIGHT};
-use crate::worker::{PasteAnswer, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent};
+use crate::worker::{
+    PasteAnswer, PendingPeer, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
+};
 
 /// Decoded thumbnails held at once, unless more than this are on screen.
 const MAX_THUMBS: usize = 32;
@@ -41,6 +44,9 @@ const FOCUS_HIDE_GRACE_MS: u64 = 150;
 const TOGGLE_DEBOUNCE_MS: u64 = 200;
 /// The narrowest the shelf is ever placed.
 pub(crate) const MIN_WIDTH: f32 = 900.0;
+
+/// A fetch that lands this soon after Return pastes by itself. After that the person has moved on.
+const PASTE_ON_ARRIVAL_MS: u64 = 500;
 
 /// What the window is being used for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +138,13 @@ pub(crate) struct ShelfState {
     waiting_paste: Option<(Choice, bool)>,
     paste: Option<Paste>,
     deleted: Vec<Deleted>,
+    /// The latest word on each fetch that has not finished.
+    fetches: HashMap<ItemId, FetchState>,
+    /// Clips the person asked for. Tried again when their device is back.
+    wanted: HashSet<ItemId>,
+    /// Return was pressed on a clip that is not here: which, plain or not, and when.
+    paste_on_arrival: Option<(ItemId, bool, u64)>,
+    pub(crate) pairing: Vec<PendingPeer>,
     shown_at_ms: u64,
     last_toggle_ms: u64,
     has_focus: bool,
@@ -194,6 +207,10 @@ impl ShelfState {
             waiting_paste: None,
             paste: None,
             deleted: Vec::new(),
+            fetches: HashMap::new(),
+            wanted: HashSet::new(),
+            paste_on_arrival: None,
+            pairing: Vec::new(),
             shown_at_ms: 0,
             last_toggle_ms: 0,
             has_focus: false,
@@ -265,7 +282,7 @@ impl ShelfState {
         changed
     }
 
-    fn on_event(&mut self, ev: WorkerEvent, tx: &mut Tx) -> bool {
+    pub(crate) fn on_event(&mut self, ev: WorkerEvent, tx: &mut Tx) -> bool {
         match ev {
             WorkerEvent::Results {
                 generation,
@@ -343,6 +360,7 @@ impl ShelfState {
                 ipc_listening,
                 sync_peer_count,
                 sync_active,
+                pairing,
             } => {
                 self.stats = Some(stats);
                 self.agent_policy = agent_policy;
@@ -351,9 +369,17 @@ impl ShelfState {
                 self.ipc_listening = ipc_listening;
                 self.sync_peer_count = sync_peer_count;
                 self.sync_active = sync_active;
+                self.pairing = pairing;
                 true
             }
-            WorkerEvent::FetchUpdate { .. } => false,
+            WorkerEvent::FetchUpdate { id, state } => {
+                self.on_fetch(id, state, tx);
+                true
+            }
+            WorkerEvent::PeerSeen => {
+                self.fetch_what_was_wanted();
+                false
+            }
             WorkerEvent::FatalError(message) => {
                 self.say(Notice::Fatal(message));
                 true
@@ -516,14 +542,19 @@ impl ShelfState {
         self.read_again();
     }
 
-    /// Changes the store, then reads what is on screen again. Answers to readings taken before the
-    /// change are ignored, so a clip just deleted, restored or starred never flickers back.
     fn change(&mut self, cmd: WorkerCommand) {
         self.send(cmd);
+        self.read_afresh();
+    }
+
+    /// Reads what is on screen again and ignores answers to readings taken before now, so a clip
+    /// just deleted, restored, starred or fetched never flickers back.
+    fn read_afresh(&mut self) {
         if self.readings.awaiting {
-            let chose = self.chose;
+            let (chose, waiting_paste) = (self.chose, self.waiting_paste);
             self.start_search();
             self.chose = chose;
+            self.waiting_paste = waiting_paste;
         } else {
             self.readings.generation += 1;
             self.readings.stale = false;
@@ -602,6 +633,7 @@ impl ShelfState {
     fn after_choosing(&mut self, tx: &mut Tx) {
         self.chose = true;
         self.waiting_paste = None;
+        self.paste_on_arrival = None;
         self.reset_preview_payload();
         if let Some(id) = self.list.selected() {
             tx.scroll_into_view_in("strip", id.to_string());
@@ -643,6 +675,30 @@ impl ShelfState {
         if self.paste.is_some() {
             return;
         }
+        match self.whereabouts(id) {
+            Whereabouts::Here => {}
+            Whereabouts::Away(Away { device: None, .. }) => {
+                return self.say(Notice::NothingToPaste);
+            }
+            Whereabouts::Coming { .. } => {
+                let just_asked = self
+                    .paste_on_arrival
+                    .is_some_and(|(wanted, _, at)| wanted == id && self.is_prompt(at));
+                if !just_asked {
+                    self.cancel_fetch(id);
+                }
+                return;
+            }
+            Whereabouts::Gone(_) | Whereabouts::Changed(_) => {
+                return self.say(Notice::CannotFetch);
+            }
+            Whereabouts::Away(_) | Whereabouts::Offline { .. } | Whereabouts::Failed(_) => {
+                self.dismiss_notice();
+                self.paste_on_arrival = Some((id, plain_only, self.clock.now_unix_ms()));
+                self.wanted.insert(id);
+                return self.fetch(id);
+            }
+        }
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         self.dismiss_notice();
         self.paste = Some(Paste::Loading(id));
@@ -657,7 +713,10 @@ impl ShelfState {
         self.paste = None;
         let items = match answer {
             PasteAnswer::Ready(items) => items,
-            PasteAnswer::NotHere => return self.say(Notice::NothingToPaste),
+            PasteAnswer::NotHere => {
+                self.refresh();
+                return self.say(Notice::NothingToPaste);
+            }
             PasteAnswer::NoPlainText => return self.say(Notice::NoPlainText),
             PasteAnswer::Gone => {
                 self.refresh();
@@ -715,6 +774,104 @@ impl ShelfState {
                 may_press_keys,
             });
             self.start_timer(Timer::PasteCheck, PASTE_CHECK_MS);
+        }
+    }
+
+    // Clips whose content is on another device.
+
+    /// Where the content of a listed clip is.
+    pub(crate) fn whereabouts(&self, id: ItemId) -> Whereabouts<'_> {
+        Whereabouts::of(
+            self.list.card(id).and_then(|c| c.away.as_ref()),
+            self.fetches.get(&id),
+            self.wanted.contains(&id),
+        )
+    }
+
+    fn is_prompt(&self, asked_at_ms: u64) -> bool {
+        self.clock.now_unix_ms().saturating_sub(asked_at_ms) <= PASTE_ON_ARRIVAL_MS
+    }
+
+    fn fetch(&mut self, id: ItemId) {
+        self.fetches.insert(
+            id,
+            FetchState::Fetching {
+                received_bytes: 0,
+                total_bytes: 0,
+            },
+        );
+        self.send(WorkerCommand::StartFetch { id });
+    }
+
+    fn cancel_fetch(&mut self, id: ItemId) {
+        self.wanted.remove(&id);
+        self.fetches.remove(&id);
+        self.paste_on_arrival = None;
+        self.send(WorkerCommand::CancelFetch { id });
+    }
+
+    fn fetch_what_was_wanted(&mut self) {
+        let waiting: Vec<ItemId> = self
+            .wanted
+            .iter()
+            .copied()
+            .filter(|id| matches!(self.fetches.get(id), Some(FetchState::Offline)))
+            .collect();
+        for id in waiting {
+            self.fetch(id);
+        }
+    }
+
+    fn on_fetch(&mut self, id: ItemId, state: FetchState, tx: &mut Tx) {
+        match state {
+            FetchState::Done => {
+                self.fetches.remove(&id);
+                self.wanted.remove(&id);
+                self.list.edit_card(id, |card| card.away = None);
+                self.read_afresh();
+                self.on_arrival(id, tx);
+            }
+            FetchState::Cancelled => {
+                self.fetches.remove(&id);
+            }
+            // The person cancelled, and this was already on its way.
+            FetchState::Fetching { .. } if !self.fetches.contains_key(&id) => {}
+            FetchState::Fetching { .. } | FetchState::Offline => {
+                self.fetches.insert(id, state);
+            }
+            FetchState::Gone | FetchState::Changed | FetchState::Failed { .. } => {
+                self.wanted.remove(&id);
+                self.fetches.insert(id, state);
+            }
+        }
+    }
+
+    fn on_arrival(&mut self, id: ItemId, tx: &mut Tx) {
+        let asked = self.paste_on_arrival.take_if(|(wanted, ..)| *wanted == id);
+        if !self.is_open() || self.list.selected() != Some(id) {
+            return;
+        }
+        if self.preview_open {
+            self.send(WorkerCommand::LoadFullPreview { id });
+        }
+        if let Some((_, plain_only, at)) = asked {
+            if self.is_prompt(at) {
+                self.paste_clip(id, plain_only, tx);
+            } else {
+                self.say(Notice::Landed);
+            }
+        }
+    }
+
+    /// Puts a fetch in `state` without a worker, for scenes.
+    pub(crate) fn on_fetch_for_scene(&mut self, id: ItemId, state: FetchState) {
+        self.fetches.insert(id, state);
+    }
+
+    pub(crate) fn answer_pairing(&mut self, allow: bool) {
+        if !self.pairing.is_empty() {
+            let endpoint_id = self.pairing.remove(0).endpoint_id;
+            self.send(WorkerCommand::AnswerPairing { endpoint_id, allow });
         }
     }
 
@@ -937,6 +1094,7 @@ impl ShelfState {
         }
         tx.focus("search-input", false);
         self.start_search();
+        self.fetch_what_was_wanted();
         self.send(WorkerCommand::RefreshStatus);
     }
 
@@ -947,6 +1105,7 @@ impl ShelfState {
         self.panel = Panel::Hidden;
         self.received_focus_since_show = false;
         self.paste = None;
+        self.paste_on_arrival = None;
         self.close_preview();
         self.settings_open = false;
         if !matches!(self.notice, Some(Notice::Fatal(_))) {
@@ -999,7 +1158,19 @@ impl ShelfState {
         };
         self.preview_open = true;
         self.settings_open = false;
+        if self.preview_needs_bytes(id)
+            && matches!(self.whereabouts(id), Whereabouts::Away(away) if away.device.is_some())
+        {
+            self.fetch(id);
+        }
         self.send(WorkerCommand::LoadFullPreview { id });
+    }
+
+    /// A file's preview is its name, size and thumbnail, which are already here.
+    fn preview_needs_bytes(&self, id: ItemId) -> bool {
+        self.list
+            .card(id)
+            .is_some_and(|c| c.kind != ContentKind::File)
     }
 
     fn reset_preview_payload(&mut self) {

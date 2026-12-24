@@ -6,6 +6,10 @@ const PASTE_KEYS: &str = "⌘V";
 const PASTE_KEYS: &str = "Ctrl+V";
 #[cfg(target_os = "macos")]
 const UNDO_KEYS: &str = "⌘Z";
+#[cfg(target_os = "macos")]
+const DELETE_KEYS: &str = "⌘⌫";
+#[cfg(not(target_os = "macos"))]
+const DELETE_KEYS: &str = "Ctrl+⌫";
 #[cfg(not(target_os = "macos"))]
 const UNDO_KEYS: &str = "Ctrl+Z";
 
@@ -27,6 +31,10 @@ pub(crate) enum Notice {
     ClipIsGone,
     /// Its bytes are not on this device.
     NothingToPaste,
+    /// A fetch finished too late to paste by itself.
+    Landed,
+    /// The other device no longer has it, or has a different version by now.
+    CannotFetch,
     /// Paste without formatting was asked of a clip that has no text.
     NoPlainText,
     /// Shelf cannot work at all.
@@ -46,6 +54,10 @@ impl Notice {
             Self::ClipIsGone => "Not pasted. This clip has been deleted.".to_owned(),
             Self::NothingToPaste => {
                 "Not pasted. This clip’s content is not on this computer.".to_owned()
+            }
+            Self::Landed => "It is here now. Press Return to paste.".to_owned(),
+            Self::CannotFetch => {
+                format!("This clip can no longer be fetched. {DELETE_KEYS} removes it.")
             }
             Self::NoPlainText => "Not pasted. This clip has no plain text.".to_owned(),
             Self::Fatal(message) => message.clone(),

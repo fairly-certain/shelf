@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod away;
 mod desktop;
 mod fixtures;
 mod list;

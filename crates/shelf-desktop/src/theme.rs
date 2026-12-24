@@ -201,14 +201,45 @@ pub(crate) fn format_count(n: u64) -> String {
     out
 }
 
-/// Formats a byte count cleanly (`412 B`, `18.4 KB`, `2.1 MB`).
+const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+
+/// The largest unit `bytes` fills at least once, and how many bytes one of it is.
+fn unit_for(bytes: u64) -> (&'static str, f64) {
+    let mut size = 1.0;
+    let mut name = UNITS[0];
+    for unit in &UNITS[1..] {
+        if bytes as f64 / size < 1_024.0 {
+            break;
+        }
+        size *= 1_024.0;
+        name = unit;
+    }
+    (name, size)
+}
+
+/// Up to one decimal, and none once it stops mattering: `2.1`, `18`, `471`.
+fn short(value: f64) -> String {
+    if value < 9.95 && value.fract() >= 0.05 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.0}")
+    }
+}
+
+/// Progress in one unit, so the two numbers compare: `18 of 42 MB`.
+#[must_use]
+pub(crate) fn format_progress(received: u64, total: u64) -> String {
+    let (unit, size) = unit_for(total);
+    format!(
+        "{} of {} {unit}",
+        short(received as f64 / size),
+        short(total as f64 / size)
+    )
+}
+
+/// Formats a byte count (`412 B`, `18 KB`, `2.1 MB`).
 #[must_use]
 pub(crate) fn format_bytes(bytes: u64) -> String {
-    if bytes < 1_024 {
-        format!("{bytes} B")
-    } else if bytes < 1_024 * 1_024 {
-        format!("{:.1} KB", bytes as f64 / 1_024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1_024.0 * 1_024.0))
-    }
+    let (unit, size) = unit_for(bytes);
+    format!("{} {unit}", short(bytes as f64 / size))
 }

@@ -26,6 +26,7 @@ use shelf_store::{
     StoreStats, ingest_clipboard_items,
 };
 
+use crate::away::Away;
 use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code};
 use crate::notice::UNDO_WINDOW_MS;
 use crate::sync_bridge::SyncBridge;
@@ -115,11 +116,11 @@ pub(crate) enum WorkerCommand {
     /// Bring back a clip that has not been erased yet.
     RestoreItem { id: ItemId },
     /// Pull a large clip that is still on another device (progress via [`WorkerEvent::FetchUpdate`]).
-    #[expect(dead_code, reason = "the large-item states arrive in the next commit")]
     StartFetch { id: ItemId },
     /// Stop pulling `id`.
-    #[expect(dead_code, reason = "the large-item states arrive in the next commit")]
     CancelFetch { id: ItemId },
+    /// Answer a device asking to be paired.
+    AnswerPairing { endpoint_id: String, allow: bool },
     /// Load bounded text or image bytes for the quick preview.
     LoadFullPreview { id: ItemId },
     /// Persist updated [`AgentPolicy`] into `settings`.
@@ -130,6 +131,14 @@ pub(crate) enum WorkerCommand {
     TrimMemory,
     /// Gracefully exit the worker loop.
     Shutdown,
+}
+
+/// A device that wants to share this history. The person compares `code` with the one it shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingPeer {
+    pub(crate) endpoint_id: String,
+    pub(crate) name: String,
+    pub(crate) code: String,
 }
 
 /// A clip's content, or why there is none. A preview or label is never offered as content.
@@ -163,6 +172,8 @@ pub(crate) enum WorkerEvent {
     },
     /// Clips changed for a reason other than a command from the UI.
     StoreMutated,
+    /// Another device was just heard from, so what it had out of reach may be fetched now.
+    PeerSeen,
     /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`),
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
     ToggleRequested {
@@ -193,9 +204,9 @@ pub(crate) enum WorkerEvent {
         ipc_listening: bool,
         sync_peer_count: usize,
         sync_active: bool,
+        pairing: Vec<PendingPeer>,
     },
     /// Progress or outcome of pulling a large clip from another device.
-    #[expect(dead_code, reason = "the large-item states arrive in the next commit")]
     FetchUpdate {
         id: ItemId,
         state: FetchState,
@@ -593,6 +604,11 @@ impl Worker {
                     sync.cancel_fetch(id);
                 }
             }
+            WorkerCommand::AnswerPairing { endpoint_id, allow } => {
+                self.answer_pairing(&endpoint_id, allow);
+                self.reconcile_sync();
+                self.emit_status();
+            }
             WorkerCommand::LoadFullPreview { id } => self.load_preview(id),
             WorkerCommand::UpdateAgentPolicy(policy) => {
                 drop(self.store.save_agent_policy(&policy));
@@ -638,7 +654,47 @@ impl Worker {
     }
 
     fn card(&mut self, item: &ClipItem) -> CardItem {
-        CardItem::from_clip(item, &mut self.highlighter)
+        let away = match self.store.item_presence(item) {
+            ItemPresence::Here => None,
+            ItemPresence::Remote { missing_bytes } => Some(Away {
+                device: self.device_name(&item.origin_device),
+                missing_bytes,
+            }),
+        };
+        CardItem::from_clip(item, away, &mut self.highlighter)
+    }
+
+    /// What the person called the device `id` was derived from. With one paired device there is
+    /// nowhere else a clip could be.
+    fn device_name(&self, id: &DeviceId) -> Option<String> {
+        let peers = self.store.list_sync_peers(false).ok()?;
+        let key = id.as_str().rsplit(':').next().unwrap_or_default();
+        peers
+            .iter()
+            .find(|p| !key.is_empty() && p.endpoint_id.starts_with(key))
+            .or_else(|| peers.first())
+            .map(|p| p.name.clone())
+    }
+
+    /// Devices waiting for a person to say yes.
+    ///
+    /// Connects to `ShelfStore::list_pending_peers` once pairing has a pending state. Until then
+    /// nothing can be waiting.
+    #[expect(
+        clippy::unused_self,
+        reason = "reads the store once pending peers exist"
+    )]
+    fn pending_peers(&self) -> Vec<PendingPeer> {
+        Vec::new()
+    }
+
+    /// Connects to `ShelfStore::{approve_peer, reject_peer}`, like [`Self::pending_peers`].
+    #[expect(
+        clippy::unused_self,
+        reason = "writes the store once pending peers exist"
+    )]
+    fn answer_pairing(&self, endpoint_id: &str, allow: bool) {
+        eprintln!("shelf-desktop: pairing answer for {endpoint_id}: {allow}");
     }
 
     fn ingest(&mut self, snap: ClipboardSnapshot) {
@@ -801,7 +857,10 @@ impl Worker {
         let peers = self.store.list_sync_peers(false).map_or(0, |l| l.len());
         if peers > 0 && self.sync.is_none() {
             let changed = self.out.clone();
-            let on_mutation = Arc::new(move || changed.send(WorkerEvent::StoreMutated));
+            let on_mutation = Arc::new(move || {
+                changed.send(WorkerEvent::PeerSeen);
+                changed.send(WorkerEvent::StoreMutated);
+            });
             let fetched = self.out.clone();
             let on_fetch =
                 Arc::new(move |id, state| fetched.send(WorkerEvent::FetchUpdate { id, state }));
@@ -836,6 +895,7 @@ impl Worker {
             ipc_listening: self.ipc.is_some(),
             sync_peer_count: self.store.list_sync_peers(false).map_or(0, |l| l.len()),
             sync_active: self.sync.is_some(),
+            pairing: self.pending_peers(),
         });
     }
 }

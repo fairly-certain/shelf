@@ -7,12 +7,13 @@ use std::time::Duration;
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use shelf_core::{Clock, FakeClock, PrivacyPolicy};
 use shelf_platform::{ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, FakePlatform};
-use shelf_protocol::{ClipItem, DeviceId, ItemId};
+use shelf_protocol::{ClipItem, DeviceId, FetchState, ItemId};
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
     ingest_clipboard_items,
 };
 
+use crate::away::{Away, Whereabouts};
 use crate::desktop::Desktop;
 use crate::notice::Notice;
 use crate::state::{Panel, ShelfState};
@@ -556,6 +557,160 @@ fn a_click_pastes_the_card_under_the_pointer_even_if_the_list_just_grew() {
     rig.until("bravo is on the clipboard", |r| {
         r.clipboard_text() == "bravo"
     });
+}
+
+/// A shelf whose newest clip has its bytes on a MacBook. `arrive` puts them here.
+struct Remote {
+    rig: Rig,
+    id: ItemId,
+    kept: Vec<(std::path::PathBuf, Vec<u8>)>,
+}
+
+impl Remote {
+    fn new() -> Self {
+        let (other, [_, _, id]) = abc();
+        let blob = |rep: &shelf_protocol::RepresentationMeta| {
+            let path = other.store.blobs().blob_path(rep.blob_hash);
+            let bytes = std::fs::read(&path).unwrap();
+            (path, bytes)
+        };
+        let kept = other.item(id).representations.iter().map(blob).collect();
+        other.lose_bytes(id);
+        let mut rig = other.open_shelf();
+        rig.rt.update(move |s, _| {
+            s.list.edit_card(id, |card| {
+                assert!(card.away.is_some(), "the store says the bytes are missing");
+                card.away = Some(Away {
+                    device: Some("MacBook".to_owned()),
+                    missing_bytes: 7,
+                });
+            });
+        });
+        Self { rig, id, kept }
+    }
+
+    fn answer(&mut self, state: FetchState) {
+        let id = self.id;
+        self.rig.rt.update(move |s, tx| {
+            s.on_event(WorkerEvent::FetchUpdate { id, state }, tx);
+        });
+    }
+
+    fn arrive(&mut self) {
+        for (path, bytes) in &self.kept {
+            shelf_store::durable::write_atomic(path, bytes).unwrap();
+        }
+        self.answer(FetchState::Done);
+    }
+
+    /// Return, then the answer the worker gives at once because nothing is paired here, replaced
+    /// by the first progress a real device would send.
+    fn ask(&mut self) {
+        self.rig.press(Key::Enter);
+        self.rig.settle();
+        self.answer(FetchState::Fetching {
+            received_bytes: 0,
+            total_bytes: 7,
+        });
+    }
+
+    fn whereabouts(&self) -> Whereabouts<'_> {
+        self.rig.rt.state.whereabouts(self.id)
+    }
+}
+
+#[test]
+fn a_fetch_that_lands_at_once_pastes_and_a_slow_one_waits_for_a_second_return() {
+    let mut quick = Remote::new();
+    quick.ask();
+    quick.rig.other.clock.advance(400);
+    quick.arrive();
+    quick
+        .rig
+        .until("it pastes", |r| r.clipboard_text() == "charlie");
+
+    let mut slow = Remote::new();
+    slow.ask();
+    slow.rig.other.clock.advance(600);
+    slow.arrive();
+    slow.rig.settle();
+    assert_eq!(slow.rig.clipboard_text(), "", "never paste late");
+    assert!(slow.rig.rt.state.is_open());
+    assert_eq!(slow.rig.rt.state.notice, Some(Notice::Landed));
+    slow.rig.press(Key::Enter);
+    slow.rig
+        .until("Return pastes it", |r| r.clipboard_text() == "charlie");
+}
+
+#[test]
+fn moving_on_or_closing_while_a_clip_is_fetched_means_it_is_not_pasted() {
+    let mut moved = Remote::new();
+    moved.ask();
+    moved.rig.press(Key::Right);
+    moved.arrive();
+    moved.rig.settle();
+    assert_eq!(moved.rig.clipboard_text(), "");
+
+    let mut closed = Remote::new();
+    closed.ask();
+    closed.rig.toggle();
+    assert!(
+        matches!(closed.whereabouts(), Whereabouts::Coming { .. }),
+        "closing does not cancel"
+    );
+    closed.arrive();
+    closed.rig.settle();
+    assert_eq!(closed.rig.clipboard_text(), "");
+    assert_eq!(closed.whereabouts(), Whereabouts::Here);
+}
+
+#[test]
+fn a_second_return_during_a_long_fetch_cancels_it() {
+    let mut remote = Remote::new();
+    remote.ask();
+    remote.rig.press(Key::Enter);
+    assert!(
+        matches!(remote.whereabouts(), Whereabouts::Coming { .. }),
+        "a quick double press is not a change of mind"
+    );
+    remote.rig.other.clock.advance(600);
+    remote.rig.press(Key::Enter);
+    assert!(matches!(remote.whereabouts(), Whereabouts::Away(_)));
+    remote.answer(FetchState::Fetching {
+        received_bytes: 3,
+        total_bytes: 7,
+    });
+    assert!(
+        matches!(remote.whereabouts(), Whereabouts::Away(_)),
+        "progress already on its way does not start it again"
+    );
+}
+
+#[test]
+fn a_clip_wanted_while_its_device_was_off_is_fetched_when_it_is_back() {
+    let mut remote = Remote::new();
+    remote.ask();
+    remote.answer(FetchState::Offline);
+    assert!(matches!(
+        remote.whereabouts(),
+        Whereabouts::Offline { wanted: true, .. }
+    ));
+    remote.rig.rt.update(|s, tx| {
+        s.on_event(WorkerEvent::PeerSeen, tx);
+    });
+    assert!(matches!(remote.whereabouts(), Whereabouts::Coming { .. }));
+}
+
+#[test]
+fn a_clip_that_is_gone_or_edited_elsewhere_is_not_fetched_again() {
+    for state in [FetchState::Gone, FetchState::Changed] {
+        let mut remote = Remote::new();
+        remote.answer(state);
+        remote.rig.press(Key::Enter);
+        assert_eq!(remote.rig.rt.state.notice, Some(Notice::CannotFetch));
+        assert!(!matches!(remote.whereabouts(), Whereabouts::Coming { .. }));
+        assert_eq!(remote.rig.clipboard_text(), "");
+    }
 }
 
 #[test]

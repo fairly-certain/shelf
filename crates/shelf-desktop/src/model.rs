@@ -8,6 +8,7 @@ use shelf_protocol::{
     ClipItem, CodeLanguage, ContentHash, ContentKind, ItemDetails, ItemId, TokenHint,
 };
 
+use crate::away::Away;
 use crate::theme::{CARD_WIDTH, format_bytes, syntax_color};
 
 /// Top-bar filter chips.
@@ -141,12 +142,18 @@ pub(crate) struct CardItem {
     pub(crate) is_saved: bool,
     pub(crate) footer_badge: String,
     pub(crate) width: f32,
+    /// Set when some of its content is on another device.
+    pub(crate) away: Option<Away>,
 }
 
 impl CardItem {
     /// Converts a persisted [`ClipItem`] into a render-ready [`CardItem`].
     #[must_use]
-    pub(crate) fn from_clip(item: &ClipItem, highlighter: &mut Highlighter) -> Self {
+    pub(crate) fn from_clip(
+        item: &ClipItem,
+        away: Option<Away>,
+        highlighter: &mut Highlighter,
+    ) -> Self {
         let app = item.source_app.as_ref();
         let thumb_hash = match &item.details {
             ItemDetails::Image(meta) => meta.thumb_hash,
@@ -173,6 +180,7 @@ impl CardItem {
             is_saved: item.is_saved,
             footer_badge: build_footer_badge(&item.details),
             width: card_width(item),
+            away,
         }
     }
 }
@@ -330,7 +338,8 @@ mod tests {
         assert_eq!(format_count(23_095), "23,095");
         assert_eq!(format_count(1_234_567), "1,234,567");
         assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(482_304), "471.0 KB");
+        assert_eq!(format_bytes(482_304), "471 KB");
+        assert_eq!(format_bytes(2_202_009), "2.1 MB");
         assert_eq!(format_relative_time(100_000, 120_000), "Just now");
         assert_eq!(format_relative_time(0, 180_000), "3m ago");
         assert_eq!(format_relative_time(0, 7_200_000), "2h ago");

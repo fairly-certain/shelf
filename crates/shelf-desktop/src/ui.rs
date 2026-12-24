@@ -356,12 +356,17 @@ fn render_card(s: &ShelfState, idx: usize, p: Palette, dark: bool) -> El {
 
     let body = render_card_body(s, slot, item, p, dark);
 
-    let footer = row()
-        .w_full()
-        .h(26.0)
-        .px(11.0)
-        .center_y()
-        .child(sans(item.footer_badge.as_str(), 10.5, 400.0, p.text_muted).truncate());
+    let whereabouts = s.whereabouts(id);
+    let away = whereabouts.line();
+    let footer = row().w_full().h(26.0).px(11.0).center_y().child(
+        sans(
+            away.unwrap_or_else(|| item.footer_badge.clone()),
+            10.5,
+            400.0,
+            p.text_muted,
+        )
+        .truncate(),
+    );
 
     col()
         .key(id.to_string())
@@ -412,10 +417,26 @@ fn render_card_body(s: &ShelfState, slot: &Slot, item: &CardItem, p: Palette, da
         }
         ItemDetails::Image(meta) => {
             if let Some(img) = meta.thumb_hash.and_then(|h| s.thumbs.get(h)) {
+                let picture = || {
+                    el().w_full()
+                        .h(body_h)
+                        .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                };
+                let arrived = s.whereabouts(item.id).progress();
+                if arrived >= 1.0 {
+                    return picture().fill(p.code_bg);
+                }
+                // The part that has arrived is in full colour.
                 el().w_full()
                     .h(body_h)
                     .fill(p.code_bg)
-                    .pixels_fit(img.pixels(), SurfaceFit::Fill)
+                    .child(picture().grayscale(1.0).opacity(0.35))
+                    .child(
+                        el().pin(Some(0.0), None, Some(0.0), Some(0.0))
+                            .w_frac(arrived)
+                            .clip_x()
+                            .child(picture().w(slot.width)),
+                    )
             } else {
                 col()
                     .w_full()
@@ -568,6 +589,32 @@ fn footer_hints(s: &ShelfState, p: Palette) -> El {
     } else {
         "↩ Paste  ·  ⇧↩ Plain  ·  Space Preview  ·  Ctrl+S Save  ·  Ctrl+⌫ Delete  ·  Ctrl+1–9 Quick Paste  ·  Esc Close"
     };
+    if let Some(peer) = s.pairing.first() {
+        let answer = |label: &'static str, allow: bool| {
+            row()
+                .key(label)
+                .label(format!("{label} {}", peer.name))
+                .on_press(move |st: &mut ShelfState| st.answer_pairing(allow))
+                .child(sans(label, 12.0, 600.0, p.accent))
+        };
+        return row()
+            .key("pairing")
+            .w_full()
+            .h(18.0)
+            .gap(16.0)
+            .center_y()
+            .child(sans(
+                format!(
+                    "{} wants to share this history. It should show {}.",
+                    peer.name, peer.code
+                ),
+                12.0,
+                400.0,
+                p.text,
+            ))
+            .child(answer("Allow", true))
+            .child(answer("Refuse", false));
+    }
     row()
         .key("footer")
         .w_full()
