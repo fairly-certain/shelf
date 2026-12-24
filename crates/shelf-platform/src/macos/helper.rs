@@ -13,7 +13,7 @@
 
 #![allow(unsafe_code)]
 
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -44,11 +44,17 @@ const RETRY_AFTER: [Duration; 3] = [
     Duration::from_millis(200),
 ];
 /// Fresh starts allowed when the clipboard changes during a read.
-const MAX_ATTEMPTS: usize = 5;
+pub(super) const MAX_ATTEMPTS: usize = 5;
 
 /// `NSPasteboardAccessBehaviorAsk` and `NSPasteboardAccessBehaviorAlwaysDeny`.
 const ACCESS_ASK: NSInteger = 1;
 const ACCESS_ALWAYS_DENY: NSInteger = 3;
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    static kCFRunLoopDefaultMode: *const c_void;
+    fn CFRunLoopRunInMode(mode: *const c_void, seconds: f64, return_early: u8) -> i32;
+}
 
 /// Whether this executable checks for a helper argument at startup. If it does not, starting it again
 /// would start the whole program rather than the helper.
@@ -151,10 +157,9 @@ impl Listing {
     reason = "home(time): a one-shot helper process waiting for another app to finish writing"
 )]
 fn serve(pb: &NSPasteboard, resume: (i64, u32), out: &mut impl Write) -> io::Result<()> {
-    let front_pid = frontmost_running_app().map_or(0, |app| app.process_identifier());
-    let mut waits = RETRY_AFTER.into_iter();
-
     for _ in 0..MAX_ATTEMPTS {
+        let front_pid = front_pid();
+        let mut waits = RETRY_AFTER.into_iter();
         let mut listing = Listing::open(pb);
         while listing.slots.is_empty()
             && !listing.board.is_denied
@@ -211,6 +216,15 @@ fn serve(pb: &NSPasteboard, resume: (i64, u32), out: &mut impl Write) -> io::Res
         }
     }
     write_frame(out, &Frame::Unstable)
+}
+
+/// Process ID of the app in front, or 0. AppKit goes on giving its first answer until the main run
+/// loop turns, so this turns it.
+fn front_pid() -> i32 {
+    // SAFETY: The default mode is a constant, and this runs the calling thread's own run loop, for
+    // no longer than what is already waiting in it.
+    unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.0, 1) };
+    frontmost_running_app().map_or(0, |app| app.process_identifier())
 }
 
 /// Asks for one type and reports it. Returns `false` when the source app had nothing for it.

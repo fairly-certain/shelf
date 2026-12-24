@@ -8,7 +8,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::PlatformError;
-use crate::macos::helper::{can_serve, draw_args, read_args};
+use crate::macos::helper::{MAX_ATTEMPTS, can_serve, draw_args, read_args};
 use crate::macos::icon::IconOf;
 use crate::macos::wire::{Board, Frame, read_frame};
 use crate::traits::{
@@ -161,6 +161,7 @@ pub(super) fn read(
     }
     let mut deadline = Instant::now() + budget.total;
     let mut partial: Option<Partial> = None;
+    let mut superseded = 0;
     loop {
         let resume = partial.as_ref().and_then(|p| {
             let slot = p.first_unread()?;
@@ -172,15 +173,16 @@ pub(super) fn read(
         drop(helper);
 
         match (end, partial.as_mut()) {
-            (RunEnd::Unstable, _) => {
-                return Err(PlatformError::Unavailable(
-                    "the clipboard kept changing while it was read".into(),
-                ));
-            }
-            (RunEnd::Superseded, _) => {
+            (RunEnd::Superseded, _) if superseded + 1 < MAX_ATTEMPTS => {
+                superseded += 1;
                 partial = None;
                 deadline = Instant::now() + budget.total;
                 continue;
+            }
+            (RunEnd::Unstable | RunEnd::Superseded, _) => {
+                return Err(PlatformError::Unavailable(
+                    "the clipboard kept changing while it was read".into(),
+                ));
             }
             (_, None) => {
                 return Err(PlatformError::Unavailable(

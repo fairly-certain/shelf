@@ -57,8 +57,16 @@ mod mac {
             ("flattened_files_are_split", flattened_files_are_split),
             ("stuck_app_costs_one_type", stuck_app_costs_one_type),
             ("newer_copy_ends_a_stuck_read", newer_copy_ends_a_stuck_read),
+            (
+                "endless_stuck_copies_are_given_up",
+                endless_stuck_copies_are_given_up,
+            ),
             ("cleared_then_written_is_read", cleared_then_written_is_read),
             ("declared_then_filled_is_read", declared_then_filled_is_read),
+            (
+                "each_copy_gets_its_own_time_to_fill",
+                each_copy_gets_its_own_time_to_fill,
+            ),
             (
                 "marked_copies_are_never_asked",
                 marked_copies_are_never_asked,
@@ -187,6 +195,16 @@ mod mac {
         );
     }
 
+    /// An app that copies again every 400 ms and never answers for any of it, for ten seconds.
+    fn endless_stuck_copies_are_given_up() {
+        let board = MacClipboard::unique().unwrap();
+        let _app = SourceApp::start(&board, "stuck-churn");
+        let started = Instant::now();
+        assert!(read_result_in_background(&board).is_err());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(6), "{took:?}");
+    }
+
     /// Clearing moves the change count and writing does not, so nothing says to look again.
     fn cleared_then_written_is_read() {
         let board = MacClipboard::unique().unwrap();
@@ -210,6 +228,27 @@ mod mac {
         let snap = read_in_background(&board);
         assert_eq!(snap.items, [vec![rep(TEXT, "only text")]]);
         assert_eq!(snap.missing, [missing(0, HTML, MissingReason::NotProvided)]);
+    }
+
+    /// The first copy uses up the time a type is given to be filled, and the second starts afresh.
+    fn each_copy_gets_its_own_time_to_fill() {
+        let board = MacClipboard::unique().unwrap();
+        declare(&board, &[TEXT]);
+        let started = Instant::now();
+        let snap = std::thread::scope(|s| {
+            let read = s.spawn(|| board.read_snapshot());
+            let mut later = [150, 400].into_iter().zip([None, Some("late")]).peekable();
+            while !read.is_finished() {
+                run_loop_for(0.001);
+                if let Some((_, text)) =
+                    later.next_if(|(at, _)| started.elapsed() > Duration::from_millis(*at))
+                {
+                    text.map_or_else(|| declare(&board, &[TEXT]), |text| set_text(&board, text));
+                }
+            }
+            read.join().unwrap().unwrap()
+        });
+        assert_eq!(snap.items, [vec![rep(TEXT, "late")]]);
     }
 
     /// The source app reports every request for data. A marked copy must cause none.
@@ -528,6 +567,22 @@ mod mac {
                 // Gaps from none to 28 ms, either side of how long one read takes.
                 std::thread::sleep(Duration::from_millis(n % 8 * 4));
             }
+        }
+
+        if mode == "stuck-churn" {
+            // Never runs its run loop, so nothing it promises arrives.
+            for n in 0..25 {
+                autoreleasepool(|| {
+                    let item = new_item();
+                    promise(&item, TEXT);
+                    publish(&pb, &item);
+                });
+                if n == 0 {
+                    say("ready");
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            return;
         }
 
         let item = new_item();
