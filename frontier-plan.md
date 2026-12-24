@@ -1,0 +1,201 @@
+# Shelf frontier plan
+
+24 December 2026. Built from twelve parallel studies (code, live store by counts only, platforms, market, the history of copy and paste) and one hostile review that changed the order. Evidence: `../fairly-certain-internal/research/shelf/`. This plan covers what comes after phase 7 in [shelf-plan.md](shelf-plan.md) and replaces its phase 8.
+
+## The idea
+
+> **Copy and paste forgot that its two ends were related. Shelf remembers where a thing came from, where it put it, and who handed it to whom.**
+
+A clipboard manager keeps a longer list. Shelf keeps the thread. It has to *feel* like a hand: instant, where you are looking, never wrong. Feel earns daily use. The thread is why it is still worth having when Apple ships a good clipboard history.
+
+**This is a bet, and there is evidence against it.** 87% of clips with 30 days of follow-up were never touched again. Real copying fell from about 84 a day to 50 over the last three weeks, as more text moves through agents. A stronger agent may find most sources without us. What it can never recover is an observation nobody made: *this* paste came from *that* clip at that minute. So the record is cheap and safe to build. Every feature on top must beat an ordinary agent with a shell.
+
+## Where Shelf is today
+
+**Good bones.** Content-addressed blobs, SQLite with full-text search, a CLI that works with the app closed, clean crate boundaries, and a UI framework that typically draws a frame in under a millisecond of CPU.
+
+**Not yet trustworthy.** All re-read in the code at `174b3c6`, 19:00 on the 24th, unless noted.
+
+| Fault | Where | What happens |
+|---|---|---|
+| Blob sharing compares a hex string with a JSON number array | Both | No format over 64 KiB syncs. All 43,216 stored hashes are arrays, so the check cannot match |
+| Missing content falls back to preview text | Both | Pastes a label such as `PNG · 2880×1800` as if it were the picture, with no warning |
+| Selection is a position, not a clip | Both | A clip arriving while Shelf is open shifts the list, and Return pastes the neighbour. Star then delete removes the wrong clip. No undo |
+| The front app's icon is re-encoded to learn its process ID | Mac | 130 to 250 ms of main-thread stall per open, copy and paste (measured twice, separately), and a 70 MB allocation |
+| No background capture on GNOME | Linux | The service has no clipboard-watch thread. No local clip has been captured since the 18:56 restart |
+| Several copied files paste as one | Both | Mac keeps the last, Linux the first |
+| `shelf sync pair` has no human step, policy check or audit row | Both | A tricked agent can quietly send every future clip elsewhere. Proved on a throwaway store |
+| Delete only hides | Both | Text stays in the row, index, log and blob, and reaches devices paired later. Proved |
+| MCP `out_path` and `file_path` take any path | Both | If an agent has it configured, it can read or overwrite your files. Proved. None on this Mac has it configured |
+| The merge rule does not converge (study, not re-read) | Both | Two machines can disagree for ever about a clip |
+| Imported history has no sync records | Both | Mac 23,140 clips, Linux 46 |
+| Only 60 clips are reachable for any query | Both | The rest needs a lucky search word |
+| A stuck app can freeze Shelf (study) | Mac | A provider that never answered blocked the reader for 120 s |
+
+**The old plan's speed and memory figures do not hold.** Hidden footprint moved between 46 and 219 MB today, against a claimed 28. Searching for "the" takes 26 ms, against a claimed worst of 3.6. Hotkey to first frame is an estimated 150 to 290 ms. Most of the cause is a few lines of Shelf.
+
+## What a year of use says
+
+23,095 clips, read as counts.
+
+- **A tool is flooding the list.** 64% of new clips in the last three weeks look like dictation and are almost never touched again. Hiding them moves "the thing I re-used was first" from 17% to 39%. The source is inferred. Check Hex first.
+- **Recency is the ranker, for now.** Two learned models gained 0.3 to 0.4 points, which is noise. Frecency did worse, though true use counts did not survive the import.
+- **There are two jobs.** 64% of re-use is within an hour and 15% is after a month. 37% of re-uses sit below the tenth clip, at a median position of 934.
+- **Provenance is partly there already.** 10,398 clips (45%) carry a source address, 8,695 of them text. How many still open is unknown. Shelf uses it only when a clip has no text.
+- **Secrets are in there.** 41 clips hold near-certain vendor keys. None is marked.
+
+## Tar pits and the bitter lesson
+
+**The rule.** Record what was observed, exactly and once. Everything clever is a cache with a version, thrown away when a better model arrives.
+
+| Tar pit | Why it kills | Our line |
+|---|---|---|
+| Better clipboard history | Free in the OS. One rival, Deck, nearly matches our Mac feature list | Do it superbly because we live in it. Never call it the point |
+| Second brain, record everything | Rewind, Supermemory's app and Mem all closed or announced it | Only what you copied or pasted |
+| Smart paste, rewrite, summarise, form-fill | Whoever owns the model gives it away | Agents do it |
+| Agent boards and mailboxes | Vendors are shipping them | Only the step that crosses a person's hands |
+| Phone apps that watch the clipboard | Forbidden. Apple's promised extension is due autumn 2027, perhaps EU only | Shortcuts and a web page |
+| Folders, tags, boards | Filing is the failure it claims to fix | Search and time |
+| Plug-ins, rules engine, event bus | Architecture with no users | Pipes, exit codes, one socket |
+| Links that update themselves | OLE, Publish and Subscribe and OpenDoc went this way | Show and wait. Never change what you wrote |
+| **Ten phases for one user** | The rebuild becomes the hobby | A budget and a date per phase. A week with more engine commits than pastes is a warning |
+
+Being the only user removes market risk. It does not remove maintenance, security risk or client confidentiality.
+
+## This week
+
+### You, today
+1. **Encrypt the Time Machine disk, or exclude Shelf's folder and `~/Backups` from it.** macOS last recorded it as not encrypted. Both folders are included.
+2. **Pause sync** until F2. Live text already crosses, but large items paste wrongly, deletes leak and anyone can pair. Use `ssh` with `shelf get` meanwhile and count how often you reach for it.
+3. The Linux box shows no disk encryption. Decide on that before any history goes there.
+
+### F0. Stop the harm (local only)
+- Select by clip, not position. Hold Return until its own query answers. Undo for delete.
+- Never paste a preview as content. Never paste after failed focus checks. Several files in, several files out.
+- Ask for the process ID only. Newest-first search, no needless counts, load past 60. Clipboard reads off the main thread.
+- Delete erases: row, index, log, blob, thumbnail. Old backups may keep it, and Shelf says so.
+- Recognisable keys never reach disk. One sweep of the 41.
+- Pairing needs a click in the app.
+- Linux hears a copy with Shelf hidden: Rune's native watcher, one instance. Keep the password hint, which Rune's format list may hide.
+- Delete all nine MCP tools. `put` accepts binary. `get --out` will not overwrite.
+
+**Passes when**, by script in a release build: a native Wayland copy raises the count with Shelf hidden; three files in, three out; a planted string is in no file under Shelf's folders after delete; no callback after the first frame exceeds 8 ms over 200 opens.
+
+### Five crude trials, a day each at most
+They decide the rest of the plan, so they come before the engine.
+
+| Trial | Question | Kill it if |
+|---|---|---|
+| **`shelf back`** on 20 old sentences | Does it beat an agent with browser history and `shelf find`? | The agent matches it. Keep the record, drop the feature |
+| **Paste receipts for every ⌘V** | Shelf re-offers each copy lazily, so the OS says when anything reads it. No key logging. Does it see real pastes? | Under 95 of 100 right, or one paste fails |
+| **Caret probe** on your ten most-used apps | Can the panel open where you type? | Under seven of ten. Place it elsewhere |
+| **Phone pull** by Shortcut and one endpoint | Can the desk ask a locked iPhone for its clipboard? | Under 18 of 20 |
+| **Meaning search** by script over the real store, this Mac only | Does it find what words miss, on your clips? | No better than prefix search on 20 real hunts |
+
+Then **one delusional idea every Friday**, from the list below. Keep, kill or repeat.
+
+## Then
+
+### F1. Start the record
+- One event per copy, repeat copy, paste through Shelf, search, give-up and agent read: item, time, source, target, position shown, what was on screen. Kept in its own file, on this machine, erased by one command.
+- Never text around a selection, keystrokes, screenshots or window titles by default.
+- Origin on every clip: person, tool or agent. For dictation choose one: skip it, or keep it in a side lane. Not both.
+- `after:` and `before:` in search. "Yes, like that" runs in shadow from day one.
+
+**Passes when** 50 scripted actions give 50 correct rows. **Thread at risk if** under a quarter of copies have a recorded landing after two weeks.
+
+### F2. The engine, and sync that agrees
+- **Facts:** each copy as it happened, item structure intact, including "too large" and "timed out".
+- **State:** one clock per field: copied, starred, title, deleted, expires. Merges in any order. Syncing this record *is* the protocol, so old history moves with no migration and any machine can relay. Origin travels with the clip.
+- **Cache:** kind, preview, thumbnail, text, vectors, keyed by content, maker and version.
+- One writer, one change stream, nothing polls. Re-import from the Paste backup to recover multi-file grouping, then delete that backup.
+- The *live* clipboard stays with Plugged In, which already carries it. Shelf carries history.
+
+**Starts only if** the SSH fortnight shows you cross machines, the sweep is done, and Linux encryption is decided. **Passes when** three simulated devices always converge and the sets of eligible hashes match. **Stop and patch if** the store grows over 20%, the recent list passes 1 ms, or convergence needs special cases.
+
+### F3. The form, drawn once
+The strip is the wrong shape for the common job. The candidates are one object at two sizes, and both have working mocks.
+- **Stack:** hold ⌘⇧, tap B to step back, let go to paste. The clip you are on opens to its real self and is the only light in the panel.
+- **River:** a zoomable timeline. Search does not shuffle it. What does not match closes to slivers and what does stays where it was in time.
+- Build it always drawn: rendered while hidden, thumbnails ready, search in memory on the same frame as the keystroke (first 60 hits in 0.005 ms, prototype).
+- Reduce Motion and Reduce Transparency are on on this Mac, so the still, opaque version is the main design.
+
+The re-use data puts 61 to 65% in the last ten, which leans towards the river first. The caret probe and two weeks of F1 decide. On Linux, plan for no caret position and no hold gesture.
+
+| Moment | Today | Target, p99 |
+|---|---|---|
+| Hotkey to correct frame | first frame 150 to 290 ms (estimate), correct one later | 20 ms |
+| Keystroke to results | up to 26 ms and a thread hop | same frame |
+| Return to key sent | 300 to 530 ms (estimate) | 10 ms |
+| CLI call | 14 ms | 5 ms |
+| Hidden footprint after an hour | 46 to 219 MB | 45 MB |
+
+**Passes when** those numbers hold over 200 real opens, and the river beats a plain list on ten find-that-thing tasks. Then delete the strip.
+
+### F4. Hand it over
+Six verbs: `put`, `get`, `find`, `wait`, `ask`, `why`. Short handles, one line per clip (330 tokens for twenty, against 3,785), real exit codes, one short skill for every agent.
+- Start with **`wait`** and one notification. **`ask`** is for what an agent cannot reach: your phone, a paper letter, a machine it has no access to, your opinion. Your next copy answers and one key releases it. One open ask at a time.
+- **`lend`** gives a rented or client box a narrow slot over SSH, with a stand-in `xclip` so image paste works today. Delete the stand-in when terminals support kitty's clipboard protocol.
+- **Receipts** are automatic: folder, commit, file hash, session, machine. `why` says whether a clip is stale.
+- Agents see 24 hours by default. That is a courtesy. Any program running as you can still read the file.
+- `ask --pick`, ten results side by side, waits until ten real choices were slower in Finder.
+
+**Passes when** a week's hand tally shows it saved time and you answered more asks than you dismissed. Otherwise keep `wait` and drop the prompt.
+
+### F5. Pull the thread
+Only what won its trial: **`back`**, then **`where`** ("where Shelf put it", unless receipts work), then **the other end moved**, which tells you and touches nothing.
+**The bare sentence** (an agent's page, with a thread on every sentence it carried in) needs a check first: in ten agent reports, did half the sentences pass through Shelf? If not, drop it.
+
+**Passes when** you pull a thread three times in a week, unprompted. Otherwise Shelf stays a very fast clipboard and that is fine.
+
+### F6. Eyes and memory
+A helper that wakes, works and exits. It costs about 510 MB and 0.7 s while running, and nothing after. Pictures first, because an unread picture never shows up as a failed search. Meaning search if its trial won: comparing against every clip takes 0.09 ms, so no vector database.
+**Models audition on your own failures.** You search, give up, then copy the same thing again: a labelled miss, free. A new model installs only if it wins on yours. Needs 50 logged misses.
+
+### F7. The phone
+Whatever the pull trial earned. Native apps only if weekly use names what is missing. Adopt Apple's extension when it ships.
+
+## The delusional shelf
+
+One each Friday. Ninety-four are in study 11.
+
+| Idea | The moment | Crude version |
+|---|---|---|
+| **The interrupted hand** | Forty minutes after the doorbell, the thing you were carrying is waiting, with where it was going | Open once on return if the last copy was never pasted |
+| **Paste before it exists** | The build is still running. You paste its version into the note and the gap fills when it lands | `shelf promise version -- make release` |
+| **Paste is a question** | You paste "from anywhere" and every device offers what you last touched | `shelf get --any-device` |
+| **Copy what is behind it** | You copy one red line. A person gets the line. An agent gets the command, commit, input and log | A shell hook |
+| **Yes, like that** | You carry two rows by hand. The other twenty-six appear in pencil | Shadow mode, from F1 |
+| **Let go** | You hold out a clip. It is in her hand and no longer in yours | `shelf hand mac`, between your own machines |
+| **Un-paste** | The address is wrong in eleven places. Pull, and all eleven line up | Needs working receipts |
+| **Rewind the hand** | Turn to Tuesday at three and hold everything you were holding | The river, filtered to an hour |
+| **The shelf as files** | `~/Shelf/latest.png`. Every agent already knows how to read it | A folder of hard links, opt-in |
+| **Shelf as an input method** | Puts text in any app with no clipboard and no fake keys, and knows where the caret is | A stub that types one word into Safari, Slack and Terminal |
+| **The secret handle** | Paste a key into a browser and it works. Paste it into an agent and it gets a one-use reference | One key, one agent, one host, through `sw-broker` |
+| **The margin** | You write on the printout. Hold it up and each note lands on its paragraph | A code in the footer and an agent |
+
+## Joining the suite
+
+The seam is the system clipboard, pipes and four rules: keep markers when relaying, take and give raw bytes, name content by hash, the host pulls and a sandbox never pushes. Nothing depends on anything.
+
+- **Plugged In** appears to drop the "concealed" marker when forwarding, so a password can land in Shelf on the far side as plain text. Read in code, not reproduced. Worth fixing whatever happens to Shelf.
+- **Rune:** its native Linux clipboard and `copy_secret`.
+- **Somewhere:** pipe files to `shelf put`, once F0 lands binary input.
+- **Same Again:** test whether agents use Shelf well. The audit log helps but is not proof, since agents name themselves.
+- **Refused:** a shared identity or transport crate, Plugged In depending on Shelf, pushes into Shelf, `shelf://` item links.
+- **Cut:** client lanes. On one account they do not stop an agent with a shell. The real boundary is a separate account or machine, which is Somewhere's job. If client material matters, do not sync the work Mac's history to a personal box.
+
+## Stop rules, 1 March 2027
+
+Judged one at a time. Each stream stops alone.
+
+| Stream | Keep if, per week |
+|---|---|
+| Sync | 5 or more clips pasted on a different machine from the one they were copied on |
+| Hand-over | 5 or more where an agent used what you gave it |
+| Thread | 3 or more pulled unprompted |
+| Archive | Pastes of clips over 30 days old beat today's 1.3 a day |
+
+## What's Next
+
+The three things under "You, today". Then F0 and the five trials.
