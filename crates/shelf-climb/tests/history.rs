@@ -62,7 +62,7 @@ fn a_history_is_the_same_on_every_machine() {
         sum ^= clip.used_ms;
     }
     assert_eq!(
-        sum, 10_189_312_748_354_080_538,
+        sum, 9_972_461_046_086_701_198,
         "the made-up history changed: every baseline is void"
     );
 }

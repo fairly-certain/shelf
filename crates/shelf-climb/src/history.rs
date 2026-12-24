@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::io::Cursor;
 
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use shelf_store::{IngestSourceApp, RawRepresentation};
 
 use crate::dice::Dice;
@@ -358,8 +359,11 @@ pub fn picture(dice: &mut Dice, width: u32, height: u32) -> Vec<u8> {
         };
         image::Rgb([block ^ speck, block.wrapping_mul(3), (x / 8) as u8 ^ speck])
     });
+    // Systems pack screenshots well, so storing one again gains nothing. The quick default would.
     let mut out = Cursor::new(Vec::new());
+    let packed =
+        PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive);
     image
-        .write_to(&mut out, image::ImageFormat::Png)
+        .write_with_encoder(packed)
         .map_or_else(|_| Vec::new(), |()| out.into_inner())
 }
