@@ -122,9 +122,7 @@ fn main() {
         })
         .on_key_capture(|s: &mut ShelfState, ev, tx| s.handle_key_capture(ev, tx))
         .on_focus(|s: &mut ShelfState, focused, tx| {
-            if !focused && s.visible {
-                s.hide_shelf(tx);
-            }
+            s.handle_focus_change(focused, tx);
         })
         .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
         .on_active_trim(|s: &mut ShelfState, _tx| s.trim_memory(false))

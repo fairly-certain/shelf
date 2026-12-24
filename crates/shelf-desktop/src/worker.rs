@@ -95,8 +95,9 @@ pub(crate) enum WorkerEvent {
     },
     /// Signals the UI to refresh its current query (after live capture or `shelf.sock` IPC event).
     StoreMutated,
-    /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`).
-    ToggleRequested,
+    /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`),
+    /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
+    ToggleRequested { activation_token: Option<String> },
     /// Representations fetched from `BlobStore`, ready for main-thread pasteboard write + `⌘V`.
     PasteReady {
         reps: Vec<shelf_platform::ClipboardRepresentation>,
@@ -323,11 +324,17 @@ fn run_worker(
                     if !events.is_empty() {
                         idle_ticks = 0;
                         let mut toggled = false;
+                        let mut toggle_token: Option<String> = None;
                         let mut mutated = false;
                         let mut sync_updated = false;
                         for ev in events {
                             match ev {
-                                ShelfNotifyEvent::ToggleShelf => toggled = true,
+                                ShelfNotifyEvent::ToggleShelf { activation_token } => {
+                                    toggled = true;
+                                    if activation_token.is_some() {
+                                        toggle_token = activation_token;
+                                    }
+                                }
                                 ShelfNotifyEvent::SyncUpdated => {
                                     sync_updated = true;
                                     mutated = true;
@@ -342,7 +349,13 @@ fn run_worker(
                             emit_status(&store, ipc_listening, sync.is_some(), &ev_tx, &waker);
                         }
                         if toggled {
-                            send_event(&ev_tx, &waker, WorkerEvent::ToggleRequested);
+                            send_event(
+                                &ev_tx,
+                                &waker,
+                                WorkerEvent::ToggleRequested {
+                                    activation_token: toggle_token,
+                                },
+                            );
                         }
                         if mutated {
                             send_event(&ev_tx, &waker, WorkerEvent::StoreMutated);

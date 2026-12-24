@@ -10,7 +10,7 @@ use rune::{
     OverlayPlacement, Span, TextEdit, Tx, Waker,
 };
 use rune_highlights::Highlighter;
-use shelf_core::AgentPolicy;
+use shelf_core::{AgentPolicy, Clock, SystemClock};
 use shelf_protocol::{ContentHash, ItemDetails, ItemId};
 use shelf_store::StoreStats;
 
@@ -26,6 +26,15 @@ const MAX_CACHED_THUMBS: usize = 24;
 const MAX_CACHED_ICONS: usize = 24;
 /// Maximum number of 20 ms focus-transfer checks (~120 ms) before firing `⌘V`.
 const PASTE_FOCUS_MAX_ATTEMPTS: u8 = 6;
+/// Grace period after showing before `on_focus(false)` may auto-hide the shelf.
+/// On Wayland/GNOME, global shortcut release and initial `xdg_toplevel` map can briefly bounce
+/// focus right after mapping; ignoring focus-loss within this window prevents instant flash-hide.
+#[cfg(target_os = "linux")]
+const FOCUS_HIDE_GRACE_MS: u64 = 400;
+#[cfg(not(target_os = "linux"))]
+const FOCUS_HIDE_GRACE_MS: u64 = 150;
+/// Debounce window suppressing accidental duplicate toggle bursts (e.g. shortcut key-repeat).
+const TOGGLE_DEBOUNCE_MS: u64 = 200;
 
 #[derive(Debug, Clone, Copy)]
 struct PendingPaste {
@@ -67,6 +76,9 @@ pub(crate) struct ShelfState {
     last_queried_filter: FilterTab,
     pending_scroll_reset: bool,
     pending_paste: Option<PendingPaste>,
+    shown_at_ms: u64,
+    last_toggle_ms: u64,
+    received_focus_since_show: bool,
 }
 
 impl std::fmt::Debug for ShelfState {
@@ -130,6 +142,9 @@ impl ShelfState {
             last_queried_filter: FilterTab::All,
             pending_scroll_reset: false,
             pending_paste: None,
+            shown_at_ms: 0,
+            last_toggle_ms: 0,
+            received_focus_since_show: false,
         }
     }
 
@@ -220,8 +235,8 @@ impl ShelfState {
                         self.request_query();
                     }
                 }
-                WorkerEvent::ToggleRequested => {
-                    self.toggle_shelf(tx);
+                WorkerEvent::ToggleRequested { activation_token } => {
+                    self.toggle_shelf_with_token(activation_token, tx);
                     changed = true;
                 }
                 WorkerEvent::PasteReady { reps, target_pid } => {
@@ -324,19 +339,93 @@ impl ShelfState {
     /// Global `⌘⇧B` toggle: shows docked at the bottom of the active display, or hides and trims
     /// decoded textures/SQLite memory immediately.
     pub(crate) fn toggle_shelf(&mut self, tx: &mut Tx) {
+        self.toggle_shelf_with_token(None, tx);
+    }
+
+    /// Toggles visibility with an optional Wayland/X11 compositor activation token forwarded by
+    /// `shelf toggle`, debouncing rapid duplicate bursts (< 200 ms).
+    pub(crate) fn toggle_shelf_with_token(
+        &mut self,
+        activation_token: Option<String>,
+        tx: &mut Tx,
+    ) {
+        let now_ms = SystemClock.now_unix_ms();
+        self.toggle_shelf_at(activation_token, now_ms, tx);
+    }
+
+    pub(crate) fn toggle_shelf_at(
+        &mut self,
+        activation_token: Option<String>,
+        now_ms: u64,
+        tx: &mut Tx,
+    ) {
+        if self.last_toggle_ms != 0
+            && now_ms.saturating_sub(self.last_toggle_ms) < TOGGLE_DEBOUNCE_MS
+        {
+            trace_lifecycle("toggle ignored (debounced)");
+            return;
+        }
+        self.last_toggle_ms = now_ms;
         if self.visible {
             self.hide_shelf(tx);
         } else {
-            self.show_shelf(tx);
+            self.show_shelf_at(activation_token, now_ms, tx);
         }
+    }
+
+    /// Handles native window focus changes safely across macOS and Linux/Wayland.
+    ///
+    /// Ignores focus loss until the window has actually received focus after showing and the
+    /// post-show grace window has elapsed, preventing GNOME/Wayland shortcut release or initial
+    /// map configures from immediately dismissing the shelf.
+    pub(crate) fn handle_focus_change(&mut self, focused: bool, tx: &mut Tx) {
+        let now_ms = SystemClock.now_unix_ms();
+        self.handle_focus_change_at(focused, now_ms, tx);
+    }
+
+    pub(crate) fn handle_focus_change_at(&mut self, focused: bool, now_ms: u64, tx: &mut Tx) {
+        if focused {
+            if self.visible {
+                self.received_focus_since_show = true;
+            }
+            trace_lifecycle("focus gained");
+            return;
+        }
+        if !self.visible {
+            return;
+        }
+        let elapsed_ms = now_ms.saturating_sub(self.shown_at_ms);
+        if !self.received_focus_since_show || elapsed_ms < FOCUS_HIDE_GRACE_MS {
+            trace_lifecycle(&format!(
+                "focus loss ignored (received_focus={}, elapsed_ms={elapsed_ms})",
+                self.received_focus_since_show
+            ));
+            return;
+        }
+        trace_lifecycle(&format!(
+            "focus loss hiding shelf (elapsed_ms={elapsed_ms})"
+        ));
+        self.hide_shelf(tx);
     }
 
     /// Captures previous active PID, resets search/filter back to latest clips, docks & resizes to
     /// the active display's bottom edge, focuses search, and refreshes cards.
+    #[cfg(test)]
     pub(crate) fn show_shelf(&mut self, tx: &mut Tx) {
+        let now_ms = SystemClock.now_unix_ms();
+        self.show_shelf_at(None, now_ms, tx);
+    }
+
+    fn show_shelf_at(&mut self, activation_token: Option<String>, now_ms: u64, tx: &mut Tx) {
+        trace_lifecycle(&format!(
+            "show_shelf (has_token={})",
+            activation_token.as_deref().is_some_and(|t| !t.is_empty())
+        ));
         self.previous_app_pid = frontmost_pid_on_main_thread();
         self.pending_paste = None;
         self.visible = true;
+        self.shown_at_ms = now_ms;
+        self.received_focus_since_show = false;
         self.close_preview();
         self.settings_open = false;
         self.status_toast = None;
@@ -347,8 +436,20 @@ impl ShelfState {
 
         self.position_on_active_display();
         if let Some(ref handle) = self.app_handle {
-            handle.show();
-            handle.focus();
+            #[cfg(target_os = "macos")]
+            {
+                let _ = activation_token;
+                handle.show();
+                handle.focus();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
+                    handle.activate(token);
+                } else {
+                    handle.open();
+                }
+            }
         }
         tx.scroll_to_instant("strip", 0.0, 0.0);
         tx.focus("search-input", false);
@@ -362,7 +463,9 @@ impl ShelfState {
     /// Hides the bottom shelf panel (never calling `[NSApp hide:]` so `.accessory()` +
     /// `nonactivating_panel` can always reveal cleanly) and drops decoded textures immediately.
     pub(crate) fn hide_shelf(&mut self, _tx: &mut Tx) {
+        trace_lifecycle("hide_shelf");
         self.visible = false;
+        self.received_focus_since_show = false;
         self.close_preview();
         self.settings_open = false;
         if let Some(ref handle) = self.app_handle {
@@ -862,9 +965,47 @@ fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> 
     None
 }
 
+fn trace_lifecycle(msg: &str) {
+    if std::env::var_os("SHELF_DEBUG_LIFECYCLE").is_some() {
+        eprintln!("shelf-desktop[{}]: {msg}", SystemClock.now_unix_ms());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focus_loss_grace_and_toggle_debounce_prevent_wayland_flash_hide() {
+        let mut state = ShelfState::headless_base();
+        state.visible = false;
+        let mut tx = Tx::default();
+
+        // First toggle opens the shelf.
+        state.toggle_shelf_at(Some("tok".into()), 10_000, &mut tx);
+        assert!(state.visible);
+
+        // Duplicate toggle burst within debounce window (< 200 ms) must not immediately hide it.
+        state.toggle_shelf_at(None, 10_050, &mut tx);
+        assert!(state.visible);
+
+        // Focus loss before ever receiving focus must not hide the shelf.
+        state.handle_focus_change_at(false, 10_100, &mut tx);
+        assert!(state.visible);
+
+        // Focus gain followed by an immediate shortcut-release blur within grace window must not hide.
+        state.handle_focus_change_at(true, 10_120, &mut tx);
+        state.handle_focus_change_at(false, 10_140, &mut tx);
+        assert!(state.visible);
+
+        // Genuine focus loss after the grace window hides the shelf cleanly.
+        state.handle_focus_change_at(false, 10_000 + FOCUS_HIDE_GRACE_MS + 10, &mut tx);
+        assert!(!state.visible);
+
+        // Subsequent explicit toggle after debounce opens again.
+        state.toggle_shelf_at(None, 11_000, &mut tx);
+        assert!(state.visible);
+    }
 
     #[test]
     fn command_slot_handles_digits_and_shifted_us_uk_symbols() {

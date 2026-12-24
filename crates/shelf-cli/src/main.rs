@@ -92,12 +92,22 @@ fn run() -> Result<(), CmdError> {
     };
     let sub = &rest[1..];
 
-    // Fast path: `shelf toggle [--spawn]` talks straight to `shelf.sock` without opening SQLite.
+    // Fast path: `shelf toggle [--spawn]` talks straight to `shelf.sock` without opening SQLite,
+    // forwarding any compositor activation token (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`)
+    // so Wayland/X11 grant foreground focus to the running desktop shelf.
     if cmd == "toggle" {
         let spawn_if_stopped = sub.iter().any(|a| a == "--spawn");
+        let activation_token = std::env::var("XDG_ACTIVATION_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("DESKTOP_STARTUP_ID")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
         if shelf_cli::ipc::notify_listener(
             &data_dir,
-            &shelf_cli::ipc::ShelfNotifyEvent::ToggleShelf,
+            &shelf_cli::ipc::ShelfNotifyEvent::ToggleShelf { activation_token },
         ) {
             write_stdout("{\"toggled\":true}\n")?;
             return Ok(());

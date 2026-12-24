@@ -20,12 +20,25 @@ const MAX_IPC_CONNECTION_BYTES: u64 = 64 * 1024;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum ShelfNotifyEvent {
-    ItemStored { item_id: ItemId, copied_live: bool },
-    ItemSaved { item_id: ItemId, is_saved: bool },
-    ItemDeleted { item_id: ItemId },
-    ClipboardCopied { item_id: ItemId },
+    ItemStored {
+        item_id: ItemId,
+        copied_live: bool,
+    },
+    ItemSaved {
+        item_id: ItemId,
+        is_saved: bool,
+    },
+    ItemDeleted {
+        item_id: ItemId,
+    },
+    ClipboardCopied {
+        item_id: ItemId,
+    },
     SyncUpdated,
-    ToggleShelf,
+    ToggleShelf {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        activation_token: Option<String>,
+    },
 }
 
 /// Returns the canonical path `<data_dir>/shelf.sock`.
@@ -140,8 +153,18 @@ mod tests {
             copied_live: true,
         };
         assert!(notify_listener(dir.path(), &ev));
-        assert!(notify_listener(dir.path(), &ShelfNotifyEvent::ToggleShelf));
+        let toggle = ShelfNotifyEvent::ToggleShelf {
+            activation_token: Some("tok-123".to_owned()),
+        };
+        assert!(notify_listener(dir.path(), &toggle));
         let drained = listener.drain_events();
-        assert_eq!(drained, vec![ev, ShelfNotifyEvent::ToggleShelf]);
+        assert_eq!(drained, vec![ev, toggle]);
+        let legacy: ShelfNotifyEvent = serde_json::from_str(r#"{"event":"toggle_shelf"}"#).unwrap();
+        assert_eq!(
+            legacy,
+            ShelfNotifyEvent::ToggleShelf {
+                activation_token: None
+            }
+        );
     }
 }
