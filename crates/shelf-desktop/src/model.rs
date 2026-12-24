@@ -278,7 +278,7 @@ pub(crate) fn card_width(item: &ClipItem) -> CardWidth {
         ItemDetails::Colour(_) => CARD_MIN_WIDTH,
     };
     CardWidth {
-        points: ideal.clamp(CARD_MIN_WIDTH, CARD_MAX_WIDTH).round(),
+        points: ideal.clamp(CARD_MIN_WIDTH, CARD_MAX_WIDTH).ceil(),
         // A picture keeps its shape, and the shelf does not get taller.
         grows: item.kind != ContentKind::Image,
     }

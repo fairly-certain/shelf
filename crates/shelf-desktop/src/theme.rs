@@ -41,6 +41,8 @@ pub(crate) const DEFAULT_WIDTH: f32 = 1360.0;
 pub(crate) const NOTICE_WIDTH: f32 = 440.0;
 pub(crate) const NOTICE_HEIGHT: f32 = 52.0;
 pub(crate) const BAR_HEIGHT: f32 = 28.0;
+/// Above and below the text in the search box, which makes it as tall as the bar.
+pub(crate) const SEARCH_PAD: f32 = 5.0;
 pub(crate) const SEARCH_WIDTH: f32 = 300.0;
 /// The search box never takes more of the bar than this, however large the text.
 pub(crate) const SEARCH_SHARE: f32 = 0.35;

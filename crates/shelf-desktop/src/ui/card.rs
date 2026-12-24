@@ -44,6 +44,10 @@ pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
         .label(item.spoken(&age, away.as_deref()))
         .checked(chosen)
         .position_in_set(at + 1, s.list.len())
+        // The arrow keys walk the cards. Tab passes them by.
+        .focusable(true)
+        .tab_index(-1)
+        .no_focus_ring()
         .hover_fill(p.card_hover)
         .press_fill(p.card_press)
         .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.click_card(id, tx));
@@ -200,12 +204,11 @@ pub(super) fn picture(image: &Image, arrived: f32) -> El {
     if arrived >= 1.0 {
         return whole();
     }
-    let dimmed = whole().grayscale(1.0).opacity(AWAY_DIM);
     let frame = el()
         .w_full()
         .h_full()
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .child(dimmed);
+        .child(whole().opacity(AWAY_DIM));
     if arrived <= 0.0 {
         return frame;
     }

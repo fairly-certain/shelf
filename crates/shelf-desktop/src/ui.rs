@@ -17,8 +17,8 @@ use crate::notice::Notice;
 use crate::state::{Panel, ShelfState};
 use crate::theme::{
     APART, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CONTROL_RADIUS, EDGE, HAIRLINE, Look, NEAR,
-    PANEL_RADIUS, PREVIEW_ROOM, RING, RING_GAP, SEARCH_SHARE, SEARCH_WIDTH, SHELF_HEIGHT, SNUG,
-    STRIP_FADE, format_count,
+    PANEL_RADIUS, PREVIEW_ROOM, RING, RING_GAP, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH,
+    SHELF_HEIGHT, SNUG, STRIP_FADE, format_count,
 };
 
 fn words(content: impl IntoTextStr, style: TextStyle, color: Color) -> El {
@@ -50,6 +50,8 @@ fn word_button(key: &str, label: &str, color: Color, look: &Look) -> El {
 }
 
 pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
+    // Clicking a button leaves the caret in the search box, so typing always searches.
+    cx.keyboard_focus_only();
     let look = Look::read(cx);
     let p = look.p;
     let mut panel = col()
@@ -168,6 +170,7 @@ fn bar(s: &ShelfState, look: &Look) -> El {
     };
     let mut input = text_input(&s.search_edit, look.body())
         .key("search-input")
+        .py(look.with_text(SEARCH_PAD))
         .label("Search clips")
         .controls("strip")
         .grow(1.0)
@@ -234,7 +237,7 @@ fn filters(s: &ShelfState, look: &Look) -> El {
             .role("tab")
             .checked(chosen)
             // Tab steps through these already.
-            .focusable(false)
+            .tab_index(-1)
             .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.set_filter(tab, tx));
         if chosen {
             word = word.fill(p.control);

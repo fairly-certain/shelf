@@ -13,7 +13,8 @@ use shelf_protocol::{
 
 use crate::away::Away;
 use crate::model::{CardItem, Row, card_width};
-use crate::state::ShelfState;
+use crate::notice::Notice;
+use crate::state::{Panel, ShelfState};
 use crate::worker::PendingPeer;
 
 const FIXTURE_NOW_MS: u64 = 1_766_586_000_000;
@@ -34,6 +35,14 @@ pub(crate) const SCENES: &[Scene] = &[
     ("gone", |s| *s = scene_away(Some(FetchState::Gone))),
     ("changed", |s| *s = scene_away(Some(FetchState::Changed))),
     ("pairing", |s| *s = scene_pairing()),
+    ("arabic", |s| *s = scene_arabic()),
+    ("long-token", |s| *s = scene_long_token()),
+    ("no-thumbnail", |s| *s = scene_no_thumbnail()),
+    ("one", |s| *s = scene_one()),
+    ("many", |s| *s = scene_many()),
+    ("nothing-copied", |s| *s = ShelfState::headless_base()),
+    ("undo", |s| *s = scene_undo()),
+    ("no-permission", |s| *s = scene_no_permission()),
 ];
 
 /// Puts `cards` on the strip, newest first.
@@ -57,12 +66,21 @@ fn show(state: &mut ShelfState, cards: Vec<ClipItem>) {
 /// Agent-contributed snippet, File, and Text with UUID badge).
 #[must_use]
 pub(crate) fn scene_default() -> ShelfState {
+    scene_in_order([0, 1, 2, 3, 4, 5, 6])
+}
+
+/// The default clips with the picture and the files first, so they are in view at any width.
+fn scene_picture_first() -> ShelfState {
+    scene_in_order([3, 5, 0, 1, 2, 4, 6])
+}
+
+fn scene_in_order(order: [usize; 7]) -> ShelfState {
     let mut state = ShelfState::headless_base();
 
     let (thumb_hash, thumb_img) = synthetic_preview_image();
     state.thumbs.insert(thumb_hash, thumb_img);
 
-    let items = vec![
+    let items = [
         make_fixture_card(
             1,
             FIXTURE_NOW_MS - 35_000,
@@ -123,7 +141,7 @@ pub(crate) fn scene_default() -> ShelfState {
         ),
     ];
 
-    show(&mut state, items);
+    show(&mut state, order.map(|at| items[at].clone()).to_vec());
     state.total_active = 23_095;
     state
 }
@@ -147,8 +165,7 @@ pub(crate) fn scene_preview() -> ShelfState {
 /// A picture in quick preview.
 #[must_use]
 pub(crate) fn scene_preview_image() -> ShelfState {
-    let mut state = scene_default();
-    state.list.select_index(3);
+    let mut state = scene_picture_first();
     state.preview_open = true;
     state
 }
@@ -174,6 +191,136 @@ pub(crate) fn scene_empty() -> ShelfState {
     state
 }
 
+/// Right-to-left text, alone and mixed with left-to-right, and a right-to-left file name.
+#[must_use]
+fn scene_arabic() -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    let clips = vec![
+        make_fixture_card(
+            1,
+            FIXTURE_NOW_MS - 60_000,
+            "شكرا، سأراجع التقرير هذا المساء وأرسل ملاحظاتي قبل اجتماع الغد إن شاء الله.",
+            app("com.apple.MobileSMS", "Messages"),
+            false,
+        ),
+        make_fixture_card(
+            2,
+            FIXTURE_NOW_MS - 120_000,
+            "Heading in English\nثم سطر بالعربية مع كلمة Shelf في وسطه\nand back again.",
+            app("com.apple.Notes", "Notes"),
+            false,
+        ),
+        make_file_card(
+            3,
+            FIXTURE_NOW_MS - 180_000,
+            &["/Users/ana/Desktop/تقرير المشروع النهائي.pdf".to_owned()],
+        ),
+    ];
+    show(&mut state, clips);
+    state.total_active = 3;
+    state
+}
+
+/// Text that never breaks at a space, and a long clip that runs past its card.
+#[must_use]
+fn scene_long_token() -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    let long = "The slow path is the second lookup, not the scan. Batching the inserts moves the \
+                cost to commit time, so the gain levels off once a batch fills a page. ";
+    let clips = vec![
+        make_fixture_card(
+            1,
+            FIXTURE_NOW_MS - 60_000,
+            &"k9Xw2".repeat(20),
+            app("com.apple.Terminal", "Terminal"),
+            false,
+        ),
+        make_fixture_card(
+            2,
+            FIXTURE_NOW_MS - 120_000,
+            &long.repeat(6),
+            app(
+                "com.apple.Notes",
+                "A note-taking app with quite a long name",
+            ),
+            true,
+        ),
+        make_fixture_card(3, FIXTURE_NOW_MS - 180_000, "ok", None, false),
+    ];
+    show(&mut state, clips);
+    state.total_active = 3;
+    state
+}
+
+/// A picture whose thumbnail could not be made.
+#[must_use]
+fn scene_no_thumbnail() -> ShelfState {
+    let mut state = scene_picture_first();
+    state.thumbs.keep_only(&std::collections::HashSet::new());
+    state
+}
+
+#[must_use]
+fn scene_one() -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    let text = "Can you send the numbers before stand-up?";
+    let from = app("com.apple.MobileSMS", "Messages");
+    let clip = make_fixture_card(1, FIXTURE_NOW_MS - 60_000, text, from, false);
+    show(&mut state, vec![clip]);
+    state.total_active = 1;
+    state
+}
+
+/// Enough clips to run off both edges, scrolled by whoever drives the scene.
+#[must_use]
+fn scene_many() -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    let clips = (0..60u8)
+        .map(|n| {
+            let ago = u64::from(n) * 540_000;
+            let text = "Clip number ".to_owned()
+                + &format!("{n} of sixty ").repeat(1 + usize::from(n) % 7);
+            make_fixture_card(
+                n,
+                FIXTURE_NOW_MS - ago,
+                &text,
+                app("notes", "Notes"),
+                n % 9 == 0,
+            )
+        })
+        .collect();
+    show(&mut state, clips);
+    state.total_active = 60;
+    state
+}
+
+/// Just after deleting a clip.
+#[must_use]
+fn scene_undo() -> ShelfState {
+    let mut state = scene_default();
+    state.list.select_index(1);
+    state.delete_selected(&mut rune::Tx::default());
+    state
+}
+
+/// The bar shown after pasting when the system has not allowed Shelf to press keys.
+#[must_use]
+fn scene_no_permission() -> ShelfState {
+    let mut state = scene_default();
+    state.panel = Panel::NoticeBar;
+    state.notice = Some(Notice::MayNotPressKeys);
+    state
+}
+
+fn app(bundle_id: &str, name: &str) -> Option<SourceAppMeta> {
+    Some(SourceAppMeta {
+        bundle_id: bundle_id.to_owned(),
+        name: name.to_owned(),
+        accent_argb: None,
+        icon_hash: None,
+    })
+}
+
 const MB: u64 = 1024 * 1024;
 
 fn coming(received_mb: u64) -> FetchState {
@@ -186,8 +333,8 @@ fn coming(received_mb: u64) -> FetchState {
 /// A picture and two files copied on another device, with the picture selected and in `fetch`.
 #[must_use]
 fn scene_away(fetch: Option<FetchState>) -> ShelfState {
-    let mut state = scene_default();
-    for (place, mb) in [(3, 42), (5, 310)] {
+    let mut state = scene_picture_first();
+    for (place, mb) in [(0, 42), (1, 310)] {
         let id = state.list.slots()[place].id;
         state.list.edit_card(id, |card| {
             card.away = Some(Away {
@@ -196,7 +343,7 @@ fn scene_away(fetch: Option<FetchState>) -> ShelfState {
             });
         });
     }
-    if let Some(id) = state.list.select_index(3)
+    if let Some(id) = state.list.select_index(0)
         && let Some(fetch) = fetch
     {
         state.on_fetch_for_scene(id, fetch);

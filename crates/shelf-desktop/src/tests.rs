@@ -769,3 +769,46 @@ fn a_screen_reader_hears_one_label_a_card_which_is_chosen_and_whether_switches_a
         "Escape goes back a step at a time"
     );
 }
+
+/// Every scene at every size, theme and text size: nothing pressable off the edge or squashed, no
+/// key used twice, and no complaint from Rune's own accessibility audit.
+#[test]
+fn every_scene_lays_out_cleanly_at_every_size() {
+    for (name, scene) in crate::fixtures::SCENES {
+        for width in [900.0, 1440.0, 3440.0] {
+            for text_scale in [1.0, 1.5, 2.0] {
+                let mut rt = crate::app(crate::spec())
+                    .init(|| {
+                        let mut state = ShelfState::default();
+                        scene(&mut state);
+                        state
+                    })
+                    .headless_runtime((width, 336.0), Env::default());
+                rt.set_system_text_scale(text_scale);
+                for _ in 0..3 {
+                    rt.frame(1.0 / 60.0);
+                }
+                let case = format!("{name} at {width} wide, text at {text_scale}");
+                let issues = rt.a11y_audit();
+                let issues: Vec<_> = issues
+                    .iter()
+                    .map(|i| (&i.key, &i.role, &i.detail))
+                    .collect();
+                assert!(issues.is_empty(), "{case}: {issues:?}");
+                for e in rt.elements() {
+                    assert!(!e.path.contains("#dup"), "{case}: {} twice", e.path);
+                    if e.role != "button" && e.role != "switch" {
+                        continue;
+                    }
+                    let (x, w, h) = (e.rect[0], e.rect[2], e.rect[3]);
+                    assert!(
+                        x >= 0.0 && x + w <= width + 0.5 && h >= 20.0,
+                        "{case}: {:?} is at {:?}",
+                        e.key,
+                        e.rect
+                    );
+                }
+            }
+        }
+    }
+}
