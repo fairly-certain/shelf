@@ -19,12 +19,13 @@ Paste (`com.wiheads.paste-setapp`, version `7.0.4`) was audited and backed up on
 | Telemetry / CloudKit | PostHog, CloudKit, 65k `ACHANGE` rows (even with Sync off) | **Zero telemetry, zero third-party cloud** |
 
 ### Verified Backup (`~/Backups/paste-setapp-2026-12-24`)
-- Consistent SQLite online snapshot (`PRAGMA integrity_check == ok`, SHA-256 recorded in `backup-manifest.json`).
-- **23,086 items** (`2025-12-24` to `2026-12-24`): text/code (`ZRAWTYPE=5`), links (`4`, whose SQLite previews alone took `936 MB`), images (`1`), files (`3`), colours (`2`), and misc (`0`).
+- Final pre-uninstall consistent SQLite online snapshot (`PRAGMA integrity_check == ok`, SHA-256 `789ced49...`, Paste uninstalled and `~2.4 GB` reclaimed on `2026-12-24`).
+- **23,095 items** (`2025-12-24` to `2026-12-24`): text/code (`ZRAWTYPE=5`), links (`4`, whose SQLite previews alone took `936 MB`), images (`1`), files (`3`), colours (`2`), and misc (`0`).
 - **113 source applications** (`ZAPPLICATIONENTITY`: bundle ID, name, accent colour, PNG icon).
 - **1,433 external blob references**, `0` missing (`1,720` files copied, `1.36 GB`).
-- **100% of all 23,087 payload rows decoded cleanly** (`12,768` raw deflate + JSON, `4,982` Apple LZFSE + binary plist, `4,685` binary plist, `650` JSON, `2` raw deflate + other, `0` unknowns).
+- **100% of all 23,096 payload rows decoded cleanly** (`12,768` raw deflate + JSON, `4,985` Apple LZFSE + binary plist, `4,691` binary plist, `650` JSON, `2` raw deflate + other, `0` unknowns).
 - Preferences backed up (`com.wiheads.paste-setapp.plist`): toggle `⌘⇧B`, ignored apps `com.apple.Passwords` + `com.apple.keychainaccess`, menu bar icon off, sound effects off, bottom frame `1800 × 332 pt`.
+- **v1 scope decision:** Skip multi-folder pinboards in v1; ship a simple **Saved / Starred** toggle (`⌘S`) and `Saved` filter chip while keeping the schema extensible.
 
 ---
 
