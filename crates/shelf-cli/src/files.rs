@@ -159,13 +159,21 @@ fn private_folders(home: &Path) -> Option<HashSet<(u64, u64)>> {
     )
 }
 
-/// Writes `bytes` to `dest` in one step. Without `replace`, an existing file is never touched.
-fn write_file(dest: &Path, bytes: &[u8], mode: u32, replace: bool) -> std::io::Result<()> {
+/// Writes `bytes` to `dest` in one step. Without `replace`, an existing file is never touched. Until
+/// then they are beside it in a file whose name starts with `temp_prefix`.
+fn write_file(
+    dest: &Path,
+    bytes: &[u8],
+    mode: u32,
+    replace: bool,
+    temp_prefix: &str,
+) -> std::io::Result<()> {
     let folder = match dest.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
     };
     let mut temp = tempfile::Builder::new()
+        .prefix(temp_prefix)
         .permissions(fs::Permissions::from_mode(mode))
         .tempfile_in(folder)?;
     temp.write_all(bytes)?;
@@ -180,7 +188,7 @@ fn write_file(dest: &Path, bytes: &[u8], mode: u32, replace: bool) -> std::io::R
 
 /// `shelf get --out`.
 pub fn write_out(dest: &Path, bytes: &[u8], force: bool) -> Result<(), CmdError> {
-    write_file(dest, bytes, 0o666, force).map_err(|e| {
+    write_file(dest, bytes, 0o666, force, ".tmp").map_err(|e| {
         if e.kind() == ErrorKind::AlreadyExists {
             bad_path(format!(
                 "{} already exists; add --force to replace it",
@@ -229,7 +237,8 @@ pub fn export(
         format!("{id}-{}.{ext}", &digest[..8]),
     ] {
         let path = dir.join(name);
-        match write_file(&path, bytes, 0o600, false) {
+        // Named after the clip from the start, so that erasing it finds what a killed process left.
+        match write_file(&path, bytes, 0o600, false, &format!("{id}.")) {
             Ok(()) => {}
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(e) => return Err(failed(e)),
@@ -362,6 +371,51 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, WireErrorCode::PolicyDenied);
+    }
+
+    const DOOMED_DIR: &str = "SHELF_TEST_DOOMED_DIR";
+
+    fn doomed_id() -> ItemId {
+        ItemId::from_unix_ms(1_766_586_000_000, [4; 10])
+    }
+
+    /// Does nothing by itself: the next test runs it in a process of its own and kills that.
+    #[test]
+    fn doomed_export() {
+        if let Ok(dir) = std::env::var(DOOMED_DIR) {
+            let bytes = vec![b'x'; 500 * 1024 * 1024];
+            export(Path::new(&dir), doomed_id(), "public.png", &bytes, 1_000).unwrap();
+        }
+    }
+
+    #[test]
+    #[expect(clippy::disallowed_methods, reason = "a real process to kill")]
+    fn an_export_killed_half_way_is_named_after_its_clip() {
+        let data = tempfile::tempdir().unwrap();
+        let mut doomed = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "files::tests::doomed_export"])
+            .env(DOOMED_DIR, data.path())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let written = || -> Vec<fs::DirEntry> {
+            fs::read_dir(data.path().join(EXPORTS_DIR))
+                .map(|entries| entries.flatten().collect())
+                .unwrap_or_default()
+        };
+        while !written()
+            .iter()
+            .any(|file| file.metadata().is_ok_and(|meta| meta.len() > 1_000_000))
+        {
+            assert!(doomed.try_wait().unwrap().is_none(), "it finished first");
+        }
+        doomed.kill().unwrap();
+        doomed.wait().unwrap();
+        let left = written();
+        assert_eq!(left.len(), 1);
+        let name = left[0].file_name().into_string().unwrap();
+        assert!(name.starts_with(&doomed_id().to_string()), "{name}");
+        assert_ne!(name, format!("{}.png", doomed_id()));
     }
 
     #[test]
