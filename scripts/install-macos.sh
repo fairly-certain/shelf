@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Build, bundle, sign, and install Shelf.app on macOS.
 #
+# Everything is made ready first. Then whatever has Shelf's history open is stopped, the app is
+# replaced in one step and started again. If something will not stop, nothing is replaced.
+#
 # Usage:
 #   scripts/install-macos.sh [--profile release|dev] [--dir /Applications] [--open]
 
@@ -16,9 +19,11 @@ REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PROFILE="${PROFILE:-release}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
+HISTORY="${SHELF_DATA_DIR:-$HOME/Library/Application Support/dev.fairlycertain.shelf}/history.sqlite"
 APP_NAME="Shelf.app"
 BIN_NAME="shelf-desktop"
-BUNDLE_ID="dev.fairlycertain.shelf"
+BUNDLE_ID="${BUNDLE_ID:-dev.fairlycertain.shelf}"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 OPEN_AFTER=0
 
@@ -54,7 +59,7 @@ while [[ $# -gt 0 ]]; do
       shift
       ;;
     -h|--help)
-      sed -n '2,6p' "$0"
+      sed -n '2,9p' "$0"
       exit 0
       ;;
     *)
@@ -66,11 +71,11 @@ done
 
 case "$PROFILE" in
   release)
-    CARGO_FLAGS=(--release)
+    CARGO_PROFILE="release"
     TARGET_SUBDIR="release"
     ;;
   dev|debug)
-    CARGO_FLAGS=()
+    CARGO_PROFILE="dev"
     TARGET_SUBDIR="debug"
     ;;
   *)
@@ -81,14 +86,14 @@ esac
 
 echo "Building $BIN_NAME and shelf CLI ($PROFILE)..."
 if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" -p shelf-cli "${CARGO_FLAGS[@]}"
+  cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" -p shelf-cli --profile "$CARGO_PROFILE"
 else
   env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" -p shelf-cli "${CARGO_FLAGS[@]}"
+    cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" -p shelf-cli --profile "$CARGO_PROFILE"
 fi
 
-BIN_PATH="$REPO_DIR/target/$TARGET_SUBDIR/$BIN_NAME"
-CLI_BIN_PATH="$REPO_DIR/target/$TARGET_SUBDIR/shelf"
+BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$BIN_NAME"
+CLI_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/shelf"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Expected binary at $BIN_PATH" >&2
   exit 1
@@ -109,9 +114,86 @@ if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || [[ "$BUILD_NUMBER" -lt 1 ]]; then
   BUILD_NUMBER=1
 fi
 
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" "$HOME/.local/bin"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+DEST_APP="$INSTALL_DIR/$APP_NAME"
+CLI_LINK="$HOME/.local/bin/shelf"
 STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.shelf-stage.XXXXXX")"
-trap 'rm -rf "$STAGE_DIR"' EXIT
+STOPPED=""
+
+# Processes running from the installed app.
+running_from_app() {
+  ps -axo pid=,comm= | DIR="$DEST_APP/Contents/MacOS/" awk '
+    { pid = $1; sub(/^ *[0-9]+ +/, ""); if (index($0, ENVIRON["DIR"]) == 1) print pid }'
+}
+
+# However this ends, copies are only kept while the app runs.
+finish() {
+  rm -rf "$STAGE_DIR" "$CLI_LINK.$$"
+  if [[ "$OPEN_AFTER" -eq 1 && -d "$DEST_APP" && -z "$(running_from_app)" ]]; then
+    open -a "$DEST_APP"
+  fi
+}
+trap finish EXIT
+
+# The app, wherever it runs from, and `shelf watch`, `shelf mcp serve` and `shelf sync serve`: an
+# old one left running would go on using a history that the new version has changed.
+users_of_shelf() {
+  {
+    running_from_app
+    [[ ! -e "$HISTORY" ]] || lsof -nPw -t -- "$HISTORY" || true
+  } | sort -un
+}
+
+# Asks as Cmd+Q does, which needs no permission. Fails if the process is not an app.
+quit_app() {
+  osascript -l JavaScript - "$1" >/dev/null 2>&1 <<'EOF'
+ObjC.import("AppKit");
+function run([pid]) {
+  const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(pid));
+  if (app.isNil() || !app.terminate) throw new Error("it did not listen");
+}
+EOF
+}
+
+# Asks everything that uses Shelf to stop, and waits until it has. `$1` says what state a failure
+# leaves things in.
+stop_shelf() {
+  local left pid command asked=" " deadline=$((SECONDS + 10))
+  while left="$(users_of_shelf)" && [[ -n "$left" ]]; do
+    if ((SECONDS >= deadline)); then
+      echo "$1 These would not stop using Shelf's history within 10 seconds. Quit them and run this again:" >&2
+      ps -o pid=,command= -p "$(paste -sd, - <<<"$left")" >&2 || true
+      return 1
+    fi
+    for pid in $left; do
+      [[ "$asked" != *" $pid "* ]] || continue
+      asked+="$pid "
+      command="$(ps -o command= -p "$pid")" || continue
+      case "$(basename "$(ps -o comm= -p "$pid")")" in
+        "$BIN_NAME")
+          OPEN_AFTER=1
+          quit_app "$pid" || kill "$pid" 2>/dev/null || true
+          ;;
+        shelf)
+          STOPPED+="  $command"$'\n'
+          kill "$pid" 2>/dev/null || true
+          ;;
+      esac
+    done
+    sleep 0.1
+  done
+}
+
+# Exchanges two folders on the same disk in one step (`renamex_np` with `RENAME_SWAP`).
+swap() {
+  osascript -l JavaScript - "$1" "$2" >/dev/null <<'EOF'
+ObjC.bindFunction("renamex_np", ["int", ["char *", "char *", "unsigned int"]]);
+function run([one, other]) {
+  if ($.renamex_np(one, other, 2) !== 0) throw new Error("could not replace " + other);
+}
+EOF
+}
 
 STAGE_APP="$STAGE_DIR/$APP_NAME"
 mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
@@ -165,24 +247,23 @@ else
 fi
 codesign --verify --deep --strict "$STAGE_APP"
 
-DEST_APP="$INSTALL_DIR/$APP_NAME"
-WAS_RUNNING=0
-if pgrep -x "$BIN_NAME" >/dev/null 2>&1; then
-  WAS_RUNNING=1
-  pkill -x "$BIN_NAME" >/dev/null 2>&1 || true
-  sleep 0.3
+touch "$STAGE_APP"
+
+stop_shelf "Nothing was replaced."
+
+# The command is the one inside the app, so both change in the same step.
+ln -s "$DEST_APP/Contents/MacOS/shelf" "$CLI_LINK.$$"
+mv -f "$CLI_LINK.$$" "$CLI_LINK"
+if [[ -e "$DEST_APP" ]]; then
+  swap "$STAGE_APP" "$DEST_APP"
+else
+  mv "$STAGE_APP" "$DEST_APP"
 fi
 
-rm -rf "$DEST_APP"
-mv "$STAGE_APP" "$DEST_APP"
-touch "$DEST_APP"
+# Something may have started the old version again just before it was replaced.
+stop_shelf "The new version is installed."
 
-mkdir -p "$HOME/.local/bin"
-cp "$DEST_APP/Contents/MacOS/shelf" "$HOME/.local/bin/shelf"
-chmod 755 "$HOME/.local/bin/shelf"
-
-echo "Installed $DEST_APP and $HOME/.local/bin/shelf ($PROFILE, $PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')"
-
-if [[ "$OPEN_AFTER" -eq 1 || "$WAS_RUNNING" -eq 1 ]]; then
-  open -a "$DEST_APP"
+echo "Installed $DEST_APP and $CLI_LINK ($PROFILE, $PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')"
+if [[ -n "$STOPPED" ]]; then
+  printf 'Stopped these. Start them again, or reconnect the program that uses them:\n%s' "$STOPPED"
 fi
