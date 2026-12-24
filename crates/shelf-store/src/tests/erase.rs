@@ -12,7 +12,7 @@ use super::{
 };
 use crate::schema::BUSY_WAIT;
 use crate::{EraseReport, IngestOptions, IngestSourceApp, ShelfStore, Unfinished};
-use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery};
+use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery, SystemClock};
 use shelf_protocol::{ClipItem, ItemId, SyncOpKind};
 
 const CANARY: &str = "zebrafinch-quartz-7731";
@@ -307,13 +307,17 @@ fn an_erase_says_when_someone_is_still_reading_and_finishes_later() {
     let clock = FakeClock::new(1_766_586_000_000);
     let mut store = open(dir.path(), "mac");
     let reader = open(dir.path(), "mac");
-    store.conn.busy_timeout(Duration::from_millis(50)).unwrap();
+    // As patient as a connection opened during the upgrade. Writers must not wait for that.
+    let patience = Duration::from_secs(20);
+    store.conn.busy_timeout(patience).unwrap();
     capture(&mut store, &[vec![text("something to read")]], None, &clock);
     let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
     reader.conn.execute_batch("BEGIN").unwrap();
     assert_eq!(reader.count_items(None).unwrap(), 2);
 
+    let started = SystemClock.now_unix_ms();
     let report = store.erase_item(item.id, &clock).unwrap();
+    assert!(SystemClock.now_unix_ms() - started < 10_000);
     assert_eq!(report.erased, 1);
     assert_eq!(report.unfinished, Some(Unfinished::InUse));
     assert_eq!(store.get_item(item.id).unwrap(), None);

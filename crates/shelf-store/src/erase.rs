@@ -9,6 +9,7 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::str::FromStr;
+use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use shelf_core::Clock;
@@ -18,6 +19,9 @@ use crate::StoreError;
 use crate::blobs::BlobStore;
 use crate::db::{ShelfStore, append_sync_op, to_i64};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB};
+
+/// How long emptying the write-ahead log waits for other connections to finish reading.
+const READERS_WAIT: Duration = Duration::from_secs(1);
 
 impl ShelfStore {
     /// Hides an item at once while keeping everything needed to bring it back with
@@ -166,10 +170,7 @@ impl ShelfStore {
             }
         }
         // The write-ahead log still holds the pages as they were before the erase.
-        let in_use: bool =
-            self.conn
-                .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
-        if in_use {
+        if !self.empty_the_log()? {
             // Another connection is still reading them.
             return Ok(Some(stuck.unwrap_or(Unfinished::InUse)));
         }
@@ -181,6 +182,22 @@ impl ShelfStore {
             }
         }
         Ok(stuck)
+    }
+
+    /// Returns `false` when another connection was still reading. SQLite holds every writer up while
+    /// it waits for readers, so it does not wait for long however patient this connection is.
+    fn empty_the_log(&self) -> Result<bool, StoreError> {
+        let patience: u64 = self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        self.conn.busy_timeout(READERS_WAIT)?;
+        let in_use = self
+            .conn
+            .query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, bool>(0)
+            });
+        self.conn.busy_timeout(Duration::from_millis(patience))?;
+        Ok(!in_use?)
     }
 }
 
