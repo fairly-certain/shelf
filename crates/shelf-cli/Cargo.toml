@@ -12,6 +12,7 @@ name = "shelf"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shelf-core.workspace = true
@@ -19,10 +20,8 @@ shelf-platform.workspace = true
 shelf-protocol.workspace = true
 shelf-store.workspace = true
 shelf-sync.workspace = true
-tokio.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true
+tokio.workspace = true
 
 [lints]
 workspace = true
