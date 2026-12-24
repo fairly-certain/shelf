@@ -1,0 +1,4 @@
+# Link x86_64 Linux stock builds with `mold` for faster incremental links while keeping cache
+# keys clean. Local `RUSTUP_TOOLCHAIN=ohm` dev goals override RUSTFLAGS in Makefile.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]

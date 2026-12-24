@@ -1,0 +1,13 @@
+/target/
+.DS_Store
+
+# Mobile shells (Phase 7): generated projects, vendored native libraries and build outputs.
+/mobile/ios/Shelf.xcodeproj/
+/mobile/ios/vendor/
+/mobile/ios/build/
+/mobile/android/.gradle/
+/mobile/android/build/
+/mobile/android/app/build/
+/mobile/android/local.properties
+/mobile/android/app/libs/*.aar
+/mobile/android/.kotlin/

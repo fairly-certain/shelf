@@ -1,0 +1,83 @@
+# Shelf — Fairly Certain native clipboard shelf & cross-device pasteboard engine.
+#
+# Virtual workspace: root `Cargo.toml` owns profiles, lints, and dependency pins so every crate
+# stays strictly layered and zero heavy async/sync/mobile dependencies leak into the default
+# desktop graph.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/shelf-protocol",
+    "crates/shelf-core",
+    "crates/shelf-store",
+    "crates/shelf-platform",
+    "crates/shelf-migrate",
+    "crates/shelf-desktop",
+]
+# Future mobile UniFFI workspace (Phase 7) stays excluded from the desktop graph, matching
+# `somewhere-desktop` (`mobile/ffi` owns its own lockfile and Tokio/Iroh sync stack).
+exclude = []
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+# Line tables keep file:line backtraces while shrinking dev/test build artefacts.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 16
+
+[workspace.dependencies]
+shelf-protocol = { path = "crates/shelf-protocol" }
+shelf-core = { path = "crates/shelf-core" }
+
+# Exact Rune rev shared with `somewhere-desktop` and `plugged-in-desktop` so Ohm's shared build
+# cache (`~/.cache/ohm-build-dir`) reuses compiled Rune artefacts directly.
+rune = { git = "https://github.com/fairly-certain/rune.git", rev = "74553320438908d3983694841e008238b77042cc", features = ["tooling"] }
+
+serde = { version = "1", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+needless_collect = "deny"
+manual_memcpy = "deny"
+inefficient_to_string = "deny"
+unnecessary_mut_passed = "deny"
+trivially_copy_pass_by_ref = "deny"
+mutex_atomic = "deny"
+rc_mutex = "deny"
+redundant_clone = "deny"
+cloned_instead_of_copied = "deny"
+flat_map_option = "deny"
+unnecessary_join = "deny"
+collection_is_never_read = "deny"
+zero_sized_map_values = "deny"
+or_fun_call = "deny"
