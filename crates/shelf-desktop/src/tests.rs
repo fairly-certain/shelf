@@ -1310,3 +1310,105 @@ fn copying_a_clip_from_another_device_waits_for_it_and_gives_way_to_a_newer_copy
     overtaken.rig.settle();
     assert_eq!(overtaken.rig.clipboard_text(), "something else");
 }
+
+#[test]
+#[ignore = "prints timings over a 25,000-clip store; run alone with --release --nocapture"]
+fn timings_over_a_long_history() {
+    let mut other = Elsewhere::new();
+    let seed = other.copy_text("seed");
+    let seed = other.item(seed);
+    let items: Vec<ClipItem> = (0..25_000u64)
+        .map(|n| {
+            let at = seed.updated_at_ms - n * 60_000 - 1;
+            let mut rand = [0u8; 10];
+            rand[..8].copy_from_slice(&n.to_be_bytes());
+            ClipItem {
+                id: ItemId::from_unix_ms(at, rand),
+                created_at_ms: at,
+                updated_at_ms: at,
+                preview_text: format!("clip {n} about the release and what the batch size does"),
+                search_text: format!("clip {n} about the release and what the batch size does"),
+                content_hash: shelf_core::hash_bytes(&n.to_be_bytes()),
+                ..seed.clone()
+            }
+        })
+        .collect();
+    let clock = other.clock.clone();
+    other
+        .store
+        .insert_batch(
+            &items,
+            shelf_store::DedupeMode::PreserveHistory,
+            clock.as_ref(),
+            false,
+        )
+        .unwrap();
+    let mut rig = other.open_shelf();
+    let timed = |rig: &mut Rig, what: &str, act: &dyn Fn(&mut Rig), done: &dyn Fn(&Rig) -> bool| {
+        let (mut worst, mut turns) = (Duration::ZERO, 0);
+        let whole = real_time();
+        act(rig);
+        while !done(rig) {
+            std::thread::park_timeout(Duration::from_micros(200));
+            let turn = real_time();
+            rig.rt.frame(1.0 / 60.0);
+            worst = worst.max(turn.elapsed());
+            turns += 1;
+            assert!(turns < 100_000, "never happened: {what}");
+        }
+        eprintln!(
+            "{what}: {:.1?} in all, longest turn {worst:.1?}",
+            whole.elapsed()
+        );
+    };
+    let generation = |r: &Rig| r.rt.state.is_settled();
+    timed(
+        &mut rig,
+        "search for a common word",
+        &|r| r.type_text("release"),
+        &|r| generation(r) && r.rt.state.search_edit.text == "release",
+    );
+    rig.press(Key::Escape);
+    rig.settle();
+    timed(
+        &mut rig,
+        "End: load all 25,001",
+        &|r| r.press(Key::End),
+        &|r| r.rt.state.list.selected_index() == Some(25_000),
+    );
+    let newer = rig.other.copy_text("newer");
+    timed(
+        &mut rig,
+        "a clip arrives with all of them loaded",
+        &|r| r.announce_change(),
+        &|r| r.rt.state.list.contains(newer),
+    );
+    timed(&mut rig, "one step", &|r| r.press(Key::Left), &|_| true);
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): measures real elapsed time"
+)]
+fn real_time() -> std::time::Instant {
+    std::time::Instant::now()
+}
+
+#[test]
+fn hundreds_of_clips_arriving_at_once_leave_no_hole() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let chosen = rig.selected();
+    for n in 0..200 {
+        rig.other.copy_text(&format!("synced {n}"));
+    }
+    rig.announce_change();
+    rig.until("all are listed", |r| r.rt.state.list.len() == 203);
+    let store = &rig.other.store;
+    let all = store
+        .search(&shelf_core::ParsedQuery::default(), 300, 0)
+        .unwrap();
+    let true_order: Vec<ItemId> = all.items.iter().map(|i| i.id).collect();
+    assert_eq!(rig.order(), true_order);
+    assert_eq!(rig.selected(), chosen);
+}

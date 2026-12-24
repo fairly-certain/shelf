@@ -345,8 +345,9 @@ impl ShelfState {
                 self.on_results(reading, rows, next, tx);
                 true
             }
-            WorkerEvent::Cards(cards) => {
+            WorkerEvent::Cards { cards, gone } => {
                 self.list.adopt_cards(cards);
+                self.list.drop_gone(&gone);
                 self.load_pictures();
                 true
             }
@@ -444,6 +445,12 @@ impl ShelfState {
         }
     }
 
+    /// No search or reading is under way.
+    #[cfg(test)]
+    pub(crate) const fn is_settled(&self) -> bool {
+        !(self.readings.awaiting || self.readings.refreshing || self.readings.loading_more)
+    }
+
     // Finding clips.
 
     fn on_results(
@@ -466,7 +473,11 @@ impl ShelfState {
             }
             Reading::Again => {
                 self.readings.refreshing = false;
-                self.list.refresh(rows, next);
+                let count = rows.len();
+                if !self.list.refresh(rows, next) {
+                    self.read_again(count * 8);
+                    return;
+                }
             }
             Reading::More => {
                 self.readings.loading_more = false;
@@ -594,7 +605,7 @@ impl ShelfState {
             self.readings.stale = true;
             return;
         }
-        self.read_again();
+        self.read_again(PAGE);
     }
 
     fn change(&mut self, cmd: WorkerCommand) {
@@ -614,11 +625,13 @@ impl ShelfState {
             self.readings.generation += 1;
             self.readings.stale = false;
             self.readings.loading_more = false;
-            self.read_again();
+            self.read_again(PAGE);
         }
     }
 
-    fn read_again(&mut self) {
+    /// Reads the newest `count` clips again, where new ones arrive, and the ones around the screen,
+    /// however far down that is. The rest waits until it is scrolled to or searched for.
+    fn read_again(&mut self, count: usize) {
         let Some(search) = self.readings.searched.clone() else {
             return;
         };
@@ -628,9 +641,18 @@ impl ShelfState {
             search,
             reading: Reading::Again,
             from: None,
-            count: self.list.len() + PAGE,
-            detail: self.list.window(&self.on_screen),
+            count,
+            detail: 0..count.min(PAGE),
         });
+        let window = self.list.window(&self.on_screen);
+        let further_down: Vec<ItemId> = self.list.slots()
+            [window.start.max(PAGE).min(window.end)..window.end]
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        if !further_down.is_empty() {
+            self.send(WorkerCommand::LoadCards { ids: further_down });
+        }
     }
 
     /// Searches again if the text or filter differs from the last search.

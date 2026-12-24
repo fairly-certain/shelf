@@ -114,7 +114,7 @@ pub(crate) enum WorkerCommand {
         count: usize,
         detail: Range<usize>,
     },
-    /// Build cards that were let go earlier.
+    /// Build cards that were let go earlier, or may have changed.
     LoadCards { ids: Vec<ItemId> },
     /// Read thumbnails and app icons.
     LoadPictures {
@@ -209,7 +209,11 @@ pub(crate) enum WorkerEvent {
         /// How many clips there are, when it was worth counting.
         total: Option<u64>,
     },
-    Cards(Vec<CardItem>),
+    Cards {
+        cards: Vec<CardItem>,
+        /// Asked for and no longer in the history.
+        gone: Vec<ItemId>,
+    },
     /// Encoded pictures. `None` means the store does not have it.
     Pictures {
         thumbs: Vec<(ContentHash, Option<Arc<[u8]>>)>,
@@ -590,12 +594,17 @@ impl Worker {
             }
             WorkerCommand::LoadCards { ids } => {
                 let mut cards = Vec::with_capacity(ids.len());
+                let mut gone = Vec::new();
                 for id in ids {
-                    if let Ok(Some(item)) = self.store.get_item(id) {
-                        cards.push(self.card(&item));
+                    match self.store.get_item(id) {
+                        Ok(Some(item)) if item.deleted_at_ms.is_none() => {
+                            cards.push(self.card(&item));
+                        }
+                        Ok(_) => gone.push(id),
+                        Err(_) => {}
                     }
                 }
-                self.out.send(WorkerEvent::Cards(cards));
+                self.out.send(WorkerEvent::Cards { cards, gone });
             }
             WorkerCommand::LoadPictures { thumbs, icons } => {
                 let read = |hashes: Vec<ContentHash>| {

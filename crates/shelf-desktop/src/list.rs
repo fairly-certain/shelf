@@ -195,21 +195,27 @@ impl ResultList {
         self.selected = keep.filter(|id| self.contains(*id));
     }
 
-    /// Takes in a fresh reading of the same search. Clips already listed keep their places, new
-    /// ones go where their time puts them, and ones that are gone leave.
-    pub(crate) fn refresh(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) {
+    /// Takes in a fresh reading of the newest part of the same search. Clips already listed keep
+    /// their places, new ones go where their time puts them, and ones that are gone leave. Clips
+    /// older than the reading reaches stay as they are.
+    ///
+    /// Returns `false` if more arrived than the reading holds, which leaves some out.
+    pub(crate) fn refresh(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) -> bool {
         let at = self.selected_index();
         let asked = rows.len();
         let mut fresh: HashMap<ItemId, Row> = HashMap::with_capacity(asked);
         let mut order = Vec::with_capacity(asked);
+        // How far back the reading goes.
+        let reach = rows.last().map_or(u64::MAX, |r| r.recency_ms);
         for row in rows {
             order.push(row.id);
             fresh.insert(row.id, row);
         }
         let known: HashSet<ItemId> = self.slots.iter().map(|s| s.id).collect();
         let arrivals: Vec<ItemId> = order.into_iter().filter(|id| !known.contains(id)).collect();
-        // A reading that stops short of the end can push old clips off its bottom.
-        let missing_means_gone = next.is_none() || arrivals.len() < PAGE;
+        let reaches_end = next.is_none();
+        let is_whole = reaches_end || arrivals.len() < asked;
+        let reads_past_all = reaches_end || self.slots.last().is_none_or(|s| s.recency_ms >= reach);
 
         let before = self.slots.len();
         let held = &self.held;
@@ -220,7 +226,7 @@ impl ResultList {
                 }
                 true
             }
-            None => !missing_means_gone || held.contains(&slot.id),
+            None => (!reaches_end && slot.recency_ms <= reach) || held.contains(&slot.id),
         });
         let removed = before != self.slots.len();
 
@@ -229,10 +235,25 @@ impl ResultList {
                 self.insert(Slot::from_row(row));
             }
         }
-        self.next = next;
+        if reads_past_all {
+            self.next = next;
+        }
         if removed || !arrivals.is_empty() {
             self.order_version += 1;
         }
+        self.forget_missing_selection(at);
+        is_whole
+    }
+
+    /// Takes clips off that are gone from the history.
+    pub(crate) fn drop_gone(&mut self, gone: &[ItemId]) {
+        if gone.is_empty() {
+            return;
+        }
+        let at = self.selected_index();
+        self.slots
+            .retain(|s| !gone.contains(&s.id) || self.held.contains(&s.id));
+        self.order_version += 1;
         self.forget_missing_selection(at);
     }
 
@@ -419,12 +440,18 @@ mod tests {
     }
 
     #[test]
-    fn a_full_page_of_arrivals_does_not_drop_clips_pushed_off_the_bottom() {
+    fn a_reading_of_the_newest_clips_leaves_older_ones_alone() {
         let mut list = ResultList::default();
-        list.replace(rows([2, 1]), more());
-        list.refresh(rows((3..3 + PAGE as u8).rev()), more());
-        assert!(list.contains(id(1)) && list.contains(id(2)));
-        assert_eq!(list.len(), PAGE + 2);
+        list.replace(rows([9, 7, 5, 3, 1]), None);
+        // 7 is gone and 10 is new. 3 and 1 are further back than this reading goes.
+        list.refresh(rows([10, 9, 5]), more());
+        assert_eq!(ids(&list), [10, 9, 5, 3, 1].map(id));
+        assert!(list.next_page().is_none(), "the end is still loaded");
+
+        list.replace(rows([5, 3]), more());
+        list.refresh(rows([5, 3, 1]), None);
+        assert_eq!(ids(&list), [5, 3, 1].map(id));
+        assert!(list.next_page().is_none());
     }
 
     #[test]
