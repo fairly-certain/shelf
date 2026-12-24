@@ -12,6 +12,7 @@ use shelf_protocol::ContentHash;
 
 use crate::StoreError;
 use crate::durable::write_atomic;
+use crate::schema::{ROLE_BLOB, ROLE_THUMB};
 
 /// Maximum width or height in pixels for generated card thumbnails.
 pub const MAX_THUMB_EDGE_PX: u32 = 480;
@@ -22,6 +23,8 @@ const ZSTD_LEVEL: i32 = 3;
 #[derive(Debug)]
 pub(crate) struct StagedFile {
     pub(crate) hash: ContentHash,
+    /// [`ROLE_BLOB`] or [`ROLE_THUMB`].
+    pub(crate) role: i64,
     pub(crate) path: PathBuf,
     pub(crate) bytes: Vec<u8>,
 }
@@ -74,6 +77,7 @@ impl BlobStore {
             .map_err(|e| StoreError::Compression(e.to_string()))?;
         Ok(StagedFile {
             hash,
+            role: ROLE_BLOB,
             path: self.blob_path(hash),
             bytes,
         })
@@ -84,6 +88,7 @@ impl BlobStore {
         let hash = hash_bytes(&webp);
         StagedFile {
             hash,
+            role: ROLE_THUMB,
             path: self.thumb_path(hash),
             bytes: webp,
         }

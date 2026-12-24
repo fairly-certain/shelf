@@ -203,12 +203,6 @@ impl ContentHash {
         }
         out
     }
-
-    /// Returns the 2-character shard prefix (`00`..`ff`) used for filesystem fan-out.
-    #[must_use]
-    pub fn shard_prefix(&self) -> String {
-        format!("{:02x}", self.0[0])
-    }
 }
 
 impl fmt::Debug for ContentHash {
@@ -778,12 +772,11 @@ mod tests {
     }
 
     #[test]
-    fn content_hash_hex_and_shard_round_trip() {
+    fn content_hash_hex_round_trips() {
         let mut raw = [0u8; 32];
         raw[0] = 0xab;
         raw[31] = 0x0f;
         let hash = ContentHash(raw);
-        assert_eq!(hash.shard_prefix(), "ab");
         let parsed: ContentHash = hash.to_hex().parse().unwrap();
         assert_eq!(parsed, hash);
     }

@@ -58,7 +58,7 @@ impl ShelfStore {
         let ids: Vec<String> = self
             .conn
             .prepare_cached(
-                "SELECT id FROM items WHERE deleted_at_ms IS NOT NULL AND deleted_at_ms <= ?1",
+                "SELECT id FROM items INDEXED BY idx_items_hidden WHERE deleted_at_ms <= ?1",
             )?
             .query_map(params![to_i64(cutoff_ms)], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
@@ -269,7 +269,11 @@ fn forget_searches(tx: &Transaction<'_>, erased_text: &str) -> Result<(), StoreE
 }
 
 /// Whether a clip, or an app icon, still needs this file.
-fn is_referenced(conn: &Connection, hash: ContentHash, role: i64) -> Result<bool, StoreError> {
+pub(crate) fn is_referenced(
+    conn: &Connection,
+    hash: ContentHash,
+    role: i64,
+) -> Result<bool, StoreError> {
     Ok(conn
         .prepare_cached(
             "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash = ?1 AND role = ?2)

@@ -17,7 +17,7 @@ use shelf_protocol::{
 use crate::StoreError;
 use crate::blobs::{BlobStore, StagedFile};
 use crate::durable::write_all_atomic;
-use crate::erase::{erase_in_tx, is_erased, remember_tombstone};
+use crate::erase::{erase_in_tx, is_erased, is_referenced, remember_tombstone};
 use crate::schema::{self, ROLE_BLOB, SCHEMA_VERSION, free_recency, set_blob_refs};
 
 /// Settings key storing serialized [`AgentPolicy`].
@@ -237,7 +237,7 @@ impl ShelfStore {
         let mut missing: Vec<(&Path, &[u8])> = Vec::new();
         for file in files {
             // Only a file that a committed row relies on is known to have reached the drive.
-            let settled = file.path.exists() && is_hash_referenced(&tx, file.hash)?;
+            let settled = file.path.exists() && is_referenced(&tx, file.hash, file.role)?;
             if !settled && missing.iter().all(|(path, _)| *path != file.path) {
                 missing.push((&file.path, &file.bytes));
             }
@@ -260,7 +260,12 @@ impl ShelfStore {
             }
             Ok((id, deduplicated))
         })();
-        let result = result.and_then(|stored| tx.commit().map(|()| stored).map_err(Into::into));
+        // Take the files back while the lock still keeps every other process from relying on them.
+        // Dropping the transaction then undoes the rest.
+        let result = result.and_then(|stored| {
+            tx.execute_batch("COMMIT")?;
+            Ok(stored)
+        });
         if result.is_err() {
             for ((path, _), existed) in missing.iter().zip(written_before) {
                 if !existed {
@@ -506,7 +511,8 @@ impl ShelfStore {
         let outcome = apply_remote_sync_op_in_tx(&tx, op, now)?;
         tx.commit()?;
         self.hlc = self.hlc.merge(now, &op.hlc);
-        self.finish_erasing()?;
+        // The ops are applied. Files that could not go yet stay queued for the timer to retry.
+        drop(self.finish_erasing());
         Ok(match outcome {
             RemoteChange::Ignored => RemoteApplyOutcome::Ignored,
             RemoteChange::Stored(_) | RemoteChange::Erased => RemoteApplyOutcome::Applied,
@@ -544,7 +550,8 @@ impl ShelfStore {
         for (_, op) in ops {
             self.hlc = self.hlc.merge(now, &op.hlc);
         }
-        self.finish_erasing()?;
+        // The ops are applied. Files that could not go yet stay queued for the timer to retry.
+        drop(self.finish_erasing());
         Ok(RemoteBatchOutcome {
             applied,
             ignored,
@@ -1265,13 +1272,6 @@ fn item_seq(conn: &Connection, id: &str) -> Result<i64, StoreError> {
             r.get(0)
         })?,
     )
-}
-
-/// Whether any clip refers to this blob or thumbnail.
-fn is_hash_referenced(conn: &Connection, hash: ContentHash) -> Result<bool, StoreError> {
-    Ok(conn
-        .prepare_cached("SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash = ?1)")?
-        .query_row(params![hash.0], |r| r.get(0))?)
 }
 
 fn os_random_10_bytes(counter: u64) -> [u8; 10] {

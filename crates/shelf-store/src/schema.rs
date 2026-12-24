@@ -68,6 +68,8 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
          -- Holds everything a filter looks at, so skipping clips never reads their text.
          CREATE INDEX idx_items_recency ON items
              (recency, deleted_at_ms, is_local_only, kind, is_saved, source_bundle_id);
+         -- Clips waiting for undo to run out. Nearly always empty.
+         CREATE INDEX idx_items_hidden ON items (deleted_at_ms) WHERE deleted_at_ms IS NOT NULL;
 
          CREATE VIRTUAL TABLE items_fts USING fts5(
              title,
@@ -402,12 +404,12 @@ mod tests {
         build_v4(dir.path(), 800);
         let before = dump_v4_columns(&raw(dir.path()));
 
-        // Everything but the commit, with a cache so small that changed pages are on disk already.
+        // Everything but the commit, with the changed pages already written out.
         let mut conn = raw(dir.path());
-        conn.pragma_update(None, "cache_size", 10).unwrap();
         let blobs = BlobStore::open(dir.path()).unwrap();
         let tx = conn.transaction().unwrap();
         apply_step_6(&tx, &blobs).unwrap();
+        tx.cache_flush().unwrap();
         let crashed = tempfile::tempdir().unwrap();
         let wal = "history.sqlite-wal";
         for name in ["history.sqlite", wal] {
