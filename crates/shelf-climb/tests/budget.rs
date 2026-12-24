@@ -99,6 +99,37 @@ fn measure_captures(store: &mut ShelfStore, work: &mut Work) {
     }
 }
 
+/// How often copying stops to fold the write-ahead log into the database, which takes tens of
+/// milliseconds. The log's header counts it.
+fn measure_folds(dir: &Path, store: &mut ShelfStore, work: &mut Work) {
+    let folded = || {
+        let log = std::fs::read(dir.join("history.sqlite-wal")).unwrap();
+        u32::from_be_bytes(log[12..16].try_into().unwrap())
+    };
+    store.trim_memory().unwrap();
+    let mut copy = |n: usize| {
+        let text = format!("{n} {}", "a sentence somebody copied ".repeat(20));
+        let device = DeviceId::new(DEVICE);
+        ingest_clipboard_items(
+            store,
+            &[vec![plain(&text)]],
+            None,
+            &PrivacyPolicy::default(),
+            &device,
+            &FakeClock::new(NOW_MS + 10_000 + n as u64),
+            &IngestOptions::default(),
+        )
+        .unwrap();
+    };
+    copy(0);
+    let before = folded();
+    (1..300).for_each(copy);
+    work.insert(
+        "capture, 300 copies without rest: times the log is folded".to_owned(),
+        u64::from(folded() - before),
+    );
+}
+
 #[test]
 fn work_stays_within_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -110,6 +141,7 @@ fn work_stays_within_budget() {
     measure_searches(&store, &mut Work::new());
     measure_searches(&store, &mut work);
     measure_captures(&mut store, &mut work);
+    measure_folds(dir.path(), &mut store, &mut work);
 
     let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../perf/budget.json");
     let system = std::env::consts::OS;

@@ -72,6 +72,7 @@ def summary(rounds: list[list[float]], higher_is_better: bool) -> dict:
         "p99": slow,
         "n": len(samples),
         "rounds": medians,
+        "slow_rounds": [at_percent(one, 1 if higher_is_better else 99) for one in rounds],
     }
 
 
@@ -97,6 +98,14 @@ def interval(old: list[float], new: list[float]) -> tuple[float, float, float]:
 
 
 def verdict(old: dict, new: dict, higher_is_better: bool, paired: bool) -> dict:
+    """How the usual one changed, and how the slow ones did, which is what the plan's aims are about."""
+    slow = [m | {"rounds": m["slow_rounds"], "median": m["p99"]} for m in (old, new)]
+    return judge(old, new, higher_is_better, paired) | {
+        f"slow_{k}": v for k, v in judge(*slow, higher_is_better, paired).items()
+    }
+
+
+def judge(old: dict, new: dict, higher_is_better: bool, paired: bool) -> dict:
     """Better or worse only when the change is outside what the builds do on their own."""
     band = max(noise(old["rounds"]), noise(new["rounds"]), 0.02)
     if paired:
@@ -233,7 +242,7 @@ def show(result: dict) -> None:
     )
     print(f"compared with {old_from}" if old_from else "nothing to compare with yet")
     head = f"{'':28}{'min':>10}{'median':>10}{'p99':>10}{'aim':>8}  {'n':>5}"
-    print(head + ("  change (noise)" if old_from else ""))
+    print(head + ("  change (noise): usual | slow ones" if old_from else ""))
     for name, new in result["metrics"].items():
         aim = "" if new["aim"] is None else f"{new['aim']:g}"
         missed = new["aim"] is not None and new["p99"] > new["aim"]
@@ -242,11 +251,13 @@ def show(result: dict) -> None:
             f"{aim + ('!' if missed else ' '):>8}  {new['n']:5} {new['unit']}"
         )
         if "verdict" in new:
-            line += f"  {new['change']:+.1%} (±{new['band']:.1%}) {new['verdict']}"
+            for at in ("", "slow_"):
+                change, band, word = (new[at + k] for k in ("change", "band", "verdict"))
+                line += f"  {'| ' if at else ''}{change:+.0%} (±{band:.0%}) {word}"
         print(line)
     if result["load"][1] > (os.cpu_count() or 1) / 4:
         print("The machine was busy: trust an alternating comparison, not these times.")
-    if any(m["verdict"] == "WORSE" for m in result["metrics"].values() if "verdict" in m):
+    if any("WORSE" in (m.get("verdict"), m.get("slow_verdict")) for m in result["metrics"].values()):
         print("Something got worse: see WORSE above.")
 
 
@@ -371,7 +382,7 @@ def rounded(value: object) -> object:
     if isinstance(value, float):
         return float(f"{value:.4g}")
     if isinstance(value, dict):
-        return {k: rounded(v) for k, v in value.items() if k not in ("rounds", "aim")}
+        return {k: rounded(v) for k, v in value.items() if k not in ("rounds", "slow_rounds", "aim")}
     return [rounded(v) for v in value] if isinstance(value, list) else value
 
 
@@ -398,12 +409,16 @@ def keep(area: str, why: str, new: str) -> None:
     last = read_json(last_file(area))
     if last.get("set") == "held-out":
         raise SystemExit("the last run used the held-out history: run the tuning one, then keep")
-    worse = [n for n, m in last.get("metrics", {}).items() if m.get("verdict") == "WORSE"]
+    worse = [
+        n
+        for n, m in last.get("metrics", {}).items()
+        if "WORSE" in (m.get("verdict"), m.get("slow_verdict"))
+    ]
     if worse:
         print(f"note: keeping this although these got worse: {', '.join(worse)}")
     last = write_log(area, True, why)
     all_areas = read_json(baseline_file())
-    kept = ("unit", "aim", "higher_is_better", "min", "median", "p99", "n", "rounds")
+    kept = ("unit", "aim", "higher_is_better", "min", "median", "p99", "n", "rounds", "slow_rounds")
     all_areas[area] = {
         "date": last["date"],
         "commit": last["commit"],
@@ -440,6 +455,9 @@ def self_test() -> None:
     assert faster["verdict"] == "better" and -0.65 < faster["change"] < -0.55, faster
     slower = verdict(summary(rounds(5), True), summary(rounds(2), True), True, True)
     assert slower["verdict"] == "WORSE", slower
+    spiky = [one[:-1] + [one[-1] * 9] for one in rounds(5)]
+    calmer = verdict(summary(spiky, False), summary(rounds(5), False), False, True)
+    assert (calmer["verdict"], calmer["slow_verdict"]) == ("same", "better"), calmer
     small = verdict(summary(rounds(5), False), summary(rounds(4.95), False), False, True)
     assert small["verdict"] == "same", small
     exact = verdict(summary([[10.0]], False), summary([[10.1]], False), False, False)
