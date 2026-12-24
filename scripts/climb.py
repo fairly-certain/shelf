@@ -86,7 +86,8 @@ def noise(medians: list[float]) -> float:
 
 
 def interval(old: list[float], new: list[float]) -> tuple[float, float, float]:
-    """new/old and its 95% interval, from resampling pairs of neighbouring rounds."""
+    """new/old and its 99% interval, from resampling pairs of neighbouring rounds. A run makes ten or
+    more of these judgements, so at 95% one of them would often be wrong by chance."""
     pairs = [n / o for o, n in zip(old, new) if o > 0]
     if not pairs:
         return 1.0, 1.0, 1.0
@@ -94,7 +95,7 @@ def interval(old: list[float], new: list[float]) -> tuple[float, float, float]:
     draws = sorted(
         statistics.median(dice.choices(pairs, k=len(pairs))) for _ in range(2_000)
     )
-    return statistics.median(pairs), draws[49], draws[1949]
+    return statistics.median(pairs), draws[9], draws[1989]
 
 
 def verdict(old: dict, new: dict, higher_is_better: bool, paired: bool) -> dict:
