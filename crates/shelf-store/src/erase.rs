@@ -1,8 +1,7 @@
 //! Hiding, restoring and erasing clips.
 //!
 //! Hiding is instant and can be undone. Erasing leaves an ID and nothing else: the row, its index
-//! entries, its journal entries, the words agents searched for to find it, and every file no other
-//! clip needs. The database half commits first together with a list of the files to remove, so a
+//! entries, its journal entries and every file no other clip needs are gone. The database half commits first together with a list of the files to remove, so a
 //! crash in between finishes the job later instead of forgetting it.
 
 use std::fs;
@@ -11,7 +10,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use shelf_core::{AgentAction, Clock, ParsedQuery, QueryTerm};
+use shelf_core::Clock;
 use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
 
 use crate::StoreError;
@@ -197,15 +196,11 @@ pub(crate) fn erase_in_tx(
     now_ms: u64,
 ) -> Result<Option<ErasedRow>, StoreError> {
     let id_str = id.to_string();
-    let row: Option<(i64, bool, String, String)> = tx
-        .prepare_cached(
-            "SELECT seq, is_local_only, coalesce(title, ''), search_text FROM items WHERE id = ?1",
-        )?
-        .query_row(params![id_str], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-        })
+    let row: Option<(i64, bool)> = tx
+        .prepare_cached("SELECT seq, is_local_only FROM items WHERE id = ?1")?
+        .query_row(params![id_str], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    let Some((seq, is_local_only, title, search_text)) = row else {
+    let Some((seq, is_local_only)) = row else {
         return Ok(None);
     };
 
@@ -226,7 +221,6 @@ pub(crate) fn erase_in_tx(
     tx.prepare_cached("UPDATE agent_audit SET detail = NULL WHERE item_id = ?1")?
         .execute(params![id_str])?;
     remember_tombstone(tx, &id_str, now_ms)?;
-    forget_searches(tx, &format!("{title}\n{search_text}"))?;
 
     let others_were_told = tx
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM sync_ops WHERE item_id = ?1)")?
@@ -254,38 +248,6 @@ pub(crate) fn is_erased(conn: &Connection, id: &str) -> Result<bool, StoreError>
     Ok(conn
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM tombstones WHERE item_id = ?1)")?
         .query_row(params![id], |r| r.get(0))?)
-}
-
-/// Clears the words of any audited agent search that this text would have answered. The entry
-/// itself stays, so the audit still says who searched and when.
-fn forget_searches(tx: &Transaction<'_>, erased_text: &str) -> Result<(), StoreError> {
-    let searches: Vec<(i64, String)> = tx
-        .prepare_cached(
-            "SELECT seq, detail FROM agent_audit WHERE action = ?1 AND detail IS NOT NULL",
-        )?
-        .query_map(params![AgentAction::Search.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect::<Result<_, _>>()?;
-    if searches.is_empty() {
-        return Ok(());
-    }
-    let text = erased_text.to_lowercase();
-    for (seq, detail) in searches {
-        let query = ParsedQuery::parse(&detail);
-        let answered = !query.terms.is_empty()
-            && query.terms.iter().all(|term| {
-                let (QueryTerm::Token(word) | QueryTerm::Phrase(word)) = term;
-                text.contains(&word.to_lowercase())
-            });
-        if answered {
-            tx.execute(
-                "UPDATE agent_audit SET detail = NULL WHERE seq = ?1",
-                params![seq],
-            )?;
-        }
-    }
-    Ok(())
 }
 
 /// Whether a clip, or an app icon, still needs this file.

@@ -384,6 +384,9 @@ impl ShelfStore {
     }
 
     /// Appends an entry to the `agent_audit` log for visibility into local agent pasteboard access.
+    ///
+    /// `detail` must not repeat what was searched for or found. The log outlives the clips, and
+    /// words typed to find a clip are often the clip.
     pub fn record_agent_audit(
         &self,
         agent_name: &str,

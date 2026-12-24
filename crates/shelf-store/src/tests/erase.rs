@@ -108,10 +108,9 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
     let traces = traces(&picture, &a.blobs().get_thumb(thumb).unwrap().unwrap());
 
     a.set_saved(words.id, true, &clock).unwrap();
-    for detail in [CANARY, "type:text zebraf"] {
-        a.record_agent_audit("claude", AgentAction::Search, None, Some(detail), &clock)
-            .unwrap();
-    }
+    let detail = Some(CANARY);
+    a.record_agent_audit("claude", AgentAction::Get, Some(words.id), detail, &clock)
+        .unwrap();
     let mut cursor = 0;
     send(&a, &mut b, &mut cursor, &clock);
     // Copies kept beside the store: a fetched file, a download cut short, and an agent's export.

@@ -107,6 +107,8 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
              target TEXT NOT NULL,
              PRIMARY KEY (kind, target)
          ) WITHOUT ROWID;
+         -- What agents searched for used to be kept, and would outlive the clips it found.
+         UPDATE agent_audit SET detail = NULL WHERE action IN ('search', 'list');
          -- Older versions did not blank freed space, so old copies of deleted text may be in it.
          INSERT INTO pending_erase SELECT 'vacuum', '' WHERE EXISTS (SELECT 1 FROM items);",
     )?;
@@ -330,6 +332,9 @@ mod tests {
              ALTER TABLE sync_peers DROP COLUMN last_error;
              INSERT INTO sync_peers (endpoint_id, name, addrs_json, last_pulled_seq, created_at_ms)
              VALUES ('live', 'maybe', '[]', 41, 7);
+             INSERT INTO agent_audit (timestamp_ms, agent_name, action, detail)
+             VALUES (1, 'claude', 'search', 'after:today -dull zebrafinch7731'),
+                    (2, 'claude', 'list', 'zebrafinch7731'), (3, 'claude', 'put', 'copy=true');
              PRAGMA user_version = 4;",
         )
         .unwrap();
@@ -397,6 +402,20 @@ mod tests {
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].approved_at_ms, Some(7));
         assert_eq!(peers[0].last_pulled_seq, 41);
+        // The log still says who did what and when, without the words.
+        let audit = store.recent_agent_audit(10).unwrap();
+        let audit: Vec<_> = audit
+            .iter()
+            .map(|e| (e.timestamp_ms, e.action.as_str(), e.detail.as_deref()))
+            .collect();
+        assert_eq!(
+            audit,
+            [
+                (3, "put", Some("copy=true")),
+                (2, "list", None),
+                (1, "search", None)
+            ]
+        );
         let one = |sql: &str| -> i64 { store.conn.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(
             one("SELECT count(DISTINCT recency) FROM items"),

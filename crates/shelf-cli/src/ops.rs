@@ -300,11 +300,11 @@ impl ShelfOps<'_> {
         limit: usize,
         offset: usize,
         audit_action: AgentAction,
-        raw_query_detail: Option<&str>,
     ) -> Result<ListResult, CmdError> {
         let policy = self.reading_policy()?;
         let page = self.store.search_for_agent(query, &policy, limit, offset)?;
-        self.record(audit_action, None, raw_query_detail);
+        let found = format!("{} results", page.items.len());
+        self.record(audit_action, None, Some(&found));
         let items = page
             .items
             .iter()
@@ -1145,7 +1145,7 @@ pub(crate) mod tests {
             "readable older item"
         );
         let list = ops
-            .search(&ParsedQuery::default(), 10, 0, AgentAction::List, None)
+            .search(&ParsedQuery::default(), 10, 0, AgentAction::List)
             .unwrap();
         assert_eq!(list.count, 1);
 
@@ -1175,6 +1175,13 @@ pub(crate) mod tests {
         let put = ops.put(offer(&image, None)).unwrap();
         assert_eq!(put.item.details["thumb_hash"].as_str().unwrap().len(), 64);
         assert_eq!(ops.audit(5).unwrap()[0].item_id, Some(put.item.id));
+
+        // The log says that someone searched and how it went, never what for.
+        let query = ParsedQuery::parse("zebrafinch -dull");
+        ops.search(&query, 5, 0, AgentAction::Search).unwrap();
+        let row = &ops.audit(5).unwrap()[0];
+        assert_eq!(row.action, "search");
+        assert_eq!(row.detail.as_deref(), Some("0 results"));
     }
 
     /// A real one-pixel PNG, so a thumbnail is made.

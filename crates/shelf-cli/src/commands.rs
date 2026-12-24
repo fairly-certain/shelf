@@ -132,7 +132,6 @@ fn find(
         count("limit", DEFAULT_LIMIT),
         count("offset", 0),
         action,
-        Some(words).filter(|w| !w.is_empty()),
     )?;
     let mut reply = Reply::new(
         &found,
