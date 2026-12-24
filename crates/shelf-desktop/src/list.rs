@@ -174,7 +174,7 @@ impl ResultList {
 
     /// Starts over with the results of a new search.
     pub(crate) fn replace(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) {
-        let keep = self.selected;
+        let at = self.selected_index();
         let mut old: HashMap<ItemId, Slot> = self.slots.drain(..).map(|s| (s.id, s)).collect();
         self.slots = rows
             .into_iter()
@@ -192,7 +192,7 @@ impl ResultList {
         self.next = next;
         self.held.clear();
         self.order_version += 1;
-        self.selected = keep.filter(|id| self.contains(*id));
+        self.forget_missing_selection(at);
     }
 
     /// Takes in a fresh reading of the newest part of the same search. Clips already listed keep

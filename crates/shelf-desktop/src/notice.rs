@@ -56,6 +56,10 @@ pub(crate) enum Notice {
     Landed,
     /// The other device no longer has it, or has a different version by now.
     CannotFetch,
+    /// A clip that was wanted could not be fetched this time.
+    FetchFailed(String),
+    /// A star, a delete or an undo that the history did not take in.
+    NotSaved(String),
 
     /// Shelf cannot work at all.
     Fatal(String),
@@ -91,6 +95,8 @@ impl Notice {
             Self::CannotFetch => {
                 format!("This clip can no longer be fetched. {DELETE_KEYS} removes it.")
             }
+            Self::FetchFailed(why) => format!("This clip could not be fetched. {why}"),
+            Self::NotSaved(why) => format!("That change was not saved: {why}."),
 
             Self::Fatal(message) => message.clone(),
         }

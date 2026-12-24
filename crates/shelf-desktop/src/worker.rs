@@ -25,8 +25,8 @@ use shelf_protocol::{
     RepresentationMeta,
 };
 use shelf_store::{
-    DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor,
-    ShelfStore, StoreConfig, StoreError, Unfinished, ingest_clipboard_items,
+    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor, ShelfStore,
+    StoreConfig, StoreError, Unfinished, ingest_clipboard_items,
 };
 
 use shelf_sync::{PairingRequest, pending_pairings};
@@ -44,8 +44,10 @@ const WATCH_STORE_MS: u64 = 1_000;
 const HOUSEKEEP_MS: u64 = 60_000;
 /// Grace after the undo window, so a last-moment ⌘Z always wins.
 const ERASE_GRACE_MS: u64 = 1_000;
-/// How soon to try again when another program was reading the history.
-const ERASE_RETRY_MS: u64 = 2_000;
+/// How soon to try again when another program was using the history.
+const RETRY_MS: u64 = 2_000;
+/// Copies held while another program has the history. The person is told of any more.
+const MAX_WAITING_COPIES: usize = 32;
 /// Who the audit log says decided a pairing.
 const PAIRING_ACTOR: &str = "person";
 /// Clips read from the store at a time when more than a page is wanted. Bounds memory.
@@ -125,6 +127,8 @@ pub(crate) enum WorkerCommand {
     },
     /// Ingest a raw clipboard snapshot.
     IngestSnapshot(ClipboardSnapshot),
+    /// Something was copied, and this is why it could not be read.
+    CouldNotRead(String),
     /// Load everything needed to put `id` on the clipboard.
     LoadContent {
         id: ItemId,
@@ -225,6 +229,8 @@ pub(crate) enum WorkerEvent {
     StoreMutated,
     /// Something was copied that Shelf could not keep, or not all of it.
     NotKept(NotKept),
+    /// A star, a delete or an undo did not make it into the history, and why.
+    NotSaved(String),
 
     /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`),
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
@@ -400,6 +406,23 @@ fn check_accessibility() -> bool {
     false
 }
 
+/// Something the person did that the history has yet to take in.
+enum Write {
+    Keep(Box<Copied>),
+    Used(ItemId),
+    Star { id: ItemId, saved: bool },
+    Hide(ItemId),
+    Restore(ItemId),
+}
+
+/// A copy as it was read from the clipboard.
+struct Copied {
+    items: Vec<Vec<RawRepresentation>>,
+    source_app: Option<IngestSourceApp>,
+    /// What is missing from it.
+    lost: Option<NotKept>,
+}
+
 /// Everything the worker thread owns.
 struct Worker {
     store: ShelfStore,
@@ -412,6 +435,10 @@ struct Worker {
     sync: Option<SyncBridge>,
     highlighter: Highlighter,
     timers: Vec<(u64, Timer)>,
+    /// What waits for another program to let go of the history, in the order it was done.
+    unwritten: VecDeque<Write>,
+    /// When to try those again.
+    write_at: Option<u64>,
     /// When each hidden clip stops being recoverable.
     erase_at: Vec<u64>,
     next_store_check: u64,
@@ -457,6 +484,8 @@ impl Worker {
             sync: None,
             highlighter: Highlighter::new(),
             timers: Vec::new(),
+            unwritten: VecDeque::new(),
+            write_at: None,
             erase_at: Vec::new(),
             next_store_check: 0,
             housekeep_at: None,
@@ -490,6 +519,11 @@ impl Worker {
             }
             self.do_what_is_due();
         }
+        self.write_waiting();
+        if !self.unwritten.is_empty() {
+            let lost = self.unwritten.len();
+            eprintln!("shelf-desktop: the history was busy, so the last {lost} changes are lost");
+        }
         if let Some(mut sync) = self.sync.take() {
             sync.shutdown();
         }
@@ -512,6 +546,7 @@ impl Worker {
             .map(|(at, _)| *at)
             .chain(self.erase_at.iter().copied())
             .chain(self.housekeep_at)
+            .chain(self.write_at)
             .chain(watch)
             .min()
     }
@@ -528,6 +563,11 @@ impl Worker {
         });
         for timer in due {
             self.out.send(WorkerEvent::Due(timer));
+        }
+
+        // Before erasing, because a delete may have been taken back in the meantime.
+        if self.write_at.is_some_and(|at| at <= now) {
+            self.write_waiting();
         }
 
         let waiting = self.erase_at.len();
@@ -624,6 +664,9 @@ impl Worker {
                 });
             }
             WorkerCommand::IngestSnapshot(snap) => self.ingest(snap),
+            WorkerCommand::CouldNotRead(why) => {
+                self.out.send(WorkerEvent::NotKept(NotKept::Other(why)));
+            }
             WorkerCommand::LoadContent {
                 id,
                 plain_only,
@@ -636,34 +679,14 @@ impl Worker {
                     content,
                 });
             }
-            WorkerCommand::Copied { id } => {
-                if let Ok(Some(mut item)) = self.store.get_item(id) {
-                    item.updated_at_ms = self.clock.now_unix_ms();
-                    drop(self.store.insert_item(
-                        &item,
-                        DedupeMode::BumpExisting,
-                        self.clock.as_ref(),
-                    ));
-                }
-            }
+            WorkerCommand::Copied { id } => self.write(Write::Used(id)),
             WorkerCommand::StartTimer { timer, after_ms } => {
                 let at = self.clock.now_unix_ms().saturating_add(after_ms);
                 self.timers.push((at, timer));
             }
-            WorkerCommand::ToggleSaved { id, saved } => {
-                if self.store.set_saved(id, saved, self.clock.as_ref()).is_ok() {
-                    self.sync_soon();
-                }
-            }
-            WorkerCommand::DeleteItem { id } => {
-                if matches!(self.store.hide_item(id, self.clock.as_ref()), Ok(true)) {
-                    let at = self.clock.now_unix_ms() + UNDO_WINDOW_MS + ERASE_GRACE_MS;
-                    self.erase_at.push(at);
-                }
-            }
-            WorkerCommand::RestoreItem { id } => {
-                drop(self.store.restore_item(id));
-            }
+            WorkerCommand::ToggleSaved { id, saved } => self.write(Write::Star { id, saved }),
+            WorkerCommand::DeleteItem { id } => self.write(Write::Hide(id)),
+            WorkerCommand::RestoreItem { id } => self.write(Write::Restore(id)),
             WorkerCommand::StartFetch { id } => match &self.sync {
                 Some(sync) => sync.start_fetch(id),
                 None => self.out.send(WorkerEvent::FetchUpdate {
@@ -731,7 +754,72 @@ impl Worker {
         }
     }
 
+    /// Changes the history now, or as soon as another program lets go of it. Nothing overtakes what
+    /// was done before it.
+    fn write(&mut self, write: Write) {
+        self.unwritten.push_back(write);
+        if self.write_at.is_none() {
+            self.write_waiting();
+        }
+    }
+
+    fn write_waiting(&mut self) {
+        let was_late = self.write_at.take().is_some();
+        while let Some(write) = self.unwritten.pop_front() {
+            match self.try_write(&write) {
+                Ok(()) => {}
+                // SQLite has already waited a few seconds.
+                Err(StoreError::Busy) => {
+                    self.unwritten.push_front(write);
+                    self.write_at = Some(self.clock.now_unix_ms().saturating_add(RETRY_MS));
+                    return;
+                }
+                Err(err) => self.out.send(match (write, err) {
+                    (Write::Keep(_), StoreError::DiskFull) => {
+                        WorkerEvent::NotKept(NotKept::DiskFull)
+                    }
+                    (Write::Keep(_), err) => WorkerEvent::NotKept(NotKept::Other(err.to_string())),
+                    (_, err) => WorkerEvent::NotSaved(err.to_string()),
+                }),
+            }
+        }
+        if was_late {
+            self.out.send(WorkerEvent::StoreMutated);
+        }
+    }
+
+    fn try_write(&mut self, write: &Write) -> Result<(), StoreError> {
+        let clock = Arc::clone(&self.clock);
+        match write {
+            Write::Keep(copied) => self.keep(copied)?,
+            Write::Used(id) => {
+                if self.store.mark_used(*id, clock.as_ref())? {
+                    self.sync_soon();
+                }
+            }
+            Write::Star { id, saved } => {
+                if self.store.set_saved(*id, *saved, clock.as_ref())? {
+                    self.sync_soon();
+                }
+            }
+            Write::Hide(id) => {
+                if self.store.hide_item(*id, clock.as_ref())? {
+                    let at = clock.now_unix_ms() + UNDO_WINDOW_MS + ERASE_GRACE_MS;
+                    self.erase_at.push(at);
+                }
+            }
+            Write::Restore(id) => {
+                self.store.restore_item(*id)?;
+            }
+        }
+        Ok(())
+    }
+
     fn erase_hidden(&mut self, cutoff_ms: u64) {
+        if let Some(at) = self.write_at {
+            self.erase_at.push(at);
+            return;
+        }
         let report = match self
             .store
             .erase_hidden_older_than(cutoff_ms, self.clock.as_ref())
@@ -748,7 +836,7 @@ impl Worker {
         if let Some(unfinished) = report.unfinished {
             // Traces stay queued in the store, so keep asking until they are gone.
             let wait = match unfinished {
-                Unfinished::InUse => ERASE_RETRY_MS,
+                Unfinished::InUse => RETRY_MS,
                 Unfinished::Failed(reason) => {
                     eprintln!("shelf-desktop: could not finish erasing ({reason})");
                     HOUSEKEEP_MS
@@ -834,31 +922,48 @@ impl Worker {
             accent_argb: None,
             icon_png: a.icon_png,
         });
-        let privacy = self.store.load_privacy_policy().unwrap_or_default();
+        let copied = Copied {
+            items,
+            source_app,
+            lost,
+        };
+        let is_copy = |write: &&Write| matches!(write, Write::Keep(_));
+        if self.unwritten.iter().filter(is_copy).count() < MAX_WAITING_COPIES {
+            self.write(Write::Keep(Box::new(copied)));
+        } else {
+            self.out.send(WorkerEvent::NotKept(NotKept::Busy));
+        }
+    }
+
+    fn keep(&mut self, copied: &Copied) -> Result<(), StoreError> {
+        // Without it, a copy from an app the person told Shelf to ignore would be stored.
+        let privacy = self.store.load_privacy_policy()?;
         let outcome = ingest_clipboard_items(
             &mut self.store,
-            &items,
-            source_app.as_ref(),
+            &copied.items,
+            copied.source_app.as_ref(),
             &privacy,
             &self.device_id,
             self.clock.as_ref(),
             &IngestOptions::default(),
-        );
+        )?;
         let trouble = match outcome {
-            Ok(IngestOutcome::Stored { .. }) => {
+            IngestOutcome::Stored { .. } => {
                 self.sync_soon();
                 self.out.send(WorkerEvent::StoreMutated);
-                lost
+                copied.lost.clone()
             }
-            Ok(IngestOutcome::Unreadable { .. }) => Some(lost.unwrap_or(NotKept::Nothing { app })),
-            Ok(IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy) => None,
-            Err(StoreError::DiskFull) => Some(NotKept::DiskFull),
-            Err(StoreError::Busy) => Some(NotKept::Busy),
-            Err(err) => Some(NotKept::Other(err.to_string())),
+            IngestOutcome::Unreadable { .. } => {
+                Some(copied.lost.clone().unwrap_or_else(|| NotKept::Nothing {
+                    app: copied.source_app.as_ref().map(|a| a.name.clone()),
+                }))
+            }
+            IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy => None,
         };
         if let Some(trouble) = trouble {
             self.out.send(WorkerEvent::NotKept(trouble));
         }
+        Ok(())
     }
 
     /// Everything needed to put `id` on the clipboard, or why that cannot be done.

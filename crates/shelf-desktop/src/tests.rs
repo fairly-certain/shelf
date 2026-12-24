@@ -19,6 +19,9 @@ use crate::notice::{Notice, WhyNot};
 use crate::state::{Panel, ShelfState};
 use crate::worker::{Content, Purpose, ShelfWorker, WorkerCommand, WorkerEvent};
 
+mod chosen;
+mod kept;
+
 const TEXT: &str = "public.utf8-plain-text";
 const SIZE: (f32, f32) = (1440.0, 336.0);
 /// The app in front when [`FakePlatform`] starts.
@@ -1332,13 +1335,12 @@ fn copying_a_clip_from_another_device_waits_for_it_and_gives_way_to_a_newer_copy
     assert_eq!(overtaken.rig.clipboard_text(), "something else");
 }
 
-#[test]
-#[ignore = "prints timings over a 25,000-clip store; run alone with --release --nocapture"]
-fn timings_over_a_long_history() {
+/// A seed clip and `count` older ones.
+fn long_history(count: u64) -> Elsewhere {
     let mut other = Elsewhere::new();
     let seed = other.copy_text("seed");
     let seed = other.item(seed);
-    let items: Vec<ClipItem> = (0..25_000u64)
+    let items: Vec<ClipItem> = (0..count)
         .map(|n| {
             let at = seed.updated_at_ms - n * 60_000 - 1;
             let mut rand = [0u8; 10];
@@ -1365,6 +1367,43 @@ fn timings_over_a_long_history() {
             false,
         )
         .unwrap();
+    other
+}
+
+#[test]
+#[ignore = "prints timings over a 25,000-clip store; run alone with --release --nocapture"]
+fn timings_over_a_long_history() {
+    let other = long_history(25_000);
+    let worker = other.worker();
+    for count in [usize::MAX / 2, crate::state::SLICE] {
+        let search = crate::worker::Search {
+            text: String::new(),
+            filter: crate::model::FilterTab::All,
+        };
+        worker.send(WorkerCommand::Query {
+            generation: 1,
+            search,
+            reading: crate::worker::Reading::More,
+            from: None,
+            count,
+            detail: 0..0,
+        });
+        worker.send(WorkerCommand::LoadPictures {
+            thumbs: Vec::new(),
+            icons: Vec::new(),
+        });
+        let asked = real_time();
+        while !worker
+            .drain_events()
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::Pictures { .. }))
+        {
+            std::thread::park_timeout(Duration::from_micros(200));
+        }
+        let waited = asked.elapsed();
+        eprintln!("work asked for while {count} clips are read waits {waited:.1?}");
+    }
+    drop(worker);
     let mut rig = other.open_shelf();
     let timed = |rig: &mut Rig, what: &str, act: &dyn Fn(&mut Rig), done: &dyn Fn(&Rig) -> bool| {
         let (mut worst, mut turns) = (Duration::ZERO, 0);

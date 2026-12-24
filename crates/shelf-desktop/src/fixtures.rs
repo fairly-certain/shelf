@@ -305,8 +305,9 @@ fn scene_many() -> ShelfState {
 #[must_use]
 fn scene_undo() -> ShelfState {
     let mut state = scene_default();
-    state.list.select_index(1);
-    state.delete_selected(&mut rune::Tx::default());
+    if let Some(id) = state.list.select_index(1) {
+        state.delete(id, &mut rune::Tx::default());
+    }
     state
 }
 

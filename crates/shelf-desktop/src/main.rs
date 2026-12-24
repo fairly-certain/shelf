@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+mod aim;
 mod away;
 mod capture;
 mod desktop;

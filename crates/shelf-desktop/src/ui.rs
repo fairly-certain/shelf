@@ -343,5 +343,8 @@ fn nothing_here(s: &ShelfState, look: &Look) -> Vec<El> {
 
 /// Holding ⌘ shows which number pastes which card.
 pub(crate) fn on_modifiers(s: &mut ShelfState, mods: Mods, _tx: &mut Tx) {
-    s.shows_numbers = mods.cmd && !mods.shift && !mods.alt;
+    let show = mods.cmd && !mods.shift && !mods.alt;
+    if show != s.numbers_shown() {
+        s.show_numbers(show);
+    }
 }
