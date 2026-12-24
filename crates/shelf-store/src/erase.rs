@@ -10,7 +10,7 @@ use std::io;
 use std::path::Path;
 use std::str::FromStr;
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use shelf_core::{AgentAction, Clock, ParsedQuery, QueryTerm};
 use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
 
@@ -126,7 +126,7 @@ impl ShelfStore {
                 }
                 "files" => {
                     let root = self.db_path.parent().unwrap_or_else(|| Path::new("."));
-                    remove_fetched(root, target)?;
+                    remove_named_after(root, target)?;
                 }
                 _ => continue,
             }
@@ -159,6 +159,26 @@ impl ShelfStore {
             .conn
             .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
         Ok(busy == 0)
+    }
+}
+
+impl ShelfStore {
+    /// Runs `write` only while the clip is live, and keeps it from being erased until `write`
+    /// returns. Use it to put a copy of a clip in Shelf's folder under a name starting with its ID:
+    /// an erase then either comes first, and nothing is written, or finds the copy and removes it.
+    pub fn while_kept<T>(
+        &self,
+        id: ItemId,
+        write: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        let _lock = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let live: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1 AND deleted_at_ms IS NULL)",
+            )?
+            .query_row(params![id.to_string()], |r| r.get(0))?;
+        Ok(live.then(write))
     }
 }
 
@@ -282,19 +302,21 @@ pub(crate) fn is_referenced(
         .query_row(params![hash.0, role, hash.to_hex()], |r| r.get(0))?)
 }
 
-/// Removes what sync fetched for an item: `files/<id>/`, and downloads cut short as
-/// `partial/<id>.*`.
-fn remove_fetched(root: &Path, id: &str) -> io::Result<()> {
+/// Removes the copies named after an item: files fetched for it in `files/<id>/`, downloads cut
+/// short as `partial/<id>.*`, and what was handed to an agent as `exports/<id>*`.
+fn remove_named_after(root: &Path, id: &str) -> io::Result<()> {
     gone(fs::remove_dir_all(root.join("files").join(id)))?;
-    let entries = match fs::read_dir(root.join("partial")) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    for entry in entries {
-        let entry = entry?;
-        if entry.file_name().to_string_lossy().starts_with(id) {
-            gone(fs::remove_file(entry.path()))?;
+    for folder in ["partial", "exports"] {
+        let entries = match fs::read_dir(root.join(folder)) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        for entry in entries {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().starts_with(id) {
+                gone(fs::remove_file(entry.path()))?;
+            }
         }
     }
     Ok(())

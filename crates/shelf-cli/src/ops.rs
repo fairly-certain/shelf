@@ -374,13 +374,17 @@ impl ShelfOps<'_> {
         };
         let truncated = text.as_ref().is_some_and(|t| t.len() > limit);
         let path = if truncated || text.is_none() {
-            Some(files::export(
-                &self.data_dir,
-                content.item.id,
-                &content.uti,
-                &content.bytes,
-                self.clock.now_unix_ms(),
-            )?)
+            let id = content.item.id;
+            let exported = self.store.while_kept(id, || {
+                files::export(
+                    &self.data_dir,
+                    id,
+                    &content.uti,
+                    &content.bytes,
+                    self.clock.now_unix_ms(),
+                )
+            })?;
+            Some(exported.ok_or_else(|| not_found(format!("clip {id} was just deleted")))??)
         } else {
             None
         };
