@@ -48,6 +48,7 @@ pub(crate) const SEARCH_WIDTH: f32 = 300.0;
 pub(crate) const SEARCH_SHARE: f32 = 0.35;
 pub(crate) const SETTINGS_WIDTH: f32 = 520.0;
 pub(crate) const SETTING_HEIGHT: f32 = 40.0;
+pub(crate) const MENU_WIDTH: f32 = 230.0;
 pub(crate) const APP_ICON: f32 = 14.0;
 pub(crate) const APP_ICON_RADIUS: f32 = 3.0;
 pub(crate) const SWITCH_WIDTH: f32 = 34.0;
@@ -159,6 +160,7 @@ impl Look {
 pub(crate) struct Palette {
     pub(crate) panel: Color,
     pub(crate) panel_edge: Color,
+    pub(crate) menu: Color,
     pub(crate) card: Color,
     pub(crate) card_hover: Color,
     pub(crate) card_press: Color,
@@ -186,6 +188,7 @@ impl Palette {
             Self {
                 panel: Color::srgb(0x1F_20_22),
                 panel_edge: white(0.12),
+                menu: Color::srgb(0x33_35_39),
                 card: Color::srgb(0x2B_2D_30),
                 card_hover: Color::srgb(0x32_34_38),
                 card_press: Color::srgb(0x27_29_2C),
@@ -206,6 +209,7 @@ impl Palette {
             Self {
                 panel: Color::srgb(0xF1_F1_EE),
                 panel_edge: black(0.12),
+                menu: Color::srgb(0xFF_FF_FF),
                 card: Color::srgb(0xFF_FF_FF),
                 card_hover: Color::srgb(0xFA_FA_F8),
                 card_press: Color::srgb(0xF4_F4_F1),
@@ -433,6 +437,14 @@ mod tests {
                         check("switch", p.switch_on, panel, 3.0);
                         check("switch", p.switch_off, panel, 3.0);
                     }
+                    for fill in [
+                        p.menu,
+                        over(p.control, p.menu),
+                        over(p.control_hover, p.menu),
+                    ] {
+                        check("menu text", p.text, fill, 4.5);
+                        check("menu keys", p.secondary, fill, 4.5);
+                    }
                     check("knob", p.knob, p.switch_on, 3.0);
                     check("knob", p.knob, p.switch_off, 3.0);
                 }
@@ -458,6 +470,7 @@ mod tests {
         let views = [
             include_str!("ui.rs"),
             include_str!("ui/card.rs"),
+            include_str!("ui/menu.rs"),
             include_str!("ui/preview.rs"),
             include_str!("ui/settings.rs"),
         ];

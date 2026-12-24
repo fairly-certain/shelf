@@ -66,6 +66,11 @@ impl Desktop {
         self.clipboard.write_items(items, true).is_ok()
     }
 
+    /// Changes whenever anyone writes the clipboard. `None` when the system will not say.
+    pub(crate) fn clipboard_version(&self) -> Option<i64> {
+        self.clipboard.change_count().ok()
+    }
+
     /// The app in front, unless that is Shelf itself.
     pub(crate) fn front_pid(&self) -> Option<i32> {
         let me = i32::try_from(std::process::id()).unwrap_or(-1);

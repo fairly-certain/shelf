@@ -25,14 +25,16 @@ use shelf_protocol::{
     RepresentationMeta,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor, ShelfStore,
-    StoreConfig, StoreError, ingest_clipboard_items,
+    DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor,
+    ShelfStore, StoreConfig, StoreError, ingest_clipboard_items,
 };
 
 use shelf_sync::{PairingRequest, pending_pairings};
 
 use crate::away::Away;
-use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code};
+use crate::model::{
+    CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code, plain_text_of,
+};
 use crate::notice::UNDO_WINDOW_MS;
 use crate::sync_bridge::SyncBridge;
 
@@ -70,6 +72,13 @@ impl Search {
     }
 }
 
+/// What a clip's content is wanted for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Purpose {
+    Paste,
+    Copy,
+}
+
 /// How a set of results relates to what is already on the strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Reading {
@@ -88,6 +97,8 @@ pub(crate) enum Timer {
     PasteCheck,
     /// The notice with this number has been up long enough.
     NoticeDone(u64),
+    /// The menu on a card closed a moment ago.
+    MenuClosed,
 }
 
 /// Requests sent from the UI thread to the background [`ShelfWorker`].
@@ -112,8 +123,14 @@ pub(crate) enum WorkerCommand {
     },
     /// Ingest a raw clipboard snapshot.
     IngestSnapshot(ClipboardSnapshot),
-    /// Load everything needed to paste `id`.
-    PreparePaste { id: ItemId, plain_only: bool },
+    /// Load everything needed to put `id` on the clipboard.
+    LoadContent {
+        id: ItemId,
+        plain_only: bool,
+        purpose: Purpose,
+    },
+    /// `id` was copied from the shelf, which makes it the most recent.
+    Copied { id: ItemId },
     /// Send [`WorkerEvent::Due`] after `after_ms`.
     StartTimer { timer: Timer, after_ms: u64 },
     /// Toggle `is_saved` on `id`.
@@ -170,7 +187,7 @@ pub(crate) enum NotKept {
 
 /// A clip's content, or why there is none. A preview or label is never offered as content.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum PasteAnswer {
+pub(crate) enum Content {
     /// Each inner list is one pasteboard item, in the order it was copied.
     Ready(Vec<Vec<ClipboardRepresentation>>),
     /// Some of it is not on this device.
@@ -208,9 +225,10 @@ pub(crate) enum WorkerEvent {
     ToggleRequested {
         activation_token: Option<String>,
     },
-    Paste {
+    Content {
         id: ItemId,
-        answer: PasteAnswer,
+        purpose: Purpose,
+        content: Content,
     },
     Due(Timer),
     /// Bounded decoded text for quick preview, with syntax colours for code.
@@ -595,9 +613,27 @@ impl Worker {
                 });
             }
             WorkerCommand::IngestSnapshot(snap) => self.ingest(snap),
-            WorkerCommand::PreparePaste { id, plain_only } => {
-                let answer = self.prepare_paste(id, plain_only);
-                self.out.send(WorkerEvent::Paste { id, answer });
+            WorkerCommand::LoadContent {
+                id,
+                plain_only,
+                purpose,
+            } => {
+                let content = self.load_content(id, plain_only);
+                self.out.send(WorkerEvent::Content {
+                    id,
+                    purpose,
+                    content,
+                });
+            }
+            WorkerCommand::Copied { id } => {
+                if let Ok(Some(mut item)) = self.store.get_item(id) {
+                    item.updated_at_ms = self.clock.now_unix_ms();
+                    drop(self.store.insert_item(
+                        &item,
+                        DedupeMode::BumpExisting,
+                        self.clock.as_ref(),
+                    ));
+                }
             }
             WorkerCommand::StartTimer { timer, after_ms } => {
                 let at = self.clock.now_unix_ms().saturating_add(after_ms);
@@ -801,12 +837,12 @@ impl Worker {
     }
 
     /// Everything needed to put `id` on the clipboard, or why that cannot be done.
-    fn prepare_paste(&self, id: ItemId, plain_only: bool) -> PasteAnswer {
+    fn load_content(&self, id: ItemId, plain_only: bool) -> Content {
         let Ok(Some(item)) = self.store.get_item(id) else {
-            return PasteAnswer::Gone;
+            return Content::Gone;
         };
         if item.deleted_at_ms.is_some() {
-            return PasteAnswer::Gone;
+            return Content::Gone;
         }
         let mut by_item: BTreeMap<u32, Vec<&RepresentationMeta>> = BTreeMap::new();
         for rep in &item.representations {
@@ -818,22 +854,22 @@ impl Worker {
                 .filter_map(|reps| plain_text_of(reps.iter().copied()))
                 .collect();
             if texts.is_empty() {
-                return PasteAnswer::NoPlainText;
+                return Content::NoPlainText;
             }
             let mut lines = Vec::with_capacity(texts.len());
             for rep in texts {
                 let Ok(Some(bytes)) = self.store.blobs().get_blob(rep.blob_hash) else {
-                    return PasteAnswer::NotHere;
+                    return Content::NotHere;
                 };
                 lines.push(shelf_store::ingest::decode_text(&rep.uti, &bytes));
             }
-            return PasteAnswer::Ready(vec![vec![ClipboardRepresentation {
+            return Content::Ready(vec![vec![ClipboardRepresentation {
                 uti: "public.utf8-plain-text".to_owned(),
                 bytes: lines.join("\n").into_bytes(),
             }]]);
         }
         if self.store.item_presence(&item) != ItemPresence::Here {
-            return PasteAnswer::NotHere;
+            return Content::NotHere;
         }
         let here = self.store.local_file_paths(&item);
         if let ItemDetails::File(meta) = &item.details
@@ -843,7 +879,7 @@ impl Worker {
                 .eq(meta.entries.iter().map(|e| Path::new(&e.path)))
         {
             // Copied on another device and fetched. Its own paths mean nothing on this one.
-            return PasteAnswer::Ready(here.iter().map(|path| fetched_file(path)).collect());
+            return Content::Ready(here.iter().map(|path| fetched_file(path)).collect());
         }
         let mut items = Vec::with_capacity(by_item.len());
         for reps in by_item.values() {
@@ -853,7 +889,7 @@ impl Worker {
                     continue;
                 }
                 let Ok(Some(bytes)) = self.store.blobs().get_blob(rep.blob_hash) else {
-                    return PasteAnswer::NotHere;
+                    return Content::NotHere;
                 };
                 out.push(ClipboardRepresentation {
                     uti: rep.uti.clone(),
@@ -865,9 +901,9 @@ impl Worker {
             }
         }
         if items.is_empty() {
-            return PasteAnswer::NotHere;
+            return Content::NotHere;
         }
-        PasteAnswer::Ready(items)
+        Content::Ready(items)
     }
 
     fn load_preview(&mut self, id: ItemId) {
@@ -983,25 +1019,6 @@ fn is_overtaken(cmd: &WorkerCommand, waiting: &VecDeque<WorkerCommand>) -> bool 
     waiting
         .iter()
         .any(|w| matches!(w, WorkerCommand::Query { generation: g, .. } if g > generation))
-}
-
-/// The representation that reads as text, preferring real text over an address.
-fn plain_text_of<'a>(
-    reps: impl IntoIterator<Item = &'a RepresentationMeta>,
-) -> Option<&'a RepresentationMeta> {
-    const TEXT: [&str; 7] = [
-        "public.utf8-plain-text",
-        "public.plain-text",
-        "public.text",
-        "public.utf16-plain-text",
-        "public.utf16-external-plain-text",
-        "public.url",
-        "public.file-url",
-    ];
-    reps.into_iter()
-        .filter_map(|rep| Some((TEXT.iter().position(|uti| *uti == rep.uti)?, rep)))
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, rep)| rep)
 }
 
 /// One pasteboard item for a file that was fetched from another device.

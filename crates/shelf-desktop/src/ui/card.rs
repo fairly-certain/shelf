@@ -2,7 +2,7 @@
 
 use std::f32::consts::FRAC_PI_2;
 
-use rune::{El, Image, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row};
+use rune::{El, HasPopup, Image, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row};
 use shelf_protocol::{ColourMeta, FileMeta, ImageMeta, ItemDetails, LinkMeta};
 
 use super::{spans_for, words};
@@ -50,7 +50,12 @@ pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
         .no_focus_ring()
         .hover_fill(p.card_hover)
         .press_fill(p.card_press)
-        .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.click_card(id, tx));
+        .has_popup(HasPopup::Menu)
+        .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.click_card(id, tx))
+        .on_secondary_press(move |st: &mut ShelfState, at, tx| {
+            st.select(id, tx);
+            st.open_menu(id, at, tx);
+        });
     if chosen {
         frame = frame.outline(RING, RING_GAP, p.ring);
     }

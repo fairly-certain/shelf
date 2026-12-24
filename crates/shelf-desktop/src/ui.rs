@@ -1,6 +1,7 @@
 //! What Shelf draws: one bar for finding, one strip of clips, and a preview above them.
 
 mod card;
+mod menu;
 mod preview;
 mod settings;
 
@@ -12,6 +13,7 @@ use rune::{
     col, row, text, text_input,
 };
 
+use crate::menu::CardMenu;
 use crate::model::{FilterTab, SharedSpans};
 use crate::notice::Notice;
 use crate::state::{Panel, ShelfState};
@@ -97,7 +99,11 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     } else {
         shelf.child(bar(s, &look)).child(strip(s, look))
     };
-    panel.child(shelf)
+    panel = panel.child(shelf);
+    if let Some(menu) = &s.menu {
+        panel = panel.children(menu::over(menu, cx.window_size(), &look));
+    }
+    panel
 }
 
 /// The one line shown after the shelf has gone.
@@ -182,7 +188,10 @@ fn bar(s: &ShelfState, look: &Look) -> El {
         .placeholder(placeholder, p.tertiary)
         .on_edit(|st: &mut ShelfState| &mut st.search_edit)
         .on_input_change(ShelfState::search_if_edited);
-    if let Some(id) = s.list.selected() {
+    let menu_entry = s.menu.as_ref().and_then(CardMenu::lit_action);
+    if let Some(action) = menu_entry {
+        input = input.active_descendant(menu::key_of(action));
+    } else if let Some(id) = s.list.selected() {
         input = input.active_descendant(id.to_string());
     }
     let mut search = row()

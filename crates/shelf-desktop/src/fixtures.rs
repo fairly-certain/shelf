@@ -13,7 +13,8 @@ use shelf_protocol::{
 
 use shelf_sync::PairingRequest;
 
-use crate::away::Away;
+use crate::away::{Away, Whereabouts};
+use crate::menu::{Action, CardMenu};
 use crate::model::{CardItem, Row, card_width};
 use crate::notice::Notice;
 use crate::state::{Panel, ShelfState};
@@ -44,6 +45,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("many", |s| *s = scene_many()),
     ("nothing-copied", |s| *s = ShelfState::headless_base()),
     ("undo", |s| *s = scene_undo()),
+    ("menu", |s| *s = scene_menu()),
     ("no-permission", |s| *s = scene_no_permission()),
 ];
 
@@ -305,6 +307,22 @@ fn scene_undo() -> ShelfState {
     let mut state = scene_default();
     state.list.select_index(1);
     state.delete_selected(&mut rune::Tx::default());
+    state
+}
+
+/// The menu on a link, with the keyboard on Copy.
+#[must_use]
+fn scene_menu() -> ShelfState {
+    let mut state = scene_picture_first();
+    state.list.select_index(1);
+    if let Some(card) = state.list.selected_card() {
+        let mut card = card.as_ref().clone();
+        card.plain_differs = true;
+        let mut menu = CardMenu::new(&card, Whereabouts::Here);
+        menu.drawn_at = Some((460.0, 110.0));
+        menu.lit = menu.actions.iter().position(|a| *a == Action::Copy);
+        state.menu = Some(menu);
+    }
     state
 }
 

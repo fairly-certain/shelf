@@ -6,10 +6,10 @@ use std::sync::Arc;
 
 use rune::{
     AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
-    OverlayPlacement, TextEdit, Tx, Waker,
+    OverlayPlacement, PopupAnchor, PopupMenuRequest, TextEdit, Tx, Waker,
 };
 use shelf_core::{AgentPolicy, Clock, SystemClock};
-use shelf_platform::{ClipboardBackend, FakePlatform, PasteOutcome};
+use shelf_platform::{ClipboardBackend, ClipboardRepresentation, FakePlatform, PasteOutcome};
 use shelf_protocol::{ContentHash, ContentKind, FetchState, ItemId};
 
 use shelf_store::SearchCursor;
@@ -19,14 +19,15 @@ use crate::away::{Away, Whereabouts};
 use crate::capture::Capture;
 use crate::desktop::Desktop;
 use crate::list::{PAGE, ResultList, Slot};
+use crate::menu::{Action, CardMenu};
 use crate::model::{CodeSpans, FilterTab, SharedSpans};
-use crate::notice::{Notice, UNDO_WINDOW_MS};
+use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::theme::{NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
 #[cfg(debug_assertions)]
 use crate::turns::Turns;
 use crate::worker::{
-    PasteAnswer, Peer, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
+    Content, Peer, Purpose, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
 };
 
 /// Decoded thumbnails held at once, unless more than this are on screen.
@@ -38,6 +39,8 @@ const FIRST_SCREEN: usize = 14;
 /// How often, and how many times, to look again for the app being pasted into.
 const PASTE_CHECK_MS: u64 = 20;
 const PASTE_CHECKS: u8 = 10;
+/// How long the keyboard may take to come back from a system menu.
+const MENU_CLOSE_GRACE_MS: u64 = 200;
 /// Grace period after showing before `on_focus(false)` may auto-hide the shelf.
 /// On Wayland/GNOME, global shortcut release and initial `xdg_toplevel` map can briefly bounce
 /// focus right after mapping; ignoring focus-loss within this window prevents instant flash-hide.
@@ -73,6 +76,18 @@ enum Paste {
         checks_left: u8,
         may_press_keys: bool,
     },
+}
+
+/// The clipboard as it was when a copy was asked for: what the system counts, and what Shelf heard.
+type ClipboardMark = (Option<i64>, u64);
+
+/// A copy waiting for its content.
+#[derive(Debug, Clone, Copy)]
+struct Copying {
+    id: ItemId,
+    plain_only: bool,
+    /// Copying anything else in the meantime calls it off.
+    mark: ClipboardMark,
 }
 
 /// Which clip a paste key meant.
@@ -151,6 +166,9 @@ pub(crate) struct ShelfState {
 
     /// Return was pressed on a clip that is not here: which, plain or not, and when.
     paste_on_arrival: Option<(ItemId, bool, u64)>,
+    copying: Option<Copying>,
+    copies_heard: u64,
+    pub(crate) menu: Option<CardMenu>,
     pub(crate) pairing: Vec<PairingRequest>,
     shown_at_ms: u64,
     last_toggle_ms: u64,
@@ -221,6 +239,9 @@ impl ShelfState {
             fetches: HashMap::new(),
 
             paste_on_arrival: None,
+            copying: None,
+            copies_heard: 0,
+            menu: None,
             pairing: Vec::new(),
             shown_at_ms: 0,
             last_toggle_ms: 0,
@@ -284,6 +305,7 @@ impl ShelfState {
 
     /// Something was copied. Reading it can take seconds, so another thread does that.
     pub(crate) fn on_clipboard_change(&mut self) {
+        self.copies_heard += 1;
         if let Some(ref capture) = self.capture {
             capture.look();
         }
@@ -351,8 +373,21 @@ impl ShelfState {
                 self.toggle_shelf_with_token(activation_token, tx);
                 true
             }
-            WorkerEvent::Paste { id, answer } => {
-                self.on_paste_answer(id, answer, tx);
+            WorkerEvent::Content {
+                id,
+                purpose,
+                content,
+            } => {
+                match purpose {
+                    Purpose::Paste => self.on_paste_content(id, content, tx),
+                    Purpose::Copy => self.on_copy_content(id, content, tx),
+                }
+                true
+            }
+            WorkerEvent::Due(Timer::MenuClosed) => {
+                if self.is_open() && !self.has_focus && self.menu.is_none() {
+                    self.hide_shelf(tx);
+                }
                 true
             }
             WorkerEvent::Due(Timer::PasteCheck) => {
@@ -700,7 +735,7 @@ impl ShelfState {
         match self.whereabouts(id) {
             Whereabouts::Here => {}
             Whereabouts::Away(Away { device: None, .. }) => {
-                return self.say(Notice::NothingToPaste);
+                return self.say(Notice::NotDone(Purpose::Paste, WhyNot::NotHere));
             }
             Whereabouts::Coming { .. } | Whereabouts::Offline(_) => {
                 let just_asked = self
@@ -724,29 +759,40 @@ impl ShelfState {
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         self.dismiss_notice();
         self.paste = Some(Paste::Loading(id));
-        self.send(WorkerCommand::PreparePaste { id, plain_only });
+        self.send(WorkerCommand::LoadContent {
+            id,
+            plain_only,
+            purpose: Purpose::Paste,
+        });
     }
 
-    fn on_paste_answer(&mut self, id: ItemId, answer: PasteAnswer, tx: &mut Tx) {
+    /// What to put on the clipboard, or the reason there is nothing.
+    fn unpack(&mut self, content: Content) -> Result<Vec<Vec<ClipboardRepresentation>>, WhyNot> {
+        let why = match content {
+            Content::Ready(items) => return Ok(items),
+            Content::NoPlainText => return Err(WhyNot::NoPlainText),
+            Content::NotHere => WhyNot::NotHere,
+            Content::Gone => WhyNot::Deleted,
+        };
+        // The card said otherwise, so it is out of date.
+        self.refresh();
+        Err(why)
+    }
+
+    fn on_paste_content(&mut self, id: ItemId, content: Content, tx: &mut Tx) {
         // The panel was closed or something else chosen since. Never paste late.
         if self.paste != Some(Paste::Loading(id)) {
             return;
         }
         self.paste = None;
-        let items = match answer {
-            PasteAnswer::Ready(items) => items,
-            PasteAnswer::NotHere => {
-                self.refresh();
-                return self.say(Notice::NothingToPaste);
-            }
-            PasteAnswer::NoPlainText => return self.say(Notice::NoPlainText),
-            PasteAnswer::Gone => {
-                self.refresh();
-                return self.say(Notice::ClipIsGone);
-            }
-        };
-        if !self.desktop.write_items(&items) {
-            return self.say(Notice::ClipboardRefused);
+        let put = self
+            .unpack(content)
+            .and_then(|items| match self.desktop.write_items(&items) {
+                true => Ok(()),
+                false => Err(WhyNot::Refused),
+            });
+        if let Err(why) = put {
+            return self.say(Notice::NotDone(Purpose::Paste, why));
         }
         let target = self.previous_app_pid;
         self.hide_shelf(tx);
@@ -807,6 +853,135 @@ impl ShelfState {
         }
     }
 
+    // Copying.
+
+    fn clipboard_mark(&self) -> ClipboardMark {
+        (self.desktop.clipboard_version(), self.copies_heard)
+    }
+
+    /// Puts a clip on the clipboard and leaves everything else as it is.
+    fn copy_clip(&mut self, id: ItemId, plain_only: bool) {
+        let copying = Copying {
+            id,
+            plain_only,
+            mark: self.clipboard_mark(),
+        };
+        match self.whereabouts(id) {
+            Whereabouts::Here => {
+                self.copying = Some(copying);
+                self.send(WorkerCommand::LoadContent {
+                    id,
+                    plain_only,
+                    purpose: Purpose::Copy,
+                });
+            }
+            Whereabouts::Away(Away { device: None, .. }) => {
+                self.say(Notice::NotDone(Purpose::Copy, WhyNot::NotHere));
+            }
+            Whereabouts::Gone(_) | Whereabouts::Changed(_) => self.say(Notice::CannotFetch),
+            place => {
+                if matches!(place, Whereabouts::Away(_) | Whereabouts::Failed(_)) {
+                    self.fetch(id);
+                }
+                self.copying = Some(copying);
+                self.say(Notice::CopiesOnArrival);
+            }
+        }
+    }
+
+    fn on_copy_content(&mut self, id: ItemId, content: Content, tx: &mut Tx) {
+        let Some(copying) = self.copying.take_if(|c| c.id == id) else {
+            return;
+        };
+        if copying.mark != self.clipboard_mark() {
+            return;
+        }
+        let put = self
+            .unpack(content)
+            .and_then(|items| match self.desktop.write_items(&items) {
+                true => Ok(()),
+                false => Err(WhyNot::Refused),
+            });
+        match put {
+            Ok(()) => {
+                self.send(WorkerCommand::Copied { id });
+                self.tell(Notice::Copied, tx);
+            }
+            Err(why) => self.tell(Notice::NotDone(Purpose::Copy, why), tx),
+        }
+    }
+
+    // The menu on a card.
+
+    pub(crate) fn open_menu(&mut self, id: ItemId, anchor: impl Into<PopupAnchor>, tx: &mut Tx) {
+        let Some(card) = self.list.card(id) else {
+            return;
+        };
+        let menu = CardMenu::new(card, self.whereabouts(id));
+        tx.popup_menu(menu.native(), anchor, |s: &mut Self, picked, tx| {
+            s.on_menu_pick(picked.and_then(Action::from_title), tx);
+        });
+        self.menu = Some(menu);
+    }
+
+    /// The system has no menu of its own, so Shelf draws it at the place it was asked for.
+    pub(crate) fn draw_menu(&mut self, request: PopupMenuRequest, tx: &mut Tx) {
+        if let Some(menu) = &mut self.menu {
+            let at = request.point();
+            menu.drawn_at = Some((at.x, at.y));
+        } else {
+            // Rune asks here for its own menus too, such as the search box's. Those keys work
+            // without one.
+            tx.resolve_popup_menu(None);
+        }
+    }
+
+    pub(crate) fn close_menu(&mut self, tx: &mut Tx) {
+        tx.resolve_popup_menu(None);
+        self.menu = None;
+    }
+
+    /// Keys while a drawn menu is open. Returns whether the menu took the key.
+    fn on_menu_key(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        let Some(menu) = self.menu.as_mut().filter(|m| m.drawn_at.is_some()) else {
+            return false;
+        };
+        match ev.key {
+            Key::Down | Key::Up => menu.step(ev.key == Key::Down),
+            Key::Tab => menu.step(!ev.mods.shift),
+            Key::Home => menu.lit = Some(0),
+            Key::End => menu.lit = menu.actions.len().checked_sub(1),
+            Key::Enter => {
+                if let Some(action) = menu.lit_action() {
+                    tx.resolve_popup_menu(Some(action.title()));
+                }
+            }
+            _ => self.close_menu(tx),
+        }
+        true
+    }
+
+    fn on_menu_pick(&mut self, action: Option<Action>, tx: &mut Tx) {
+        let Some(CardMenu { id, .. }) = self.menu.take() else {
+            return;
+        };
+        match action {
+            Some(Action::Paste) => self.paste_clip(id, false, tx),
+            Some(Action::PastePlain) => self.paste_clip(id, true, tx),
+            Some(Action::Copy) => self.copy_clip(id, false),
+            Some(Action::CopyPlain) => self.copy_clip(id, true),
+            Some(Action::Star) => self.set_saved(id, true),
+            Some(Action::Unstar) => self.set_saved(id, false),
+            Some(Action::Delete) => self.delete(id, tx),
+            None => {}
+        }
+        // A system menu can take the keyboard while it is up. If it has not come back shortly, the
+        // person went to another app, which closes the shelf as it would have without a menu.
+        if self.is_open() && !self.has_focus {
+            self.start_timer(Timer::MenuClosed, MENU_CLOSE_GRACE_MS);
+        }
+    }
+
     // Clips whose content is on another device.
 
     /// Where the content of a listed clip is.
@@ -834,6 +1009,7 @@ impl ShelfState {
 
     fn cancel_fetch(&mut self, id: ItemId) {
         self.fetches.remove(&id);
+        self.copying.take_if(|c| c.id == id);
         self.paste_on_arrival = None;
         self.send(WorkerCommand::CancelFetch { id });
     }
@@ -859,6 +1035,13 @@ impl ShelfState {
     }
 
     fn on_arrival(&mut self, id: ItemId, tx: &mut Tx) {
+        if let Some(copying) = self.copying.filter(|c| c.id == id) {
+            if copying.mark == self.clipboard_mark() {
+                self.copy_clip(id, copying.plain_only);
+            } else {
+                self.copying = None;
+            }
+        }
         let asked = self.paste_on_arrival.take_if(|(wanted, ..)| *wanted == id);
         if !self.is_open() || self.list.selected() != Some(id) {
             return;
@@ -891,9 +1074,12 @@ impl ShelfState {
 
     /// Toggles Saved / Starred (`⌘S`) on the selected card.
     pub(crate) fn toggle_saved_selected(&mut self) {
-        let Some((id, saved)) = self.list.selected_card().map(|c| (c.id, !c.is_saved)) else {
-            return;
-        };
+        if let Some((id, saved)) = self.list.selected_card().map(|c| (c.id, !c.is_saved)) {
+            self.set_saved(id, saved);
+        }
+    }
+
+    fn set_saved(&mut self, id: ItemId, saved: bool) {
         self.list.edit_card(id, |card| card.is_saved = saved);
         self.list.hold(id);
         self.change(WorkerCommand::ToggleSaved { id, saved });
@@ -901,9 +1087,12 @@ impl ShelfState {
 
     /// Takes the selected card away, with ten seconds to change your mind.
     pub(crate) fn delete_selected(&mut self, tx: &mut Tx) {
-        let Some(id) = self.list.selected() else {
-            return;
-        };
+        if let Some(id) = self.list.selected() {
+            self.delete(id, tx);
+        }
+    }
+
+    fn delete(&mut self, id: ItemId, tx: &mut Tx) {
         let Some(slot) = self.list.remove(id) else {
             return;
         };
@@ -1065,6 +1254,10 @@ impl ShelfState {
             self.finish_paste(false, tx);
             return;
         }
+        if self.menu.is_some() {
+            trace_lifecycle("focus loss ignored (menu open)");
+            return;
+        }
         let elapsed_ms = now_ms.saturating_sub(self.shown_at_ms);
         if !self.received_focus_since_show || elapsed_ms < FOCUS_HIDE_GRACE_MS {
             trace_lifecycle(&format!(
@@ -1135,6 +1328,7 @@ impl ShelfState {
         self.panel = Panel::Hidden;
         self.received_focus_since_show = false;
         self.shows_numbers = false;
+        self.menu = None;
         self.paste = None;
         self.paste_on_arrival = None;
         self.close_preview();
@@ -1237,6 +1431,9 @@ impl ShelfState {
     /// Handles window-level keyboard shortcuts before they hit the search text field.
     pub(crate) fn handle_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.now_doing("a key");
+        if self.on_menu_key(ev, tx) {
+            return true;
+        }
         if ev.key == Key::Escape {
             self.step_back(tx);
             return true;
@@ -1257,6 +1454,20 @@ impl ShelfState {
         let moves = plain_key || self.search_edit.text.is_empty();
         let page = isize::try_from(self.on_screen.len().saturating_sub(2)).unwrap_or(1);
         match ev.key {
+            Key::Command('c') if !ev.mods.shift => {
+                // Selected text wins, in the search box and in the preview.
+                let in_box = tx.text_focused() && !self.search_edit.selected().is_empty();
+                let in_preview = tx.text_selection().is_some_and(|t| !t.text().is_empty());
+                let Some(id) = self.list.selected() else {
+                    return false;
+                };
+                if in_box || in_preview {
+                    return false;
+                }
+                self.copy_clip(id, false);
+            }
+            Key::ContextMenu => return self.open_menu_by_key(tx),
+            Key::Function(10) if ev.mods.shift => return self.open_menu_by_key(tx),
             Key::Enter => self.paste_choice(Choice::Selected, ev.mods.shift, tx),
             Key::Home if moves => self.move_selection(isize::MIN, tx),
             Key::Left if moves && ev.mods.cmd => self.move_selection(isize::MIN, tx),
@@ -1298,6 +1509,14 @@ impl ShelfState {
             }
             _ => return false,
         }
+        true
+    }
+
+    fn open_menu_by_key(&mut self, tx: &mut Tx) -> bool {
+        let Some(id) = self.list.selected() else {
+            return false;
+        };
+        self.open_menu(id, id.to_string(), tx);
         true
     }
 

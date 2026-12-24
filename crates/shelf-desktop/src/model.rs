@@ -6,6 +6,7 @@ use rune::Span;
 use rune_highlights::{Highlighter, Lang};
 use shelf_protocol::{
     ClipItem, CodeLanguage, ContentHash, ContentKind, FileMeta, ItemDetails, ItemId,
+    RepresentationMeta,
 };
 
 use crate::away::Away;
@@ -145,6 +146,8 @@ pub(crate) struct CardItem {
     pub(crate) icon_hash: Option<ContentHash>,
     pub(crate) thumb_hash: Option<ContentHash>,
     pub(crate) is_saved: bool,
+    /// It has text, and something besides plain text that "as plain text" would leave behind.
+    pub(crate) plain_differs: bool,
     pub(crate) width: CardWidth,
     /// Set when some of its content is on another device.
     pub(crate) away: Option<Away>,
@@ -188,6 +191,11 @@ impl CardItem {
                 _ => None,
             },
             is_saved: item.is_saved,
+            plain_differs: plain_text_of(&item.representations).is_some_and(|text| {
+                item.representations
+                    .iter()
+                    .any(|rep| rep.item_index != text.item_index || !is_plain_text(&rep.uti))
+            }),
             width: card_width(item),
             away,
         }
@@ -282,6 +290,31 @@ pub(crate) fn card_width(item: &ClipItem) -> CardWidth {
         // A picture keeps its shape, and the shelf does not get taller.
         grows: item.kind != ContentKind::Image,
     }
+}
+
+const PLAIN_TEXT: [&str; 5] = [
+    "public.utf8-plain-text",
+    "public.plain-text",
+    "public.text",
+    "public.utf16-plain-text",
+    "public.utf16-external-plain-text",
+];
+/// Addresses that read as text when there is nothing better.
+const ADDRESS: [&str; 2] = ["public.url", "public.file-url"];
+
+fn is_plain_text(uti: &str) -> bool {
+    PLAIN_TEXT.contains(&uti)
+}
+
+/// The representation that reads as text, preferring real text over an address.
+pub(crate) fn plain_text_of<'a>(
+    reps: impl IntoIterator<Item = &'a RepresentationMeta>,
+) -> Option<&'a RepresentationMeta> {
+    let rank = |uti: &str| PLAIN_TEXT.iter().chain(&ADDRESS).position(|u| *u == uti);
+    reps.into_iter()
+        .filter_map(|rep| Some((rank(&rep.uti)?, rep)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, rep)| rep)
 }
 
 /// Whether `text` is short enough to be set larger.

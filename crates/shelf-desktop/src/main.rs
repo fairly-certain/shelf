@@ -12,6 +12,7 @@ mod capture;
 mod desktop;
 mod fixtures;
 mod list;
+mod menu;
 mod model;
 mod notice;
 mod pictures;
@@ -80,6 +81,7 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
         .on_clipboard_change(|s: &mut ShelfState, _tx| s.on_clipboard_change())
         .on_key_capture(ShelfState::handle_key_capture)
         .on_modifiers(ui::on_modifiers)
+        .on_popup_menu(ShelfState::draw_menu)
         .on_focus(ShelfState::handle_focus_change)
         .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
         .on_active_trim(|s: &mut ShelfState, _tx| s.trim_memory(false))
@@ -96,7 +98,8 @@ fn main() {
 
     let mut spec = spec();
     if rune::is_headless() {
-        app(spec).run();
+        // The system draws menus outside the window, where a snapshot cannot see them.
+        app(spec).in_window_popup_menus(true).run();
         return;
     }
     #[cfg(target_os = "linux")]
