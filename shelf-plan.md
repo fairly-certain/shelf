@@ -161,12 +161,13 @@ Any local agent on the machine should be able to inspect recent copies, pull a c
 - Built, signed (`Apple Development`), verified (`codesign --verify --deep --strict`), and installed `/Applications/Shelf.app` (`53 MB` bundle including embedded `shelf` CLI) and `~/.local/bin/shelf` (`5.0 MB`).
 - **Measured live outcome**: `13.75 ms` release first frame (`0` over 60 fps budget), `28 MB` idle / `35 MB` open `phys_footprint` (`0.0%` CPU, `~7–9×` below Paste's `252 MB`), `0600` `shelf.sock` active, zero crash logs, and `44 / 44` workspace tests green.
 
-### Phase 6: Linux Desktop Support — Next
-- Add `shelf-platform` Linux adapter (Wayland `ext_data_control_v1`/`zwlr_data_control_manager_v1` + X11 `XFixes`, `.desktop` app icons, active display geometry) and `scripts/install-linux.sh`.
-- Add `make qa-remote` using Fairly Certain's Boat sandbox runner (`boat-desktop-qa.py`).
-- **Testable outcome**: `make qa-remote` passes Linux Rune UI smoke tests, and `shelf` CLI/MCP + live clipboard capture work on `ssh maybe`.
+### Phase 6: Linux Desktop Support (Done — `192d9a5`, `aea7691`)
+- Implemented pure-safe `crates/shelf-platform/src/linux/` (`mime.rs`, `process.rs`, `clipboard.rs`, `workspace.rs`, `inject.rs`, `display.rs`): Wayland (`wl-paste`/`wl-copy`) and X11 (`xclip`) clipboard with MIME <-> canonical UTI mapping, concealed password-manager filtering (`x-kde-passwordManagerHint`), loop-free internal fingerprinting, bounded timeouts/reads, Hyprland/X11 active-app + PNG icon lookup, `wtype`/`xdotool`/`ydotool` auto-paste with copy-only fallback, and `xrandr` display geometry.
+- Wired `LinuxClipboard`, `LinuxWorkspace`, `LinuxPasteInjector`, `LinuxDisplayGeometry`, Wayland `WindowBackdrop::Blur`, and `App::global_shortcut_named("ctrl+shift+b", "toggle-shelf", ...)` across `shelf-cli` and `shelf-desktop`.
+- Added `scripts/install-linux.sh` (atomic `~/.local/bin/shelf-desktop`, `~/.local/bin/shelf`, desktop entry, `/opt/amdgpu` system-Mesa guard) and `scripts/qa-linux-smoke.py` + `make qa-linux` / `make qa-remote`.
+- Created private remote `git@github.com:fairly-certain/shelf.git`, synced to `ssh maybe` (`~/Development/fairly-certain/shelf`), and verified `make check` (`0` clippy warnings, `46 / 46` tests), `7 / 7` headless Rune Vulkan scenes (`7.1–13.7 ms`), `shelf` CLI/MCP, and live `Xvfb + xclip` clipboard round-trips.
 
-### Phase 7: Sovereign E2EE Cross-Device Sync (`crates/shelf-sync`)
+### Phase 7: Sovereign E2EE Cross-Device Sync (`crates/shelf-sync`) — Next
 - Implement opt-in `shelf-sync` over `iroh` + `postcard` + hardware-bound device custody (`P-256` / `Ed25519` pairing via `shelf://pair?...` or shared Fairly Certain device identity).
 - Sync `sync_ops` metadata + compact thumbnails eagerly; pull heavy full-res blobs lazily on demand (`BlobOffer`/`BlobRequest`); keep `is_local_only` items strictly off the wire.
 - **Testable outcome**: Live Mac ↔ Linux bidirectional sync test verifies sub-second text/agent-snippet hand-off, lazy image pull, offline catch-up via HLC op-log, and zero leakage of local-only items.
@@ -180,5 +181,5 @@ Any local agent on the machine should be able to inspect recent copies, pull a c
 
 ## 6. What's Next
 
-1. Test `/Applications/Shelf.app` live on macOS (`⌘⇧B` toggle, instant search across 23,095 migrated clips, `↩` paste-back, `Space` preview, `⌘,` settings + Launch at Login).
-2. Proceed to **Phase 6** (Linux desktop support + Boat QA on `ssh maybe`) or refine any macOS UX details (e.g. custom app icon, drag-out, hotkey customisation) first.
+1. Proceed to **Phase 7** (`crates/shelf-sync`: sovereign E2EE P2P sync over Iroh + hardware-bound device custody + lazy blob transfer between Mac and Linux).
+2. Then **Phase 8** (`mobile/ffi` UniFFI + iOS SwiftUI + Android Kotlin companions).
