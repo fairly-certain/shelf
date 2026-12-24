@@ -186,8 +186,7 @@ impl ClipboardBackend for LinuxClipboard {
             return Ok(ClipboardSnapshot {
                 change_count: count,
                 items: Vec::new(),
-                source_app: None,
-                is_internal: false,
+                ..ClipboardSnapshot::default()
             });
         }
 
@@ -204,7 +203,8 @@ impl ClipboardBackend for LinuxClipboard {
                     bytes: Vec::new(),
                 }]],
                 source_app: LinuxWorkspace.frontmost_app(),
-                is_internal: false,
+                is_concealed: true,
+                ..ClipboardSnapshot::default()
             });
         }
 
@@ -285,6 +285,7 @@ impl ClipboardBackend for LinuxClipboard {
             items,
             source_app: LinuxWorkspace.frontmost_app(),
             is_internal: has_internal_mime || matches_internal,
+            ..ClipboardSnapshot::default()
         })
     }
 

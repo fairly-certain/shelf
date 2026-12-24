@@ -17,6 +17,7 @@ use shelf_protocol::{ContentKind, DeviceId};
 use shelf_store::{ShelfStore, StoreConfig, default_data_dir};
 
 fn main() -> ExitCode {
+    shelf_platform::run_helper_if_requested();
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {

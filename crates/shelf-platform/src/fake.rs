@@ -2,22 +2,28 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::PlatformError;
 use crate::traits::{
     ActiveAppBackend, ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
-    DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, PasteInjectorBackend, PasteOutcome,
-    SHELF_INTERNAL_UTI, ShelfBounds,
+    DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, MissingRepresentation,
+    PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI, ShelfBounds, is_concealed_uti,
+    split_repeated_types,
 };
 
 #[derive(Debug)]
 struct FakeState {
     change_count: i64,
     items: Vec<Vec<ClipboardRepresentation>>,
-    is_internal: bool,
+    missing: Vec<MissingRepresentation>,
+    /// Reads that still see an empty clipboard before `items` appears.
+    empty_reads: u32,
+    read_delay: Duration,
     frontmost_app: Option<ActiveAppInfo>,
     last_activated_pid: Option<i32>,
     has_accessibility: bool,
+    secure_input: bool,
     paste_count: u64,
     bounds: ShelfBounds,
 }
@@ -27,7 +33,9 @@ impl Default for FakeState {
         Self {
             change_count: 1,
             items: Vec::new(),
-            is_internal: false,
+            missing: Vec::new(),
+            empty_reads: 0,
+            read_delay: Duration::ZERO,
             frontmost_app: Some(ActiveAppInfo {
                 bundle_id: "dev.zed.Zed".to_owned(),
                 name: "Zed".to_owned(),
@@ -36,6 +44,7 @@ impl Default for FakeState {
             }),
             last_activated_pid: None,
             has_accessibility: true,
+            secure_input: false,
             paste_count: 0,
             bounds: ShelfBounds {
                 x: 0.0,
@@ -61,18 +70,78 @@ impl FakePlatform {
         Self::default()
     }
 
-    /// Simulates a user copying `reps` inside `source_app` on the OS clipboard.
+    /// Simulates a user copying one item, `reps`, inside `source_app`.
     pub fn simulate_user_copy(
         &self,
         reps: Vec<ClipboardRepresentation>,
         source_app: Option<ActiveAppInfo>,
     ) -> i64 {
+        self.simulate_user_copy_items(vec![reps], source_app)
+    }
+
+    /// Simulates a user copying several items at once, such as three files in Finder.
+    ///
+    /// As on macOS, a copy carrying a concealed or internal marker is read back as type names with
+    /// no bytes.
+    pub fn simulate_user_copy_items(
+        &self,
+        items: Vec<Vec<ClipboardRepresentation>>,
+        source_app: Option<ActiveAppInfo>,
+    ) -> i64 {
         let mut st = self.lock();
-        st.change_count += 1;
-        st.is_internal = reps.iter().any(|r| r.uti == SHELF_INTERNAL_UTI);
-        st.items = vec![reps];
         st.frontmost_app = source_app;
-        st.change_count
+        st.replace(items)
+    }
+
+    /// Simulates a copy where some types could not be read. Each entry of `missing` names a type
+    /// that is not in `items`, but was on the clipboard at that item index.
+    pub fn simulate_partial_copy(
+        &self,
+        items: Vec<Vec<ClipboardRepresentation>>,
+        missing: Vec<MissingRepresentation>,
+        source_app: Option<ActiveAppInfo>,
+    ) -> i64 {
+        let mut st = self.lock();
+        st.frontmost_app = source_app;
+        let count = st.replace(items);
+        st.missing = missing;
+        count
+    }
+
+    /// Simulates an app that clears the clipboard, which moves the change count, and writes later,
+    /// which does not. The next `empty_reads` snapshots find nothing, then `items` appears.
+    pub fn simulate_clear_then_write(
+        &self,
+        items: Vec<Vec<ClipboardRepresentation>>,
+        source_app: Option<ActiveAppInfo>,
+        empty_reads: u32,
+    ) -> i64 {
+        let mut st = self.lock();
+        st.frontmost_app = source_app;
+        let count = st.replace(items);
+        st.empty_reads = empty_reads;
+        count
+    }
+
+    /// Makes every later `read_snapshot` block for `delay`, like a slow source app.
+    pub fn set_read_delay(&self, delay: Duration) {
+        self.lock().read_delay = delay;
+    }
+
+    /// Changes which app is in front.
+    pub fn set_frontmost_app(&self, app: Option<ActiveAppInfo>) {
+        self.lock().frontmost_app = app;
+    }
+
+    /// Configures whether a password field, or similar, has the keyboard.
+    pub fn set_secure_input(&self, on: bool) {
+        self.lock().secure_input = on;
+    }
+
+    /// What is on the clipboard, bytes included, as a receiving app would find it.
+    #[must_use]
+    pub fn clipboard_items(&self) -> Vec<Vec<ClipboardRepresentation>> {
+        self.lock().items.clone()
     }
 
     /// Configures whether simulated Accessibility permission is granted.
@@ -104,19 +173,57 @@ impl FakePlatform {
     }
 }
 
+impl FakeState {
+    fn replace(&mut self, items: Vec<Vec<ClipboardRepresentation>>) -> i64 {
+        self.change_count += 1;
+        self.items = items;
+        self.missing.clear();
+        self.empty_reads = 0;
+        self.change_count
+    }
+
+    fn snapshot(&mut self) -> ClipboardSnapshot {
+        let mut snap = ClipboardSnapshot {
+            change_count: self.change_count,
+            source_app: self.frontmost_app.clone(),
+            ..ClipboardSnapshot::default()
+        };
+        if self.empty_reads > 0 {
+            self.empty_reads -= 1;
+            return snap;
+        }
+        snap.items.clone_from(&self.items);
+        snap.missing.clone_from(&self.missing);
+        let utis = snap.all_utis();
+        let is_internal = utis.contains(&SHELF_INTERNAL_UTI);
+        let is_concealed = utis.into_iter().any(is_concealed_uti);
+        if is_internal || is_concealed {
+            for rep in snap.items.iter_mut().flatten() {
+                rep.bytes.clear();
+            }
+        }
+        snap.is_internal = is_internal;
+        snap.is_concealed = is_concealed;
+        snap
+    }
+}
+
 impl ClipboardBackend for FakePlatform {
     fn change_count(&self) -> Result<i64, PlatformError> {
         Ok(self.lock().change_count)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(time): simulates a source app that is slow to answer"
+    )]
     fn read_snapshot(&self) -> Result<ClipboardSnapshot, PlatformError> {
-        let st = self.lock();
-        Ok(ClipboardSnapshot {
-            change_count: st.change_count,
-            items: st.items.clone(),
-            source_app: st.frontmost_app.clone(),
-            is_internal: st.is_internal,
-        })
+        let delay = self.lock().read_delay;
+        if !delay.is_zero() {
+            // Outside the lock, so a newer copy can land meanwhile, as it can for real.
+            std::thread::sleep(delay);
+        }
+        Ok(self.lock().snapshot())
     }
 
     fn write_representations(
@@ -124,18 +231,32 @@ impl ClipboardBackend for FakePlatform {
         reps: &[ClipboardRepresentation],
         mark_internal: bool,
     ) -> Result<i64, PlatformError> {
-        let mut st = self.lock();
-        st.change_count += 1;
-        let mut stored = reps.to_vec();
-        if mark_internal && !stored.iter().any(|r| r.uti == SHELF_INTERNAL_UTI) {
-            stored.push(ClipboardRepresentation {
+        self.write_items(&[reps.to_vec()], mark_internal)
+    }
+
+    fn write_items(
+        &self,
+        items: &[Vec<ClipboardRepresentation>],
+        mark_internal: bool,
+    ) -> Result<i64, PlatformError> {
+        let slices: Vec<&[ClipboardRepresentation]> = items.iter().map(Vec::as_slice).collect();
+        let mut stored: Vec<Vec<ClipboardRepresentation>> = split_repeated_types(&slices)
+            .into_iter()
+            .map(|item| item.into_iter().cloned().collect())
+            .collect();
+        let marked = stored.iter().flatten().any(|r| r.uti == SHELF_INTERNAL_UTI);
+        let Some(first) = stored.first_mut() else {
+            return Err(PlatformError::InvalidData(
+                "nothing to write to the clipboard".into(),
+            ));
+        };
+        if mark_internal && !marked {
+            first.push(ClipboardRepresentation {
                 uti: SHELF_INTERNAL_UTI.to_owned(),
                 bytes: Vec::new(),
             });
         }
-        st.is_internal = mark_internal;
-        st.items = vec![stored];
-        Ok(st.change_count)
+        Ok(self.lock().replace(stored))
     }
 }
 
@@ -161,7 +282,11 @@ impl PasteInjectorBackend for FakePlatform {
             return Ok(PasteOutcome::CopiedOnlyNoAccessibility);
         }
         st.paste_count += 1;
-        Ok(PasteOutcome::Pasted)
+        Ok(if st.secure_input {
+            PasteOutcome::PastedDuringSecureInput
+        } else {
+            PasteOutcome::Pasted
+        })
     }
 }
 
@@ -175,14 +300,7 @@ impl DisplayGeometryBackend for FakePlatform {
 
 impl FilePreviewBackend for FakePlatform {
     fn inspect_file(&self, path: &Path) -> FileQuickInfo {
-        let meta = std::fs::metadata(path).ok();
-        FileQuickInfo {
-            path: path.to_string_lossy().into_owned(),
-            exists: meta.is_some(),
-            is_dir: meta.as_ref().is_some_and(std::fs::Metadata::is_dir),
-            byte_size: meta.as_ref().map(std::fs::Metadata::len),
-            thumb_png: None,
-        }
+        FileQuickInfo::from_metadata(path)
     }
 }
 
@@ -207,5 +325,48 @@ mod tests {
         fake.set_accessibility(true);
         assert_eq!(fake.send_paste_shortcut().unwrap(), PasteOutcome::Pasted);
         assert_eq!(fake.paste_count(), 1);
+    }
+
+    fn text(s: &str) -> ClipboardRepresentation {
+        ClipboardRepresentation {
+            uti: "public.utf8-plain-text".into(),
+            bytes: s.into(),
+        }
+    }
+
+    #[test]
+    fn several_items_stay_several_and_a_marked_copy_hides_its_bytes() {
+        let fake = FakePlatform::new();
+        let items = vec![vec![text("a")], vec![text("b")], vec![text("c")]];
+        fake.simulate_user_copy_items(items.clone(), None);
+        assert_eq!(fake.read_snapshot().unwrap().items, items);
+
+        fake.write_items(&items, true).unwrap();
+        assert_eq!(fake.clipboard_items().len(), 3);
+        assert_eq!(fake.clipboard_items()[2], items[2]);
+
+        fake.simulate_user_copy(
+            vec![
+                text("hunter2"),
+                ClipboardRepresentation {
+                    uti: "org.nspasteboard.ConcealedType".into(),
+                    bytes: Vec::new(),
+                },
+            ],
+            None,
+        );
+        let snap = fake.read_snapshot().unwrap();
+        assert!(snap.is_concealed && !snap.is_internal);
+        assert!(snap.items.iter().flatten().all(|r| r.bytes.is_empty()));
+    }
+
+    #[test]
+    fn a_cleared_clipboard_fills_in_without_a_new_change_count() {
+        let fake = FakePlatform::new();
+        let count = fake.simulate_clear_then_write(vec![vec![text("late")]], None, 2);
+        for expected in [0, 0, 1] {
+            let snap = fake.read_snapshot().unwrap();
+            assert_eq!((snap.change_count, snap.items.len()), (count, expected));
+        }
     }
 }

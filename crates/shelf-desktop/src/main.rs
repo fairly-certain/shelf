@@ -28,6 +28,7 @@ use crate::theme::{DEFAULT_WIDTH, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
 
 fn main() {
+    shelf_platform::run_helper_if_requested();
     let mut spec = AppSpec::new(
         "Shelf",
         (DEFAULT_WIDTH, SHELF_HEIGHT),

@@ -48,17 +48,7 @@ impl ActiveAppBackend for LinuxWorkspace {
 
 impl FilePreviewBackend for LinuxWorkspace {
     fn inspect_file(&self, path: &Path) -> FileQuickInfo {
-        let meta = std::fs::metadata(path).ok();
-        let exists = meta.is_some();
-        let is_dir = meta.as_ref().is_some_and(std::fs::Metadata::is_dir);
-        let byte_size = meta.as_ref().map(std::fs::Metadata::len);
-        FileQuickInfo {
-            path: path.to_string_lossy().into_owned(),
-            exists,
-            is_dir,
-            byte_size,
-            thumb_png: None,
-        }
+        FileQuickInfo::from_metadata(path)
     }
 }
 

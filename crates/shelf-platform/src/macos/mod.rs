@@ -2,7 +2,11 @@
 
 pub mod clipboard;
 pub mod display;
+pub(crate) mod helper;
+mod icon;
 pub mod inject;
+mod snapshot;
+mod wire;
 pub mod workspace;
 
 use std::path::Path;
@@ -52,11 +56,23 @@ impl ClipboardBackend for MacPlatform {
     ) -> Result<i64, PlatformError> {
         self.clipboard.write_representations(reps, mark_internal)
     }
+
+    fn write_items(
+        &self,
+        items: &[Vec<ClipboardRepresentation>],
+        mark_internal: bool,
+    ) -> Result<i64, PlatformError> {
+        self.clipboard.write_items(items, mark_internal)
+    }
 }
 
 impl ActiveAppBackend for MacPlatform {
     fn frontmost_app(&self) -> Option<ActiveAppInfo> {
         self.workspace.frontmost_app()
+    }
+
+    fn frontmost_pid(&self) -> Option<i32> {
+        self.workspace.frontmost_pid()
     }
 
     fn activate_pid(&self, pid: i32) -> Result<(), PlatformError> {

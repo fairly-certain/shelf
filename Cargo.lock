@@ -3643,6 +3643,7 @@ name = "shelf-platform"
 version = "0.1.0"
 dependencies = [
  "rune-objc",
+ "shelf-core",
  "thiserror 2.0.24",
 ]
 
