@@ -86,9 +86,15 @@ impl ShelfStore {
     #[must_use]
     pub fn missing_parts(&self, item: &ClipItem) -> Vec<MissingPart> {
         let mut missing: Vec<MissingPart> = Vec::new();
+        let seq = item_seq(&self.conn, &item.id.to_string()).ok().flatten();
+        // Another clip may have the same content here. It goes when that clip does.
+        let is_here = |hash| {
+            seq.is_some_and(|seq| has_ref(&self.conn, seq, hash).unwrap_or(false))
+                && self.blobs().has_blob(hash)
+        };
         for rep in &item.representations {
             let part = ContentPart::Blob(rep.blob_hash);
-            if !self.blobs().has_blob(rep.blob_hash) && missing.iter().all(|m| m.part != part) {
+            if !is_here(rep.blob_hash) && missing.iter().all(|m| m.part != part) {
                 missing.push(MissingPart {
                     part,
                     byte_size: Some(rep.byte_size),
@@ -262,7 +268,8 @@ impl ShelfStore {
 
     /// Opens the file one piece is collected in until it is complete, picking up what an earlier
     /// attempt left there. Every file the transfer will write is made here, while the clip is known
-    /// to be live: erasing the clip removes them, and what is still written then goes nowhere.
+    /// to be here: erasing it removes them, and what is still written then goes nowhere. A hidden
+    /// clip gets its content too, because undo may bring it back and sync does not ask twice.
     pub fn open_partial(&self, id: ItemId, part: ContentPart) -> Result<PartialAccess, StoreError> {
         let tag = match part {
             ContentPart::Blob(hash) => hash.to_hex(),
@@ -272,24 +279,24 @@ impl ShelfStore {
             .root_dir()
             .join(PARTIAL_DIR)
             .join(format!("{id}.{tag}.part"));
-        let opened = self.while_kept(id, || Partial::open(path, part))?;
-        Ok(match opened.transpose()? {
-            None => PartialAccess::Gone,
-            Some(None) => PartialAccess::Busy,
-            Some(Some(partial)) => PartialAccess::Open(Box::new(UnreadPartial(partial))),
+        let _lock = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        if item_seq(&self.conn, &id.to_string())?.is_none() {
+            return Ok(PartialAccess::Gone);
+        }
+        Ok(match Partial::open(path, part)? {
+            None => PartialAccess::Busy,
+            Some(partial) => PartialAccess::Open(Box::new(UnreadPartial(partial))),
         })
     }
 
     /// Makes a complete, verified piece visible. Returns `false`, and discards it, when the clip
-    /// was deleted here in the meantime.
+    /// was erased here in the meantime.
     pub fn publish(&self, id: ItemId, received: &Received) -> Result<bool, StoreError> {
         // Taking the write lock orders this against a delete in another process: either the delete
         // is seen here, or it runs afterwards and removes what is published now.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let mut landing = Landing::default();
-        let item = self
-            .get_item(id)?
-            .filter(|item| item.deleted_at_ms.is_none());
+        let item = self.get_item(id)?;
         let seq = item_seq(&tx, &id.to_string())?;
         let (Some(item), Some(seq)) = (item, seq) else {
             received.remove();
@@ -603,7 +610,7 @@ pub enum PartialAccess {
     Open(Box<UnreadPartial>),
     /// Another transfer of the same piece has it.
     Busy,
-    /// The clip was deleted here.
+    /// The clip was erased here.
     Gone,
 }
 

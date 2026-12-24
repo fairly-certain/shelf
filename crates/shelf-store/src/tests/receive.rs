@@ -11,7 +11,9 @@ use crate::{
     StoreError, Unavailable,
 };
 use shelf_core::{FakeClock, ParsedQuery};
-use shelf_protocol::{ClipItem, ContentHash, DeviceId, Hlc, ItemId, SyncOp, SyncOpKind};
+use shelf_protocol::{
+    ClipItem, ContentHash, DeviceId, Hlc, ItemId, ItemPresence, SyncOp, SyncOpKind,
+};
 
 const CANARY: &str = "zebrafinch-quartz-7731";
 
@@ -311,6 +313,63 @@ fn using_a_received_clip_does_not_make_it_a_capture_of_ours() {
         let announced = matches!(op.kind, SyncOpKind::InsertItem { .. });
         assert!(!announced, "{op:?}");
     }
+}
+
+/// A clip whose content never came says so, also while another clip happens to have the same content.
+#[test]
+fn deleting_my_copy_changes_nothing_about_the_other_machines_clip() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut other = open(dirs[0].path(), "linux");
+    let mut store = open(dirs[1].path(), "mac");
+    let picture = png(3);
+    let formats = [vec![rep("public.png", &picture)]];
+    let mine = capture(&mut store, &formats, None, &clock);
+    clock.advance(5_000);
+    let theirs = capture(&mut other, &formats, None, &clock);
+    // Stands for a picture too large to cross by itself.
+    let ops = other.sync_ops_since(0, 10).unwrap();
+    store
+        .apply_remote_sync_ops_batch(&ops, &[], &clock)
+        .unwrap();
+
+    let presence = |store: &ShelfStore| {
+        let item = store.get_item(theirs.id).unwrap().unwrap();
+        store.item_presence(&item)
+    };
+    let missing_bytes = picture.len() as u64;
+    assert_eq!(presence(&store), ItemPresence::Remote { missing_bytes });
+    erase(&mut store, mine.id, &clock);
+    assert_eq!(presence(&store), ItemPresence::Remote { missing_bytes });
+
+    // Fetched for that clip, it is that clip's to keep.
+    let mine = capture(&mut store, &formats, None, &clock);
+    assert_eq!(mine.id, theirs.id);
+    assert_eq!(presence(&store), ItemPresence::Here);
+}
+
+/// Undo must not cost a clip the text that was on its way, because sync does not come back for it.
+#[test]
+fn a_clip_hidden_while_its_content_arrives_still_gets_it() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut other = open(dirs[0].path(), "linux");
+    let mut store = open(dirs[1].path(), "mac");
+    let item = capture(&mut other, &[vec![text(CANARY)]], None, &clock);
+    let op = other.sync_ops_since(0, 10).unwrap().remove(0);
+    receive(&mut store, &op, &[], &clock);
+    store.hide_item(item.id, &clock).unwrap();
+
+    let part = ContentPart::Blob(item.representations[0].blob_hash);
+    let mut partial = open_partial(&store, item.id, part);
+    partial.append(CANARY.as_bytes()).unwrap();
+    let received = partial.finish().unwrap();
+    assert!(store.publish(item.id, &received).unwrap());
+    assert!(store.restore_item(item.id).unwrap());
+    assert_eq!(store.item_presence(&item), ItemPresence::Here);
+    store.hide_item(item.id, &clock).unwrap();
+    erase(&mut store, item.id, &clock);
+    assert_clean(dirs[1].path());
 }
 
 #[test]
