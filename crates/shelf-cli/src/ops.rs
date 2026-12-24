@@ -10,14 +10,15 @@ use shelf_core::{
 };
 use shelf_platform::{ClipboardBackend, ClipboardRepresentation, PasteInjectorBackend};
 use shelf_protocol::{
-    ClipItem, ContentKind, DeviceId, FileMeta, ImageMeta, ItemDetails, ItemId, RepresentationMeta,
+    ClipItem, ContentKind, DeviceId, FileMeta, ImageMeta, ItemDetails, ItemId, ItemPresence,
+    RepresentationMeta,
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreError,
     StoreStats, Unfinished, ingest::decode_text, ingest_clipboard_items,
 };
 
-use crate::content::{resolve_type, type_name};
+use crate::content::{FILE_URL, NotReady, for_clipboard, resolve_type, type_name};
 use crate::files;
 use crate::ipc::{ShelfNotifyEvent, notify_listener};
 
@@ -348,7 +349,16 @@ impl ShelfOps<'_> {
             )));
         };
         let (uti, mime) = (rep.uti.clone(), rep.mime.clone());
-        let bytes = self.blob(&item, rep)?;
+        let bytes = if uti == FILE_URL {
+            // Where the file is on this device, which the stored address may not be.
+            let mut items = self.for_clipboard(&item, false)?.into_iter().flatten();
+            let address = items.find(|rep| rep.uti == FILE_URL);
+            address.ok_or_else(|| not_here(&item))?.bytes
+        } else {
+            self.store
+                .content(item.id, rep.blob_hash)?
+                .ok_or_else(|| not_here(&item))?
+        };
         self.record(AgentAction::Get, Some(item.id), wanted);
         Ok(Content {
             item,
@@ -365,8 +375,12 @@ impl ShelfOps<'_> {
         let limit = self.store.load_agent_policy()?.max_inline_bytes;
         let text = match &content.item.details {
             // One line per copied file. A single format holds only one of them.
-            ItemDetails::File(files) if wanted.is_none() => {
-                let paths: Vec<&str> = files.entries.iter().map(|e| e.path.as_str()).collect();
+            ItemDetails::File(_) if wanted.is_none() => {
+                if self.store.item_presence(&content.item) != ItemPresence::Here {
+                    return Err(not_here(&content.item));
+                }
+                let paths = self.store.local_file_paths(&content.item);
+                let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
                 Some(paths.join("\n"))
             }
             _ if is_textual(&content.mime) => Some(decode_text(&content.uti, &content.bytes)),
@@ -505,35 +519,7 @@ impl ShelfOps<'_> {
         }
         let item = self.resolve_item(target, &policy)?;
 
-        let mut items: Vec<Vec<ClipboardRepresentation>> = Vec::new();
-        if plain_only {
-            let rep = item
-                .representations
-                .iter()
-                .find(|r| r.mime.starts_with("text/plain"))
-                .ok_or_else(|| not_found(format!("clip {} has no plain text", item.id)))?;
-            items.push(vec![ClipboardRepresentation {
-                uti: "public.utf8-plain-text".to_owned(),
-                bytes: decode_text(&rep.uti, &self.blob(&item, rep)?).into_bytes(),
-            }]);
-        } else {
-            let mut last_index = None;
-            for rep in &item.representations {
-                let live = ClipboardRepresentation {
-                    uti: rep.uti.clone(),
-                    bytes: self.blob(&item, rep)?,
-                };
-                match items.last_mut() {
-                    Some(group) if last_index == Some(rep.item_index) => group.push(live),
-                    _ => items.push(vec![live]),
-                }
-                last_index = Some(rep.item_index);
-            }
-            if items.is_empty() {
-                return Err(not_found(format!("clip {} has no content", item.id)));
-            }
-        }
-
+        let items = self.for_clipboard(&item, plain_only)?;
         let representations_written = items.iter().map(Vec::len).sum();
         let change_count = self.clipboard.write_items(&items, true)?;
         self.record(
@@ -669,12 +655,15 @@ impl ShelfOps<'_> {
         );
     }
 
-    fn blob(&self, item: &ClipItem, rep: &RepresentationMeta) -> Result<Vec<u8>, CmdError> {
-        self.store.blobs().get_blob(rep.blob_hash)?.ok_or_else(|| {
-            not_found(format!(
-                "that clip's content ({}, {} bytes) is not on this device; `shelf sync fetch {}` asks the others for it",
-                type_name(&rep.uti), rep.byte_size, item.id
-            ))
+    fn for_clipboard(
+        &self,
+        item: &ClipItem,
+        plain_only: bool,
+    ) -> Result<Vec<Vec<ClipboardRepresentation>>, CmdError> {
+        for_clipboard(self.store, item, plain_only).map_err(|why| match why {
+            NotReady::NotHere => not_here(item),
+            NotReady::NoPlainText => not_found(format!("clip {} has no plain text", item.id)),
+            NotReady::Store(err) => err.into(),
         })
     }
 
@@ -819,6 +808,13 @@ fn not_found(message: impl Into<String>) -> CmdError {
     CmdError::new(WireErrorCode::NotFound, message)
 }
 
+fn not_here(item: &ClipItem) -> CmdError {
+    not_found(format!(
+        "that clip's content is not on this device; `shelf sync fetch {}` asks the others for it",
+        item.id
+    ))
+}
+
 fn denied(message: impl Into<String>) -> CmdError {
     CmdError::new(WireErrorCode::PolicyDenied, message)
 }
@@ -879,7 +875,8 @@ pub(crate) mod tests {
     use crate::content::representations;
     use shelf_core::FakeClock;
     use shelf_platform::{ActiveAppInfo, ClipboardSnapshot, FakePlatform, PlatformError};
-    use shelf_store::StoreConfig;
+    use shelf_protocol::{Hlc, SyncOp, SyncOpKind};
+    use shelf_store::{ContentPart, PartialAccess, StoreConfig};
 
     /// A throwaway store and pretend clipboard.
     pub(crate) struct Bench {
@@ -919,23 +916,84 @@ pub(crate) mod tests {
         }
 
         /// Stores text the way a capture would.
-        fn capture(&mut self, text: &str, options: &IngestOptions) {
+        fn capture(&mut self, text: &str, options: &IngestOptions) -> ClipItem {
+            self.capture_item(&[("public.utf8-plain-text", text)], options)
+        }
+
+        fn capture_item(&mut self, reps: &[(&str, &str)], options: &IngestOptions) -> ClipItem {
             self.clock.advance(1_000);
-            let rep = RawRepresentation {
-                uti: "public.utf8-plain-text".into(),
-                bytes: text.as_bytes().to_vec(),
-            };
-            let _ = ingest_clipboard_items(
+            let reps = reps.iter().map(|(uti, bytes)| RawRepresentation {
+                uti: (*uti).to_owned(),
+                bytes: bytes.as_bytes().to_vec(),
+            });
+            let outcome = ingest_clipboard_items(
                 &mut self.store,
-                &[vec![rep]],
+                &[reps.collect()],
                 None,
                 &PrivacyPolicy::default(),
                 &DeviceId::new("mac-test"),
                 &self.clock,
                 options,
-            )
-            .unwrap();
+            );
+            match outcome.unwrap() {
+                IngestOutcome::Stored { item, .. } => *item,
+                other => panic!("not stored: {other:?}"),
+            }
         }
+
+        /// Hears of `item` from the device it was copied on, which sends only `content` along.
+        fn receive(&mut self, item: ClipItem, content: &[&str]) {
+            let content: Vec<_> = content
+                .iter()
+                .map(|bytes| self.store.blobs().stage_blob(bytes.as_bytes()).unwrap())
+                .collect();
+            let device_id = DeviceId::new("linux:0123456789abcdef");
+            let item = ClipItem {
+                origin_device: device_id.clone(),
+                ..item
+            };
+            let op = SyncOp {
+                op_id: ItemId::from_unix_ms(1, [9; 10]),
+                hlc: Hlc {
+                    wall_ms: item.updated_at_ms,
+                    counter: 0,
+                    device_id,
+                },
+                item_id: item.id,
+                kind: SyncOpKind::InsertItem {
+                    item: Box::new(item),
+                },
+            };
+            self.store
+                .apply_remote_sync_ops_batch(&[(1, op)], &content, &self.clock)
+                .unwrap();
+        }
+
+        /// The first item on the pretend clipboard, format by format.
+        fn pasted(&self) -> Vec<(String, String)> {
+            let items = self.fake.read_snapshot().unwrap().items;
+            let reps = items.into_iter().next().unwrap_or_default().into_iter();
+            reps.map(|rep| (rep.uti, String::from_utf8(rep.bytes).unwrap()))
+                .collect()
+        }
+    }
+
+    fn assert_not_here(bench: &mut Bench, id: &str, types: &[Option<&str>]) {
+        let before = bench.fake.change_count().unwrap();
+        let mut ops = bench.ops("codex");
+        for wanted in types {
+            let errors = [
+                ops.get(id, *wanted).map(drop),
+                ops.read(id, *wanted).map(drop),
+                ops.copy(id, false).map(drop),
+            ];
+            for done in errors {
+                let err = done.unwrap_err();
+                assert_eq!(err.exit_code(), 3);
+                assert!(err.message.contains(&format!("`shelf sync fetch {id}`")));
+            }
+        }
+        assert_eq!(bench.fake.change_count().unwrap(), before);
     }
 
     fn offer(bytes: &[u8], title: Option<&str>) -> Offer {
@@ -1151,6 +1209,65 @@ pub(crate) mod tests {
             assert!(err.message.contains(&format!("`shelf sync fetch {id}`")));
         }
         assert_eq!(bench.fake.change_count().unwrap(), 1);
+    }
+
+    /// Two clips can hold the same bytes, and one of them may be hidden from agents.
+    #[test]
+    fn a_clip_is_never_read_through_another_one_with_the_same_content() {
+        let (mut far, mut bench) = (Bench::new(), Bench::new());
+        let private = IngestOptions {
+            force_local_only: true,
+            ..Default::default()
+        };
+        bench.capture("same words", &private);
+        far.clock.advance(1);
+        let item = far.capture("same words", &IngestOptions::default());
+        let id = item.id.to_string();
+        bench.receive(item, &[]);
+        assert_not_here(&mut bench, &id, &[None, Some("text/plain")]);
+        let plain = bench.ops("codex").copy(&id, true);
+        assert_eq!(plain.unwrap_err().exit_code(), 3);
+    }
+
+    /// The path of a file copied on another device leads nowhere here, or to a different file.
+    #[test]
+    fn a_file_from_another_device_is_the_fetched_one_or_nothing() {
+        let (url, name) = ("file:///home/ana/a%20report.txt", "a report.txt");
+        let formats = [("public.file-url", url), ("public.utf8-plain-text", name)];
+        let (mut far, mut bench) = (Bench::new(), Bench::new());
+        let item = far.capture_item(&formats, &IngestOptions::default());
+        let (id, short) = (item.id, item.id.to_string());
+        bench.receive(item, &[url, name]);
+        assert_not_here(&mut bench, &short, &[None]);
+        let address = Some("public.file-url");
+        let read = bench.ops("codex").read(&short, address);
+        assert_eq!(read.unwrap_err().exit_code(), 3);
+
+        let part = ContentPart::File(0);
+        let PartialAccess::Open(partial) = bench.store.open_partial(id, part).unwrap() else {
+            panic!("the transfer could not start")
+        };
+        let mut partial = partial.read().unwrap();
+        partial.append(b"the report").unwrap();
+        assert!(bench.store.publish(id, &partial.finish().unwrap()).unwrap());
+        let item = bench.store.get_item(id).unwrap().unwrap();
+        let [landed] = &bench.store.local_file_paths(&item)[..] else {
+            panic!("it did not land")
+        };
+
+        bench.ops("codex").copy(&short, false).unwrap();
+        let pasted = bench.pasted();
+        assert_eq!(pasted[0].0, "public.file-url");
+        let there = std::fs::canonicalize(landed).unwrap();
+        let there = there.to_string_lossy().replace(' ', "%20");
+        assert!(pasted[0].1.ends_with(&there), "{pasted:?}");
+        let mut ops = bench.ops("codex");
+        let got = ops.get(&short, None).unwrap().text;
+        assert_eq!(got.as_deref(), landed.to_str());
+        assert_eq!(
+            ops.read(&short, address).unwrap().bytes,
+            pasted[0].1.as_bytes()
+        );
     }
 
     #[test]

@@ -1,11 +1,18 @@
-//! What a payload is: file signatures, MIME types and Apple type identifiers (UTIs).
+//! What a payload is: file signatures, MIME types and Apple type identifiers (UTIs). And what a
+//! stored clip puts on this device's clipboard, for the app and the commands alike.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use shelf_core::WireErrorCode;
-use shelf_store::RawRepresentation;
+use shelf_platform::{ClipboardRepresentation, SHELF_INTERNAL_UTI};
+use shelf_protocol::{ClipItem, ItemDetails, ItemPresence, RepresentationMeta};
+use shelf_store::{RawRepresentation, ShelfStore, StoreError, ingest::decode_text};
 
 use crate::ops::CmdError;
 
 const PLAIN_TEXT: &str = "public.utf8-plain-text";
+pub(crate) const FILE_URL: &str = "public.file-url";
 const UTF16_TEXT: &str = "public.utf16-plain-text";
 const BINARY: &str = "public.data";
 
@@ -31,6 +38,16 @@ const TYPES: &[(&str, &str, &str)] = &[
     ("public.file-url", "text/uri-list", "txt"),
     (BINARY, "application/octet-stream", "bin"),
 ];
+
+const PLAIN_TEXTS: [&str; 5] = [
+    PLAIN_TEXT,
+    "public.plain-text",
+    "public.text",
+    UTF16_TEXT,
+    "public.utf16-external-plain-text",
+];
+/// Addresses that read as text when there is nothing better.
+const ADDRESSES: [&str; 2] = ["public.url", FILE_URL];
 
 /// Text formats a file name is trusted for. Their bytes look like any other text.
 const TEXT_BY_NAME: &[(&str, &str)] = &[
@@ -170,6 +187,150 @@ pub fn representations(
     let mut out = vec![RawRepresentation { uti, bytes }];
     out.extend(plain);
     Ok(out)
+}
+
+#[must_use]
+pub fn is_plain_text(uti: &str) -> bool {
+    PLAIN_TEXTS.contains(&uti)
+}
+
+/// The representation that reads as text, preferring real text over an address.
+pub fn plain_text_of<'a>(
+    reps: impl IntoIterator<Item = &'a RepresentationMeta>,
+) -> Option<&'a RepresentationMeta> {
+    let rank = |uti: &str| {
+        let mut known = PLAIN_TEXTS.iter().chain(&ADDRESSES);
+        known.position(|u| *u == uti)
+    };
+    reps.into_iter()
+        .filter_map(|rep| Some((rank(&rep.uti)?, rep)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, rep)| rep)
+}
+
+/// Why a clip cannot go on the clipboard.
+#[derive(Debug)]
+pub enum NotReady {
+    /// Some of it is not on this device.
+    NotHere,
+    NoPlainText,
+    Store(StoreError),
+}
+
+impl From<StoreError> for NotReady {
+    fn from(err: StoreError) -> Self {
+        Self::Store(err)
+    }
+}
+
+/// What `item` puts on this device's clipboard. Each inner list is one pasteboard item, in the
+/// order it was copied. Files copied on another device are the ones fetched from it: their own
+/// paths mean nothing here, or name a different file.
+pub fn for_clipboard(
+    store: &ShelfStore,
+    item: &ClipItem,
+    plain_only: bool,
+) -> Result<Vec<Vec<ClipboardRepresentation>>, NotReady> {
+    let mut by_item: BTreeMap<u32, Vec<&RepresentationMeta>> = BTreeMap::new();
+    for rep in &item.representations {
+        by_item.entry(rep.item_index).or_default().push(rep);
+    }
+    let fetched = fetched_files(store, item);
+    let read = |rep: &RepresentationMeta| {
+        store
+            .content(item.id, rep.blob_hash)?
+            .ok_or(NotReady::NotHere)
+    };
+    if plain_only {
+        let texts: Vec<&RepresentationMeta> = by_item
+            .values()
+            .filter_map(|reps| plain_text_of(reps.iter().copied()))
+            .collect();
+        if texts.is_empty() {
+            return Err(NotReady::NoPlainText);
+        }
+        let lines: Vec<String> = match fetched {
+            Some(paths) if texts.iter().any(|rep| rep.uti == FILE_URL) => {
+                paths?.iter().map(|path| file_url(path)).collect()
+            }
+            _ => texts
+                .into_iter()
+                .map(|rep| Ok(decode_text(&rep.uti, &read(rep)?)))
+                .collect::<Result<_, NotReady>>()?,
+        };
+        return Ok(vec![vec![ClipboardRepresentation {
+            uti: PLAIN_TEXT.to_owned(),
+            bytes: lines.join("\n").into_bytes(),
+        }]]);
+    }
+    if let Some(paths) = fetched {
+        return Ok(paths?.iter().map(|path| fetched_file(path)).collect());
+    }
+    let mut items = Vec::with_capacity(by_item.len());
+    for reps in by_item.into_values() {
+        let out = reps
+            .into_iter()
+            .filter(|rep| rep.uti != SHELF_INTERNAL_UTI)
+            .map(|rep| {
+                Ok(ClipboardRepresentation {
+                    uti: rep.uti.clone(),
+                    bytes: read(rep)?,
+                })
+            })
+            .collect::<Result<Vec<_>, NotReady>>()?;
+        if !out.is_empty() {
+            items.push(out);
+        }
+    }
+    if items.is_empty() {
+        return Err(NotReady::NotHere);
+    }
+    Ok(items)
+}
+
+/// Where the files of a clip from another device are on this one. `None` when the clip has no files
+/// or its own paths are right here.
+fn fetched_files(store: &ShelfStore, item: &ClipItem) -> Option<Result<Vec<PathBuf>, NotReady>> {
+    let ItemDetails::File(meta) = &item.details else {
+        return None;
+    };
+    let here = store.local_file_paths(item);
+    let own = meta.entries.iter().map(|entry| Path::new(&entry.path));
+    if here.iter().map(PathBuf::as_path).eq(own) {
+        return None;
+    }
+    Some(if store.item_presence(item) == ItemPresence::Here {
+        Ok(here)
+    } else {
+        Err(NotReady::NotHere)
+    })
+}
+
+/// One pasteboard item for a file that was fetched from another device.
+fn fetched_file(path: &Path) -> Vec<ClipboardRepresentation> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    vec![
+        ClipboardRepresentation {
+            uti: FILE_URL.to_owned(),
+            bytes: file_url(path).into_bytes(),
+        },
+        ClipboardRepresentation {
+            uti: PLAIN_TEXT.to_owned(),
+            bytes: name.into_owned().into_bytes(),
+        },
+    ]
+}
+
+fn file_url(path: &Path) -> String {
+    let mut url = "file://".to_owned();
+    for byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(byte) {
+            url.push(char::from(*byte));
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
 }
 
 #[cfg(test)]

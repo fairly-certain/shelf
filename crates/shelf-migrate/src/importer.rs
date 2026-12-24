@@ -262,7 +262,7 @@ pub fn repair_missing_image_thumbs(
             skipped += 1;
             continue;
         };
-        let Some(raw) = store.blobs().get_blob(rep.blob_hash)? else {
+        let Some(raw) = store.content(item.id, rep.blob_hash)? else {
             skipped += 1;
             continue;
         };

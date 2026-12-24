@@ -751,7 +751,7 @@ fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
         .representations
         .iter()
         .map(|rep| {
-            let bytes = other.store.blobs().get_blob(rep.blob_hash);
+            let bytes = other.store.content(item.id, rep.blob_hash);
             far.store
                 .blobs()
                 .stage_blob(&bytes.unwrap().unwrap())

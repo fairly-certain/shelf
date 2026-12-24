@@ -290,7 +290,7 @@ async fn a_40_mib_picture_waits_to_be_asked_for_then_arrives_byte_identical() {
     let store = linux.store();
     assert_eq!(store.item_presence(&item), ItemPresence::Here);
     let hash = item.representations[0].blob_hash;
-    assert!(store.blobs().get_blob(hash).unwrap().unwrap() == tiff);
+    assert!(store.content(id, hash).unwrap().unwrap() == tiff);
     assert_eq!(linux.partial_bytes(), 0);
 }
 
