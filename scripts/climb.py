@@ -265,12 +265,13 @@ def wakeups(pid: int) -> int:
     """Times the process has woken since it started."""
     if sys.platform == "darwin":
         # Each wake is a context switch. `idlew` counts only those that woke a whole core.
-        out = call("top", "-l", "1", "-pid", pid, "-stats", "pid,csw")
-        rows = [line.split() for line in out.splitlines()]
-        counts = [row[1] for row in rows if row[:1] == [str(pid)]]
-        if not counts:
-            raise SystemExit(f"no process {pid}")
-        return int(counts[0].rstrip("+-"))
+        for _ in range(10):
+            out = call("top", "-l", "1", "-pid", pid, "-stats", "pid,csw")
+            for row in (line.split() for line in out.splitlines()):
+                if row[:1] == [str(pid)]:
+                    return int(row[1].rstrip("+-"))
+            # A busy Mac's `top` sometimes leaves out the only row it was asked for.
+        raise SystemExit(f"no process {pid}")
     total = 0
     for task in pathlib.Path(f"/proc/{pid}/task").iterdir():
         for line in (task / "status").read_text().splitlines():
