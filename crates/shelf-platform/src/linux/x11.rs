@@ -11,8 +11,8 @@ use rune_x11::xproto::{AtomEnum, ClientMessageEvent, EventMask};
 const PROPERTY_LIMIT: u32 = 4096;
 
 pub(crate) struct X11 {
-    conn: XcbConn,
-    root: u32,
+    pub(super) conn: XcbConn,
+    pub(super) root: u32,
 }
 
 /// The active window's owner, as the window itself reports it.
@@ -38,7 +38,7 @@ pub(crate) fn with<T>(ask: impl Fn(&X11) -> Option<T>) -> Option<T> {
 }
 
 impl X11 {
-    fn connect() -> Option<Self> {
+    pub(super) fn connect() -> Option<Self> {
         let (conn, screen) = XcbConn::connect(None).ok()?;
         let root = conn.setup().roots.get(screen)?.root;
         Some(Self { conn, root })
@@ -55,7 +55,7 @@ impl X11 {
         (atom != rune_x11::NONE).then_some(atom)
     }
 
-    fn numbers(&self, window: u32, property: &str) -> Vec<u32> {
+    pub(super) fn numbers(&self, window: u32, property: &str) -> Vec<u32> {
         self.atom(property)
             .and_then(|atom| {
                 let reply = self

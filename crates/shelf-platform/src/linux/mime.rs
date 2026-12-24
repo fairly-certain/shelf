@@ -1,6 +1,7 @@
 //! MIME types on Linux clipboards, the Apple UTIs Shelf stores them under, and `text/uri-list`.
 
 use crate::SHELF_INTERNAL_UTI;
+use crate::traits::is_concealed_uti;
 
 /// Offered beside every clip Shelf writes, so no Shelf process records it again.
 pub(crate) const SHELF_INTERNAL_MIME: &str = "application/x-shelf-internal";
@@ -37,16 +38,19 @@ const DOCUMENTS: &[(&str, &str)] = &[
     ("image/svg+xml", "public.svg-image"),
 ];
 
-/// Whether `mime` marks a password manager's copy (`x-kde-passwordManagerHint` and friends).
+/// Whether `mime` marks a password or throwaway copy: KDE's hint, which Linux password managers
+/// use, or one of the macOS markers, which cross-platform apps may offer under the same name.
 pub(crate) fn is_concealed(mime: &str) -> bool {
-    [
-        "x-kde-passwordManagerHint",
-        "application/x-nspasteboard-concealed",
-        "org.nspasteboard.ConcealedType",
-        "application/x-keepass-secret",
-    ]
-    .iter()
-    .any(|marker| mime.trim().eq_ignore_ascii_case(marker))
+    let mime = mime.trim();
+    is_concealed_uti(mime)
+        || [
+            "x-kde-passwordManagerHint",
+            "application/x-nspasteboard-concealed",
+            "application/x-nspasteboard-transient",
+            "application/x-keepass-secret",
+        ]
+        .iter()
+        .any(|marker| mime.eq_ignore_ascii_case(marker))
 }
 
 /// Whether `mime` marks a clip that Shelf itself wrote.
@@ -54,7 +58,7 @@ pub(crate) fn is_internal(mime: &str) -> bool {
     mime.eq_ignore_ascii_case(SHELF_INTERNAL_MIME) || mime == SHELF_INTERNAL_UTI
 }
 
-fn is_plain_text(mime: &str) -> bool {
+pub(crate) fn is_plain_text(mime: &str) -> bool {
     if matches!(mime, "UTF8_STRING" | "STRING" | "TEXT") {
         return true;
     }
@@ -176,6 +180,19 @@ mod tests {
             formats_to_read(&offered(&["text/plain; charset=\"UTF-8\""])).len(),
             1
         );
+    }
+
+    #[test]
+    fn every_standard_secret_and_throwaway_marker_is_known() {
+        for marker in crate::traits::CONCEALED_UTIS.iter().copied().chain([
+            "x-kde-passwordManagerHint",
+            "application/x-nspasteboard-concealed",
+            "application/x-nspasteboard-transient",
+            "application/x-keepass-secret",
+        ]) {
+            assert!(is_concealed(marker), "{marker}");
+        }
+        assert!(!is_concealed("text/plain"));
     }
 
     #[test]

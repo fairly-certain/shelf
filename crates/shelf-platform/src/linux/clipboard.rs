@@ -6,6 +6,7 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use rune_transfer::clipboard::watch::is_wayland_focused_active;
 use rune_transfer::clipboard::{
@@ -14,18 +15,25 @@ use rune_transfer::clipboard::{
 };
 
 use crate::linux::holder;
+use crate::linux::marks::{self, Marked};
 use crate::linux::mime::{
     CONCEALED_UTI, MIME_GNOME_FILES, MIME_TEXT, MIME_URI_LIST, SHELF_INTERNAL_MIME, UTI_FILE,
-    UTI_TEXT, UTI_URL, formats_to_read, is_concealed, is_internal, mime_for_uti, parse_uri_list,
-    path_from_file_url,
+    UTI_TEXT, UTI_URL, formats_to_read, is_concealed, is_internal, is_plain_text, mime_for_uti,
+    parse_uri_list, path_from_file_url,
 };
 use crate::linux::workspace::LinuxWorkspace;
 use crate::{
     ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot, PlatformError,
 };
 
-/// How often a read is tried, when another app copies in the middle of it or nothing arrives.
+/// How often a read is tried when nothing arrives.
 const READ_ATTEMPTS: usize = 2;
+/// How many times a read starts again because something else was copied. When it gives up, the last
+/// of those copies has already asked for a read of its own.
+const MAX_INTERRUPTIONS: usize = 5;
+/// How soon after its app closes a password is back on the clipboard without its marker. GNOME
+/// takes about a millisecond.
+const COMES_BACK_WITHIN: Duration = Duration::from_secs(2);
 
 /// The system clipboard. Safe to call from any thread. A stuck source app holds a read for about
 /// two seconds per format, twice over, so do not read on the UI thread.
@@ -43,10 +51,20 @@ struct Memory {
     watch: Option<ClipboardSubscription>,
 }
 
+impl Memory {
+    /// Rune counts copies only while something is subscribed.
+    fn start_watching(&mut self) {
+        self.watch.get_or_insert_with(|| on_changed(|| {}));
+        marks::watch();
+    }
+}
+
 #[derive(Default)]
 struct Seen {
     concealed: bool,
     formats: Vec<(&'static str, u64)>,
+    /// A marked copy whose content is unknown, because its app did not hand it over in time.
+    unread: Option<Marked>,
 }
 
 impl std::fmt::Debug for LinuxClipboard {
@@ -93,7 +111,7 @@ impl LinuxClipboard {
 impl ClipboardBackend for LinuxClipboard {
     /// Counts copies seen since the first call, from the display server's own events.
     fn change_count(&self) -> Result<i64, PlatformError> {
-        self.memory().watch.get_or_insert_with(|| on_changed(|| {}));
+        self.memory().start_watching();
         if is_wayland_focused_active() {
             return Err(PlatformError::Unavailable(
                 "this compositor hides other apps' copies from Wayland programs, and there is no \
@@ -112,6 +130,7 @@ impl ClipboardBackend for LinuxClipboard {
         }
         let read = {
             let mut memory = self.memory();
+            memory.start_watching();
             let Memory { keys, last, .. } = &mut *memory;
             read_board(&System, keys, last)?
         };
@@ -177,6 +196,13 @@ fn no_display() -> PlatformError {
 
 /// The clipboard as a list of types and their bytes.
 trait Board {
+    /// Changes with every copy. `None` when nothing is counting.
+    fn revision(&self) -> Option<u64>;
+    /// The marked copy that is on the clipboard, or was until the copy that is there now. `None`
+    /// when an earlier call returned it.
+    fn marked(&self) -> Option<Marked>;
+    /// When the copy that is there now appeared, or now if nobody noticed.
+    fn arrived(&self) -> Instant;
     fn types(&self) -> Vec<String>;
     fn read(&self, mime: &str) -> Option<Vec<u8>>;
 }
@@ -184,6 +210,18 @@ trait Board {
 struct System;
 
 impl Board for System {
+    fn revision(&self) -> Option<u64> {
+        revision()
+    }
+
+    fn marked(&self) -> Option<Marked> {
+        marks::take()
+    }
+
+    fn arrived(&self) -> Instant {
+        marks::last_change()
+    }
+
     fn types(&self) -> Vec<String> {
         clipboard_available_formats()
     }
@@ -213,30 +251,62 @@ impl Read {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): when another app's marker was last on the clipboard"
+)]
 fn read_board(
     board: &dyn Board,
     keys: &RandomState,
     last: &mut Seen,
 ) -> Result<Read, PlatformError> {
-    let mut failure = String::from("the clipboard kept changing while it was read");
-    for _ in 0..READ_ATTEMPTS {
+    let mut unanswered = 0;
+    for _ in 0..MAX_INTERRUPTIONS {
+        let revision = board.revision();
         let types = board.types();
         if types.is_empty() {
             return Ok(Read::default());
         }
+        // Listing the types again takes a round trip to the display server, by which time a copy
+        // made before it has been counted.
+        let changed = || board.types() != types || board.revision() != revision;
+
         if types.iter().any(|t| is_concealed(t)) {
             // Mutter keeps the text of a closed app on the clipboard but not its marker, so the
             // password would come back as an ordinary copy. Remember it well enough to know it.
-            let mut secret = board.read(MIME_TEXT).unwrap_or_default();
+            let mut formats = Vec::new();
+            for (mime, uti) in formats_to_read(&types) {
+                let mut secret = board.read(&mime).unwrap_or_default();
+                if !secret.is_empty() {
+                    formats.push((uti, keys.hash_one(&secret)));
+                }
+                secret.fill(0);
+                std::hint::black_box(&secret);
+            }
+            let changed = changed();
+            if changed {
+                // What was read may belong to the copy after the password.
+                formats.clear();
+            }
+            // The watcher saw the same marker. It is dealt with here.
+            board.marked();
+            let is_unread = formats.is_empty();
             *last = Seen {
                 concealed: true,
-                formats: vec![(UTI_TEXT, keys.hash_one(&secret))],
+                formats,
+                unread: is_unread.then(|| Marked {
+                    types,
+                    at: Instant::now(),
+                }),
             };
-            secret.fill(0);
-            std::hint::black_box(&secret);
+            unanswered += usize::from(is_unread);
+            if changed || (is_unread && unanswered < READ_ATTEMPTS) {
+                continue;
+            }
             return Ok(Read::concealed());
         }
         if types.iter().any(|t| is_internal(t)) {
+            board.marked();
             *last = Seen::default();
             return Ok(Read {
                 is_internal: true,
@@ -250,18 +320,22 @@ fn read_board(
             .filter_map(|(mime, uti)| Some((*uti, board.read(mime)?)))
             .filter(|(_, bytes)| !bytes.is_empty())
             .collect();
-        // Another app may have copied since the types were listed. Without this check its password
-        // would be stored under the previous copy's types.
-        if board.types() != types {
+        // Another app may have copied since the types were listed, and its password would be stored
+        // under the previous copy's types.
+        if changed() {
             continue;
         }
         if read.is_empty() && !wanted.is_empty() {
-            // `xclip` cannot serve a large copy to Mutter and Shelf at once. The second try works.
-            failure = format!(
+            unanswered += 1;
+            if unanswered < READ_ATTEMPTS {
+                // `xclip` cannot serve a large copy to Mutter and Shelf at once. The second try
+                // works.
+                continue;
+            }
+            return Err(PlatformError::Unavailable(format!(
                 "the copied content did not arrive, or is over {} MB",
                 MAX_FORMAT_BYTES / (1024 * 1024)
-            );
-            continue;
+            )));
         }
 
         let formats: Vec<_> = read
@@ -269,7 +343,22 @@ fn read_board(
             .map(|(uti, bytes)| (*uti, keys.hash_one(bytes)))
             .collect();
         let known = formats.iter().any(|format| last.formats.contains(format));
-        if last.concealed && known {
+        // A password can come and go while Shelf waits for the copy before it. Then only the
+        // watcher saw its marker. One that Shelf saw but could not read is back at once or never.
+        let is_unread_secret = match (board.marked(), last.unread.take()) {
+            (Some(secret), _) => is_all_that_is_left_of(&types, &secret.types),
+            (None, Some(secret)) => {
+                is_all_that_is_left_of(&types, &secret.types)
+                    && board.arrived().saturating_duration_since(secret.at) <= COMES_BACK_WITHIN
+            }
+            (None, None) => false,
+        };
+        if is_unread_secret || (last.concealed && known) {
+            *last = Seen {
+                concealed: true,
+                formats,
+                unread: None,
+            };
             return Ok(Read::concealed());
         }
         if !last.concealed && known && formats.len() == 1 && last.formats.len() > 1 {
@@ -277,15 +366,29 @@ fn read_board(
             return Ok(Read::default());
         }
         *last = Seen {
-            concealed: false,
             formats,
+            ..Seen::default()
         };
         return Ok(Read {
             items: into_items(read),
             ..Read::default()
         });
     }
-    Err(PlatformError::Unavailable(failure))
+    Err(PlatformError::Unavailable(
+        "the clipboard kept changing while it was read".into(),
+    ))
+}
+
+/// Whether `types` is what a compositor keeps of a closed app's copy: one of the types it
+/// `offered`, alone. Apps offer their own text under several, so the person's next copy is not
+/// taken for a password that Shelf could not read. Names without a slash (`UTF8_STRING`) are X11's
+/// for text that is also listed under its MIME type.
+fn is_all_that_is_left_of(types: &[String], offered: &[String]) -> bool {
+    let mut left = types.iter().filter(|name| name.contains('/'));
+    let (Some(one), None) = (left.next(), left.next()) else {
+        return false;
+    };
+    offered.contains(one) || (is_plain_text(one) && offered.iter().any(|t| is_plain_text(t)))
 }
 
 /// One item per file, with the other formats on the first. Everything else is a single item.
@@ -387,53 +490,90 @@ fn formats_to_write(
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): a marker's age is compared with real time"
+)]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::Cell;
 
     use super::*;
 
-    /// A clipboard that moves on to the next copy after a number of `types()` calls.
+    type Copy = Vec<(&'static str, &'static [u8])>;
+
+    /// A clipboard on which something else is copied while a certain read waits for its answer.
     struct Copies {
-        copies: Vec<Vec<(&'static str, &'static [u8])>>,
-        lists_before_next: usize,
-        listed: RefCell<usize>,
+        now: Copy,
+        next: Copy,
+        interrupted_read: usize,
+        reads: Cell<usize>,
+        /// What the X11 watcher noticed meanwhile.
+        noticed: Cell<Option<Marked>>,
     }
 
     impl Copies {
         fn one(copy: &[(&'static str, &'static [u8])]) -> Self {
+            Self::interrupted(copy.to_vec(), usize::MAX, Vec::new())
+        }
+
+        fn interrupted(now: Copy, interrupted_read: usize, next: Copy) -> Self {
             Self {
-                copies: vec![copy.to_vec()],
-                lists_before_next: usize::MAX,
-                listed: RefCell::new(0),
+                now,
+                next,
+                interrupted_read,
+                reads: Cell::new(0),
+                noticed: Cell::new(None),
             }
         }
 
-        fn current(&self) -> &[(&'static str, &'static [u8])] {
-            let at = *self.listed.borrow() / self.lists_before_next;
-            &self.copies[at.min(self.copies.len() - 1)]
+        fn current(&self) -> &Copy {
+            if self.reads.get() < self.interrupted_read {
+                &self.now
+            } else {
+                &self.next
+            }
         }
     }
 
     impl Board for Copies {
+        fn revision(&self) -> Option<u64> {
+            Some(u64::from(self.reads.get() >= self.interrupted_read))
+        }
+
+        fn marked(&self) -> Option<Marked> {
+            self.noticed.take()
+        }
+
+        fn arrived(&self) -> Instant {
+            Instant::now()
+        }
+
         fn types(&self) -> Vec<String> {
-            let types = self
-                .current()
-                .iter()
-                .map(|(m, _)| (*m).to_owned())
-                .collect();
-            *self.listed.borrow_mut() += 1;
-            types
+            names(self.current())
         }
 
         fn read(&self, mime: &str) -> Option<Vec<u8>> {
             let plain = |m: &str| m.starts_with("text/plain") || m == "UTF8_STRING";
+            self.reads.set(self.reads.get() + 1);
             self.current()
                 .iter()
                 .find(|(m, _)| *m == mime || (plain(mime) && plain(m)))
+                .filter(|(_, bytes)| *bytes != GONE)
                 .map(|(_, bytes)| bytes.to_vec())
         }
     }
 
+    fn names(copy: &[(&'static str, &'static [u8])]) -> Vec<String> {
+        copy.iter().map(|(m, _)| (*m).to_owned()).collect()
+    }
+
+    /// `text` as GNOME keeps it for an app that has closed.
+    fn kept(text: &'static [u8]) -> Copy {
+        vec![(MIME_TEXT, text), ("UTF8_STRING", text)]
+    }
+
+    /// Content an app offers but does not hand over.
+    const GONE: &[u8] = b"<gone>";
     const HINT: (&str, &[u8]) = ("x-kde-passwordManagerHint", b"secret");
 
     fn rep(uti: &str, bytes: &[u8]) -> ClipboardRepresentation {
@@ -453,41 +593,87 @@ mod tests {
 
     #[test]
     fn a_password_stays_concealed_when_the_compositor_drops_its_marker() {
-        let (keys, mut last) = (RandomState::new(), Seen::default());
-        let marked = Copies::one(&[("text/plain;charset=utf-8", b"hunter2"), HINT]);
-        assert_eq!(
-            read_board(&marked, &keys, &mut last).unwrap(),
-            Read::concealed()
-        );
-        let kept = Copies::one(&[
-            ("text/plain;charset=utf-8", b"hunter2"),
-            ("UTF8_STRING", b"hunter2"),
-        ]);
-        for _ in 0..2 {
+        // Handed over, or not because its app has already gone.
+        for secret in [b"hunter2", GONE] {
+            let (keys, mut last) = (RandomState::new(), Seen::default());
+            let marked = Copies::one(&[(MIME_TEXT, secret), HINT]);
             assert_eq!(
-                read_board(&kept, &keys, &mut last).unwrap(),
+                read_board(&marked, &keys, &mut last).unwrap(),
                 Read::concealed()
             );
+            for _ in 0..2 {
+                assert_eq!(
+                    read_board(&Copies::one(&kept(b"hunter2")), &keys, &mut last).unwrap(),
+                    Read::concealed()
+                );
+            }
+            let next = Copies::one(&kept(b"ordinary"));
+            assert_eq!(
+                read_board(&next, &keys, &mut last).unwrap().items,
+                [[rep(UTI_TEXT, b"ordinary")]]
+            );
         }
-        let next = Copies::one(&[("text/plain", b"ordinary")]);
-        assert_eq!(
-            read_board(&next, &keys, &mut last).unwrap().items,
-            [[rep(UTI_TEXT, b"ordinary")]]
-        );
     }
 
     #[test]
-    fn a_password_copied_during_a_read_is_never_stored_under_the_older_types() {
-        let board = Copies {
-            copies: vec![
-                vec![("text/plain", b"ordinary")],
-                vec![("text/plain", b"hunter2"), HINT],
-            ],
-            lists_before_next: 1,
-            listed: RefCell::new(0),
-        };
+    fn a_password_copied_during_a_read_is_never_stored() {
+        let (keys, mut last) = (RandomState::new(), Seen::default());
+        let marked: Copy = vec![(MIME_TEXT, b"hunter2"), HINT];
+        let board = Copies::interrupted(kept(b"ordinary"), 1, marked.clone());
+        assert_eq!(
+            read_board(&board, &keys, &mut last).unwrap(),
+            Read::concealed()
+        );
+
+        // Its app closes during the same read, so only the watcher ever saw the marker.
+        let (keys, mut last) = (RandomState::new(), Seen::default());
+        let board = Copies::interrupted(kept(b"ordinary"), 1, kept(b"hunter2"));
+        board.noticed.set(Some(Marked {
+            types: names(&marked),
+            at: Instant::now(),
+        }));
+        for _ in 0..2 {
+            assert_eq!(
+                read_board(&board, &keys, &mut last).unwrap(),
+                Read::concealed()
+            );
+        }
+    }
+
+    #[test]
+    fn a_copy_of_the_same_types_during_a_read_is_not_mixed_with_the_one_before() {
+        let rich = |b: &'static [u8]| vec![("text/html", b), ("text/plain", b)];
+        let board = Copies::interrupted(rich(b"first"), 2, rich(b"second"));
         let read = read_board(&board, &RandomState::new(), &mut Seen::default()).unwrap();
-        assert_eq!(read, Read::concealed());
+        assert_eq!(
+            read.items,
+            [[rep(UTI_TEXT, b"second"), rep("public.html", b"second")]]
+        );
+    }
+
+    /// After a password Shelf could not read, only what a compositor keeps of it is taken for it.
+    #[test]
+    fn the_next_ordinary_copy_after_an_unread_password_is_kept() {
+        let now = Instant::now();
+        let long_ago = now.checked_sub(COMES_BACK_WITHIN * 2).unwrap();
+        let from_an_app: Copy = vec![(MIME_TEXT, b"next"), ("text/plain", b"next")];
+        let screenshot: Copy = vec![("image/png", b"next")];
+        for (next, at) in [
+            (from_an_app, now),
+            (screenshot, now),
+            (kept(b"next"), long_ago),
+        ] {
+            let mut last = Seen {
+                concealed: true,
+                formats: Vec::new(),
+                unread: Some(Marked {
+                    types: names(&[(MIME_TEXT, GONE), HINT]),
+                    at,
+                }),
+            };
+            let read = read_board(&Copies::one(&next), &RandomState::new(), &mut last).unwrap();
+            assert_eq!(read.items[0][0].bytes, b"next");
+        }
     }
 
     #[test]
@@ -511,6 +697,15 @@ mod tests {
     fn content_that_never_arrives_is_an_error_not_an_empty_clipboard() {
         struct Stuck;
         impl Board for Stuck {
+            fn revision(&self) -> Option<u64> {
+                None
+            }
+            fn marked(&self) -> Option<Marked> {
+                None
+            }
+            fn arrived(&self) -> Instant {
+                Instant::now()
+            }
             fn types(&self) -> Vec<String> {
                 vec!["image/png".to_owned()]
             }
