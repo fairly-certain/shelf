@@ -971,7 +971,7 @@ pub(crate) mod tests {
 
         /// The first item on the pretend clipboard, format by format.
         fn pasted(&self) -> Vec<(String, String)> {
-            let items = self.fake.read_snapshot().unwrap().items;
+            let items = self.fake.clipboard_items();
             let reps = items.into_iter().next().unwrap_or_default().into_iter();
             reps.map(|rep| (rep.uti, String::from_utf8(rep.bytes).unwrap()))
                 .collect()
@@ -1238,10 +1238,12 @@ pub(crate) mod tests {
         let item = far.capture_item(&formats, &IngestOptions::default());
         let (id, short) = (item.id, item.id.to_string());
         bench.receive(item, &[url, name]);
-        assert_not_here(&mut bench, &short, &[None]);
         let address = Some("public.file-url");
-        let read = bench.ops("codex").read(&short, address);
-        assert_eq!(read.unwrap_err().exit_code(), 3);
+        assert_not_here(&mut bench, &short, &[address]);
+        let mut ops = bench.ops("codex");
+        assert_eq!(ops.get(&short, None).unwrap_err().exit_code(), 3);
+        // Its name came with it, and says nothing about where it is.
+        assert_eq!(ops.read(&short, None).unwrap().bytes, name.as_bytes());
 
         let part = ContentPart::File(0);
         let PartialAccess::Open(partial) = bench.store.open_partial(id, part).unwrap() else {
