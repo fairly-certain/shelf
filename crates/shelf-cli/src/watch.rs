@@ -2,7 +2,8 @@
 //!
 //! Runs with zero GUI dependencies: polls `change_count()` in O(1) with zero idle allocations,
 //! skips `SHELF_INTERNAL_UTI` writes and password managers, ingests new copies into `ShelfStore`,
-//! notifies any running UI over `shelf.sock`, and trims SQLite scratch memory during idle periods.
+//! notifies any running UI over `shelf.sock`, erases clips that agents deleted a while ago, and
+//! trims SQLite scratch memory during idle periods.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -17,6 +18,12 @@ use shelf_store::{
 
 use crate::ipc::{ShelfNotifyEvent, notify_listener};
 use crate::ops::CmdError;
+
+/// How long a clip an agent deleted can still be brought back on a machine without the app. The
+/// app erases on its own timer, which may be shorter.
+const UNDO_TIME_MS: u64 = 10 * 60_000;
+/// Looks between erasing rounds: about a minute at the default interval.
+const ERASE_EVERY_TICKS: u64 = 240;
 
 /// Configuration for the headless clipboard watcher loop.
 #[derive(Debug, Clone)]
@@ -58,6 +65,11 @@ pub fn run_watch_loop(
             && stats.ticks >= max
         {
             break;
+        }
+        if stats.ticks.is_multiple_of(ERASE_EVERY_TICKS) {
+            // What fails now, such as on a busy store, is tried again next time.
+            let cutoff = clock.now_unix_ms().saturating_sub(UNDO_TIME_MS);
+            drop(store.erase_hidden_older_than(cutoff, clock));
         }
         stats.ticks += 1;
 
@@ -135,49 +147,135 @@ pub fn run_watch_loop(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
     use super::*;
     use shelf_core::{FakeClock, ParsedQuery};
-    use shelf_platform::{ClipboardRepresentation, FakePlatform};
+    use shelf_platform::{ClipboardRepresentation, ClipboardSnapshot, FakePlatform, PlatformError};
     use shelf_store::StoreConfig;
 
-    #[test]
-    fn headless_watch_captures_external_and_skips_internal_markers() {
-        let dir = tempfile::tempdir().unwrap();
-        let clock = FakeClock::new(1_766_586_000_000);
-        let mut store = ShelfStore::open(
-            &StoreConfig::new(dir.path().to_path_buf()),
-            DeviceId::new("mac-test"),
-        )
-        .unwrap();
-        let fake = FakePlatform::new();
+    fn text(words: &str) -> ClipboardRepresentation {
+        ClipboardRepresentation {
+            uti: "public.utf8-plain-text".into(),
+            bytes: words.as_bytes().to_vec(),
+        }
+    }
 
-        // Prime initial count, then simulate an external user copy.
-        let cfg = WatchConfig {
-            data_dir: dir.path().to_path_buf(),
-            device_id: DeviceId::new("mac-test"),
-            poll_interval: Duration::from_millis(1),
-            max_ticks: Some(1),
+    fn copy(fake: &FakePlatform, formats: Vec<ClipboardRepresentation>) {
+        let _ = fake.simulate_user_copy(formats, None);
+    }
+
+    /// A clipboard that someone uses while it is being watched: each look finds what came next.
+    struct Busy {
+        fake: FakePlatform,
+        coming: RefCell<VecDeque<fn(&FakePlatform)>>,
+    }
+
+    impl ClipboardBackend for Busy {
+        fn change_count(&self) -> Result<i64, PlatformError> {
+            if let Some(happens) = self.coming.borrow_mut().pop_front() {
+                happens(&self.fake);
+            }
+            self.fake.change_count()
+        }
+        fn read_snapshot(&self) -> Result<ClipboardSnapshot, PlatformError> {
+            self.fake.read_snapshot()
+        }
+        fn write_representations(
+            &self,
+            representations: &[ClipboardRepresentation],
+            internal: bool,
+        ) -> Result<i64, PlatformError> {
+            self.fake.write_representations(representations, internal)
+        }
+    }
+
+    /// Watches while `coming` happens, one step before each look. The first look is the one that
+    /// learns what was there already.
+    fn watch(
+        store: &mut ShelfStore,
+        dir: &std::path::Path,
+        clock: &FakeClock,
+        coming: &[fn(&FakePlatform)],
+    ) -> WatchStats {
+        let clipboard = Busy {
+            fake: FakePlatform::new(),
+            coming: RefCell::new(coming.iter().copied().collect()),
         };
-        let _ = run_watch_loop(&mut store, &fake, &clock, &cfg).unwrap();
+        let config = WatchConfig {
+            data_dir: dir.to_path_buf(),
+            device_id: DeviceId::new("mac-test"),
+            poll_interval: Duration::ZERO,
+            max_ticks: Some(coming.len() as u64 - 1),
+        };
+        run_watch_loop(store, &clipboard, clock, &config).unwrap()
+    }
 
-        fake.simulate_user_copy(
-            vec![ClipboardRepresentation {
-                uti: "public.utf8-plain-text".into(),
-                bytes: b"captured headlessly".to_vec(),
-            }],
-            None,
+    fn open(dir: &std::path::Path) -> ShelfStore {
+        let config = StoreConfig::new(dir.to_path_buf());
+        ShelfStore::open(&config, DeviceId::new("mac-test")).unwrap()
+    }
+
+    #[test]
+    fn copies_are_captured_as_they_happen_except_shelfs_own_and_private_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let clock = FakeClock::new(1_766_586_000_000);
+        let stats = watch(
+            &mut store,
+            dir.path(),
+            &clock,
+            &[
+                |fake| copy(fake, vec![text("already there")]),
+                |fake| copy(fake, vec![text("first")]),
+                |fake| drop(fake.write_plain_text("from shelf", true)),
+                |fake| {
+                    let concealed = ClipboardRepresentation {
+                        uti: "org.nspasteboard.ConcealedType".into(),
+                        bytes: Vec::new(),
+                    };
+                    copy(fake, vec![text("hunter2"), concealed]);
+                },
+                |_| {},
+                |fake| copy(fake, vec![text("second")]),
+            ],
         );
-        let stats = run_watch_loop(&mut store, &fake, &clock, &cfg).unwrap();
-        // `run_watch_loop` initialised `last_change_count` to the new count, so test a live
-        // change across two ticks using a quick internal write before start vs fresh store.
-        assert_eq!(stats.ticks, 1);
+        assert_eq!(
+            stats,
+            WatchStats {
+                ticks: 5,
+                captures: 2,
+                skipped_internal: 1,
+                skipped_privacy: 1
+            }
+        );
+        let page = store.search(&ParsedQuery::default(), 10, 0).unwrap();
+        let mut stored: Vec<&str> = page.items.iter().map(|i| i.preview_text.as_str()).collect();
+        stored.sort_unstable();
+        assert_eq!(stored, ["first", "second"]);
+    }
 
-        // Verify direct capture via ShelfOps + internal skip invariant.
-        let _ = fake.write_plain_text("internal write", true).unwrap();
-        let snap = fake.read_snapshot().unwrap();
-        assert!(snap.is_internal);
+    #[test]
+    fn a_clip_an_agent_deleted_is_erased_once_its_undo_time_is_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path());
+        let clock = FakeClock::new(1_766_586_000_000);
+        let look: &[fn(&FakePlatform)] = &[|_| {}, |_| {}];
+        watch(
+            &mut store,
+            dir.path(),
+            &clock,
+            &[|_| {}, |fake| copy(fake, vec![text("unwanted")])],
+        );
+        let id = store.latest_item(None, None).unwrap().unwrap().id;
+        assert!(store.hide_item(id, &clock).unwrap());
 
-        let page = store.search(&ParsedQuery::parse(""), 10, 0).unwrap();
-        assert_eq!(page.items.len(), 0);
+        clock.advance(UNDO_TIME_MS - 1);
+        watch(&mut store, dir.path(), &clock, look);
+        assert!(store.get_item(id).unwrap().is_some());
+        clock.advance(1);
+        watch(&mut store, dir.path(), &clock, look);
+        assert!(store.get_item(id).unwrap().is_none());
     }
 }
