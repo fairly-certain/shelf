@@ -3,7 +3,8 @@
 
 Where GNOME Shell is installed it also starts a private headless one, with its own buses, runtime
 folder, home and Shelf data, and checks what only a real Mutter can show: that a hidden Shelf hears
-copies made in native Wayland apps. It never touches the desktop you are using.
+copies made in native Wayland apps, and that pressing its shortcuts opens and closes it properly
+(`qa_shortcut.py`). It never touches the desktop you are using.
 
 Run directly on a Linux machine (or inside a Somewhere Boat sandbox):
     python3 scripts/qa-linux-smoke.py \
@@ -19,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -28,6 +30,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+import qa_shortcut
 
 SCENES: tuple[tuple[str, str, str], ...] = (
     ("default", "dark", "shelf-default-dark.png"),
@@ -383,8 +387,25 @@ class Gnome:
             )
 
 
+def end_everything_in(run_dir: Path) -> None:
+    """Ends what the private session's bus started. Those are not our children."""
+    mine = f"XDG_RUNTIME_DIR={run_dir}".encode()
+    for entry in Path("/proc").iterdir():
+        try:
+            if entry.name.isdigit() and mine in (entry / "environ").read_bytes().split(b"\0"):
+                os.kill(int(entry.name), signal.SIGKILL)
+        except OSError:
+            continue
+
+
 @contextmanager
-def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
+def private_gnome(
+    desktop_bin: Path,
+    cli_bin: Path,
+    *monitors: str,
+    prepare: Callable[[Path, dict[str, str], Path, Path], None] | None = None,
+) -> Iterator[Gnome]:
+    """With `prepare`, the caller sets the machine up first and starts Shelf itself."""
     with tempfile.TemporaryDirectory(prefix="shelf-gnome-", ignore_cleanup_errors=True) as name:
         tmp = Path(name)
         for folder in ("run", "home", "config/glib-2.0/settings", "data", "cache"):
@@ -414,6 +435,8 @@ def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path={tmp}/run/bus",
             "DBUS_SYSTEM_BUS_ADDRESS": f"unix:path={tmp}/run/bus",
         }
+        if prepare:
+            prepare(tmp, env, desktop_bin, cli_bin)
         log = tmp / "gnome-shell.log"
         started: list[subprocess.Popen[bytes]] = []
         try:
@@ -429,7 +452,8 @@ def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
                 started.append(
                     subprocess.Popen(
                         ["gnome-shell", "--headless", "--wayland"]
-                        + ["--wayland-display=shelf-qa", "--virtual-monitor=1600x900"],
+                        + ["--wayland-display=shelf-qa"]
+                        + [f"--virtual-monitor={size}" for size in monitors or ("1600x900",)],
                         env=env,
                         stdout=out,
                         stderr=out,
@@ -444,10 +468,11 @@ def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
             env["DISPLAY"] = display[1]
             env["XAUTHORITY"] = str(next((tmp / "run").glob(".mutter-Xwaylandauth.*")))
             gnome = Gnome(tmp, env, desktop_bin, cli_bin)
-            started.append(gnome.start_shelf("--hidden"))
-            if not wait_until((tmp / "shelf/shelf.sock").exists, 20):
-                raise RuntimeError(f"Shelf did not start: {(tmp / 'shelf.log').read_text()}")
-            time.sleep(1.5)
+            if not prepare:
+                started.append(gnome.start_shelf("--hidden"))
+                if not wait_until((tmp / "shelf/shelf.sock").exists, 20):
+                    raise RuntimeError(f"Shelf did not start: {(tmp / 'shelf.log').read_text()}")
+                time.sleep(1.5)
             yield gnome
         finally:
             for process in reversed(started):
@@ -456,6 +481,7 @@ def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
                     process.wait(5)
                 except subprocess.TimeoutExpired:
                     process.kill()
+            end_everything_in(tmp / "run")
 
 
 def noise_png(side: int) -> bytes:
@@ -581,6 +607,15 @@ def run_gnome_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
     }
 
 
+def run_shortcut_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
+    if shutil.which("gnome-shell") is None:
+        return {"skipped": True, "reason": "gnome-shell is not installed", "passed": True}
+    with private_gnome(
+        desktop_bin, cli_bin, "1600x900", "1280x720", prepare=qa_shortcut.prepare
+    ) as gnome:
+        return qa_shortcut.run_cases(gnome)
+
+
 def main() -> int:
     if sys.argv[1:2] == [COPY_APP_FLAG]:
         run_copy_app(sys.argv[2])
@@ -598,11 +633,13 @@ def main() -> int:
     ]
     cli_result = run_cli_and_mcp_smoke(args.cli_bin)
     gnome_result = run_gnome_checks(args.desktop_bin, args.cli_bin)
+    shortcut_result = run_shortcut_checks(args.desktop_bin, args.cli_bin)
 
     all_passed = (
         all(r["passed"] for r in scene_results)
         and bool(cli_result["passed"])
         and bool(gnome_result["passed"])
+        and bool(shortcut_result["passed"])
     )
     summary = {
         "passed": all_passed,
@@ -611,6 +648,7 @@ def main() -> int:
         "scenes": scene_results,
         "cli_mcp": cli_result,
         "gnome": gnome_result,
+        "shortcut": shortcut_result,
     }
     summary_path = args.out / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
