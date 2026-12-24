@@ -9,13 +9,13 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use shelf_cli::args::{Args, Command, Globals, Invocation, Surface, parse_cli};
 use shelf_cli::commands::{Reply, put_bytes, run};
-use shelf_cli::files::{sweep_exports, write_out};
+use shelf_cli::files::write_out;
 use shelf_cli::ipc::{ShelfNotifyEvent, notify_listener};
 use shelf_cli::mcp::{DEFAULT_AGENT, serve_stdio};
-use shelf_cli::ops::{CmdError, ShelfOps};
+use shelf_cli::ops::{CmdError, ShelfOps, tidy};
 use shelf_cli::sync_cmd::{run_standalone_sync_command, run_sync_command};
 use shelf_cli::watch::{WatchConfig, run_watch_loop};
-use shelf_core::{Clock, SystemClock, WireErrorCode};
+use shelf_core::{SystemClock, WireErrorCode};
 use shelf_platform::{
     ClipboardBackend, FakePlatform, MAX_REPRESENTATION_BYTES, PasteInjectorBackend,
 };
@@ -138,8 +138,6 @@ fn execute(
     if command.name == "sync" {
         return print_json(&run_sync_command(&store, &data_dir, &device_id, raw)?);
     }
-    sweep_exports(&store, &data_dir, SystemClock.now_unix_ms());
-
     let (clipboard, injector): (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBackend>) =
         if fake_platform {
             let fake = FakePlatform::new();
@@ -169,6 +167,9 @@ fn execute(
     }
 
     let is_mcp = command.name == "mcp";
+    if !is_mcp {
+        tidy(&mut store, &data_dir, &SystemClock);
+    }
     let mut ops = ShelfOps {
         store: &mut store,
         clipboard: clipboard.as_ref(),

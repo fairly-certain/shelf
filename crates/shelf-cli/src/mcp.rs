@@ -11,8 +11,7 @@ use serde_json::{Map, Value, json};
 
 use crate::args::{Surface, parse_tool, tool, tool_definitions};
 use crate::commands::{Reply, run};
-use crate::files::sweep_exports;
-use crate::ops::{CmdError, ShelfOps};
+use crate::ops::{CmdError, ShelfOps, tidy};
 
 /// Newest first.
 const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
@@ -67,6 +66,8 @@ pub fn serve_stdio<R: BufRead, W: Write>(
         if let Some(answer) = answer {
             writeln!(writer, "{answer}")?;
             writer.flush()?;
+            // After the answer, because it can take a moment.
+            tidy(ops.store, &ops.data_dir, ops.clock);
         }
     }
 }
@@ -221,7 +222,6 @@ fn respond(
                     ));
                 }
             };
-            sweep_exports(ops.store, &ops.data_dir, ops.clock.now_unix_ms());
             let done = parse_tool(command, given).and_then(|args| {
                 let usual = ops.agent_name.clone();
                 if let Some(name) = args.text("agent").and_then(tidy_name) {
@@ -457,8 +457,8 @@ mod tests {
             ("shelf_search", [true, false, true]),
             ("shelf_get", [true, false, true]),
             ("shelf_put", [false, true, false]),
-            ("shelf_copy", [false, true, true]),
-            ("shelf_save", [false, false, true]),
+            ("shelf_copy", [false, true, false]),
+            ("shelf_save", [false, false, false]),
             ("shelf_delete", [false, true, true]),
             ("shelf_status", [true, false, true]),
         ]
@@ -492,6 +492,22 @@ mod tests {
         assert!(ops.store.restore_item(clip).unwrap());
         let back = talk(&mut ops, &[call("shelf_get", &json!({"id": id}))]);
         assert_eq!(text(&back[0]), "wanted");
+    }
+
+    #[test]
+    fn a_clip_deleted_a_while_ago_is_erased_by_whatever_is_asked_next() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops(DEFAULT_AGENT);
+        let put = talk(&mut ops, &[call("shelf_put", &json!({"text": "unwanted"}))]);
+        let id = text(&put[0]).to_owned();
+        talk(&mut ops, &[call("shelf_delete", &json!({"id": id}))]);
+        for (minutes, there) in [(9, true), (2, false)] {
+            bench.clock.advance(minutes * 60_000);
+            let mut ops = bench.ops(DEFAULT_AGENT);
+            talk(&mut ops, &[call("shelf_status", &json!({}))]);
+            let clip = ops.store.get_item(id.parse().unwrap()).unwrap();
+            assert_eq!(clip.is_some(), there);
+        }
     }
 
     /// App names, format names and content are all chosen by whoever wrote the clip.

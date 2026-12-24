@@ -133,7 +133,9 @@ fn exit_codes_tell_failures_apart_and_help_does_nothing() {
 fn delete_takes_an_id_and_erases_at_once() {
     let sh = Shell::new();
     let id = sh.ok(&["put", "unwanted"], b"");
-    assert_eq!(sh.run(&["delete", "latest"]).status.code(), Some(2));
+    for vague in ["latest", &id[..8]] {
+        assert_eq!(sh.run(&["delete", vague]).status.code(), Some(2));
+    }
     assert_eq!(sh.count(), 1);
     sh.ok(&["delete", &id], b"");
     let config = StoreConfig::new(sh.0.path().join("store"));

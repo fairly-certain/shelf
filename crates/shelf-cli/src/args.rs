@@ -83,7 +83,8 @@ pub struct Tool {
     pub reads_only: bool,
     /// Can take something away: a clip, or what was on the clipboard.
     pub destroys: bool,
-    /// Asking again changes nothing more.
+    /// Asking again in the same words changes nothing more. Not so for a tool that changes a clip
+    /// and takes `latest`, which may be another clip by then.
     pub repeatable: bool,
 }
 
@@ -298,7 +299,7 @@ pub const COMMANDS: &[Command] = &[
             about: "Put an existing clip on the user's clipboard, ready to paste.",
             reads_only: false,
             destroys: true,
-            repeatable: true,
+            repeatable: false,
         }),
         params: &[
             required(ID),
@@ -313,7 +314,7 @@ pub const COMMANDS: &[Command] = &[
             about: "Mark a clip as saved, or not with saved=false.",
             reads_only: false,
             destroys: false,
-            repeatable: true,
+            repeatable: false,
         }),
         params: &[
             required(ID),
@@ -341,7 +342,7 @@ pub const COMMANDS: &[Command] = &[
             "id",
             Accepts::Text,
             Surface::Both,
-            "clip ID, or a unique start of one",
+            "clip ID as a list prints it",
         ))],
     },
     Command {
