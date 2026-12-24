@@ -228,6 +228,7 @@ BUS_CONFIG = """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Config
   <type>session</type>
   <listen>unix:path={path}</listen>
   <servicedir>{services}</servicedir>
+  <servicedir>{installed}</servicedir>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/><allow eavesdrop="true"/><allow own="*"/>
@@ -329,9 +330,10 @@ class Gnome:
             timeout=20,
             check=False,
         )
-        if out.returncode != 0:
+        # A search or list that finds nothing says so with an exit code, and still prints its JSON.
+        if out.returncode != 0 and "nothing found" not in out.stderr:
             raise RuntimeError(f"shelf {args[0]}: {out.stderr.strip()}")
-        return json.loads(out.stdout) if out.stdout.strip() else {}
+        return json.loads(out.stdout) if "--json" in args else out.stdout
 
     def clips(self) -> list[dict[str, Any]]:
         return self.cli("list", "--json")["items"]
@@ -418,8 +420,13 @@ def private_gnome(
         notifications = Path("/usr/share/dbus-1/services/org.gnome.Shell.Notifications.service")
         shutil.copy(notifications, tmp / "services")
         (tmp / "bus.conf").write_text(
-            BUS_CONFIG.format(path=tmp / "run/bus", services=tmp / "services")
+            BUS_CONFIG.format(
+                path=tmp / "run/bus",
+                services=tmp / "services",
+                installed=tmp / "data/dbus-1/services",
+            )
         )
+        (tmp / "data/dbus-1/services").mkdir(parents=True)
         keep = ("PATH", "LANG", "USER", "LOGNAME", "LD_LIBRARY_PATH")
         env = {k: v for k, v in os.environ.items() if k in keep} | {
             "HOME": str(tmp / "home"),
@@ -440,13 +447,15 @@ def private_gnome(
         log = tmp / "gnome-shell.log"
         started: list[subprocess.Popen[bytes]] = []
         try:
-            started.append(
-                subprocess.Popen(
-                    ["dbus-daemon", "--nofork", "--config-file", str(tmp / "bus.conf")],
-                    env=env,
-                    stderr=subprocess.DEVNULL,
+            with (tmp / "bus.log").open("wb") as out:
+                started.append(
+                    subprocess.Popen(
+                        ["dbus-daemon", "--nofork", "--config-file", str(tmp / "bus.conf")],
+                        env=env,
+                        stdout=out,
+                        stderr=out,
+                    )
                 )
-            )
             wait_until((tmp / "run/bus").exists)
             with log.open("wb") as out:
                 started.append(

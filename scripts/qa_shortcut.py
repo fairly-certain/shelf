@@ -1,8 +1,7 @@
 """Opens and closes Shelf the way a person does, and records what every frame showed.
 
-The keys go in through Mutter's own input interface, so they take the same way as real ones: to
-Shelf through GNOME's shortcut portal, or to `shelf toggle --spawn` through a GNOME custom
-shortcut. A small GNOME Shell extension writes down every map, move, change of keyboard focus and
+The keys go in through Mutter's own input interface, so they take the same way as real ones:
+through a GNOME custom shortcut to `shelf toggle --spawn`. A small GNOME Shell extension writes down every map, move, change of keyboard focus and
 painted frame of the private session (`private_gnome` in `qa-linux-smoke.py`).
 
 A case that fails prints its timeline. `SHELF_QA_ONLY=hold` runs the cases with "hold" in the name.
@@ -28,15 +27,18 @@ APP_ID = "dev.fairlycertain.shelf"
 PLAIN_APP_FLAG = "--gnome-plain-app"
 SHELF_HEIGHT = 336
 
-ESCAPE, ENTER, CTRL, SHIFT, ALT, SUPER, B, Z, F9 = 1, 28, 29, 42, 56, 125, 48, 44, 67
-PORTAL = (CTRL, SHIFT, B)
-COMMAND = (CTRL, ALT, SHIFT, F9)
-MAC_STYLE = (SUPER, SHIFT, B)
+ESCAPE, ENTER, CTRL, SHIFT, ALT, SUPER, B, Z, F9, SPACE = (
+    1, 28, 29, 42, 56, 125, 48, 44, 67, 57
+)
+PLAIN = (CTRL, SHIFT, B)
+TOSHY = (CTRL, ALT, SHIFT, F9)
+MAC = (SUPER, SHIFT, B)
 LEFT_BUTTON = 0x110
 
 EXTENSION = """
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Clutter from 'gi://Clutter';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
@@ -60,6 +62,11 @@ export default class Timeline extends Extension {
             w.connect('position-changed', () => say('moved', {window: name(w), box: box(w)}));
             w.connect('unmanaged', () => say('unmapped', {window: name(w)}));
         });
+        global.stage.connect('captured-event', (_, e) => {
+            if (e.type() === Clutter.EventType.BUTTON_PRESS)
+                say('clicked', {box: e.get_coords()});
+            return Clutter.EVENT_PROPAGATE;
+        });
         let last = '';
         global.stage.connect('after-paint', () => {
             const windows = global.get_window_actors().filter(a => a.visible).map(a => ({
@@ -76,22 +83,30 @@ export default class Timeline extends Extension {
 }
 """
 
-KEYFILE = """
+# What is on the owner's machine before Shelf is installed: his own shortcut for the keys Toshy sends,
+# and the approval GNOME kept for a shortcut that Shelf used to register itself.
+SETTINGS = """
 enabled-extensions=['shelf-qa@fairlycertain.dev']
 [org/gnome/settings-daemon/plugins/media-keys]
-custom-keybindings=['{base}toshy/', '{base}mac/']
+custom-keybindings=['/{group}toshy/']
 [{group}toshy]
 name='Shelf, as Toshy sends it'
 binding='<Control><Alt><Shift>F9'
-command='{cli} toggle --spawn'
-[{group}mac]
-name='Shelf, as a Mac keyboard sends it'
-binding='<Super><Shift>b'
-command='{cli} toggle --spawn'
+command='{home}/.local/bin/shelf toggle --spawn'
 [org/gnome/settings-daemon/global-shortcuts]
 applications=['{app_id}']
 [org/gnome/settings-daemon/global-shortcuts/{app_id}]
-shortcuts=[('toggle-shelf', {{'shortcuts': <['<Shift><Control>b']>, 'description': <'Toggle Shelf clipboard history'>}})]
+shortcuts=[('toggle-shelf', {{'shortcuts': <['<Shift><Control>b']>, 'description': <'Toggle Shelf'>}})]
+"""
+
+# Stands in for systemd, which cannot run twice for one person: starts and stops the one unit.
+SYSTEMCTL = """#!/bin/bash
+echo "$@" >>"$SHELF_QA_DIR/systemctl.log"
+[[ "$2" == restart ]] || exit 0
+pid="$(cat "$SHELF_QA_DIR/unit.pid" 2>/dev/null)" && kill "$pid" && sleep 0.3
+run="$(sed -n 's/^ExecStart=//p' "$XDG_CONFIG_HOME/systemd/user/$3")"
+setsid $run >>"$SHELF_QA_DIR/shelf.log" 2>&1 </dev/null &
+echo $! >"$SHELF_QA_DIR/unit.pid"
 """
 
 
@@ -103,7 +118,7 @@ def wait_until(ready: Callable[[], Any], seconds: float = 6.0) -> Any:
 
 
 def prepare(tmp: Path, env: dict[str, str], desktop_bin: Path, cli_bin: Path) -> None:
-    """Puts what the installer puts on a real machine into the private one, before GNOME starts."""
+    """Makes the private machine like a real one that Shelf is not on yet, before GNOME starts."""
     extension = tmp / "data/gnome-shell/extensions/shelf-qa@fairlycertain.dev"
     extension.mkdir(parents=True)
     version = re.search(r"\d+", subprocess.check_output(["gnome-shell", "--version"], text=True))
@@ -112,27 +127,20 @@ def prepare(tmp: Path, env: dict[str, str], desktop_bin: Path, cli_bin: Path) ->
         json.dumps(about | {"shell-version": [version[0] if version else "50"]})
     )
     (extension / "extension.js").write_text(EXTENSION)
-    base = "/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
+    group = "org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/"
     with (tmp / "config/glib-2.0/settings/keyfile").open("a") as settings:
-        settings.write(
-            KEYFILE.format(base=base, group=base[1:], cli=cli_bin.resolve(), app_id=APP_ID)
-        )
-    for name in (
-        "org.freedesktop.impl.portal.PermissionStore",
-        "org.freedesktop.impl.portal.desktop.gnome",
-        "org.freedesktop.portal.Desktop",
-        "org.gnome.Settings.GlobalShortcutsProvider",
-    ):
-        shutil.copy(f"/usr/share/dbus-1/services/{name}.service", tmp / "services")
-    (tmp / "data/applications").mkdir(parents=True)
-    (tmp / f"data/applications/{APP_ID}.desktop").write_text(
-        f"[Desktop Entry]\nType=Application\nName=Shelf\nExec={cli_bin.resolve()} toggle --spawn\n"
-    )
-    # Installed, systemd runs this. Here the bus starts the same program the same way.
-    start = f"exec {desktop_bin.resolve()} --hidden >>{tmp}/shelf.log 2>&1"
-    (tmp / f"services/{APP_ID}.service").write_text(
-        f'[D-BUS Service]\nName={APP_ID}\nExec=/bin/sh -c "{start}"\n'
-    )
+        settings.write(SETTINGS.format(group=group, home=env["HOME"], app_id=APP_ID))
+    # The installer builds with cargo. Here that has been done.
+    (tmp / "target/debug").mkdir(parents=True)
+    shutil.copy2(desktop_bin, tmp / "target/debug/shelf-desktop")
+    shutil.copy2(cli_bin, tmp / "target/debug/shelf")
+    (tmp / "stand-ins").mkdir()
+    for name, script in (("cargo", "#!/bin/sh\n"), ("systemctl", SYSTEMCTL)):
+        (tmp / "stand-ins" / name).write_text(script)
+        (tmp / "stand-ins" / name).chmod(0o755)
+    env["PATH"] = f"{tmp}/stand-ins:{env['PATH']}"
+    env["SHELF_QA_DIR"] = str(tmp)
+    env["CARGO_TARGET_DIR"] = str(tmp / "target")
     env["SHELF_QA_TIMELINE"] = str(tmp / "timeline")
     env["SHELF_DEBUG_LIFECYCLE"] = "1"
 
@@ -143,7 +151,10 @@ def run_plain_app(app_id: str) -> None:
 
     gi.require_version("Gdk", "4.0")
     gi.require_version("Gtk", "4.0")
-    from gi.repository import Gdk, Gtk
+    from gi.repository import Gdk, GLib, Gtk
+
+    # What X11 windows are called by.
+    GLib.set_prgname(app_id)
 
     def activate(app: Any) -> None:
         window = Gtk.ApplicationWindow(application=app, default_width=700, default_height=400)
@@ -168,7 +179,9 @@ class Desk:
 
     def __init__(self, gnome: Any) -> None:
         self.gnome, self.env, self.tmp = gnome, gnome.env, gnome.tmp
-        self.program = str(gnome.desktop_bin)
+        # The installed programs, not the ones that were built.
+        self.program = f"{self.env['XDG_DATA_HOME']}/shelf/shelf-desktop"
+        gnome.cli_bin = Path(self.env["HOME"]) / ".local/bin/shelf"
         self.pressed_at = 0.0
         self.case_from = 0
 
@@ -195,18 +208,26 @@ class Desk:
             None,
         )
 
-    def start_shelf(self) -> None:
-        """Starts the service, as systemd does at login."""
-        self._bus_call("StartServiceByName", "(su)", (APP_ID, 0))
-        socket = Path(self.env["SHELF_DATA_DIR"]) / "shelf.sock"
-        if not wait_until(socket.exists, 20):
-            raise Failed(f"Shelf did not start: {self.shelf_log()}")
-        self.wait_for_shortcut()
+    def install(self) -> None:
+        """Runs the real installer, which starts Shelf and says so only if all is in order."""
+        script = Path(__file__).with_name("install-linux.sh")
+        done = subprocess.run(
+            ["bash", script, "--profile", "dev", "--no-deps"],
+            env=self.env, capture_output=True, text=True, timeout=60, check=False,
+        )
+        if done.returncode != 0:
+            raise Failed(f"the installer failed: {done.stdout}{done.stderr}{self.shelf_log()}")
+        time.sleep(1)
 
-    def wait_for_shortcut(self) -> None:
-        """Until Shelf holds its shortcut. It says so in `shelf status`; give older ones time."""
-        time.sleep(0.5)
-        wait_until(lambda: "registered with" in self.status().get("shortcut", ""), 2.5)
+    def start_shelf(self) -> None:
+        """Starts the installed program with nothing running yet, as at login."""
+        # Just after a copy has gone, the bus may still take it for running.
+        started = lambda: self._bus_call("StartServiceByName", "(su)", (APP_ID, 0)) and (
+            wait_until(self.processes, 1)
+        )
+        if not wait_until(started, 20):
+            raise Failed(f"Shelf did not start: {self.shelf_log()}")
+        time.sleep(1)
 
     def status(self) -> dict[str, Any]:
         return self.gnome.cli("status", "--json").get("app") or {}
@@ -230,10 +251,14 @@ class Desk:
             os.kill(pid, signal.SIGTERM)
         if not wait_until(lambda: not self.processes(), 5):
             raise Failed("Shelf did not stop")
+        # Its program is let go of just before its sockets are.
+        time.sleep(0.3)
 
     def shelf_log(self) -> str:
-        log = self.tmp / "shelf.log"
-        return "\n".join(log.read_text(errors="replace").splitlines()[-12:]) if log.exists() else ""
+        logs = [self.tmp / name for name in ("shelf.log", "bus.log")]
+        lines = [line for log in logs if log.exists()
+                 for line in log.read_text(errors="replace").splitlines() if "shelf-desktop" in line]
+        return "\n".join(sorted(lines)[-12:])
 
     # Keys and the pointer.
 
@@ -245,25 +270,32 @@ class Desk:
         args = self.gnome._glib.Variant(signature, args)
         self.gnome._call(self.gnome._session, session, method, args)
 
-    def press(self, chord: tuple[int, ...], hold: float = 0.08) -> None:
-        """Presses the whole chord, holds it, and lets go in the opposite order."""
+    def press(
+        self, chord: tuple[int, ...], hold: float = 0.08, letter_last: bool = False
+    ) -> None:
+        """Presses the whole chord, holds it, and lets go of the letter first, or last."""
         for code in chord[:-1]:
             self.key(code, True)
         self.pressed_at = time.monotonic() * 1000
         self.key(chord[-1], True)
         time.sleep(hold)
-        for code in reversed(chord):
+        for code in chord if letter_last else reversed(chord):
             self.key(code, False)
+            time.sleep(0.015)
 
     def type(self, code: int) -> None:
         self.press((code,), 0.03)
 
     def click(self, x: float, y: float) -> None:
-        self._input("NotifyPointerMotionRelative", "(dd)", (-9999.0, -9999.0))
-        self._input("NotifyPointerMotionRelative", "(dd)", (x, y))
-        time.sleep(0.1)
-        self._input("NotifyPointerButton", "(ib)", (LEFT_BUTTON, True))
-        self._input("NotifyPointerButton", "(ib)", (LEFT_BUTTON, False))
+        # By way of the bottom left corner, since the top left one opens GNOME's overview. GNOME
+        # takes a click for a window only after the pointer has moved in it.
+        down_to = self.dock()[1] + SHELF_HEIGHT - 1
+        for by in ((0.0, 9999.0), (-9999.0, 0.0), (0.0, 9999.0), (x - 5, y - down_to), (5.0, 0.0)):
+            self._input("NotifyPointerMotionRelative", "(dd)", by)
+            time.sleep(0.05)
+        for down in (True, False):
+            self._input("NotifyPointerButton", "(ib)", (LEFT_BUTTON, down))
+            time.sleep(0.05)
 
     # The timeline.
 
@@ -333,13 +365,13 @@ class Desk:
         return "\n".join(lines)
 
     @contextmanager
-    def app(self, app_id: str = "qa.before") -> Iterator[Path]:
+    def app(self, app_id: str = "qa.before", backend: str = "wayland") -> Iterator[Path]:
         """A plain window with the keyboard. Yields its log."""
         log = self.tmp / f"{app_id}.log"
         with log.open("w") as out:
             app = subprocess.Popen(
                 [sys.executable, __file__, PLAIN_APP_FLAG, app_id],
-                env=self.env | {"GTK_A11Y": "none"},
+                env=self.env | {"GTK_A11Y": "none", "GDK_BACKEND": backend},
                 stdout=out,
                 stderr=subprocess.STDOUT,
             )
@@ -417,20 +449,42 @@ def five_times_in_a_row(desk: Desk, chord: tuple[int, ...]) -> None:
     desk.check(opens=5, closes=5, is_open=False)
 
 
+def the_shortcut_types_nothing(desk: Desk, chord: tuple[int, ...]) -> None:
+    """Its own letter must not run on in the search box, or in the app behind once Shelf closes."""
+    for backend in ("wayland", "x11"):
+        with desk.app(backend=backend) as log:
+            for hold, letter_last in ((0.08, False), (0.08, True), (1.2, False)):
+                desk.mark()
+                desk.press(chord, hold, letter_last)
+                time.sleep(1.2)
+                # The first Escape clears the search box, if anything is in it.
+                desk.type(ESCAPE)
+                time.sleep(SETTLE)
+                desk.check(opens=1, closes=1, is_open=False)
+            for letter_last in (False, True):
+                desk.press(chord)
+                time.sleep(1)
+                desk.press(chord, letter_last=letter_last)
+                time.sleep(1.2)
+            typed = {line.split()[1] for line in log.read_text().splitlines() if "typed" in line}
+            if typed & {"b", "B", "F9"}:
+                raise Failed(f"the {backend} app behind was typed into: {sorted(typed)}")
+
+
 def toshy_held(desk: Desk) -> None:
     """Toshy taps its shortcut at once, and again and for good at the keyboard's own first repeat."""
     for opens in (True, False):
         desk.mark()
-        desk.press(COMMAND, hold=0.01)
-        time.sleep(0.24)
-        desk.press(COMMAND, hold=1.2)
+        desk.press(TOSHY, hold=0.01)
+        time.sleep(0.25 - (time.monotonic() - desk.pressed_at / 1000))
+        desk.press(TOSHY, hold=1.2)
         time.sleep(SETTLE)
         desk.check(opens=int(opens), closes=int(not opens), is_open=opens)
 
 
 def stays_open_while_a_copy_lands(desk: Desk) -> None:
     desk.mark()
-    desk.press(PORTAL)
+    desk.press(PLAIN)
     for text in (b"one", b"two", b"three"):
         subprocess.run(["xclip", "-selection", "clipboard"], input=text, env=desk.env, timeout=5,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
@@ -442,7 +496,7 @@ def stays_open_while_a_copy_lands(desk: Desk) -> None:
 def another_window_opens_at_the_same_time(desk: Desk) -> None:
     """Whoever has the keyboard at the end, Shelf opened once and is closed if it lost it."""
     desk.mark()
-    desk.press(PORTAL)
+    desk.press(PLAIN)
     with desk.app("qa.other"):
         time.sleep(SETTLE)
         desk.check(opens=1, closes=int(desk.focus() != APP_ID), is_open=desk.focus() == APP_ID)
@@ -454,7 +508,7 @@ def typing_searches(desk: Desk) -> None:
                        stdout=subprocess.DEVNULL)
     time.sleep(0.5)
     desk.mark()
-    desk.press(PORTAL)
+    desk.press(PLAIN)
     time.sleep(SETTLE)
     desk.type(Z)
     time.sleep(SETTLE)
@@ -468,7 +522,7 @@ def typing_searches(desk: Desk) -> None:
 
 def escape_gives_the_keyboard_back(desk: Desk) -> None:
     with desk.app() as log:
-        for chord in (PORTAL, COMMAND):
+        for chord in (PLAIN, TOSHY):
             desk.mark()
             desk.press(chord)
             time.sleep(SETTLE)
@@ -486,7 +540,7 @@ def a_click_elsewhere_closes(desk: Desk) -> None:
         window = next(w for e in reversed(desk.events()) if e["what"] == "drew"
                       for w in e["windows"] if w["window"] == "qa.before")
         desk.mark()
-        desk.press(PORTAL)
+        desk.press(PLAIN)
         time.sleep(SETTLE)
         desk.check(opens=1, is_open=True)
         desk.click(window["box"][0] + 40, window["box"][1] + 80)
@@ -494,6 +548,22 @@ def a_click_elsewhere_closes(desk: Desk) -> None:
         desk.check(opens=1, closes=1, is_open=False)
         if desk.focus() != "qa.before":
             raise Failed(f"{desk.focus()} has the keyboard after the click")
+
+
+def a_preview_grows_upwards(desk: Desk) -> None:
+    subprocess.run([desk.gnome.cli_bin, "put", "preview me"], env=desk.env, check=True, timeout=10,
+                   stdout=subprocess.DEVNULL)
+    time.sleep(0.5)
+    desk.press(PLAIN)
+    time.sleep(SETTLE)
+    x, y, width, height = desk.dock()
+    for taller in (True, False):
+        desk.mark()
+        desk.type(SPACE)
+        time.sleep(SETTLE)
+        at = desk.frames()[-1][1]["box"]
+        if at[1] + at[3] != y + height or (at[3] > height) != taller or (at[0], at[2]) != (x, width):
+            raise Failed(f"after Space the shelf is at {at}")
 
 
 def docks_on_a_new_main_monitor(desk: Desk) -> None:
@@ -514,49 +584,82 @@ def docks_on_a_new_main_monitor(desk: Desk) -> None:
         raise Failed("the main monitor did not change")
     time.sleep(1)
     for _ in range(2):
-        tap_opens_and_tap_closes(desk, PORTAL)
+        tap_opens_and_tap_closes(desk, PLAIN)
 
 
 def the_service_restarted(desk: Desk) -> None:
     desk.stop_shelf()
     desk.start_shelf()
-    tap_opens_and_tap_closes(desk, PORTAL)
-    tap_opens_and_tap_closes(desk, COMMAND)
+    tap_opens_and_tap_closes(desk, PLAIN)
+    tap_opens_and_tap_closes(desk, TOSHY)
 
 
 def the_command_starts_it_once(desk: Desk) -> None:
     """Nothing is running and the key is held until long after Shelf is up."""
     desk.stop_shelf()
     desk.mark()
-    desk.press(COMMAND, hold=2.5)
-    time.sleep(3)
+    desk.press(TOSHY, hold=2.5)
+    wait_until(desk.is_open, 10)
+    time.sleep(1)
     desk.check(opens=1, closes=0, is_open=True)
     if (running := desk.processes()) and list(running.values()) != [desk.program]:
         raise Failed(f"running: {running}")
-    desk.wait_for_shortcut()
 
 
-def an_old_copy_gives_way(desk: Desk) -> None:
-    """A copy whose program was replaced holds the shortcut, as today's orphan did."""
+def an_old_copy_gives_way_to_the_installed_one(desk: Desk) -> None:
+    """A copy whose program is gone still runs and answers, as an orphan did on 24 December."""
     desk.stop_shelf()
     old = desk.tmp / "old/shelf-desktop"
     old.parent.mkdir(exist_ok=True)
     shutil.copy2(desk.program, old)
-    log = (desk.tmp / "old.log").open("wb")
-    stray = subprocess.Popen([old, "--hidden"], env=desk.env, stdout=log, stderr=log)
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    stray = subprocess.Popen([old, "--hidden"], env=desk.env, **quiet)
     try:
-        time.sleep(3)
+        if not wait_until(lambda: desk.status().get("pid") == stray.pid, 10):
+            raise Failed("the old copy did not start")
+        time.sleep(1)
         old.unlink()
-        desk.start_shelf()
-        # The parent has to collect it before it is gone from the process list.
-        wait_until(lambda: stray.poll() is not None, 5)
-        if list(desk.processes().values()) != [desk.program]:
+        if not desk.status()["outdated"]:
+            raise Failed("status does not say that an older version is running")
+        desk.install()
+        if stray.poll() is None or list(desk.processes().values()) != [desk.program]:
             raise Failed(f"running: {desk.processes()}")
-        tap_opens_and_tap_closes(desk, PORTAL)
-        tap_opens_and_tap_closes(desk, COMMAND)
+        tap_opens_and_tap_closes(desk, PLAIN)
+        tap_opens_and_tap_closes(desk, TOSHY)
     finally:
         stray.kill()
         stray.wait()
+
+
+def installing_again_replaces_the_running_one(desk: Desk) -> None:
+    """The key a person gave a shortcut in GNOME Settings stays, and nothing is set up twice."""
+    keys = "org.gnome.settings-daemon.plugins.media-keys"
+    own = f"{keys}.custom-keybinding:/{keys.replace('.', '/')}/custom-keybindings/shelf-super/"
+    before = set(desk.processes())
+    subprocess.run(["gsettings", "set", own, "binding", "<Super>y"], env=desk.env, check=True)
+    desk.install()
+    listed = desk.status()["shortcuts"]
+    subprocess.run(["gsettings", "set", own, "binding", "<Shift><Super>b"], env=desk.env, check=True)
+    time.sleep(1)
+    if listed != ["Ctrl+Alt+Shift+F9", "Ctrl+Shift+B", "Super+Y"]:
+        raise Failed(f"the installer left these shortcuts: {listed}")
+    if set(desk.processes()) & before or list(desk.processes().values()) != [desk.program]:
+        raise Failed(f"running: {desk.processes()}, before: {before}")
+    tap_opens_and_tap_closes(desk, PLAIN)
+
+
+def the_app_grid_starts_and_opens_it(desk: Desk) -> None:
+    desk.stop_shelf()
+    entry = Path(desk.env["XDG_DATA_HOME"]) / f"applications/{APP_ID}.desktop"
+    desk.mark()
+    desk.pressed_at = time.monotonic() * 1000
+    subprocess.run(["gio", "launch", entry], env=desk.env, check=True, timeout=20,
+                   stdout=subprocess.DEVNULL)
+    wait_until(desk.is_open, 10)
+    time.sleep(1)
+    desk.check(opens=1, closes=0, is_open=True)
+    if list(desk.processes().values()) != [desk.program]:
+        raise Failed(f"running: {desk.processes()}")
 
 
 def status_says_what_is_registered(desk: Desk) -> None:
@@ -564,8 +667,8 @@ def status_says_what_is_registered(desk: Desk) -> None:
     said = json.dumps(app)
     if len(desk.processes()) != 1 or app.get("pid") not in desk.processes():
         raise Failed(f"status names the wrong process: {said}")
-    if "Ctrl+Shift+B is registered with" not in app.get("shortcut", ""):
-        raise Failed(f"status does not say the shortcut is registered: {said}")
+    if app.get("shortcuts") != ["Ctrl+Alt+Shift+F9", "Ctrl+Shift+B", "Super+Shift+B"]:
+        raise Failed(f"status does not list the shortcuts: {said}")
     if app.get("other_copies") != []:
         raise Failed(f"status sees another copy: {said}")
 
@@ -573,7 +676,7 @@ def status_says_what_is_registered(desk: Desk) -> None:
 CASES: tuple[tuple[str, Callable[[Desk], None]], ...] = (
     *(
         (f"{name}_{path}", lambda desk, case=case, chord=chord: case(desk, chord))
-        for path, chord in (("portal", PORTAL), ("command", COMMAND))
+        for path, chord in (("plain", PLAIN), ("toshy", TOSHY), ("mac", MAC))
         for name, case in (
             ("tap", tap_opens_and_tap_closes),
             ("hold", hold_is_one_toggle),
@@ -581,10 +684,9 @@ CASES: tuple[tuple[str, Callable[[Desk], None]], ...] = (
             ("two_taps", two_taps_are_two_toggles),
             ("two_taps_reopen", two_taps_reopen),
             ("five_in_a_row", five_times_in_a_row),
+            ("types_nothing", the_shortcut_types_nothing),
         )
     ),
-    ("tap_mac_style", lambda desk: tap_opens_and_tap_closes(desk, MAC_STYLE)),
-    ("hold_mac_style", lambda desk: hold_is_one_toggle(desk, MAC_STYLE)),
     ("hold_through_toshy", toshy_held),
     ("open_while_a_copy_lands", stays_open_while_a_copy_lands),
     ("open_while_another_window_opens", another_window_opens_at_the_same_time),
@@ -592,10 +694,13 @@ CASES: tuple[tuple[str, Callable[[Desk], None]], ...] = (
     ("escape_gives_the_keyboard_back", escape_gives_the_keyboard_back),
     ("a_click_elsewhere_closes", a_click_elsewhere_closes),
     ("status_says_what_is_registered", status_says_what_is_registered),
+    ("a_preview_grows_upwards", a_preview_grows_upwards),
     ("docks_on_a_new_main_monitor", docks_on_a_new_main_monitor),
     ("the_service_restarted", the_service_restarted),
+    ("installing_again_replaces_the_running_one", installing_again_replaces_the_running_one),
+    ("the_app_grid_starts_and_opens_it", the_app_grid_starts_and_opens_it),
     ("the_command_starts_it_once", the_command_starts_it_once),
-    ("an_old_copy_gives_way", an_old_copy_gives_way),
+    ("an_old_copy_gives_way", an_old_copy_gives_way_to_the_installed_one),
 )
 
 
@@ -619,7 +724,7 @@ def run_cases(gnome: Any) -> dict[str, Any]:
     checks: dict[str, bool] = {}
     problems: dict[str, str] = {}
     try:
-        desk.start_shelf()
+        desk.install()
         for name, case in CASES:
             if only not in name:
                 continue
@@ -642,7 +747,7 @@ def run_cases(gnome: Any) -> dict[str, Any]:
 def measure(desk: Desk, times: int = 15) -> dict[str, str]:
     """Key press to the first frame that shows the whole shelf in its place."""
     speed = {}
-    for path, chord in (("portal", PORTAL), ("command", COMMAND)):
+    for path, chord in (("plain", PLAIN), ("toshy", TOSHY), ("mac", MAC)):
         close_again(desk)
         took = []
         for _ in range(times):
