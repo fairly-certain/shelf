@@ -33,7 +33,7 @@ fn refused(path: &Path, why: &str) -> CmdError {
     CmdError::new(
         WireErrorCode::PolicyDenied,
         format!(
-            "will not read {}: {why}. Copy it somewhere ordinary first, or send text or base64",
+            "will not read {}: {why}. If you made it, copy it to a temp folder first",
             path.display()
         ),
     )
@@ -73,21 +73,31 @@ fn read_open(file: File, path: &Path) -> Result<Vec<u8>, CmdError> {
 
 /// Reads a file an MCP caller named.
 ///
-/// The rule: an absolute path to a regular file that is not itself a symlink, whose own name does
-/// not start with a dot, and which is not in Shelf's own folder, in `~/Library`, or in any
-/// dot-folder at the top of the home folder. The path is judged both as written and with symlinks
-/// resolved, and folders are compared by identity, so neither a link into `~/.ssh` nor a `~/.ssh`
-/// that is itself a link (as dotfile managers make) gets round it.
+/// The rule: an absolute path to a regular file, not itself a symlink, in the home folder or a temp
+/// folder. That leaves out the rest of the disk: `/etc`, `/proc`, `/run`, other people's files.
+/// Within those two, still refused are:
 ///
-/// This stops one tool call from filing `~/.ssh/id_ed25519`, `~/.aws/credentials`, a project's
-/// `.env`, a browser profile or a keychain. It does not stop an agent that has its own shell or
-/// file tools, which can read those files and send the text, and it cannot know that an ordinary
-/// file such as `~/Documents/passwords.txt` is private.
+/// - Shelf's own folder,
+/// - `~/Library`, `~/snap` and every hidden folder at the top of the home folder, where apps keep
+///   their logins,
+/// - anything in a Git folder, because remotes and hooks hold tokens,
+/// - names that start with a dot (`.env`) or `krb5cc` (Kerberos tickets, which live in `/tmp`).
+///
+/// The path is judged as written, with symlinks resolved, and once more by the name the system gives
+/// the file that was really opened. Folders are compared by identity. So a link into `~/.ssh`, a
+/// `~/.ssh` that is itself a link (as dotfile managers make) and a folder swapped during the call
+/// all fail to get round it.
+///
+/// It does not stop an agent that has its own shell or file tools, which can read those files and
+/// send the text, and it cannot know that an ordinary file such as `~/Documents/passwords.txt` is
+/// private. Hidden folders inside a project are readable, because agents work in some of them.
 pub fn read_offered(
     path: &Path,
     data_dir: &Path,
     home: Option<&Path>,
 ) -> Result<Vec<u8>, CmdError> {
+    use rustix::fs::{Mode, OFlags};
+
     let cannot = |e: std::io::Error| bad_path(format!("cannot read {}: {e}", path.display()));
     if !path.is_absolute() {
         return Err(bad_path(format!(
@@ -99,42 +109,53 @@ pub fn read_offered(
         return Err(refused(path, "it is a symlink"));
     }
     let real = fs::canonicalize(path).map_err(cannot)?;
-    if real.file_name().is_none_or(is_hidden) {
-        return Err(refused(path, "hidden files often hold secrets"));
-    }
-    let private = home
-        .and_then(private_folders)
+    let places = home
+        .and_then(|home| Places::new(home, data_dir))
         .ok_or_else(|| refused(path, "the home folder could not be read"))?;
-    let shelf = identity(data_dir);
-    for folder in path.ancestors().chain(real.ancestors()) {
-        let Some(folder) = identity(folder) else {
-            continue;
-        };
-        if Some(folder) == shelf {
-            return Err(refused(path, "it is Shelf's own data"));
-        }
-        if private.contains(&folder) {
-            return Err(refused(path, "apps keep keys and logins under there"));
-        }
+    if let Some(why) = places.private(path).or_else(|| places.closed(&real)) {
+        return Err(refused(path, why));
     }
 
-    let expected = fs::symlink_metadata(&real).map_err(cannot)?;
-    if !expected.is_file() {
+    // `NONBLOCK` because opening a named pipe would otherwise wait for a writer.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file =
+        File::from(rustix::fs::open(&real, flags, Mode::empty()).map_err(|e| cannot(e.into()))?);
+    if !file.metadata().map_err(cannot)?.is_file() {
         return Err(bad_path(format!(
             "{} is not a regular file",
             path.display()
         )));
     }
-    let file = File::open(&real).map_err(cannot)?;
-    let opened = file.metadata().map_err(cannot)?;
-    if (opened.dev(), opened.ino()) != (expected.dev(), expected.ino()) {
-        return Err(refused(path, "it changed while being opened"));
+    if let Some(why) = places.closed(&opened_path(&file).map_err(cannot)?) {
+        return Err(refused(path, why));
     }
     read_open(file, path)
 }
 
+/// Where the system says an open file is.
+fn opened_path(file: &File) -> std::io::Result<PathBuf> {
+    #[cfg(target_vendor = "apple")]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let path = rustix::fs::getpath(file)?;
+        Ok(std::ffi::OsString::from_vec(path.into_bytes()).into())
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        use std::os::fd::AsRawFd;
+        fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+    }
+}
+
 fn is_hidden(name: &OsStr) -> bool {
     name.as_encoded_bytes().starts_with(b".")
+}
+
+/// `.git`, and `project.git` as bare repositories are called.
+fn is_git_folder(name: &OsStr) -> bool {
+    name.to_ascii_lowercase()
+        .as_encoded_bytes()
+        .ends_with(b".git")
 }
 
 /// What a file or folder is, whatever it is called. One folder can have several names: links, and
@@ -143,20 +164,82 @@ fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
 }
 
-/// `~/Library` and everything hidden at the top of the home folder, with links followed.
-fn private_folders(home: &Path) -> Option<HashSet<(u64, u64)>> {
-    let home = fs::canonicalize(home).ok()?;
-    // A hidden link back to home or above would otherwise make every file private.
-    let above: Vec<_> = home.ancestors().filter_map(identity).collect();
-    let entries = fs::read_dir(&home).ok()?;
-    Some(
-        entries
+/// The folders [`read_offered`] goes by.
+struct Places {
+    /// Home and the temp folders.
+    open: HashSet<(u64, u64)>,
+    /// Folders inside those where apps keep keys and logins, with links followed.
+    private: HashSet<(u64, u64)>,
+    shelf: Option<(u64, u64)>,
+}
+
+impl Places {
+    fn new(home: &Path, data_dir: &Path) -> Option<Self> {
+        let home = fs::canonicalize(home).ok()?;
+        // A hidden link back to home or above would otherwise make every file private.
+        let above: Vec<_> = home.ancestors().filter_map(identity).collect();
+        let private = fs::read_dir(&home)
+            .ok()?
             .flatten()
-            .filter(|e| is_hidden(&e.file_name()) || e.file_name().eq_ignore_ascii_case("Library"))
+            .filter(|e| {
+                let name = e.file_name();
+                is_hidden(&name) || name.eq_ignore_ascii_case("Library") || name == "snap"
+            })
             .filter_map(|e| identity(&e.path()))
             .filter(|found| !above.contains(found))
-            .collect(),
-    )
+            .collect();
+        let temp = [
+            PathBuf::from("/tmp"),
+            PathBuf::from("/var/tmp"),
+            std::env::temp_dir(),
+        ];
+        // A service account's home can be `/`.
+        let whole_disk = identity(Path::new("/"));
+        Some(Self {
+            open: temp
+                .iter()
+                .chain([&home])
+                .filter_map(|folder| identity(folder))
+                .filter(|folder| Some(*folder) != whole_disk)
+                .collect(),
+            private,
+            shelf: identity(data_dir),
+        })
+    }
+
+    /// Why a file at `path` is private, if it is.
+    fn private(&self, path: &Path) -> Option<&'static str> {
+        if path
+            .file_name()
+            .is_none_or(|name| is_hidden(name) || name.as_encoded_bytes().starts_with(b"krb5cc"))
+        {
+            return Some("files with such a name often hold secrets");
+        }
+        path.ancestors().skip(1).find_map(|folder| {
+            if folder.file_name().is_some_and(is_git_folder) {
+                return Some("Git keeps tokens under there");
+            }
+            let folder = identity(folder)?;
+            if Some(folder) == self.shelf {
+                Some("it is Shelf's own data")
+            } else if self.private.contains(&folder) {
+                Some("apps keep keys and logins under there")
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Why a file whose real path is `path` may not be read, if it may not.
+    fn closed(&self, path: &Path) -> Option<&'static str> {
+        self.private(path).or_else(|| {
+            let inside = path
+                .ancestors()
+                .filter_map(identity)
+                .any(|folder| self.open.contains(&folder));
+            (!inside).then_some("it is outside the home and temp folders")
+        })
+    }
 }
 
 /// Writes `bytes` to `dest` in one step. Without `replace`, an existing file is never touched.
@@ -306,6 +389,8 @@ mod tests {
         link("home/dotfiles/aws", "home/.aws");
         // A link back to home must not make everything private.
         link("home", "home/.self");
+        plant("home/code/app/.git/config");
+        link("home/code/app/.git", "home/code/app/gitdir");
 
         for allowed in [
             plant("tmp/shot.png"),
@@ -313,6 +398,7 @@ mod tests {
             // Agents work in folders like this one, inside a project rather than at the top of home.
             plant("home/code/app/.claude/worktrees/a/shot.png"),
             plant("home/code/Library/shot.png"),
+            plant("home/code/app/github/snap/config"),
         ] {
             assert_eq!(
                 read_offered(&allowed, &data, Some(&home)).unwrap(),
@@ -331,6 +417,14 @@ mod tests {
             root.path().join("home/dotfiles/aws/credentials"),
             link("home/.ssh/id_ed25519", "tmp/picture.png"),
             link("home/.ssh", "tmp/folder").join("id_ed25519"),
+            root.path().join("home/code/app/.git/config"),
+            root.path().join("home/code/app/gitdir/config"),
+            plant("home/code/app/.git/modules/lib/config"),
+            // A bare repository keeps the same file, and macOS does not mind the case.
+            plant("home/code/lib.git/config"),
+            plant("home/code/other/.GIT/config"),
+            plant("home/snap/firefox/common/logins.json"),
+            plant("tmp/krb5cc_1000"),
         ] {
             let err = read_offered(&private, &data, Some(&home)).unwrap_err();
             assert_eq!(
@@ -344,6 +438,64 @@ mod tests {
         assert!(read_offered(&shot, &data, None).is_err());
         assert!(read_offered(Path::new("tmp/shot.png"), &data, Some(&home)).is_err());
         assert!(read_offered(&root.path().join("tmp"), &data, Some(&home)).is_err());
+    }
+
+    /// These tests plant their files under the temp folder, which is itself allowed, so home and
+    /// everywhere else need real files.
+    #[test]
+    fn mcp_reads_nothing_outside_the_home_and_temp_folders() {
+        let nowhere = Path::new("/nowhere");
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest = project.join("Cargo.toml");
+        assert!(read_offered(&manifest, nowhere, Some(project)).is_ok());
+
+        let other_home = tempfile::tempdir().unwrap();
+        let mut outside = vec![manifest, PathBuf::from("/etc/hosts")];
+        if cfg!(target_os = "linux") {
+            outside.push("/proc/self/environ".into());
+            outside.push("/proc/self/root/proc/self/environ".into());
+            outside.push("/sys/kernel/mm/transparent_hugepage/enabled".into());
+        }
+        // A service account's home can be `/`, which must not open the whole disk.
+        for home in [other_home.path(), Path::new("/")] {
+            for path in &outside {
+                let err = read_offered(path, nowhere, Some(home)).unwrap_err();
+                assert_eq!(err.code, WireErrorCode::PolicyDenied, "{}", path.display());
+            }
+        }
+    }
+
+    /// Swaps a folder with a link to `~/.ssh` as fast as it can while the file in it is read.
+    #[test]
+    fn swapping_a_folder_for_a_link_while_it_is_read_never_gets_a_private_file() {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(root.path()).unwrap();
+        let home = root.join("home");
+        write_atomic(&home.join(".ssh/shot.png"), b"key").unwrap();
+        write_atomic(&root.join("work/shot.png"), b"shot").unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), root.join("link")).unwrap();
+
+        let done = AtomicBool::new(false);
+        let (mut reads, mut leaks) = (0, 0);
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    let (a, b) = (root.join("work"), root.join("link"));
+                    renameat_with(CWD, &a, CWD, &b, RenameFlags::EXCHANGE).unwrap();
+                }
+            });
+            for _ in 0..5_000 {
+                let got = read_offered(&root.join("work/shot.png"), Path::new("/no"), Some(&home));
+                reads += usize::from(got.is_ok());
+                leaks += usize::from(got.is_ok_and(|bytes| bytes == b"key"));
+            }
+            done.store(true, Ordering::Relaxed);
+        });
+        assert!(reads > 0);
+        assert_eq!(leaks, 0);
     }
 
     /// `/System/Volumes/Data/Users/me` is `/Users/me` under a name that resolving symlinks keeps.
