@@ -738,15 +738,19 @@ pub fn detect_code_language(input: &str) -> Option<CodeLanguage> {
         return Some(CodeLanguage::Shell);
     }
 
-    // 6. SQL
-    let upper_head = s.get(..s.len().min(120)).unwrap_or(s).to_ascii_uppercase();
-    if (upper_head.starts_with("SELECT ") && upper_head.contains(" FROM "))
+    // 6. SQL (handles both single-line and multiline queries)
+    let upper_head: String = s.chars().take(256).flat_map(char::to_uppercase).collect();
+    let has_word = |kw: &str| upper_head.split_whitespace().any(|w| w == kw);
+    if ((upper_head.starts_with("SELECT ") || upper_head.starts_with("SELECT\n"))
+        && has_word("FROM"))
         || upper_head.starts_with("CREATE TABLE ")
         || upper_head.starts_with("INSERT INTO ")
         || upper_head.starts_with("ALTER TABLE ")
-        || upper_head.starts_with("UPDATE ") && upper_head.contains(" SET ")
+        || ((upper_head.starts_with("UPDATE ") || upper_head.starts_with("UPDATE\n"))
+            && has_word("SET"))
         || upper_head.starts_with("DELETE FROM ")
-        || upper_head.starts_with("WITH ") && upper_head.contains(" AS (")
+        || ((upper_head.starts_with("WITH ") || upper_head.starts_with("WITH\n"))
+            && (upper_head.contains(" AS (") || upper_head.contains(" AS(")))
     {
         return Some(CodeLanguage::Sql);
     }
@@ -1174,6 +1178,10 @@ mod tests {
             ),
             (
                 "SELECT id, title FROM items WHERE is_saved = 1;",
+                CodeLanguage::Sql,
+            ),
+            (
+                "SELECT kind, count(*) AS total\nFROM items\nWHERE deleted_at_ms IS NULL\nGROUP BY kind;",
                 CodeLanguage::Sql,
             ),
             (

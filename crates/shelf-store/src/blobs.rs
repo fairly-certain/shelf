@@ -1,8 +1,8 @@
 //! Content-addressed Zstd blob store (`blobs/<2>/<62>.zst`) and pre-sized WebP thumbnail cache
 //! (`thumbs/<2>/<62>.webp`).
 
-use std::fs;
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use image::ImageFormat as ImgCrateFormat;
@@ -75,6 +75,36 @@ impl BlobStore {
         let decoded = zstd::stream::decode_all(Cursor::new(compressed))
             .map_err(|e| StoreError::Compression(e.to_string()))?;
         Ok(Some(decoded))
+    }
+
+    /// Reads and Zstd-decompresses at most `max_bytes` of the blob identified by `hash`,
+    /// streaming directly from disk so huge blobs never allocate unbounded RAM.
+    ///
+    /// Returns `Ok(Some((bytes, truncated)))` where `truncated` is `true` if more decompressed
+    /// bytes existed past `max_bytes`.
+    pub fn get_blob_prefix(
+        &self,
+        hash: ContentHash,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, bool)>, StoreError> {
+        let path = self.blob_path(hash);
+        if !path.exists() {
+            return Ok(None);
+        }
+        let file = File::open(&path)?;
+        let decoder =
+            zstd::stream::Decoder::new(file).map_err(|e| StoreError::Compression(e.to_string()))?;
+        let cap = max_bytes.saturating_add(1);
+        let mut buf = Vec::with_capacity(cap.min(64 * 1024));
+        decoder
+            .take(cap as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| StoreError::Compression(e.to_string()))?;
+        let truncated = buf.len() > max_bytes;
+        if truncated {
+            buf.truncate(max_bytes);
+        }
+        Ok(Some((buf, truncated)))
     }
 
     /// Checks whether a blob exists on disk without reading or decompressing it.
@@ -153,6 +183,14 @@ mod tests {
 
         let restored = store.get_blob(h1).unwrap().unwrap();
         assert_eq!(restored, payload);
+
+        let (prefix, truncated) = store.get_blob_prefix(h1, 64).unwrap().unwrap();
+        assert!(truncated);
+        assert_eq!(prefix, &payload[..64]);
+
+        let (full, truncated_full) = store.get_blob_prefix(h1, payload.len()).unwrap().unwrap();
+        assert!(!truncated_full);
+        assert_eq!(full, payload);
     }
 
     #[test]

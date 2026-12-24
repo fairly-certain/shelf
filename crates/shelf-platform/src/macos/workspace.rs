@@ -18,8 +18,9 @@ use crate::traits::{ActiveAppBackend, ActiveAppInfo, FilePreviewBackend, FileQui
 
 /// `NSBitmapImageFileTypePNG` (`4` in AppKit).
 const NS_BITMAP_IMAGE_FILE_TYPE_PNG: NSUInteger = 4;
-/// `NSApplicationActivateIgnoringOtherApps` (`1 << 1`).
-const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: NSUInteger = 1 << 1;
+/// Cooperative activation (`0`, non-deprecated on macOS 14+): brings forward the target app's
+/// active window without using the deprecated `NSApplicationActivateIgnoringOtherApps` flag.
+const NS_APPLICATION_ACTIVATE_DEFAULT: NSUInteger = 0;
 
 /// Native macOS workspace and file inspection adapter.
 #[derive(Debug, Default, Clone, Copy)]
@@ -44,7 +45,7 @@ impl ActiveAppBackend for MacWorkspace {
             let ok: BOOL = unsafe {
                 msg_send![
                     app.as_objc_ptr(),
-                    activateWithOptions: NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS
+                    activateWithOptions: NS_APPLICATION_ACTIVATE_DEFAULT
                 ]
             };
             if from_objc_bool(ok) {

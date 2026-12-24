@@ -89,8 +89,8 @@ fn resolve_active_screen_bounds(shelf_height: f32) -> Option<ShelfBounds> {
         for scr in &screen_objs {
             // SAFETY: Each element of `+[NSScreen screens]` is an `NSScreen`.
             let frame: NSRect = unsafe { msg_send![scr.as_ptr(), frame] };
-            let in_x = pt.x >= frame.origin.x && pt.x <= frame.origin.x + frame.size.width;
-            let in_y = pt.y >= frame.origin.y && pt.y <= frame.origin.y + frame.size.height;
+            let in_x = pt.x >= frame.origin.x && pt.x < frame.origin.x + frame.size.width;
+            let in_y = pt.y >= frame.origin.y && pt.y < frame.origin.y + frame.size.height;
             if in_x && in_y {
                 chosen = scr;
                 break;
