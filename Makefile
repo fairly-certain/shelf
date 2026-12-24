@@ -61,6 +61,8 @@ path-deps:
 
 scripts-test:
 	python3 scripts/climb.py --self-test
+	python3 scripts/polish.py --self-test
+	python3 scripts/check-design-tokens.py --self-test
 
 # Work budgets (`perf/budget.json`) are ordinary tests in crates/shelf-climb, so `test` holds them.
 check: pins path-deps scripts-test fmt clippy test
@@ -84,6 +86,17 @@ climb-log:
 
 climb-keep:
 	python3 scripts/climb.py keep "$(AREA)" "$(WHY)" --new "$(NEW)"
+
+# Every scene at every size, checked by machine, and one picture of them all. Not in `check` until
+# the scenes pass. ONLY=name draws one scene.
+POLISH_OUT ?= target/polish
+POLISH_BIN ?= target/release/shelf-desktop
+polish:
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-desktop
+	uv run --quiet --script scripts/polish.py --bin "$(POLISH_BIN)" --out "$(POLISH_OUT)" $(if $(ONLY),--scene "$(ONLY)")
+
+tokens:
+	python3 scripts/check-design-tokens.py
 
 climb-budget:
 	SHELF_WRITE_BUDGET=1 $(CARGO) test -p shelf-climb --test budget
