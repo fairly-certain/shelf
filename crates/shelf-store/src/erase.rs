@@ -1,8 +1,9 @@
 //! Hiding, restoring and erasing clips.
 //!
 //! Hiding is instant and can be undone. Erasing leaves an ID and nothing else: the row, its index
-//! entries, its journal entries and every file no other clip needs are gone. The database half commits first together with a list of the files to remove, so a
-//! crash in between finishes the job later instead of forgetting it.
+//! entries, its journal entries and every file no other clip needs are gone. The database half
+//! commits first together with a list of the files to remove, so a crash in between finishes the job
+//! later instead of forgetting it.
 
 use std::fmt;
 use std::fs;
@@ -121,11 +122,8 @@ impl ShelfStore {
     /// Removes the files of erased clips and the old database pages that held their text. Whatever
     /// could not be removed stays queued for the next call.
     pub(crate) fn finish_erasing(&mut self) -> Option<Unfinished> {
-        match self.work_through_queue() {
-            Ok(unfinished) => unfinished,
-            Err(StoreError::Busy) => Some(Unfinished::InUse),
-            Err(err) => Some(Unfinished::Failed(err.to_string())),
-        }
+        self.work_through_queue()
+            .unwrap_or_else(|err| Some(err.into()))
     }
 
     fn work_through_queue(&mut self) -> Result<Option<Unfinished>, StoreError> {
@@ -155,7 +153,7 @@ impl ShelfStore {
             match removed {
                 Ok(()) => forget(&tx, kind, target)?,
                 // One file that cannot go must not keep the rest.
-                Err(err) => stuck = Some(Unfinished::Failed(err.to_string())),
+                Err(err) => stuck = Some(err.into()),
             }
         }
         tx.commit()?;
@@ -166,7 +164,7 @@ impl ShelfStore {
         if queue.iter().any(|(kind, _)| kind == "vacuum") {
             match self.conn.execute_batch("VACUUM") {
                 Ok(()) => done.push("vacuum"),
-                Err(err) => stuck = Some(Unfinished::Failed(StoreError::from(err).to_string())),
+                Err(err) => stuck = Some(StoreError::from(err).into()),
             }
         }
         // The write-ahead log still holds the pages as they were before the erase.
@@ -199,6 +197,24 @@ impl ShelfStore {
         self.conn.busy_timeout(Duration::from_millis(patience))?;
         Ok(!in_use?)
     }
+
+    /// Runs `write` only while the clip is live, and keeps it from being erased until `write`
+    /// returns. Use it to put a copy of a clip in Shelf's folder under a name starting with its ID:
+    /// an erase then either comes first, and nothing is written, or finds the copy and removes it.
+    pub fn while_kept<T>(
+        &self,
+        id: ItemId,
+        write: impl FnOnce() -> T,
+    ) -> Result<Option<T>, StoreError> {
+        let _lock = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let live: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1 AND deleted_at_ms IS NULL)",
+            )?
+            .query_row(params![id.to_string()], |r| r.get(0))?;
+        Ok(live.then(write))
+    }
 }
 
 /// What an erase did.
@@ -215,16 +231,25 @@ pub struct EraseReport {
 /// Why an erase has not finished cleaning up.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unfinished {
-    /// Another Shelf process was reading the history. Trying again in a moment is enough.
+    /// Another Shelf process was using the history. Trying again in a moment is enough.
     InUse,
     /// The disk refused, with a reason fit to show a person.
     Failed(String),
 }
 
+impl From<StoreError> for Unfinished {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::Busy => Self::InUse,
+            err => Self::Failed(err.to_string()),
+        }
+    }
+}
+
 impl fmt::Display for Unfinished {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InUse => f.write_str("another Shelf process is reading the history"),
+            Self::InUse => f.write_str("another Shelf process is using the history"),
             Self::Failed(reason) => f.write_str(reason),
         }
     }
@@ -251,26 +276,6 @@ fn remove_unneeded(
         }))?;
     }
     Ok(())
-}
-
-impl ShelfStore {
-    /// Runs `write` only while the clip is live, and keeps it from being erased until `write`
-    /// returns. Use it to put a copy of a clip in Shelf's folder under a name starting with its ID:
-    /// an erase then either comes first, and nothing is written, or finds the copy and removes it.
-    pub fn while_kept<T>(
-        &self,
-        id: ItemId,
-        write: impl FnOnce() -> T,
-    ) -> Result<Option<T>, StoreError> {
-        let _lock = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let live: bool = self
-            .conn
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1 AND deleted_at_ms IS NULL)",
-            )?
-            .query_row(params![id.to_string()], |r| r.get(0))?;
-        Ok(live.then(write))
-    }
 }
 
 /// What [`erase_in_tx`] removed.
