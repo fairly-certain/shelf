@@ -1,11 +1,14 @@
 //! Three devices, everything a person can do to a clip, and sync in any order: once they have all
-//! heard from each other, they show the same clips in the same order with the same stars.
+//! heard from each other, they show the same clips in the same order with the same stars. Two of them
+//! began by importing the same old history, which others hear of clip by clip.
+
+use std::collections::HashSet;
 
 use shelf_core::{Clock, FakeClock, ParsedQuery, PrivacyPolicy};
 use shelf_protocol::{ClipItem, DeviceId, ItemId};
 use shelf_store::{
-    IngestOptions, IngestOutcome, RawRepresentation, ShelfStore, StoreConfig,
-    ingest_clipboard_items,
+    DedupeMode, IngestOptions, IngestOutcome, RawRepresentation, ShelfStore, StagedFile,
+    StoreConfig, ingest_clipboard_items,
 };
 
 use crate::engine::{UNDO_HOLD_MS, apply_received_batch, collect_outgoing_batch};
@@ -40,7 +43,7 @@ impl Dice {
 struct Device {
     store: ShelfStore,
     id: DeviceId,
-    /// Runs with the others but reads up to half a minute differently.
+    /// Runs with the others but reads up to five minutes differently.
     clock: FakeClock,
     hidden: Vec<ItemId>,
     /// How far this device has read each other one, when it pulled and when it was pushed to.
@@ -56,7 +59,7 @@ impl Device {
         Self {
             store: ShelfStore::open(&config, id.clone()).unwrap(),
             id,
-            clock: FakeClock::new(START_MS + dice.below(30_000)),
+            clock: FakeClock::new(START_MS + dice.below(300_000)),
             hidden: Vec::new(),
             heard: [[0; 2]; DEVICES],
             _dir: dir,
@@ -82,6 +85,19 @@ impl Device {
     fn shown(&self) -> Vec<ClipItem> {
         let all = ParsedQuery::default();
         self.store.search(&all, 10_000, 0).unwrap().items
+    }
+
+    fn import(&mut self, history: &Self) {
+        let clips = history.shown();
+        let blobs = self.store.blobs();
+        let files: Vec<StagedFile> = clips
+            .iter()
+            .map(|clip| blobs.stage_blob(clip.preview_text.as_bytes()).unwrap())
+            .collect();
+        let mode = DedupeMode::PreserveHistory;
+        self.store
+            .insert_batch(&clips, &files, mode, &self.clock, false)
+            .unwrap();
     }
 
     fn act(&mut self, dice: &mut Dice) {
@@ -153,6 +169,15 @@ fn deliver(
 fn run(seed: u64) {
     let mut dice = Dice::new(seed);
     let mut devices: Vec<Device> = (0..3).map(|n| Device::new(n, &mut dice)).collect();
+    let mut history = Device::new(3, &mut dice);
+    history.clock.set(START_MS - 1_000_000);
+    for n in 0..5 {
+        history.clock.advance(1_000);
+        history.copy(&format!("text {n}"));
+    }
+    for device in &mut devices[..2] {
+        device.import(&history);
+    }
     let two_of = |dice: &mut Dice| {
         let from = dice.pick(&[0, 1, 2]).unwrap();
         (from, (from + dice.pick(&[1, 2]).unwrap()) % DEVICES)
@@ -202,13 +227,23 @@ fn run(seed: u64) {
         }
     }
 
+    // Old clips that nobody used or starred since the import stay where they were imported.
+    let told: HashSet<ItemId> = devices
+        .iter()
+        .flat_map(|device| device.store.sync_ops_since(0, 10_000).unwrap())
+        .map(|(_, op)| op.item_id)
+        .collect();
     let summary = |device: &Device| -> Vec<(ItemId, String, bool, u64)> {
         for item in device.shown() {
             let hash = item.representations[0].blob_hash;
             assert!(device.store.blobs().has_blob(hash), "seed {seed}: {item:?}");
         }
         let line = |i: ClipItem| (i.id, i.preview_text, i.is_saved, i.updated_at_ms);
-        device.shown().into_iter().map(line).collect()
+        let clips = device.shown().into_iter();
+        clips
+            .filter(|clip| told.contains(&clip.id))
+            .map(line)
+            .collect()
     };
     let first = summary(&devices[0]);
     for device in &devices[1..] {

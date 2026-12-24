@@ -11,7 +11,9 @@ use rusqlite::{
     Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
 };
 use serde::{Deserialize, Serialize};
-use shelf_core::{AgentAction, AgentAuditEntry, AgentPolicy, Clock, PrivacyPolicy, hash_bytes};
+use shelf_core::{
+    AgentAction, AgentAuditEntry, AgentPolicy, Clock, PrivacyPolicy, TIME_ALLOWANCE_MS, hash_bytes,
+};
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
     SourceAppMeta, SyncOp, SyncOpKind, TextMeta,
@@ -305,7 +307,7 @@ impl ShelfStore {
             let (_, was_deduped) = if record_sync_ops {
                 insert_item_in_tx(&tx, &self.device_id, item, mode, clock)?
             } else {
-                let (id, placed) = insert_item_no_op_in_tx(&tx, item, mode)?;
+                let (id, placed) = insert_item_no_op_in_tx(&tx, item, mode, clock.now_unix_ms())?;
                 (id, placed != Placed::New)
             };
             if was_deduped {
@@ -1066,21 +1068,21 @@ fn insert_item_in_tx(
     mode: DedupeMode,
     clock: &dyn Clock,
 ) -> Result<(ItemId, bool), StoreError> {
-    let (stored_id, placed) = insert_item_no_op_in_tx(tx, item, mode)?;
+    let now_ms = clock.now_unix_ms();
+    let (stored_id, placed) = insert_item_no_op_in_tx(tx, item, mode, now_ms)?;
     let op = match placed {
         Placed::Known => None,
         _ if item.is_local_only => None,
         Placed::New => announcement(tx, stored_id)?,
-        Placed::Bumped => {
+        Placed::Bumped { at_ms } => {
             // Only the latest use counts, so the journal need not remember the others.
             tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind = 'used'")?
                 .execute(params![stored_id.to_string()])?;
-            let at_ms = item.updated_at_ms;
             Some(announcement(tx, stored_id)?.unwrap_or(SyncOpKind::Used { at_ms }))
         }
     };
     if let Some(op) = op {
-        append_sync_op(tx, device, clock.now_unix_ms(), stored_id, op)?;
+        append_sync_op(tx, device, now_ms, stored_id, op)?;
     }
     Ok((stored_id, placed != Placed::New))
 }
@@ -1119,8 +1121,10 @@ fn announcement(tx: &Transaction<'_>, id: ItemId) -> Result<Option<SyncOpKind>, 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Placed {
     New,
-    /// The same content was already here and moved to the top.
-    Bumped,
+    /// The same content was already here and moved to the top, as used at this time.
+    Bumped {
+        at_ms: u64,
+    },
     /// Already here, or erased before. Nothing changed.
     Known,
 }
@@ -1129,12 +1133,16 @@ fn insert_item_no_op_in_tx(
     tx: &Transaction<'_>,
     item: &ClipItem,
     mode: DedupeMode,
+    now_ms: u64,
 ) -> Result<(ItemId, Placed), StoreError> {
+    let mut item = Cow::Borrowed(item);
     if mode == DedupeMode::BumpExisting {
-        let existing: Option<(i64, String, i64, String)> = tx
+        let at_ms = next_use(tx, &item.origin_device, now_ms)?;
+        item.to_mut().updated_at_ms = at_ms;
+        let existing: Option<(i64, String, String)> = tx
             .prepare_cached(
                 // The same path on another machine is another file.
-                "SELECT seq, id, updated_at_ms, representations_json FROM items
+                "SELECT seq, id, representations_json FROM items
                  WHERE content_hash = ?1 AND kind = ?2 AND is_local_only = ?3
                    AND deleted_at_ms IS NULL AND NOT (received AND kind = 'file')
                  ORDER BY updated_at_ms DESC LIMIT 1",
@@ -1145,11 +1153,11 @@ fn insert_item_no_op_in_tx(
                     item.kind.as_str(),
                     item.is_local_only
                 ],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         // Another device can claim any digest for a clip, so look at what it is made of too.
-        if let Some((seq, id, last_used, reps)) = existing
+        if let Some((seq, id, reps)) = existing
             && serde_json::from_str::<Vec<RepresentationMeta>>(&reps).is_ok_and(|reps| {
                 reps.iter()
                     .map(|rep| rep.blob_hash)
@@ -1157,15 +1165,10 @@ fn insert_item_no_op_in_tx(
             })
         {
             if let Some(app) = &item.source_app {
-                upsert_app_in_conn(tx, app, item.updated_at_ms)?;
+                upsert_app_in_conn(tx, app, now_ms)?;
             }
-            let used = to_i64(item.updated_at_ms);
-            let id = ItemId::from_str(&id)?;
-            if used <= last_used {
-                return Ok((id, Placed::Known));
-            }
-            set_used(tx, seq, used)?;
-            return Ok((id, Placed::Bumped));
+            set_used(tx, seq, to_i64(at_ms))?;
+            return Ok((ItemId::from_str(&id)?, Placed::Bumped { at_ms }));
         }
     }
 
@@ -1176,7 +1179,6 @@ fn insert_item_no_op_in_tx(
     if known || is_erased(tx, &id)? {
         return Ok((item.id, Placed::Known));
     }
-    let mut item = Cow::Borrowed(item);
     if let Some(heard) = heard_so_far(tx, &id)? {
         let item = item.to_mut();
         item.is_saved = heard.star_or(item.is_saved);
@@ -1185,6 +1187,49 @@ fn insert_item_no_op_in_tx(
     let seq = insert_item_row(tx, &item, false)?;
     add_refs(tx, seq, &item.representations, Some(&item.details))?;
     Ok((item.id, Placed::New))
+}
+
+/// The time to record for a clip used now: after every other use, whatever the clocks said, so that
+/// what was just copied is on top here and on every device that hears of both. When that has to be
+/// later than now, each device keeps to milliseconds of its own, so that two never pick the same.
+///
+/// A clock that was ahead and has been put right leaves a few clips with times to come. They are
+/// given the present instead, here and in what other devices have yet to hear. When most of the
+/// history is in the future it is this clock that is wrong now, and times that were right stay.
+fn next_use(tx: &Transaction<'_>, device: &DeviceId, now_ms: u64) -> Result<u64, StoreError> {
+    let latest = || -> Result<i64, StoreError> {
+        Ok(tx
+            .prepare_cached("SELECT coalesce(max(recency), 0) FROM items")?
+            .query_row([], |r| r.get(0))?)
+    };
+    let limit = to_i64(now_ms.saturating_add(TIME_ALLOWANCE_MS));
+    if latest()? > limit {
+        let ahead: Vec<(i64, String)> = tx
+            .prepare("SELECT seq, id FROM items WHERE recency > ?1 ORDER BY recency DESC")?
+            .query_map(params![limit], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let all: usize = tx.query_row("SELECT count(*) FROM items", [], |r| r.get(0))?;
+        if ahead.len() <= 10 || ahead.len() * 2 < all {
+            for (back, (seq, id)) in (1..).zip(ahead) {
+                let at_ms = to_i64(now_ms) - back;
+                set_used(tx, seq, at_ms)?;
+                tx.execute(
+                    "UPDATE sync_ops SET payload_json = json_replace(payload_json,
+                         '$.kind.at_ms', ?1, '$.kind.item.updated_at_ms', ?1)
+                     WHERE item_id = ?2 AND op_kind IN ('insert_item', 'used')
+                         AND json_valid(payload_json)",
+                    params![at_ms, id],
+                )?;
+            }
+        }
+    }
+    let latest = u64::try_from(latest()?).unwrap_or(0);
+    if now_ms > latest {
+        return Ok(now_ms);
+    }
+    let own = u64::from(hash_bytes(device.as_str().as_bytes()).0[0]);
+    let next = latest.saturating_add(1);
+    Ok(next.saturating_add((own + 256 - next % 256) % 256))
 }
 
 /// Adds a row with its place in the order of use and its index entry, and returns its `seq`. Which
@@ -1232,10 +1277,13 @@ pub(crate) fn insert_item_row(
     Ok(tx.last_insert_rowid())
 }
 
-/// Moves a clip to where a use at `used_ms` puts it.
+/// Moves a clip to where a use at `used_ms` puts it. It cannot have been made after that.
 pub(crate) fn set_used(tx: &Transaction<'_>, seq: i64, used_ms: i64) -> Result<(), StoreError> {
-    tx.prepare_cached("UPDATE items SET updated_at_ms = ?1, recency = ?2 WHERE seq = ?3")?
-        .execute(params![used_ms, free_recency(tx, used_ms)?, seq])?;
+    tx.prepare_cached(
+        "UPDATE items SET updated_at_ms = ?1, created_at_ms = min(created_at_ms, ?1), recency = ?2
+         WHERE seq = ?3",
+    )?
+    .execute(params![used_ms, free_recency(tx, used_ms)?, seq])?;
     Ok(())
 }
 

@@ -2,13 +2,14 @@
 //!
 //! A clip's content never changes after it is captured, and any device's delete is final, so neither
 //! needs a clock. That leaves what this module holds: the star, where the latest edit wins, and the
-//! time of last use, where the latest time wins.
+//! time of last use, where the latest time wins. A device gives each use a time later than any it
+//! knows of, so the order comes out right although no two clocks agree.
 
 use shelf_protocol::{DeviceId, Hlc, SyncOp, SyncOpKind};
 
-/// How far after our own time another device may claim that a clip was used. More than two clocks
-/// that are kept right differ by, and too little to keep a clip on top.
-pub const TIME_ALLOWANCE_MS: u64 = 2 * 60 * 1_000;
+/// How far after our own time another device may claim that a clip was used. A later claim comes from
+/// a clock that is wrong, and is taken to mean now.
+pub const TIME_ALLOWANCE_MS: u64 = 10 * 60 * 1_000;
 
 /// The last time an edit may carry, some 9,000 years off. Every device ignores the star in an edit
 /// said to be later, so a nonsense clock cannot leave a clip that nobody can star any more.
@@ -46,8 +47,11 @@ impl Marks {
         }
     }
 
-    /// Takes in one operation, heard at `now_ms`. The result is the same for any order and any
-    /// number of repeats. Returns whether anything changed.
+    /// Takes in one operation, heard at `now_ms`. Returns whether anything changed.
+    ///
+    /// The star comes out the same for any order and any number of repeats, and so does `used_ms`
+    /// for every claim within [`TIME_ALLOWANCE_MS`]. A claim beyond that counts from when it was
+    /// heard, which differs from device to device.
     ///
     /// Starring leaves `used_ms` alone, because it is not using.
     pub fn apply(&mut self, op: &SyncOp, now_ms: u64) -> bool {
@@ -66,7 +70,11 @@ impl Marks {
             self.saved_at = op.hlc.clone();
             changed = true;
         }
-        let used_ms = used_ms.min(now_ms.saturating_add(TIME_ALLOWANCE_MS));
+        let used_ms = if used_ms > now_ms.saturating_add(TIME_ALLOWANCE_MS) {
+            now_ms
+        } else {
+            used_ms
+        };
         if used_ms > self.used_ms {
             self.used_ms = used_ms;
             changed = true;
@@ -104,7 +112,7 @@ mod tests {
             // The tie at 20 goes to the device that sorts last.
             assert!(!marks.is_saved);
             assert_eq!(marks.saved_at, ops[1].hlc);
-            assert_eq!(marks.used_ms, 1_000 + TIME_ALLOWANCE_MS);
+            assert_eq!(marks.used_ms, 1_000);
         }
     }
 }
