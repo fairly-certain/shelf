@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-use shelf_protocol::{ItemDetails, RepresentationMeta};
+use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
@@ -171,7 +171,7 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
             .and_then(|bytes| source_url_from_bytes(&bytes));
         last = free_recency(tx, updated_at_ms.max(last.saturating_add(1)))?;
         write.execute(params![last, source_url, seq])?;
-        set_blob_refs(tx, seq, &reps, details.as_ref())?;
+        add_refs(tx, seq, &reps, details.as_ref())?;
     }
     Ok(())
 }
@@ -197,26 +197,47 @@ pub(crate) fn free_recency(conn: &Connection, wanted_ms: i64) -> Result<i64, Sto
     }
 }
 
-/// Records which files `item_seq` needs, replacing what was recorded before. Call in the same
-/// transaction as the row change.
-pub(crate) fn set_blob_refs(
+/// Records that clip `item_seq` needs these files, and that they are its own to hand out. Call in
+/// the same transaction that adds the clip or its files.
+pub(crate) fn add_refs(
     conn: &Connection,
     item_seq: i64,
     representations: &[RepresentationMeta],
     details: Option<&ItemDetails>,
 ) -> Result<(), StoreError> {
-    conn.prepare_cached("DELETE FROM blob_refs WHERE item_seq = ?1")?
-        .execute(params![item_seq])?;
-    let mut insert = conn.prepare_cached(
-        "INSERT OR IGNORE INTO blob_refs (hash, role, item_seq) VALUES (?1, ?2, ?3)",
-    )?;
     for rep in representations {
-        insert.execute(params![rep.blob_hash.0, ROLE_BLOB, item_seq])?;
+        add_ref(conn, item_seq, rep.blob_hash, ROLE_BLOB)?;
     }
     if let Some(thumb) = details.and_then(ItemDetails::thumb_hash) {
-        insert.execute(params![thumb.0, ROLE_THUMB, item_seq])?;
+        add_ref(conn, item_seq, thumb, ROLE_THUMB)?;
     }
     Ok(())
+}
+
+pub(crate) fn add_ref(
+    conn: &Connection,
+    item_seq: i64,
+    hash: ContentHash,
+    role: i64,
+) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT OR IGNORE INTO blob_refs (hash, role, item_seq) VALUES (?1, ?2, ?3)",
+    )?
+    .execute(params![hash.0, role, item_seq])?;
+    Ok(())
+}
+
+/// Whether this blob arrived for clip `item_seq` or was captured with it.
+pub(crate) fn has_ref(
+    conn: &Connection,
+    item_seq: i64,
+    hash: ContentHash,
+) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash = ?1 AND role = ?2 AND item_seq = ?3)",
+        )?
+        .query_row(params![hash.0, ROLE_BLOB, item_seq], |r| r.get(0))?)
 }
 
 #[cfg(test)]
@@ -258,8 +279,10 @@ mod tests {
         let mut reps = vec![meta("public.utf8-plain-text", hash)];
         let mut details = cls.details;
         if i.is_multiple_of(50) {
-            let page = blobs.put_blob(format!("https://page/{i}").as_bytes());
-            reps.push(meta(SOURCE_URL_UTI, page.unwrap()));
+            let page = blobs.stage_blob(format!("https://page/{i}").as_bytes());
+            let page = page.unwrap();
+            crate::durable::write_atomic(&page.path, &page.bytes).unwrap();
+            reps.push(meta(SOURCE_URL_UTI, page.hash));
             details = ItemDetails::Image(ImageMeta {
                 width: 1,
                 height: 1,

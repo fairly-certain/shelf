@@ -534,7 +534,7 @@ async fn a_peer_cannot_choose_which_file_is_read() {
     for machine in [&mac, &linux] {
         machine
             .store()
-            .apply_remote_sync_ops_batch(&ops, &SystemClock)
+            .apply_remote_sync_ops_batch(&ops, &[], &SystemClock)
             .unwrap();
     }
 

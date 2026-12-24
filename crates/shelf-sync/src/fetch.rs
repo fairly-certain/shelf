@@ -9,7 +9,9 @@ use iroh::Endpoint;
 use iroh::endpoint::SendStream;
 use shelf_protocol::{FetchState, ItemId};
 use shelf_store::transfer::FOLDERS_UNSUPPORTED;
-use shelf_store::{ContentPart, ContentSource, MissingPart, Partial, SyncPeerRecord, Unavailable};
+use shelf_store::{
+    ContentPart, ContentSource, MissingPart, Partial, PartialAccess, SyncPeerRecord, Unavailable,
+};
 use tokio::time::{Instant, timeout};
 
 use crate::SyncError;
@@ -221,11 +223,10 @@ async fn receive_part_inner(
     progress: &mut (dyn FnMut(u64, u64) + Send),
 ) -> Result<PartEnd, SyncError> {
     let part = missing.part;
-    let path = ctx
-        .with_store(move |store| Ok(store.partial_path(id, part)))
-        .await?;
-    let Some(mut partial) = lock_partial(path).await? else {
-        return Ok(PartEnd::Busy);
+    let mut partial = match open_partial(ctx, id, part).await? {
+        PartialAccess::Open(unread) => blocking(move || unread.read()).await??,
+        PartialAccess::Busy => return Ok(PartEnd::Busy),
+        PartialAccess::Gone => return Ok(PartEnd::DeletedHere),
     };
     let broke_rules = |partial: Partial| async move {
         blocking(move || partial.discard()).await??;
@@ -293,7 +294,7 @@ async fn receive_part_inner(
             ContentPart::File(_) => hash,
         };
         if partial.hash() == expected {
-            let received = blocking(move || partial.finish(part)).await??;
+            let received = blocking(move || partial.finish()).await??;
             let stored = ctx
                 .with_store(move |store| Ok(store.publish(id, &received)?))
                 .await?;
@@ -329,15 +330,21 @@ async fn refused(partial: Partial, reason: Unavailable) -> Result<PartEnd, SyncE
 }
 
 /// Opens the partial, waiting briefly for a cancelled transfer to let go of it.
-async fn lock_partial(path: std::path::PathBuf) -> Result<Option<Partial>, SyncError> {
+async fn open_partial(
+    ctx: &SyncContext,
+    id: ItemId,
+    part: ContentPart,
+) -> Result<PartialAccess, SyncError> {
     for _ in 0..20 {
-        let path = path.clone();
-        if let Some(partial) = blocking(move || Partial::open(path)).await?? {
-            return Ok(Some(partial));
+        let access = ctx
+            .with_store(move |store| Ok(store.open_partial(id, part)?))
+            .await?;
+        if !matches!(access, PartialAccess::Busy) {
+            return Ok(access);
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Ok(None)
+    Ok(PartialAccess::Busy)
 }
 
 /// Reports a fetch's overall progress at a rate a person can follow.

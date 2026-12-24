@@ -310,7 +310,7 @@ mod tests {
                 })
                 .collect();
             store
-                .insert_batch(&items, DedupeMode::PreserveHistory, &clock, false)
+                .insert_batch(&items, &[], DedupeMode::PreserveHistory, &clock, false)
                 .unwrap();
         };
         let inputs = ["", "t", "th", "the", "the thing", "type:text"];

@@ -17,7 +17,10 @@ use shelf_protocol::{
     ClipItem, ContentHash, FileEntry, ItemDetails, ItemId, ItemPresence, SyncOp, SyncOpKind,
 };
 
+use crate::db::item_seq;
 use crate::erase::is_erased;
+use crate::landing::{self, Landing};
+use crate::schema::{ROLE_BLOB, add_ref, has_ref};
 use crate::{ShareState, ShelfStore, StoreError};
 
 const PARTIAL_DIR: &str = "partial";
@@ -212,7 +215,14 @@ impl ShelfStore {
                 Unavailable::Elsewhere
             }
         };
+        let seq = item_seq(&self.conn, &id.to_string())?;
         Ok(match part {
+            // Another clip having these bytes says nothing about what may be given for this one.
+            ContentPart::Blob(hash)
+                if !seq.map_or(Ok(false), |s| has_ref(&self.conn, s, hash))? =>
+            {
+                Err(lost())
+            }
             ContentPart::Blob(hash) => item
                 .representations
                 .iter()
@@ -248,68 +258,78 @@ impl ShelfStore {
         })
     }
 
-    /// Where the bytes of one piece are collected until it is complete.
-    #[must_use]
-    pub fn partial_path(&self, id: ItemId, part: ContentPart) -> PathBuf {
+    /// Opens the file one piece is collected in until it is complete, picking up what an earlier
+    /// attempt left there. Every file the transfer will write is made here, while the clip is known
+    /// to be live: erasing the clip removes them, and what is still written then goes nowhere.
+    pub fn open_partial(&self, id: ItemId, part: ContentPart) -> Result<PartialAccess, StoreError> {
         let tag = match part {
             ContentPart::Blob(hash) => hash.to_hex(),
             ContentPart::File(index) => index.to_string(),
         };
-        self.root_dir()
+        let path = self
+            .root_dir()
             .join(PARTIAL_DIR)
-            .join(format!("{id}.{tag}.part"))
+            .join(format!("{id}.{tag}.part"));
+        let opened = self.while_kept(id, || Partial::open(path, part))?;
+        Ok(match opened.transpose()? {
+            None => PartialAccess::Gone,
+            Some(None) => PartialAccess::Busy,
+            Some(Some(partial)) => PartialAccess::Open(UnreadPartial(partial)),
+        })
     }
 
     /// Makes a complete, verified piece visible. Returns `false`, and discards it, when the clip
     /// was deleted here in the meantime.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): the bytes are already synced, and the rename must happen inside the transaction that proves the clip still exists"
-    )]
     pub fn publish(&self, id: ItemId, received: &Received) -> Result<bool, StoreError> {
         // Taking the write lock orders this against a delete in another process: either the delete
         // is seen here, or it runs afterwards and removes what is published now.
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let mut landing = Landing::default();
         let item = self
             .get_item(id)?
             .filter(|item| item.deleted_at_ms.is_none());
-        let target = match received.part {
-            ContentPart::Blob(hash) => item.map(|_| (self.blobs().blob_path(hash), None)),
-            ContentPart::File(index) => {
-                item.as_ref()
-                    .and_then(|item| file_entry(item, index))
-                    .map(|entry| {
-                        let name = safe_file_name(&entry.file_name);
-                        let dir = self.fetched_dir(id).join(index.to_string());
-                        (dir.join(&name), Some((index, name)))
-                    })
-            }
-        };
-        let Some((target, file)) = target else {
-            drop(fs::remove_file(&received.path));
+        let seq = item_seq(&tx, &id.to_string())?;
+        let (Some(item), Some(seq)) = (item, seq) else {
+            received.remove();
             return Ok(false);
         };
-        if let Some(dir) = target.parent() {
-            if file.is_some() {
-                create_private_dir(dir)?;
-            } else {
-                fs::create_dir_all(dir)?;
+        match received.part {
+            ContentPart::Blob(hash) => {
+                if item.representations.iter().all(|r| r.blob_hash != hash) {
+                    received.remove();
+                    return Ok(false);
+                }
+                let target = self.blobs().blob_path(hash);
+                if let Some(dir) = target.parent() {
+                    fs::create_dir_all(dir)?;
+                }
+                landing.move_in(&received.path, target)?;
+                add_ref(&tx, seq, hash, ROLE_BLOB)?;
+            }
+            ContentPart::File(index) => {
+                let Some(entry) = file_entry(&item, index) else {
+                    received.remove();
+                    return Ok(false);
+                };
+                let name = safe_file_name(&entry.file_name);
+                let dir = self.fetched_dir(id).join(index.to_string());
+                create_private_dir(&dir)?;
+                landing.move_in(&received.path, dir.join(&name))?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO fetched_files
+                         (item_id, entry_index, file_name, byte_size)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        id.to_string(),
+                        index,
+                        name,
+                        i64::try_from(received.byte_size).unwrap_or(i64::MAX)
+                    ],
+                )?;
             }
         }
-        fs::rename(&received.path, &target)?;
-        if let Some((index, name)) = file {
-            tx.execute(
-                "INSERT OR REPLACE INTO fetched_files (item_id, entry_index, file_name, byte_size)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    id.to_string(),
-                    index,
-                    name,
-                    i64::try_from(received.byte_size).unwrap_or(i64::MAX)
-                ],
-            )?;
-        }
-        tx.commit()?;
+        landing::commit(tx, landing)?;
+        received.remove();
         Ok(true)
     }
 
@@ -575,12 +595,40 @@ impl ContentSource {
     }
 }
 
+/// What [`ShelfStore::open_partial`] found.
+#[derive(Debug)]
+pub enum PartialAccess {
+    Open(UnreadPartial),
+    /// Another transfer of the same piece has it.
+    Busy,
+    /// The clip was deleted here.
+    Gone,
+}
+
+/// A [`Partial`] that has not yet looked at the bytes an earlier attempt left. Reading them can take
+/// a while, so do it without holding the store.
+#[derive(Debug)]
+pub struct UnreadPartial(Partial);
+
+impl UnreadPartial {
+    /// Reads what is already there.
+    pub fn read(self) -> io::Result<Partial> {
+        let mut partial = self.0;
+        partial.hasher.update_reader(&mut partial.file)?;
+        partial.len = partial.hasher.count();
+        Ok(partial)
+    }
+}
+
 /// An unfinished transfer on disk, held under an exclusive lock. Bytes survive a drop, a cancel or
-/// a restart, and [`Self::open`] picks up from them.
+/// a restart, and [`ShelfStore::open_partial`] picks up from them.
 #[derive(Debug)]
 pub struct Partial {
+    part: ContentPart,
     file: File,
     path: PathBuf,
+    /// Where a blob is compressed once it is complete.
+    packed: Option<(File, PathBuf)>,
     hasher: blake3::Hasher,
     len: u64,
 }
@@ -590,28 +638,39 @@ pub struct Partial {
 pub struct Received {
     part: ContentPart,
     path: PathBuf,
+    /// The bytes as they came, when `path` holds them compressed.
+    raw: Option<PathBuf>,
     byte_size: u64,
     _lock: File,
 }
 
+impl Received {
+    /// Removes whatever is left in `partial/`.
+    fn remove(&self) {
+        for path in [Some(&self.path), self.raw.as_ref()].into_iter().flatten() {
+            drop(fs::remove_file(path));
+        }
+    }
+}
+
 impl Partial {
-    /// Opens or creates the partial at `path`, re-reading what it already holds. Returns `None`
-    /// while another transfer has it.
+    /// Opens or creates the partial at `path`. Returns `None` while another transfer has it.
     #[expect(
         clippy::disallowed_methods,
         reason = "home(files): an append-only partial is resumable by design and never visible as content"
     )]
-    pub fn open(path: PathBuf) -> io::Result<Option<Self>> {
+    fn open(path: PathBuf, part: ContentPart) -> io::Result<Option<Self>> {
         if let Some(dir) = path.parent() {
             create_private_dir(dir)?;
         }
-        let mut file = fs::OpenOptions::new()
+        let mut options = fs::OpenOptions::new();
+        options
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .mode(0o600)
-            .open(&path)?;
+            .mode(0o600);
+        let file = options.open(&path)?;
         match file.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Ok(None),
@@ -622,13 +681,20 @@ impl Partial {
         if !fs::metadata(&path).is_ok_and(|now| now.ino() == meta.ino()) {
             return Ok(None);
         }
-        let mut hasher = blake3::Hasher::new();
-        hasher.update_reader(&mut file)?;
+        let packed = match part {
+            ContentPart::Blob(_) => {
+                let path = path.with_extension("zst");
+                Some((options.truncate(true).open(&path)?, path))
+            }
+            ContentPart::File(_) => None,
+        };
         Ok(Some(Self {
-            len: hasher.count(),
-            hasher,
+            part,
             file,
             path,
+            packed,
+            hasher: blake3::Hasher::new(),
+            len: 0,
         }))
     }
 
@@ -661,6 +727,9 @@ impl Partial {
 
     /// Deletes the partial and everything in it.
     pub fn discard(self) -> io::Result<()> {
+        if let Some((_, packed)) = &self.packed {
+            ignore_missing(fs::remove_file(packed))?;
+        }
         ignore_missing(fs::remove_file(&self.path))
     }
 
@@ -672,36 +741,24 @@ impl Partial {
 
     /// Syncs a complete transfer and readies it for [`ShelfStore::publish`]. The caller has already
     /// compared [`Self::hash`]. Blobs are compressed here, from disk, as the blob store expects.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(files): compresses into a sibling temporary file that publish renames"
-    )]
-    pub fn finish(mut self, part: ContentPart) -> io::Result<Received> {
-        let byte_size = self.len;
-        if matches!(part, ContentPart::File(_)) {
-            self.file.sync_all()?;
-            return Ok(Received {
-                part,
-                path: self.path,
-                byte_size,
-                _lock: self.file,
-            });
-        }
-        let path = self.path.with_extension("zst");
-        let packed = fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&path)?;
-        self.file.seek(SeekFrom::Start(0))?;
-        zstd::stream::copy_encode(&mut self.file, &packed, 3)?;
-        packed.sync_all()?;
-        fs::remove_file(&self.path)?;
+    pub fn finish(mut self) -> io::Result<Received> {
+        let (path, raw) = match self.packed {
+            None => {
+                self.file.sync_all()?;
+                (self.path, None)
+            }
+            Some((packed, packed_path)) => {
+                self.file.seek(SeekFrom::Start(0))?;
+                zstd::stream::copy_encode(&mut self.file, &packed, 3)?;
+                packed.sync_all()?;
+                (packed_path, Some(self.path))
+            }
+        };
         Ok(Received {
-            part,
+            part: self.part,
             path,
-            byte_size,
+            raw,
+            byte_size: self.len,
             _lock: self.file,
         })
     }
@@ -762,11 +819,12 @@ mod tests {
     fn a_partial_keeps_its_bytes_and_has_one_writer() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("partial").join("x.part");
-        let mut first = Partial::open(path.clone()).unwrap().unwrap();
+        let open = || Partial::open(path.clone(), ContentPart::File(0)).unwrap();
+        let mut first = UnreadPartial(open().unwrap()).read().unwrap();
         first.append(b"hello ").unwrap();
-        assert!(Partial::open(path.clone()).unwrap().is_none());
+        assert!(open().is_none());
         drop(first);
-        let mut again = Partial::open(path).unwrap().unwrap();
+        let mut again = UnreadPartial(open().unwrap()).read().unwrap();
         assert_eq!(again.len(), 6);
         again.append(b"world").unwrap();
         assert_eq!(again.hash(), shelf_core::hash_bytes(b"hello world"));

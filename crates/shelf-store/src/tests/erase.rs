@@ -6,11 +6,11 @@ use std::ops::Range;
 use std::path::Path;
 
 use super::{
-    capture, files_containing, files_under, open, png, rename, rep, text, try_capture, write,
+    capture, files_containing, files_under, open, png, rename, rep, send, text, try_capture, write,
 };
 use crate::{IngestOptions, IngestSourceApp, ShelfStore};
 use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery};
-use shelf_protocol::{ClipItem, ItemId, SyncOp, SyncOpKind};
+use shelf_protocol::{ClipItem, ItemId, SyncOpKind};
 
 const CANARY: &str = "zebrafinch-quartz-7731";
 
@@ -79,30 +79,6 @@ fn plant(store: &mut ShelfStore, clock: &FakeClock, picture: &[u8]) -> (ClipItem
     (words, image)
 }
 
-/// Sends everything after `cursor`, with its blobs and thumbnails, as the sync engine does.
-fn send(
-    from: &ShelfStore,
-    to: &mut ShelfStore,
-    cursor: &mut i64,
-    clock: &dyn Clock,
-) -> Vec<SyncOp> {
-    let ops = from.sync_ops_since(*cursor, 10_000).unwrap();
-    *cursor = ops.last().map_or(*cursor, |(seq, _)| *seq);
-    let outcome = to.apply_remote_sync_ops_batch(&ops, clock).unwrap();
-    for item in &outcome.applied_items {
-        for rep in &item.representations {
-            let bytes = from.blobs().get_blob(rep.blob_hash).unwrap().unwrap();
-            to.blobs().put_blob(&bytes).unwrap();
-        }
-        let icon = item.source_app.as_ref().and_then(|a| a.icon_hash);
-        for thumb in item.details.thumb_hash().into_iter().chain(icon) {
-            let bytes = from.blobs().get_thumb(thumb).unwrap().unwrap();
-            to.blobs().put_thumb_bytes(&bytes).unwrap();
-        }
-    }
-    ops.into_iter().map(|(_, op)| op).collect()
-}
-
 fn icon_exists(store: &ShelfStore, item: &ClipItem) -> bool {
     let icon = item.source_app.as_ref().unwrap().icon_hash.unwrap();
     store.blobs().get_thumb(icon).unwrap().is_some()
@@ -138,7 +114,7 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
     }
     let mut cursor = 0;
     send(&a, &mut b, &mut cursor, &clock);
-    // What sync keeps beside the store: a fetched file, and a download that was cut short.
+    // Copies kept beside the store: a fetched file, a download cut short, and an agent's export.
     for dir in [dir_a.path(), dir_b.path()] {
         let fetched = dir.join("files").join(words.id.to_string());
         fs::create_dir_all(&fetched).unwrap();
@@ -146,7 +122,14 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
         fs::create_dir_all(dir.join("partial")).unwrap();
         let partial = dir.join("partial").join(format!("{}.0", words.id));
         write(partial, CANARY);
-        assert!(files_containing(dir, &traces).len() >= 6);
+        fs::create_dir_all(dir.join("exports")).unwrap();
+        for name in [
+            format!("{}.txt", words.id),
+            format!("{}-0a1b2c3d.txt", words.id),
+        ] {
+            write(dir.join("exports").join(name), CANARY);
+        }
+        assert!(files_containing(dir, &traces).len() >= 8);
     }
 
     for id in [words.id, image.id] {
@@ -206,9 +189,9 @@ fn a_delete_that_overtakes_its_clip_keeps_it_out() {
     // Both in one batch: nothing is left to fetch files for.
     let mut c = open(dir_c.path(), "phone");
     let batch = c
-        .apply_remote_sync_ops_batch(&[insert, delete], &clock)
+        .apply_remote_sync_ops_batch(&[insert, delete], &[], &clock)
         .unwrap();
-    assert!(batch.applied_items.is_empty());
+    assert!(batch.still_missing.is_empty());
     assert_clean(dir_c.path(), &[CANARY.into()]);
 }
 

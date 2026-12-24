@@ -2,7 +2,7 @@
 //! version negotiation, single-transaction HLC batch reconciliation, bounded eager content, and
 //! non-blocking SQLite I/O. Content that does not fit in a batch moves through [`crate::fetch`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -10,12 +10,14 @@ use std::time::Duration;
 use iroh::Endpoint;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use serde::{Deserialize, Serialize};
-use shelf_core::{Clock, SystemClock, hash_bytes};
+use shelf_core::{Clock, SystemClock};
 use shelf_protocol::{
     ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, RepresentationMeta, SyncOp,
     SyncOpKind,
 };
-use shelf_store::{ContentPart, MissingPart, ShareState, ShelfStore, SyncPeerRecord};
+use shelf_store::{
+    ContentPart, MissingPart, ShareState, ShelfStore, StagedFile, StoreError, SyncPeerRecord,
+};
 
 use crate::SyncError;
 use crate::endpoint::{
@@ -726,18 +728,24 @@ struct ReceivedBatch {
     eager: Vec<(ItemId, MissingPart)>,
 }
 
-fn verify_inline(supplied: &[InlineBlob]) -> Result<HashMap<ContentHash, &[u8]>, SyncError> {
+/// Checks inline content against the digests it was sent under, and readies it for the store.
+fn stage_inline(
+    supplied: &[InlineBlob],
+    stage: impl Fn(&[u8]) -> Result<StagedFile, StoreError>,
+) -> Result<Vec<StagedFile>, SyncError> {
     supplied
         .iter()
         .map(|blob| {
             if blob.bytes.len() as u64 > EAGER_MAX_BYTES {
-                Err(SyncError::Wire("inline content is too large".into()))
-            } else if hash_bytes(&blob.bytes) != blob.hash {
+                return Err(SyncError::Wire("inline content is too large".into()));
+            }
+            let staged = stage(&blob.bytes)?;
+            if staged.hash() == blob.hash {
+                Ok(staged)
+            } else {
                 Err(SyncError::Integrity {
                     expected: blob.hash.to_hex(),
                 })
-            } else {
-                Ok((blob.hash, blob.bytes.as_slice()))
             }
         })
         .collect()
@@ -750,50 +758,26 @@ fn apply_received_batch(
     inline_thumbs: &[InlineBlob],
     clock: &dyn Clock,
 ) -> Result<ReceivedBatch, SyncError> {
-    let blobs = verify_inline(inline_blobs)?;
-    let thumbs = verify_inline(inline_thumbs)?;
-    let outcome = store.apply_remote_sync_ops_batch(ops, clock)?;
-
-    // Keep only content a live clip refers to. This looks at every insert, not just the ones that
-    // changed something, so replaying a batch repairs a clip whose content never made it to disk.
-    let mut eager = Vec::new();
-    for (_, op) in ops {
-        if !matches!(op.kind, SyncOpKind::InsertItem { .. }) {
-            continue;
-        }
-        let Some(item) = store.get_item(op.item_id)? else {
-            continue;
-        };
-        if item.is_local_only || item.deleted_at_ms.is_some() {
-            continue;
-        }
-        for hash in thumb_hashes(&item) {
-            if let Some(bytes) = thumbs.get(&hash) {
-                store.blobs().put_thumb_bytes(bytes)?;
-            }
-        }
-        for rep in &item.representations {
-            if store.blobs().has_blob(rep.blob_hash) {
-                continue;
-            }
-            if let Some(bytes) = blobs.get(&rep.blob_hash) {
-                store.blobs().put_blob(bytes)?;
-            } else if crosses_by_itself(rep) {
-                eager.push((
-                    item.id,
-                    MissingPart {
-                        part: ContentPart::Blob(rep.blob_hash),
-                        byte_size: Some(rep.byte_size),
-                    },
-                ));
-            }
-        }
-    }
-
+    let mut arrived = stage_inline(inline_blobs, |raw| store.blobs().stage_blob(raw))?;
+    arrived.extend(stage_inline(inline_thumbs, |webp| {
+        Ok(store.blobs().stage_thumb(webp.to_vec()))
+    })?);
+    let outcome = store.apply_remote_sync_ops_batch(ops, &arrived, clock)?;
     Ok(ReceivedBatch {
         applied: outcome.applied,
         ignored: outcome.ignored,
         max_seq: outcome.max_seq,
-        eager,
+        eager: outcome
+            .still_missing
+            .into_iter()
+            .filter(|(_, rep)| crosses_by_itself(rep))
+            .map(|(id, rep)| {
+                let missing = MissingPart {
+                    part: ContentPart::Blob(rep.blob_hash),
+                    byte_size: Some(rep.byte_size),
+                };
+                (id, missing)
+            })
+            .collect(),
     })
 }

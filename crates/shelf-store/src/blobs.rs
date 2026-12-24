@@ -11,22 +11,38 @@ use shelf_core::hash_bytes;
 use shelf_protocol::ContentHash;
 
 use crate::StoreError;
-use crate::durable::write_atomic;
 use crate::schema::{ROLE_BLOB, ROLE_THUMB};
 
 /// Maximum width or height in pixels for generated card thumbnails.
 pub const MAX_THUMB_EDGE_PX: u32 = 480;
+/// Compact square dimension for cached source-app icons.
+const APP_ICON_EDGE_PX: u32 = 64;
 /// Zstd compression level balancing speed (~400 MB/s) and ratio.
 const ZSTD_LEVEL: i32 = 3;
 
-/// A blob or thumbnail ready to write, held back so one capture can flush all its files together.
+/// A blob or thumbnail ready to write. Only the store writes it, in the transaction that adds or
+/// finds the clip it belongs to, so an erase can never be followed by a file it did not see.
 #[derive(Debug)]
-pub(crate) struct StagedFile {
+pub struct StagedFile {
     pub(crate) hash: ContentHash,
     /// [`ROLE_BLOB`] or [`ROLE_THUMB`].
     pub(crate) role: i64,
     pub(crate) path: PathBuf,
     pub(crate) bytes: Vec<u8>,
+}
+
+impl StagedFile {
+    /// Digest of the content, by which clips refer to it.
+    #[must_use]
+    pub const fn hash(&self) -> ContentHash {
+        self.hash
+    }
+
+    /// Bytes this will take on disk.
+    #[must_use]
+    pub const fn stored_len(&self) -> usize {
+        self.bytes.len()
+    }
 }
 
 /// On-disk content-addressed storage for heavy pasteboard payloads and card thumbnails.
@@ -63,15 +79,8 @@ impl BlobStore {
         self.thumbs_dir.join(&hex[..2]).join(format!("{hex}.webp"))
     }
 
-    /// Deduplicates, Zstd-compresses, and atomically persists `raw` bytes.
-    pub fn put_blob(&self, raw: &[u8]) -> Result<ContentHash, StoreError> {
-        let staged = self.stage_blob(raw)?;
-        write_unless_present(&staged)?;
-        Ok(staged.hash)
-    }
-
     /// Hashes and compresses `raw` without touching the disk.
-    pub(crate) fn stage_blob(&self, raw: &[u8]) -> Result<StagedFile, StoreError> {
+    pub fn stage_blob(&self, raw: &[u8]) -> Result<StagedFile, StoreError> {
         let hash = hash_bytes(raw);
         let bytes = zstd::bulk::compress(raw, ZSTD_LEVEL)
             .map_err(|e| StoreError::Compression(e.to_string()))?;
@@ -84,7 +93,8 @@ impl BlobStore {
     }
 
     /// Names WebP bytes by their hash without touching the disk.
-    pub(crate) fn stage_thumb(&self, webp: Vec<u8>) -> StagedFile {
+    #[must_use]
+    pub fn stage_thumb(&self, webp: Vec<u8>) -> StagedFile {
         let hash = hash_bytes(&webp);
         StagedFile {
             hash,
@@ -142,48 +152,40 @@ impl BlobStore {
         self.blob_path(hash).exists()
     }
 
-    /// Stores raw pre-encoded WebP thumbnail bytes directly (e.g. for app icons or pre-rendered
-    /// thumbnails).
-    pub fn put_thumb_bytes(&self, webp_bytes: &[u8]) -> Result<ContentHash, StoreError> {
-        let staged = self.stage_thumb(webp_bytes.to_vec());
-        write_unless_present(&staged)?;
-        Ok(staged.hash)
-    }
-
-    /// Decodes a raster image (PNG, JPEG, WebP, GIF, TIFF, BMP), resizes it cleanly so its longest
-    /// edge is at most [`MAX_THUMB_EDGE_PX`], encodes it as WebP, and stores it deduplicated.
+    /// Decodes a raster image (PNG, JPEG, WebP, GIF, TIFF, BMP) and re-encodes it as WebP with its
+    /// longest edge at most [`MAX_THUMB_EDGE_PX`], without touching the disk.
     ///
-    /// Returns `(thumb_hash, original_width, original_height)`.
-    pub fn generate_image_thumb(
-        &self,
-        raw_image: &[u8],
-    ) -> Result<(ContentHash, u32, u32), StoreError> {
-        let (staged, orig_w, orig_h) = self.stage_image_thumb(raw_image)?;
-        write_unless_present(&staged)?;
-        Ok((staged.hash, orig_w, orig_h))
-    }
-
-    /// [`Self::generate_image_thumb`] without touching the disk.
-    pub(crate) fn stage_image_thumb(
+    /// Returns `(thumbnail, original_width, original_height)`.
+    pub fn stage_image_thumb(
         &self,
         raw_image: &[u8],
     ) -> Result<(StagedFile, u32, u32), StoreError> {
+        self.stage_scaled(raw_image, MAX_THUMB_EDGE_PX)
+    }
+
+    /// Re-encodes an app's icon at the size cards show it, without touching the disk.
+    pub fn stage_app_icon(&self, raw_icon: &[u8]) -> Result<StagedFile, StoreError> {
+        Ok(self.stage_scaled(raw_icon, APP_ICON_EDGE_PX)?.0)
+    }
+
+    fn stage_scaled(
+        &self,
+        raw_image: &[u8],
+        edge: u32,
+    ) -> Result<(StagedFile, u32, u32), StoreError> {
         let decoded =
             image::load_from_memory(raw_image).map_err(|e| StoreError::Image(e.to_string()))?;
-        let orig_w = decoded.width();
-        let orig_h = decoded.height();
-
-        let resized = if orig_w > MAX_THUMB_EDGE_PX || orig_h > MAX_THUMB_EDGE_PX {
-            decoded.resize(MAX_THUMB_EDGE_PX, MAX_THUMB_EDGE_PX, FilterType::Triangle)
+        let (width, height) = (decoded.width(), decoded.height());
+        let resized = if width > edge || height > edge {
+            decoded.resize(edge, edge, FilterType::Triangle)
         } else {
             decoded
         };
-
         let mut buf = Cursor::new(Vec::new());
         resized
             .write_to(&mut buf, ImgCrateFormat::WebP)
             .map_err(|e| StoreError::Image(e.to_string()))?;
-        Ok((self.stage_thumb(buf.into_inner()), orig_w, orig_h))
+        Ok((self.stage_thumb(buf.into_inner()), width, height))
     }
 
     /// Reads raw WebP thumbnail bytes from `thumbs/` if present.
@@ -196,30 +198,25 @@ impl BlobStore {
     }
 }
 
-/// Writes `staged` unless the same bytes are already there. The contents are compared because a
-/// power cut during an earlier capture can leave a damaged file under the right name.
-fn write_unless_present(staged: &StagedFile) -> Result<(), StoreError> {
-    if fs::read(&staged.path).is_ok_and(|existing| existing == staged.bytes) {
-        return Ok(());
-    }
-    write_atomic(&staged.path, &staged.bytes)?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::durable::write_atomic;
     use image::{ImageBuffer, Rgba};
 
+    fn put(staged: &StagedFile) -> ContentHash {
+        write_atomic(&staged.path, &staged.bytes).unwrap();
+        staged.hash
+    }
+
     #[test]
-    fn blob_store_deduplicates_and_round_trips() {
+    fn blobs_are_compressed_and_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlobStore::open(dir.path()).unwrap();
 
         let payload = b"repeated clipboard payload ".repeat(500);
-        let h1 = store.put_blob(&payload).unwrap();
-        let h2 = store.put_blob(&payload).unwrap();
-        assert_eq!(h1, h2);
+        let h1 = put(&store.stage_blob(&payload).unwrap());
+        assert_eq!(h1, hash_bytes(&payload));
         assert!(store.has_blob(h1));
 
         let on_disk_size = fs::metadata(store.blob_path(h1)).unwrap().len();
@@ -249,7 +246,8 @@ mod tests {
         img.write_to(&mut png_buf, ImgCrateFormat::Png).unwrap();
         let png_bytes = png_buf.into_inner();
 
-        let (thumb_hash, orig_w, orig_h) = store.generate_image_thumb(&png_bytes).unwrap();
+        let (thumb, orig_w, orig_h) = store.stage_image_thumb(&png_bytes).unwrap();
+        let thumb_hash = put(&thumb);
         assert_eq!((orig_w, orig_h), (960, 600));
 
         let webp_bytes = store.get_thumb(thumb_hash).unwrap().unwrap();
