@@ -397,7 +397,11 @@ pub fn parse_colour(input: &str) -> Option<ColourMeta> {
     if s.len() > 64 || s.contains('\n') {
         return None;
     }
-    if let Some(hex) = s.strip_prefix('#') {
+    if let Some(hex) = s
+        .strip_prefix('#')
+        .or_else(|| s.strip_prefix("0x"))
+        .or_else(|| s.strip_prefix("0X"))
+    {
         let bytes = hex.as_bytes();
         let (r, g, b, a) = match bytes.len() {
             3 => (

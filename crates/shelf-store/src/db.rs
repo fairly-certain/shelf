@@ -368,6 +368,41 @@ impl ShelfStore {
         Ok(())
     }
 
+    /// Updates an item's structured details, title, and preview text (used by background thumbnail
+    /// generation and repair passes).
+    pub fn update_item_metadata(
+        &self,
+        id: ItemId,
+        details: &ItemDetails,
+        title: Option<&str>,
+        preview_text: &str,
+    ) -> Result<bool, StoreError> {
+        let details_json = serde_json::to_string(details)?;
+        let changed = self.conn.execute(
+            "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3 WHERE id = ?4",
+            params![details_json, title, preview_text, id.to_string()],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Returns all active image items whose `thumb_hash` is currently unset.
+    pub fn list_images_missing_thumbs(&self) -> Result<Vec<ClipItem>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT i.id, i.created_at_ms, i.updated_at_ms, i.origin_device, i.kind,
+                    i.details_json, i.title, i.preview_text, i.search_text, i.content_hash,
+                    i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
+                    i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms
+             FROM items i
+             LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
+             WHERE i.deleted_at_ms IS NULL
+               AND i.kind = 'image'
+               AND i.details_json LIKE '%\"thumb_hash\":null%'",
+        )?;
+        let rows = stmt.query_map([], row_to_clip_item)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
     /// Releases SQLite scratch pages and checkpoints WAL passively (wired to Rune's `on_rest` /
     /// `on_active_trim` / `on_memory_warning` hooks).
     pub fn trim_memory(&self) -> Result<(), StoreError> {
