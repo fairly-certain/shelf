@@ -4,10 +4,12 @@
 //! - MCP callers get less, because a web page can talk an agent into a tool call. Reads go through
 //!   [`read_offered`]. Writes only ever land in Shelf's own `exports/` folder.
 
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -72,8 +74,10 @@ fn read_open(file: File, path: &Path) -> Result<Vec<u8>, CmdError> {
 /// Reads a file an MCP caller named.
 ///
 /// The rule: an absolute path to a regular file that is not itself a symlink, whose own name does
-/// not start with a dot, and which is not (once folder symlinks are resolved) under a
-/// dot-directory of the home folder, under `~/Library`, or inside Shelf's own folder.
+/// not start with a dot, and which is not in Shelf's own folder, in `~/Library`, or in any
+/// dot-folder at the top of the home folder. The path is judged both as written and with symlinks
+/// resolved, and folders are compared by identity, so neither a link into `~/.ssh` nor a `~/.ssh`
+/// that is itself a link (as dotfile managers make) gets round it.
 ///
 /// This stops one tool call from filing `~/.ssh/id_ed25519`, `~/.aws/credentials`, a project's
 /// `.env`, a browser profile or a keychain. It does not stop an agent that has its own shell or
@@ -95,28 +99,21 @@ pub fn read_offered(
         return Err(refused(path, "it is a symlink"));
     }
     let real = fs::canonicalize(path).map_err(cannot)?;
-    let hidden = |part: Component<'_>| part.as_os_str().as_encoded_bytes().starts_with(b".");
-    if real.components().next_back().is_some_and(hidden) {
+    if real.file_name().is_none_or(is_hidden) {
         return Err(refused(path, "hidden files often hold secrets"));
     }
-    let Some(home) = home.and_then(folder_identity) else {
-        return Err(refused(path, "the home folder could not be found"));
-    };
-    let shelf = folder_identity(data_dir);
-    // Folders are compared by identity, not by name, because one folder can have two names
-    // (macOS also shows /Users as /System/Volumes/Data/Users).
-    for folder in real.ancestors().skip(1) {
-        let identity = folder_identity(folder);
-        if identity.is_some() && identity == shelf {
+    let private = home
+        .and_then(private_folders)
+        .ok_or_else(|| refused(path, "the home folder could not be read"))?;
+    let shelf = identity(data_dir);
+    for folder in path.ancestors().chain(real.ancestors()) {
+        let Some(folder) = identity(folder) else {
+            continue;
+        };
+        if Some(folder) == shelf {
             return Err(refused(path, "it is Shelf's own data"));
         }
-        if identity == Some(home)
-            && let Some(top) = real
-                .strip_prefix(folder)
-                .ok()
-                .and_then(|inside| inside.components().next())
-            && (hidden(top) || top.as_os_str().eq_ignore_ascii_case("Library"))
-        {
+        if private.contains(&folder) {
             return Err(refused(path, "apps keep keys and logins under there"));
         }
     }
@@ -136,8 +133,30 @@ pub fn read_offered(
     read_open(file, path)
 }
 
-fn folder_identity(path: &Path) -> Option<(u64, u64)> {
+fn is_hidden(name: &OsStr) -> bool {
+    name.as_encoded_bytes().starts_with(b".")
+}
+
+/// What a file or folder is, whatever it is called. One folder can have several names: links, and
+/// on macOS `/Users` is also `/System/Volumes/Data/Users`.
+fn identity(path: &Path) -> Option<(u64, u64)> {
     fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// `~/Library` and everything hidden at the top of the home folder, with links followed.
+fn private_folders(home: &Path) -> Option<HashSet<(u64, u64)>> {
+    let home = fs::canonicalize(home).ok()?;
+    // A hidden link back to home or above would otherwise make every file private.
+    let above: Vec<_> = home.ancestors().filter_map(identity).collect();
+    let entries = fs::read_dir(&home).ok()?;
+    Some(
+        entries
+            .flatten()
+            .filter(|e| is_hidden(&e.file_name()) || e.file_name().eq_ignore_ascii_case("Library"))
+            .filter_map(|e| identity(&e.path()))
+            .filter(|found| !above.contains(found))
+            .collect(),
+    )
 }
 
 /// Writes `bytes` to `dest` in one step. Without `replace`, an existing file is never touched.
@@ -282,6 +301,11 @@ mod tests {
         };
         plant("home/.ssh/id_ed25519");
         plant("home/shelf-data/history.sqlite");
+        // Dotfile managers keep the real folder elsewhere and link to it.
+        plant("home/dotfiles/aws/credentials");
+        link("home/dotfiles/aws", "home/.aws");
+        // A link back to home must not make everything private.
+        link("home", "home/.self");
 
         for allowed in [
             plant("tmp/shot.png"),
@@ -303,6 +327,8 @@ mod tests {
             plant("home/Library/Keychains/login.keychain-db"),
             plant("home/code/app/.env"),
             root.path().join("home/shelf-data/history.sqlite"),
+            root.path().join("home/.aws/credentials"),
+            root.path().join("home/dotfiles/aws/credentials"),
             link("home/.ssh/id_ed25519", "tmp/picture.png"),
             link("home/.ssh", "tmp/folder").join("id_ed25519"),
         ] {
