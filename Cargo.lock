@@ -741,6 +741,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-headless"
+version = "0.0.1"
+source = "git+https://github.com/fairly-certain/rune.git?rev=74553320438908d3983694841e008238b77042cc#74553320438908d3983694841e008238b77042cc"
+dependencies = [
+ "rune",
+]
+
+[[package]]
+name = "rune-highlights"
+version = "0.0.1"
+source = "git+https://github.com/fairly-certain/rune.git?rev=74553320438908d3983694841e008238b77042cc#74553320438908d3983694841e008238b77042cc"
+dependencies = [
+ "js-sys",
+ "procwatch",
+ "rune-core",
+ "rune-unicode",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "rune-host"
 version = "0.0.1"
 source = "git+https://github.com/fairly-certain/rune.git?rev=74553320438908d3983694841e008238b77042cc#74553320438908d3983694841e008238b77042cc"
@@ -817,6 +838,19 @@ source = "git+https://github.com/fairly-certain/rune.git?rev=74553320438908d3983
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/fairly-certain/rune.git?rev=74553320438908d3983694841e008238b77042cc#74553320438908d3983694841e008238b77042cc"
+
+[[package]]
+name = "rune-kit-core"
+version = "0.0.1"
+source = "git+https://github.com/fairly-certain/rune.git?rev=74553320438908d3983694841e008238b77042cc#74553320438908d3983694841e008238b77042cc"
+dependencies = [
+ "procwatch",
+ "rune",
+ "rune-core",
+ "rune-headless",
+ "rune-motion",
+ "rune-unicode",
+]
 
 [[package]]
 name = "rune-layout"
@@ -1156,6 +1190,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "rune-theme-opencode"
+version = "0.0.1"
+source = "git+https://github.com/fairly-certain/rune.git?rev=74553320438908d3983694841e008238b77042cc#74553320438908d3983694841e008238b77042cc"
+dependencies = [
+ "rune",
+ "rune-json",
+ "rune-kit-core",
+]
+
+[[package]]
 name = "rune-time"
 version = "0.1.0"
 source = "git+https://github.com/fairly-certain/rune.git?rev=74553320438908d3983694841e008238b77042cc#74553320438908d3983694841e008238b77042cc"
@@ -1391,8 +1435,13 @@ name = "shelf-desktop"
 version = "0.1.0"
 dependencies = [
  "rune",
+ "rune-highlights",
+ "rune-theme-opencode",
+ "shelf-cli",
  "shelf-core",
+ "shelf-platform",
  "shelf-protocol",
+ "shelf-store",
 ]
 
 [[package]]

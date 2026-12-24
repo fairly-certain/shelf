@@ -1,0 +1,760 @@
+//! Central UI state, keyboard shortcuts, memory trimming, and main-thread AppKit hand-offs for
+//! `shelf-desktop`.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use rune::{
+    AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
+    OverlayPlacement, Span, TextEdit, Tx, Waker,
+};
+use rune_highlights::Highlighter;
+use shelf_core::AgentPolicy;
+use shelf_protocol::{ContentHash, ItemDetails, ItemId};
+use shelf_store::StoreStats;
+
+use crate::model::{CardItem, FilterTab, highlight_code};
+use crate::theme::SHELF_HEIGHT;
+use crate::worker::{ShelfWorker, WorkerCommand, WorkerEvent};
+
+/// Maximum number of cards loaded per window query (virtualised strip keeps memory flat).
+const QUERY_LIMIT: usize = 60;
+/// Cap on decoded thumbnail `Image` handles retained while open.
+const MAX_CACHED_THUMBS: usize = 24;
+/// Cap on decoded app-icon `Image` handles retained while open.
+const MAX_CACHED_ICONS: usize = 24;
+/// Maximum number of 20 ms focus-transfer checks (~120 ms) before firing `⌘V`.
+const PASTE_FOCUS_MAX_ATTEMPTS: u8 = 6;
+
+#[derive(Debug, Clone, Copy)]
+struct PendingPaste {
+    target_pid: Option<i32>,
+    attempts_left: u8,
+}
+
+/// Top-level Shelf desktop application state.
+pub(crate) struct ShelfState {
+    pub(crate) visible: bool,
+    pub(crate) previous_app_pid: Option<i32>,
+    pub(crate) search_edit: TextEdit,
+    pub(crate) active_filter: FilterTab,
+    pub(crate) selected_idx: usize,
+    pub(crate) items: Vec<CardItem>,
+    pub(crate) total_active: u64,
+    pub(crate) search_request_id: u64,
+    pub(crate) thumbs: HashMap<ContentHash, Image>,
+    pub(crate) app_icons: HashMap<ContentHash, Image>,
+    pub(crate) image_cache: Option<ImageCache>,
+    pub(crate) highlighter: Highlighter,
+    pub(crate) preview_open: bool,
+    pub(crate) preview_full_text: Option<String>,
+    pub(crate) preview_spans_dark: Rc<[Span]>,
+    pub(crate) preview_spans_light: Rc<[Span]>,
+    pub(crate) preview_image: Option<Image>,
+    pub(crate) settings_open: bool,
+    pub(crate) agent_policy: AgentPolicy,
+    pub(crate) stats: Option<StoreStats>,
+    pub(crate) accessibility_granted: bool,
+    pub(crate) login_item_enabled: bool,
+    pub(crate) ipc_listening: bool,
+    pub(crate) status_toast: Option<String>,
+    pub(crate) worker: Option<ShelfWorker>,
+    pub(crate) app_handle: Option<AppHandle<Self>>,
+    pending_paste: Option<PendingPaste>,
+}
+
+impl std::fmt::Debug for ShelfState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ShelfState")
+            .field("visible", &self.visible)
+            .field("items_len", &self.items.len())
+            .field("selected_idx", &self.selected_idx)
+            .field("active_filter", &self.active_filter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for ShelfState {
+    fn default() -> Self {
+        Self::headless_base()
+    }
+}
+
+impl ShelfState {
+    /// Clean state used by headless fixture scenes (`--snap` / `--tree`).
+    #[must_use]
+    pub(crate) fn headless_base() -> Self {
+        Self {
+            visible: true,
+            previous_app_pid: None,
+            search_edit: TextEdit::new(""),
+            active_filter: FilterTab::All,
+            selected_idx: 0,
+            items: Vec::new(),
+            total_active: 0,
+            search_request_id: 0,
+            thumbs: HashMap::new(),
+            app_icons: HashMap::new(),
+            image_cache: None,
+            highlighter: Highlighter::new(),
+            preview_open: false,
+            preview_full_text: None,
+            preview_spans_dark: Rc::from([]),
+            preview_spans_light: Rc::from([]),
+            preview_image: None,
+            settings_open: false,
+            agent_policy: AgentPolicy::default(),
+            stats: Some(StoreStats {
+                active_items: 23_095,
+                saved_items: 14,
+                tombstoned_items: 0,
+                source_apps: 113,
+                sync_ops: 0,
+                db_bytes: 52_617_216,
+            }),
+            accessibility_granted: true,
+            login_item_enabled: false,
+            ipc_listening: true,
+            status_toast: None,
+            worker: None,
+            app_handle: None,
+            pending_paste: None,
+        }
+    }
+
+    /// Live desktop state connected to [`ShelfWorker`] and [`AppHandle`].
+    #[must_use]
+    pub(crate) fn live(
+        worker: ShelfWorker,
+        app_handle: AppHandle<Self>,
+        start_visible: bool,
+    ) -> Self {
+        let mut s = Self::headless_base();
+        s.visible = start_visible;
+        s.stats = None;
+        s.worker = Some(worker);
+        s.app_handle = Some(app_handle);
+        if start_visible {
+            s.request_query();
+        }
+        s
+    }
+
+    /// Wires Rune's [`Waker`] into both [`ImageCache`] and [`ShelfWorker`].
+    pub(crate) fn setup(&mut self, waker: Waker) {
+        self.image_cache = Some(ImageCache::new(waker.clone()));
+        if let Some(ref worker) = self.worker {
+            worker.set_waker(waker);
+        }
+        if self.visible {
+            self.position_on_active_display();
+        }
+    }
+
+    /// Called by Rune's `App::on_clipboard_change` strictly on the main AppKit thread.
+    pub(crate) fn capture_clipboard_on_main_thread(&mut self) {
+        if let Some(snap) = read_live_clipboard_on_main_thread()
+            && let Some(ref worker) = self.worker
+        {
+            worker.send(WorkerCommand::IngestSnapshot(snap));
+        }
+    }
+
+    /// Drains background worker events on each Rune poll tick without blocking.
+    pub(crate) fn poll(&mut self, _t: f64, tx: &mut Tx) -> bool {
+        let Some(events) = self.worker.as_ref().map(ShelfWorker::drain_events) else {
+            return false;
+        };
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for ev in events {
+            match ev {
+                WorkerEvent::QueryResult {
+                    request_id,
+                    items,
+                    total_active,
+                    now_ms,
+                    thumb_bytes,
+                    icon_bytes,
+                } => {
+                    if request_id < self.search_request_id {
+                        continue;
+                    }
+                    self.total_active = total_active;
+                    self.items = items
+                        .iter()
+                        .map(|clip| CardItem::from_clip(clip, now_ms, &mut self.highlighter))
+                        .collect();
+                    self.highlighter.shrink_idle();
+                    if self.selected_idx >= self.items.len() {
+                        self.selected_idx = 0;
+                    }
+                    self.load_images_into_cache(thumb_bytes, icon_bytes);
+                    changed = true;
+                }
+                WorkerEvent::StoreMutated => {
+                    if self.visible {
+                        self.request_query();
+                    }
+                }
+                WorkerEvent::PasteReady { reps, target_pid } => {
+                    if write_pasteboard_and_activate_on_main_thread(&reps, target_pid) {
+                        self.pending_paste = Some(PendingPaste {
+                            target_pid,
+                            attempts_left: PASTE_FOCUS_MAX_ATTEMPTS,
+                        });
+                        if let Some(ref worker) = self.worker {
+                            worker.send(WorkerCommand::SchedulePasteTick);
+                        }
+                    } else {
+                        self.status_toast = Some("Could not write to clipboard".into());
+                        changed = true;
+                    }
+                }
+                WorkerEvent::PasteTick => {
+                    if let Some(mut pending) = self.pending_paste {
+                        let focused = pending.target_pid.is_none()
+                            || frontmost_pid_on_main_thread() == pending.target_pid;
+                        if focused || pending.attempts_left == 0 {
+                            self.pending_paste = None;
+                            let outcome = send_paste_shortcut_on_main_thread();
+                            self.status_toast = match outcome {
+                                Some(shelf_platform::PasteOutcome::Pasted) => None,
+                                Some(shelf_platform::PasteOutcome::CopiedOnlyNoAccessibility) => {
+                                    Some(
+                                        "Copied to clipboard (grant Accessibility for auto-paste)"
+                                            .into(),
+                                    )
+                                }
+                                None => Some("Copied to clipboard".into()),
+                            };
+                            changed = true;
+                        } else {
+                            pending.attempts_left -= 1;
+                            self.pending_paste = Some(pending);
+                            if let Some(ref worker) = self.worker {
+                                worker.send(WorkerCommand::SchedulePasteTick);
+                            }
+                        }
+                    }
+                }
+                WorkerEvent::FullTextPreviewLoaded { id, text } => {
+                    if let Some(lang) = self.selected_item().filter(|it| it.id == id).map(|it| {
+                        if let ItemDetails::Code(ref m) = it.details {
+                            Some(m.language)
+                        } else {
+                            None
+                        }
+                    }) {
+                        let (dark_spans, light_spans) = match lang {
+                            Some(code_lang) => {
+                                highlight_code(&text, code_lang, &mut self.highlighter)
+                            }
+                            None => (Rc::from([]), Rc::from([])),
+                        };
+                        self.preview_spans_dark = dark_spans;
+                        self.preview_spans_light = light_spans;
+                        self.preview_full_text = Some(text);
+                        changed = true;
+                    }
+                }
+                WorkerEvent::FullImagePreviewLoaded { id, bytes } => {
+                    if self.selected_item().is_some_and(|it| it.id == id)
+                        && let Some(ref cache) = self.image_cache
+                    {
+                        self.preview_image = Some(cache.load(bytes));
+                        changed = true;
+                    }
+                }
+                WorkerEvent::StatusUpdated {
+                    stats,
+                    agent_policy,
+                    accessibility_granted,
+                    login_item_enabled,
+                    ipc_listening,
+                } => {
+                    self.stats = Some(stats);
+                    self.agent_policy = agent_policy;
+                    self.accessibility_granted = accessibility_granted;
+                    self.login_item_enabled = login_item_enabled;
+                    self.ipc_listening = ipc_listening;
+                    changed = true;
+                }
+                WorkerEvent::FatalError(msg) => {
+                    self.status_toast = Some(msg);
+                    changed = true;
+                }
+            }
+        }
+        let _ = tx;
+        changed
+    }
+
+    /// Global `⌘⇧B` toggle: shows docked at the bottom of the active display, or hides and trims
+    /// decoded textures/SQLite memory immediately.
+    pub(crate) fn toggle_shelf(&mut self, tx: &mut Tx) {
+        if self.visible {
+            self.hide_shelf(tx);
+        } else {
+            self.show_shelf(tx);
+        }
+    }
+
+    /// Captures previous active PID, docks & resizes to the active display's bottom edge, focuses
+    /// search, and refreshes cards.
+    pub(crate) fn show_shelf(&mut self, tx: &mut Tx) {
+        self.previous_app_pid = frontmost_pid_on_main_thread();
+        self.pending_paste = None;
+        self.visible = true;
+        self.close_preview();
+        self.settings_open = false;
+        self.status_toast = None;
+        self.selected_idx = 0;
+
+        self.position_on_active_display();
+        if let Some(ref handle) = self.app_handle {
+            handle.show();
+            handle.focus();
+        }
+        tx.focus("search-input", false);
+        tx.haptic(Haptic::Selection);
+        self.request_query();
+        if let Some(ref worker) = self.worker {
+            worker.send(WorkerCommand::RefreshStatus);
+        }
+    }
+
+    /// Hides the bottom shelf panel (never calling `[NSApp hide:]` so `.accessory()` +
+    /// `nonactivating_panel` can always reveal cleanly) and drops decoded textures immediately.
+    pub(crate) fn hide_shelf(&mut self, _tx: &mut Tx) {
+        self.visible = false;
+        self.close_preview();
+        self.settings_open = false;
+        if let Some(ref handle) = self.app_handle {
+            handle.hide();
+        }
+        self.evict_hidden_memory();
+    }
+
+    /// Invoked by Rune's `on_rest`, `on_active_trim`, and `on_memory_warning` hooks.
+    pub(crate) fn trim_memory(&mut self, aggressive: bool) -> bool {
+        if !self.visible || aggressive {
+            self.evict_hidden_memory();
+            return false;
+        }
+        if self.thumbs.len() > MAX_CACHED_THUMBS {
+            let keep: HashSet<ContentHash> =
+                self.items.iter().filter_map(|it| it.thumb_hash).collect();
+            self.thumbs.retain(|k, _| keep.contains(k));
+        }
+        if self.app_icons.len() > MAX_CACHED_ICONS {
+            let keep: HashSet<ContentHash> =
+                self.items.iter().filter_map(|it| it.icon_hash).collect();
+            self.app_icons.retain(|k, _| keep.contains(k));
+        }
+        self.highlighter.shrink_idle();
+        if let Some(ref worker) = self.worker {
+            worker.send(WorkerCommand::TrimMemory);
+        }
+        false
+    }
+
+    /// Enqueues a debounced latest-wins search query to [`ShelfWorker`].
+    pub(crate) fn request_query(&mut self) {
+        self.search_request_id = self.search_request_id.wrapping_add(1);
+        let raw_query = self.search_edit.text.clone();
+        if let Some(ref worker) = self.worker {
+            worker.send(WorkerCommand::Query {
+                request_id: self.search_request_id,
+                raw_query,
+                filter: self.active_filter,
+                limit: QUERY_LIMIT,
+            });
+        }
+    }
+
+    /// Selects filter tab and refreshes cards.
+    pub(crate) fn set_filter(&mut self, tab: FilterTab, tx: &mut Tx) {
+        if self.active_filter != tab {
+            self.active_filter = tab;
+            self.selected_idx = 0;
+            tx.haptic(Haptic::Selection);
+            self.request_query();
+        }
+    }
+
+    /// Returns the currently highlighted card if any.
+    #[must_use]
+    pub(crate) fn selected_item(&self) -> Option<&CardItem> {
+        self.items.get(self.selected_idx)
+    }
+
+    /// Moves horizontal selection left or right and reveals the card inside `"strip"`.
+    pub(crate) fn move_selection(&mut self, delta: isize, tx: &mut Tx) {
+        if self.items.is_empty() {
+            return;
+        }
+        let max_idx = self.items.len() - 1;
+        let next = if delta < 0 {
+            self.selected_idx.saturating_sub(delta.unsigned_abs())
+        } else {
+            (self.selected_idx + delta.unsigned_abs()).min(max_idx)
+        };
+        if next != self.selected_idx {
+            self.selected_idx = next;
+            self.reset_preview_payload();
+            if let Some(item) = self.items.get(next) {
+                tx.scroll_into_view_in("strip", item.id_key.as_str());
+                if self.preview_open
+                    && let Some(ref worker) = self.worker
+                {
+                    worker.send(WorkerCommand::LoadFullPreview { id: item.id });
+                }
+            }
+            tx.haptic(Haptic::Selection);
+        }
+    }
+
+    /// Initiates paste-back for `idx` (closing the shelf immediately for instant feel).
+    pub(crate) fn paste_index(&mut self, idx: usize, plain_only: bool, tx: &mut Tx) {
+        let Some(id) = self.items.get(idx).map(|it| it.id) else {
+            return;
+        };
+        self.paste_item_id(id, plain_only, tx);
+    }
+
+    /// Initiates paste-back for a specific [`ItemId`].
+    pub(crate) fn paste_item_id(&mut self, id: ItemId, plain_only: bool, tx: &mut Tx) {
+        let target_pid = self.previous_app_pid;
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+        self.hide_shelf(tx);
+        if let Some(ref worker) = self.worker {
+            worker.send(WorkerCommand::PreparePaste {
+                id,
+                plain_only,
+                target_pid,
+            });
+        }
+    }
+
+    /// Toggles Saved / Starred (`⌘S`) on the selected card.
+    pub(crate) fn toggle_saved_selected(&mut self, tx: &mut Tx) {
+        let Some(item) = self.items.get_mut(self.selected_idx) else {
+            return;
+        };
+        let next_saved = !item.is_saved;
+        item.is_saved = next_saved;
+        let id = item.id;
+        tx.haptic(Haptic::Selection);
+        if let Some(ref worker) = self.worker {
+            worker.send(WorkerCommand::ToggleSaved {
+                id,
+                saved: next_saved,
+            });
+        }
+    }
+
+    /// Deletes (tombstones) the selected card (`⌘⌫`).
+    pub(crate) fn delete_selected(&mut self, tx: &mut Tx) {
+        if self.selected_idx >= self.items.len() {
+            return;
+        }
+        let removed = self.items.remove(self.selected_idx);
+        if self.selected_idx >= self.items.len() && !self.items.is_empty() {
+            self.selected_idx = self.items.len() - 1;
+        }
+        tx.haptic(Haptic::Impact(ImpactStrength::Light));
+        if let Some(ref worker) = self.worker {
+            worker.send(WorkerCommand::DeleteItem { id: removed.id });
+        }
+    }
+
+    /// Closes the quick preview overlay and releases any full preview payload.
+    pub(crate) fn close_preview(&mut self) {
+        self.preview_open = false;
+        self.reset_preview_payload();
+    }
+
+    /// Toggles the `Space` quick-preview overlay for the selected card.
+    pub(crate) fn toggle_preview(&mut self, tx: &mut Tx) {
+        if self.items.is_empty() {
+            return;
+        }
+        if self.preview_open {
+            self.close_preview();
+            tx.haptic(Haptic::Selection);
+            return;
+        }
+        self.preview_open = true;
+        self.settings_open = false;
+        self.reset_preview_payload();
+        tx.haptic(Haptic::Selection);
+        if let Some((id, preview, spans_dark, spans_light)) = self.selected_item().map(|item| {
+            (
+                item.id,
+                item.body_preview.clone(),
+                item.code_spans_dark.clone(),
+                item.code_spans_light.clone(),
+            )
+        }) {
+            self.preview_full_text = Some(preview);
+            self.preview_spans_dark = spans_dark;
+            self.preview_spans_light = spans_light;
+            if let Some(ref worker) = self.worker {
+                worker.send(WorkerCommand::LoadFullPreview { id });
+            }
+        }
+    }
+
+    /// Handles window-level keyboard shortcuts before they hit the search text field.
+    pub(crate) fn handle_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
+        if ev.key == Key::Escape {
+            if self.preview_open {
+                self.close_preview();
+                return true;
+            }
+            if self.settings_open {
+                self.settings_open = false;
+                return true;
+            }
+            if !self.search_edit.text.is_empty() {
+                self.search_edit = TextEdit::new("");
+                self.selected_idx = 0;
+                self.request_query();
+                return true;
+            }
+            self.hide_shelf(tx);
+            return true;
+        }
+
+        if ev.is_command(',') {
+            self.settings_open = !self.settings_open;
+            self.close_preview();
+            if self.settings_open
+                && let Some(ref worker) = self.worker
+            {
+                worker.send(WorkerCommand::RefreshStatus);
+            }
+            return true;
+        }
+
+        if self.settings_open {
+            return false;
+        }
+
+        if ev.key == Key::Enter {
+            self.paste_index(self.selected_idx, ev.mods.shift, tx);
+            return true;
+        }
+
+        if ev.key == Key::Left && (self.search_edit.text.is_empty() || ev.mods.alt || ev.mods.cmd) {
+            self.move_selection(-1, tx);
+            return true;
+        }
+        if ev.key == Key::Right && (self.search_edit.text.is_empty() || ev.mods.alt || ev.mods.cmd)
+        {
+            self.move_selection(1, tx);
+            return true;
+        }
+        if ev.key == Key::Tab {
+            let next = if ev.mods.shift {
+                self.active_filter.prev()
+            } else {
+                self.active_filter.next()
+            };
+            self.set_filter(next, tx);
+            return true;
+        }
+        if ev.is_command('s') {
+            self.toggle_saved_selected(tx);
+            return true;
+        }
+        if ev.key == Key::Backspace && ev.mods.cmd {
+            self.delete_selected(tx);
+            return true;
+        }
+        if let Key::Command(ch) = ev.key
+            && let Some(idx) = command_slot_index(ch)
+        {
+            self.paste_index(idx, ev.mods.shift, tx);
+            return true;
+        }
+        if matches!(&ev.key, Key::Text(t) if t == " ")
+            && !ev.mods.cmd
+            && (self.search_edit.text.is_empty() || self.preview_open)
+        {
+            self.toggle_preview(tx);
+            return true;
+        }
+
+        false
+    }
+
+    fn reset_preview_payload(&mut self) {
+        self.preview_full_text = None;
+        self.preview_spans_dark = Rc::from([]);
+        self.preview_spans_light = Rc::from([]);
+        self.preview_image = None;
+    }
+
+    fn load_images_into_cache(
+        &mut self,
+        thumb_bytes: HashMap<ContentHash, Arc<[u8]>>,
+        icon_bytes: HashMap<ContentHash, Arc<[u8]>>,
+    ) {
+        let Some(ref cache) = self.image_cache else {
+            return;
+        };
+        if self.thumbs.len() + thumb_bytes.len() > MAX_CACHED_THUMBS {
+            self.thumbs.clear();
+        }
+        for (hash, bytes) in thumb_bytes {
+            self.thumbs.entry(hash).or_insert_with(|| cache.load(bytes));
+        }
+        if self.app_icons.len() + icon_bytes.len() > MAX_CACHED_ICONS {
+            self.app_icons.clear();
+        }
+        for (hash, bytes) in icon_bytes {
+            self.app_icons
+                .entry(hash)
+                .or_insert_with(|| cache.load(bytes));
+        }
+    }
+
+    fn evict_hidden_memory(&mut self) {
+        self.thumbs.clear();
+        self.thumbs.shrink_to_fit();
+        self.app_icons.clear();
+        self.app_icons.shrink_to_fit();
+        self.reset_preview_payload();
+        self.highlighter.shrink_idle();
+        if let Some(ref worker) = self.worker {
+            worker.send(WorkerCommand::TrimMemory);
+        }
+    }
+
+    fn position_on_active_display(&self) {
+        let Some(ref handle) = self.app_handle else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        {
+            use shelf_platform::DisplayGeometryBackend;
+            let bounds = shelf_platform::MacDisplayGeometry.active_shelf_bounds(SHELF_HEIGHT);
+            handle.place(
+                DisplayTarget::Primary,
+                OverlayPlacement::Rect {
+                    x: bounds.x,
+                    y: bounds.y,
+                    width: bounds.width.max(900.0),
+                    height: SHELF_HEIGHT,
+                },
+            );
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (handle, DisplayTarget::Primary, SHELF_HEIGHT);
+            let _ = OverlayPlacement::FullScreen;
+        }
+    }
+}
+
+/// Maps `⌘1`–`⌘9` and shifted `⌘⇧1`–`⌘⇧9` (US and UK/Irish ISO layouts) to card slot `0..9`.
+pub(crate) const fn command_slot_index(ch: char) -> Option<usize> {
+    match ch {
+        '1' | '!' => Some(0),
+        '2' | '@' | '"' => Some(1),
+        '3' | '#' | '£' => Some(2),
+        '4' | '$' => Some(3),
+        '5' | '%' => Some(4),
+        '6' | '^' => Some(5),
+        '7' | '&' => Some(6),
+        '8' | '*' => Some(7),
+        '9' | '(' => Some(8),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_live_clipboard_on_main_thread() -> Option<shelf_platform::ClipboardSnapshot> {
+    use shelf_platform::ClipboardBackend;
+    shelf_platform::MacClipboard::general().read_snapshot().ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_live_clipboard_on_main_thread() -> Option<shelf_platform::ClipboardSnapshot> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn frontmost_pid_on_main_thread() -> Option<i32> {
+    use shelf_platform::ActiveAppBackend;
+    let me = i32::try_from(std::process::id()).unwrap_or(-1);
+    shelf_platform::MacWorkspace
+        .frontmost_app()
+        .filter(|app| app.pid != me)
+        .map(|app| app.pid)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn frontmost_pid_on_main_thread() -> Option<i32> {
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn write_pasteboard_and_activate_on_main_thread(
+    reps: &[shelf_platform::ClipboardRepresentation],
+    target_pid: Option<i32>,
+) -> bool {
+    use shelf_platform::{ActiveAppBackend, ClipboardBackend};
+    let cb = shelf_platform::MacClipboard::general();
+    if cb.write_representations(reps, true).is_err() {
+        return false;
+    }
+    if let Some(pid) = target_pid
+        && frontmost_pid_on_main_thread() != Some(pid)
+    {
+        drop(shelf_platform::MacWorkspace.activate_pid(pid));
+    }
+    true
+}
+
+#[cfg(not(target_os = "macos"))]
+fn write_pasteboard_and_activate_on_main_thread(
+    _reps: &[shelf_platform::ClipboardRepresentation],
+    _target_pid: Option<i32>,
+) -> bool {
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> {
+    use shelf_platform::PasteInjectorBackend;
+    shelf_platform::MacPasteInjector.send_paste_shortcut().ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn send_paste_shortcut_on_main_thread() -> Option<shelf_platform::PasteOutcome> {
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_slot_handles_digits_and_shifted_us_uk_symbols() {
+        assert_eq!(command_slot_index('1'), Some(0));
+        assert_eq!(command_slot_index('!'), Some(0));
+        assert_eq!(command_slot_index('3'), Some(2));
+        assert_eq!(command_slot_index('#'), Some(2));
+        assert_eq!(command_slot_index('£'), Some(2));
+        assert_eq!(command_slot_index('9'), Some(8));
+        assert_eq!(command_slot_index('('), Some(8));
+        assert_eq!(command_slot_index('0'), None);
+        assert_eq!(command_slot_index('s'), None);
+    }
+}

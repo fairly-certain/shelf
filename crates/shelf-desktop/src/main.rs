@@ -1,89 +1,131 @@
-//! Shelf desktop application shell powered by Anomaly Rune.
+//! Shelf desktop application — native Anomaly Rune bottom-edge translucent clipboard shelf for
+//! macOS (and future Linux).
+//!
+//! Render headless fixture scenes without touching the live store or OS clipboard:
+//!   `cargo run -p shelf-desktop -- --list-scenes`
+//!   `cargo run -p shelf-desktop -- --snap /tmp/shelf-default-dark.png --scene default --theme dark`
 
-use rune::{AppSpec, Color, Cx, El, col, el, row, text, tok};
-use shelf_core::classify_text;
-use shelf_protocol::ContentKind;
+#![forbid(unsafe_code)]
 
-#[derive(Debug)]
-struct ShelfState {
-    query: String,
-    sample_kind: ContentKind,
-}
+mod fixtures;
+mod model;
+mod state;
+mod theme;
+mod ui;
+mod worker;
 
-fn init() -> ShelfState {
-    ShelfState {
-        query: String::new(),
-        sample_kind: classify_text("https://fairlycertain.dev").kind,
-    }
-}
+use std::time::Duration;
 
-fn view(s: &ShelfState, _: &mut Cx<ShelfState>) -> El {
-    let t = tok::theme(true);
-    let badge_label = match s.sample_kind {
-        ContentKind::Link => "LINK",
-        ContentKind::Code => "CODE",
-        ContentKind::Image => "IMAGE",
-        ContentKind::File => "FILE",
-        ContentKind::Colour => "COLOUR",
-        ContentKind::Text => "TEXT",
-    };
+use rune::{App, AppSpec, GpuBudget, KeyboardDispatch, PointerDispatch, WindowOptions};
+use shelf_protocol::DeviceId;
+use shelf_store::default_data_dir;
 
-    col()
-        .w_full()
-        .h_full()
-        .padding(18.0)
-        .gap(12.0)
-        .fill(Color {
-            r: 0.06,
-            g: 0.07,
-            b: 0.09,
-            a: 0.96,
-        })
-        .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .child(text("Shelf").font(tok::type_::TITLE).color(t.text))
-                .child(
-                    text(if s.query.is_empty() {
-                        "Type to search clipboard history..."
-                    } else {
-                        s.query.as_str()
-                    })
-                    .font(tok::type_::BODY)
-                    .color(t.text_secondary),
-                ),
-        )
-        .child(
-            el().key("sample-card")
-                .size(260.0, 220.0)
-                .radius(12.0)
-                .padding(14.0)
-                .fill(Color {
-                    r: 0.11,
-                    g: 0.13,
-                    b: 0.17,
-                    a: 1.0,
-                })
-                .child(
-                    col()
-                        .gap(8.0)
-                        .child(
-                            text(badge_label)
-                                .font(tok::type_::BODY)
-                                .color(t.text_secondary),
-                        )
-                        .child(
-                            text("https://fairlycertain.dev")
-                                .font(tok::type_::BODY)
-                                .color(t.text),
-                        ),
-                ),
-        )
-}
+use crate::state::ShelfState;
+use crate::theme::{DEFAULT_WIDTH, SHELF_HEIGHT};
+use crate::worker::ShelfWorker;
 
 fn main() {
-    let mut spec = AppSpec::new("Shelf", (1280.0, 332.0), init, view);
-    spec.scenes = &[("default", |s| *s = init())];
-    rune::run(spec);
+    let mut spec = AppSpec::new(
+        "Shelf",
+        (DEFAULT_WIDTH, SHELF_HEIGHT),
+        ShelfState::default,
+        ui::view,
+    );
+    spec.setup = Some(ShelfState::setup);
+    spec.poll = Some(ShelfState::poll);
+    spec.fonts = rune_theme_opencode::FONTS;
+    spec.families = rune_theme_opencode::FAMILIES;
+    spec.scenes = &[
+        ("default", |s| *s = fixtures::scene_default()),
+        ("files", |s| *s = fixtures::scene_files_and_tokens()),
+        ("preview", |s| *s = fixtures::scene_preview()),
+        ("preview-image", |s| *s = fixtures::scene_preview_image()),
+        ("settings", |s| *s = fixtures::scene_settings()),
+        ("empty", |s| *s = fixtures::scene_empty()),
+    ];
+
+    // Let Rune handle headless fixture/snapshot flags before spawning live worker/IPC handles.
+    if rune::is_headless() {
+        rune::run(spec);
+        return;
+    }
+
+    let start_hidden = std::env::args().any(|a| a == "--hidden");
+
+    #[cfg(target_os = "macos")]
+    let initial_width = {
+        use shelf_platform::DisplayGeometryBackend;
+        shelf_platform::MacDisplayGeometry
+            .active_shelf_bounds(SHELF_HEIGHT)
+            .width
+            .max(900.0)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let initial_width = DEFAULT_WIDTH;
+
+    spec.size = (initial_width, SHELF_HEIGHT);
+
+    let opts = WindowOptions::launcher_panel()
+        .visible(!start_hidden)
+        .always_on_top(true)
+        .macos(|m| {
+            m.level(3)
+                .corner_radius(16.0)
+                .shadow(true)
+                .accepts_first_mouse(true)
+        });
+
+    let app = App::new(spec)
+        .accessory()
+        .keep_running()
+        .window_options(opts)
+        .keyboard_dispatch(KeyboardDispatch::Immediate)
+        .pointer_dispatch(PointerDispatch::Immediate)
+        // Strict 16 MiB GPU image ceiling (12 MiB resident + 4 MiB volatile) for low RSS.
+        .image_gpu_budget(Some(GpuBudget {
+            resident: 12 * 1024 * 1024,
+            volatile: 4 * 1024 * 1024,
+        }))
+        .rest_after(Duration::from_secs(5))
+        .global_shortcut("cmd+shift+b", |s: &mut ShelfState, tx| {
+            s.toggle_shelf(tx);
+        })
+        .on_clipboard_change(|s: &mut ShelfState, _tx| {
+            s.capture_clipboard_on_main_thread();
+        })
+        .on_key_capture(|s: &mut ShelfState, ev, tx| s.handle_key_capture(ev, tx))
+        .on_focus(|s: &mut ShelfState, focused, tx| {
+            if !focused && s.visible {
+                s.hide_shelf(tx);
+            }
+        })
+        .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
+        .on_active_trim(|s: &mut ShelfState, _tx| s.trim_memory(false))
+        .on_memory_warning(|s: &mut ShelfState, _tx| s.trim_memory(true))
+        .on_close(|s: &mut ShelfState, _tx| {
+            if let Some(ref mut worker) = s.worker {
+                worker.shutdown();
+            }
+        })
+        .on_quit(|s: &mut ShelfState, _tx| {
+            if let Some(ref mut worker) = s.worker {
+                worker.shutdown();
+            }
+        });
+
+    #[cfg(not(debug_assertions))]
+    let app = app.args([]);
+
+    let handle = app.handle();
+    let data_dir = default_data_dir();
+    let device_id = DeviceId::new(if cfg!(target_os = "macos") {
+        "local:mac"
+    } else {
+        "local:linux"
+    });
+    let worker = ShelfWorker::spawn(data_dir, device_id)
+        .unwrap_or_else(|e| panic!("failed to spawn shelf-worker: {e}"));
+
+    app.init(move || ShelfState::live(worker, handle, !start_hidden))
+        .run();
 }

@@ -79,17 +79,22 @@ case "$PROFILE" in
     ;;
 esac
 
-echo "Building $BIN_NAME ($PROFILE)..."
+echo "Building $BIN_NAME and shelf CLI ($PROFILE)..."
 if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" "${CARGO_FLAGS[@]}"
+  cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" -p shelf-cli "${CARGO_FLAGS[@]}"
 else
   env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" "${CARGO_FLAGS[@]}"
+    cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" -p shelf-cli "${CARGO_FLAGS[@]}"
 fi
 
 BIN_PATH="$REPO_DIR/target/$TARGET_SUBDIR/$BIN_NAME"
+CLI_BIN_PATH="$REPO_DIR/target/$TARGET_SUBDIR/shelf"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Expected binary at $BIN_PATH" >&2
+  exit 1
+fi
+if [[ ! -x "$CLI_BIN_PATH" ]]; then
+  echo "Expected CLI binary at $CLI_BIN_PATH" >&2
   exit 1
 fi
 
@@ -113,6 +118,8 @@ mkdir -p "$STAGE_APP/Contents/MacOS" "$STAGE_APP/Contents/Resources"
 
 cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 chmod 755 "$STAGE_APP/Contents/MacOS/$BIN_NAME"
+cp "$CLI_BIN_PATH" "$STAGE_APP/Contents/MacOS/shelf"
+chmod 755 "$STAGE_APP/Contents/MacOS/shelf"
 
 cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -170,7 +177,11 @@ rm -rf "$DEST_APP"
 mv "$STAGE_APP" "$DEST_APP"
 touch "$DEST_APP"
 
-echo "Installed $DEST_APP ($PROFILE, $PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')"
+mkdir -p "$HOME/.local/bin"
+cp "$DEST_APP/Contents/MacOS/shelf" "$HOME/.local/bin/shelf"
+chmod 755 "$HOME/.local/bin/shelf"
+
+echo "Installed $DEST_APP and $HOME/.local/bin/shelf ($PROFILE, $PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')"
 
 if [[ "$OPEN_AFTER" -eq 1 || "$WAS_RUNNING" -eq 1 ]]; then
   open -a "$DEST_APP"
