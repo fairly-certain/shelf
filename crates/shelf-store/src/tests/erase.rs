@@ -358,6 +358,31 @@ fn the_log_is_emptied_even_when_the_file_cannot_be_rewritten() {
     assert_eq!(done, EraseReport::default());
 }
 
+/// The rewrite takes seconds on a large history, so a reader must not make it happen again.
+#[test]
+fn a_rewrite_that_worked_is_not_repeated() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    capture(&mut store, &[vec![text("something to read")]], None, &clock);
+    store
+        .conn
+        .execute("INSERT INTO pending_erase VALUES ('vacuum', '')", [])
+        .unwrap();
+    let reader = open(dir.path(), "mac");
+    reader.conn.execute_batch("BEGIN").unwrap();
+    assert_eq!(reader.count_items(None).unwrap(), 1);
+
+    let report = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(report.unfinished, Some(Unfinished::InUse));
+    // Only the log is left to do.
+    assert_eq!(queue(&store), [("pages".to_owned(), String::new())]);
+    reader.conn.execute_batch("COMMIT").unwrap();
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert_eq!(queue(&store), []);
+}
+
 fn too_big_to_write_at_once() -> Vec<u8> {
     let mut noise = vec![0; 60 * 1024 * 1024];
     blake3::Hasher::new().finalize_xof().fill(&mut noise);
@@ -456,6 +481,13 @@ fn nothing_fails_while_the_file_is_rewritten() {
         assert!(!capture.is_finished());
         rewriting.conn.execute_batch("COMMIT").unwrap();
     });
+    // That patience was for the rewrite. A connection opened meanwhile must not keep it.
+    let store = open(dir.path(), "mac");
+    let wait: u64 = store
+        .conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(u128::from(wait), BUSY_WAIT.as_millis());
     assert_eq!(rewriting.count_items(None).unwrap(), 1);
 }
 

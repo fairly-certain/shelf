@@ -274,7 +274,7 @@ impl ShelfStore {
         files: &[StagedFile],
         clock: &dyn Clock,
     ) -> Result<(ItemId, bool), StoreError> {
-        let tx = self.conn.transaction()?;
+        let tx = schema::begin_capture(&self.conn)?;
         let mut landing = Landing::plan(&tx, files)?;
         let (id, deduplicated) =
             insert_item_in_tx(&tx, &self.device_id, item, DedupeMode::BumpExisting, clock)?;

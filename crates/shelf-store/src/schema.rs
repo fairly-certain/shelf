@@ -29,6 +29,29 @@ pub(crate) const ROLE_THUMB: i64 = 1;
 /// UTI under which Chromium browsers record the page a clip was copied from.
 pub(crate) const SOURCE_URL_UTI: &str = "org.chromium.source-url";
 
+/// Starts a write that must not be lost. While the file is about to be rewritten or is being rewritten
+/// it waits for that, and otherwise no longer than any write.
+pub(crate) fn begin_capture(conn: &Connection) -> Result<Transaction<'_>, StoreError> {
+    let begin = || Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
+    match begin().map_err(StoreError::from) {
+        Err(StoreError::Busy) if is_rewrite_ahead(conn)? => {
+            conn.busy_timeout(UPGRADE_WAIT)?;
+            let tx = begin();
+            conn.busy_timeout(BUSY_WAIT)?;
+            Ok(tx?)
+        }
+        begun => begun,
+    }
+}
+
+fn is_rewrite_ahead(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_erase WHERE kind = 'vacuum')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 pub(crate) fn user_version(conn: &Connection) -> Result<i64, StoreError> {
     Ok(conn.query_row("PRAGMA user_version", [], |r| r.get(0))?)
 }
@@ -53,16 +76,7 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         adopt_rows(&tx, blobs)?;
         tx.commit()?;
     }
-    let rewrite_ahead: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pending_erase WHERE kind = 'vacuum')",
-        [],
-        |r| r.get(0),
-    )?;
-    conn.busy_timeout(if rewrite_ahead {
-        UPGRADE_WAIT
-    } else {
-        BUSY_WAIT
-    })?;
+    conn.busy_timeout(BUSY_WAIT)?;
     Ok(())
 }
 

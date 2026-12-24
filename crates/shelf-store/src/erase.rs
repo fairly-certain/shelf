@@ -121,7 +121,7 @@ impl ShelfStore {
     }
 
     fn work_through_queue(&mut self) -> Result<Option<Unfinished>, StoreError> {
-        let queue: Vec<(String, String)> = self
+        let mut queue: Vec<(String, String)> = self
             .conn
             .prepare_cached("SELECT kind, target FROM pending_erase")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -158,10 +158,16 @@ impl ShelfStore {
 
         // The one-time rewrite of the whole file after an upgrade. The log is emptied whether or
         // not this works.
-        let mut done = Vec::new();
         if queue.iter().any(|(kind, _)| kind == "vacuum") {
             match self.conn.execute_batch("VACUUM") {
-                Ok(()) => done.push("vacuum"),
+                // Only the log is left to empty.
+                Ok(()) => {
+                    self.conn.execute(
+                        "UPDATE OR REPLACE pending_erase SET kind = 'pages' WHERE kind = 'vacuum'",
+                        [],
+                    )?;
+                    queue.push(("pages".to_owned(), String::new()));
+                }
                 Err(err) => stuck = Some(StoreError::from(err).into()),
             }
         }
@@ -170,10 +176,9 @@ impl ShelfStore {
             // Another connection is still reading them.
             return Ok(Some(stuck.unwrap_or(Unfinished::InUse)));
         }
-        done.push("pages");
         // Only what was queued before the log was emptied. Another process may have erased since.
         for (kind, target) in &queue {
-            if done.contains(&kind.as_str()) {
+            if kind == "pages" {
                 forget(&self.conn, kind, target)?;
             }
         }
