@@ -1,13 +1,15 @@
 //! A clip shown as large as it needs to be, above the strip it came from.
 
+use std::rc::Rc;
+
 use rune::{El, MiddleTruncateOptions, ScrollSpec, Tx, col, el, row};
 use shelf_protocol::{ColourMeta, ItemDetails, ItemId, LinkMeta};
 
 use super::card::{address_highlighted, picture, site_icon, sized, swatch};
-use super::{spans_for, word_button, words};
+use super::{word_button, words};
 use crate::menu::Action;
-use crate::model::{CardItem, CardPage, facts, merged_highlight_spans};
-use crate::state::ShelfState;
+use crate::model::{CardItem, CardPage, facts};
+use crate::state::{ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
     APART, CARD_RADIUS, CONTROL_RADIUS, EDGE, HAIRLINE, INSET, Look, NEAR, PAGE_ICON,
     PREVIEW_FORMAT_HEIGHT, PREVIEW_MEASURE, SNUG, STRIP_FADE, TIGHT, format_count,
@@ -66,37 +68,61 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             look,
         ),
         ItemDetails::Text(_) | ItemDetails::Code(_) => {
-            let full = s.preview_full_text.as_deref();
-            let shown = full.unwrap_or(&item.excerpt).to_owned();
+            let full = s.preview_full_text.as_ref();
+            let shown: &str = full.map_or(item.excerpt.as_str(), Rc::as_ref);
             let is_code = matches!(item.details, ItemDetails::Code(_));
             let style = if is_code {
                 look.code()
             } else {
-                sized(&shown, look)
+                sized(shown, look)
             };
-            let mut body = words(shown.as_str(), style, p.text)
-                .wrap_anywhere()
-                .selectable(true);
+            let mut body = match full {
+                Some(rc) => words(rc, style, p.text),
+                None => words(item.excerpt.as_str(), style, p.text),
+            }
+            .wrap_anywhere()
+            .selectable(true);
+            let selected_slot = s.list.selected_index().map(|at| &s.list.slots()[at]);
+            let recency_ms = selected_slot.map_or(item.recency_ms, |slot| slot.recency_ms);
+            let span_slot = if full.is_some() {
+                SpanSlot::PreviewFull
+            } else {
+                SpanSlot::PreviewExcerpt
+            };
             if is_code {
-                let excerpted = s
-                    .list
-                    .selected_index()
-                    .and_then(|at| s.list.slots()[at].spans.as_ref());
+                let excerpted = selected_slot.and_then(|slot| slot.spans.as_ref());
                 let spans = if full.is_some() {
                     s.preview_spans.as_ref()
                 } else {
                     excerpted
                 };
-                body = match merged_highlight_spans(&shown, spans, &s.highlight_terms, true, look) {
-                    Some(merged) => body.spans(merged),
-                    None => body.spans_shared(spans_for(spans, look.dark)),
-                };
+                if let Some(merged) = s.merged_spans_cached(
+                    SpanTarget {
+                        id: item.id,
+                        recency_ms,
+                        slot: span_slot,
+                    },
+                    shown,
+                    spans,
+                    true,
+                    look,
+                ) {
+                    body = body.spans_shared(merged);
+                }
             } else {
                 body = body.dir_by_paragraph();
-                if let Some(merged) =
-                    merged_highlight_spans(&shown, None, &s.highlight_terms, false, look)
-                {
-                    body = body.spans(merged);
+                if let Some(merged) = s.merged_spans_cached(
+                    SpanTarget {
+                        id: item.id,
+                        recency_ms,
+                        slot: span_slot,
+                    },
+                    shown,
+                    None,
+                    false,
+                    look,
+                ) {
+                    body = body.spans_shared(merged);
                 }
             }
             reading(vec![body], look)
@@ -154,8 +180,22 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             line = line.child(quiet(fact).max_w_full());
         }
     }
-    let full_text = s.preview_full_text.as_deref().unwrap_or(&item.excerpt);
-    for extra in shelf_core::preview_extra_facts(&item.details, full_text, s.now_ms) {
+    let full = s.preview_full_text.as_deref();
+    let full_text = full.unwrap_or(&item.excerpt);
+    let recency_ms = s
+        .list
+        .selected_index()
+        .map_or(item.recency_ms, |at| s.list.slots()[at].recency_ms);
+    for extra in s
+        .preview_extra_facts_cached(
+            item.id,
+            recency_ms,
+            &item.details,
+            full_text,
+            full.is_some(),
+        )
+        .iter()
+    {
         line = line.child(words(extra, look.detail_strong(), p.text).max_w_full());
     }
     line = line.children(
