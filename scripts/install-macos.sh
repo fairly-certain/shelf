@@ -86,14 +86,15 @@ esac
 
 echo "Building $BIN_NAME and shelf CLI ($PROFILE)..."
 # Build separately so `shelf` CLI does not unify `rune-objc` features and link Metal/AVFoundation.
+# Cargo looks for its config from the current folder, not from --manifest-path, so name it.
 if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
-  cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-cli --profile "$CARGO_PROFILE"
+  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
+  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-cli --profile "$CARGO_PROFILE"
 else
   env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
   env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-cli --profile "$CARGO_PROFILE"
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-cli --profile "$CARGO_PROFILE"
 fi
 
 BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$BIN_NAME"
