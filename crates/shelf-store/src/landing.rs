@@ -13,11 +13,13 @@ use crate::StoreError;
 use crate::blobs::{BlobStore, StagedFile};
 use crate::durable::write_all_atomic;
 use crate::erase::is_referenced;
+use shelf_protocol::ContentHash;
 
 /// Files on their way to disk in one transaction. Dropped before [`commit`], it takes back what it
 /// wrote. Declare it after the transaction, so that this happens while the lock is still held.
 #[derive(Debug, Default)]
 pub(crate) struct Landing<'a> {
+    files: &'a [StagedFile],
     wanted: Vec<&'a StagedFile>,
     written: Vec<PathBuf>,
 }
@@ -25,19 +27,28 @@ pub(crate) struct Landing<'a> {
 impl<'a> Landing<'a> {
     /// Picks the files that are not already safely stored. Call it before the transaction adds rows
     /// that refer to them: only a file that a committed row relies on is known to have reached the
-    /// drive.
+    /// drive. One that has been damaged since is replaced, so copying a thing again repairs it.
     pub(crate) fn plan(conn: &Connection, files: &'a [StagedFile]) -> Result<Self, StoreError> {
         let mut wanted: Vec<&StagedFile> = Vec::new();
         for file in files {
-            let settled = file.path.exists() && is_referenced(conn, file.hash, file.role)?;
+            let settled = is_referenced(conn, file.hash, file.role)?
+                && std::fs::read(&file.path).is_ok_and(|stored| stored == file.bytes);
             if !settled && wanted.iter().all(|other| other.path != file.path) {
                 wanted.push(file);
             }
         }
         Ok(Self {
+            files,
             wanted,
             written: Vec::new(),
         })
+    }
+
+    /// Whether this file came with this transaction, already stored or not.
+    pub(crate) fn brings(&self, hash: ContentHash, role: i64) -> bool {
+        self.files
+            .iter()
+            .any(|file| file.hash == hash && file.role == role)
     }
 
     /// Writes the planned files that a clip or an app now refers to, with one flush for all of them.

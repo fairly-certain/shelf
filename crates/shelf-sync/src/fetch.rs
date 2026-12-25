@@ -400,10 +400,16 @@ pub(crate) async fn fetch_item(
                 return Ok(None);
             };
             let missing = store.missing_parts(&item);
-            Ok(Some((item, missing, store.list_sync_peers(false)?)))
+            let is_ours = store.was_copied_here(&item);
+            Ok(Some((
+                item,
+                is_ours,
+                missing,
+                store.list_sync_peers(false)?,
+            )))
         })
         .await;
-    let (item, missing, mut peers) = match wanted {
+    let (item, is_ours, missing, mut peers) = match wanted {
         Ok(Some(found)) => found,
         Ok(None) => return FetchState::Gone,
         Err(err) => return failed(&err),
@@ -415,7 +421,9 @@ pub(crate) async fn fetch_item(
         return FetchState::Done;
     }
     if let shelf_protocol::ItemDetails::File(meta) = &item.details
-        && meta.entries.iter().any(|entry| entry.is_dir)
+        && (0u32..).zip(&meta.entries).any(|(index, entry)| {
+            entry.is_dir && missing.iter().any(|m| m.part == ContentPart::File(index))
+        })
     {
         return FetchState::Failed {
             message: FOLDERS_UNSUPPORTED.to_owned(),
@@ -450,7 +458,11 @@ pub(crate) async fn fetch_item(
     let mut lines: Vec<Line> = peers.into_iter().map(Line::new).collect();
     for part in &missing {
         let mut last = (0, 0);
-        let mut tally = Tally::default();
+        // This device was the last that could have content it captured itself.
+        let mut tally = Tally {
+            gone: is_ours,
+            ..Tally::default()
+        };
         for line in &mut lines {
             let end = line
                 .fetch(endpoint, ctx, id, part, &mut |received, total| {

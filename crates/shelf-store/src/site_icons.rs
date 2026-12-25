@@ -71,7 +71,7 @@ impl ShelfStore {
         icon: Result<Vec<u8>, Wait>,
     ) -> Result<Option<ContentHash>, StoreError> {
         let (files, wait) = match icon {
-            Ok(webp) => (vec![self.blobs().stage_thumb(webp)], None),
+            Ok(webp) => (vec![self.blobs().name_thumb(webp)], None),
             Err(wait) => (Vec::new(), Some(wait)),
         };
         let hash = files.first().map(|file| file.hash());

@@ -21,7 +21,7 @@ use crate::address;
 use crate::db::item_seq;
 use crate::erase::is_erased;
 use crate::landing::{self, Landing};
-use crate::schema::{ROLE_BLOB, add_ref, has_ref};
+use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_ref, has_ref};
 use crate::{ShareState, ShelfStore, StoreError};
 
 const PARTIAL_DIR: &str = "partial";
@@ -90,7 +90,7 @@ impl ShelfStore {
         let seq = item_seq(&self.conn, &item.id.to_string()).ok().flatten();
         // Another clip may have the same content here. It goes when that clip does.
         let is_here = |hash| {
-            seq.is_some_and(|seq| has_ref(&self.conn, seq, hash).unwrap_or(false))
+            seq.is_some_and(|seq| has_ref(&self.conn, seq, hash, ROLE_BLOB).unwrap_or(false))
                 && self.blobs().has_blob(hash)
         };
         for rep in address::content(&item.representations) {
@@ -154,7 +154,8 @@ impl ShelfStore {
     }
 
     /// Whether the clip was captured or imported on this device, so that its paths lead to files here.
-    fn was_copied_here(&self, item: &ClipItem) -> bool {
+    #[must_use]
+    pub fn was_copied_here(&self, item: &ClipItem) -> bool {
         self.conn
             .prepare_cached("SELECT NOT received FROM items WHERE id = ?1")
             .and_then(|mut stmt| stmt.query_row(params![item.id.to_string()], |r| r.get(0)))
@@ -228,7 +229,7 @@ impl ShelfStore {
         Ok(match part {
             // Another clip having these bytes says nothing about what may be given for this one.
             ContentPart::Blob(hash)
-                if !seq.map_or(Ok(false), |s| has_ref(&self.conn, s, hash))? =>
+                if !seq.map_or(Ok(false), |s| has_ref(&self.conn, s, hash, ROLE_BLOB))? =>
             {
                 Err(lost())
             }
@@ -265,6 +266,15 @@ impl ShelfStore {
                     .ok_or(Unavailable::Gone)
             }
         })
+    }
+
+    /// Whether a preview is the clip's own, so that it may go along with it. Like a blob, another
+    /// clip having it says nothing about this one.
+    pub fn has_preview(&self, id: ItemId, hash: ContentHash) -> Result<bool, StoreError> {
+        match item_seq(&self.conn, &id.to_string())? {
+            Some(seq) => has_ref(&self.conn, seq, hash, ROLE_THUMB),
+            None => Ok(false),
+        }
     }
 
     /// Opens the file one piece is collected in until it is complete, picking up what an earlier

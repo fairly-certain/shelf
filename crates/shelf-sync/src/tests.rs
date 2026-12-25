@@ -6,21 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use shelf_core::{Clock, PrivacyPolicy, SystemClock, agent_source_app, hash_bytes};
+use shelf_core::{Clock, FakeClock, PrivacyPolicy, SystemClock, agent_source_app, hash_bytes};
 use shelf_protocol::{
-    ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence,
+    ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence, SyncOpKind,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
-    ingest_clipboard_items,
+    DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore,
+    StoreConfig, ingest_clipboard_items,
 };
 use tokio::sync::Notify;
 
 use crate::budget::Limits;
 use crate::endpoint::{EndpointOptions, bind_sovereign_endpoint};
+use crate::engine::{apply_received_batch, collect_outgoing_batch};
 use crate::wire::{
-    EAGER_TEXT_MAX_BYTES, FETCH_CHUNK_BYTES, FetchAnswer, FetchRequest, MAX_FRAME_BYTES, SyncFrame,
-    read_frame, write_frame,
+    EAGER_TEXT_MAX_BYTES, FETCH_CHUNK_BYTES, FetchAnswer, FetchRequest, InlineBlob,
+    MAX_FRAME_BYTES, SyncFrame, read_frame, write_frame,
 };
 use crate::*;
 
@@ -720,6 +721,132 @@ async fn gone_from_one_device_is_not_gone_while_another_is_away() {
     assert_eq!(linux.fetch(id).await, FetchState::Gone);
     mac.node.shutdown().await;
     assert_eq!(linux.fetch(id).await, FetchState::Offline);
+}
+
+/// Content captured here and lost here is not on a device that is away: it is here or nowhere.
+#[tokio::test]
+async fn what_this_device_lost_comes_back_from_another_or_is_gone() {
+    let (mac, linux) = paired().await;
+    let ids = [8, 9].map(|n| {
+        let bytes = noise(2 * MIB, n);
+        (mac.capture(&[("com.example.data", &bytes)], None), bytes)
+    });
+    linux.sync().await;
+    assert_eq!(linux.fetch(ids[0].0).await, FetchState::Done);
+    for (id, bytes) in &ids {
+        let path = mac.store().blobs().blob_path(hash_bytes(bytes));
+        fs::remove_file(path).unwrap();
+        let item = mac.item(*id);
+        let missing_bytes = bytes.len() as u64;
+        let presence = mac.store().item_presence(&item);
+        assert_eq!(presence, ItemPresence::Remote { missing_bytes });
+    }
+    assert_eq!(mac.fetch(ids[0].0).await, FetchState::Done);
+    assert_eq!(mac.fetch(ids[1].0).await, FetchState::Gone);
+
+    // The folder itself is still here. Only the note of where it is was lost.
+    let folder = mac.copy_file(mac.dir.path());
+    let hash = mac.item(folder).representations[0].blob_hash;
+    fs::remove_file(mac.store().blobs().blob_path(hash)).unwrap();
+    assert_eq!(mac.fetch(folder).await, FetchState::Gone);
+}
+
+/// Two clips can hold the same picture, one of them kept to this device.
+#[test]
+fn a_preview_is_sent_only_with_a_clip_that_has_it() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [mut lost, mut mac] = [&dirs[0], &dirs[1]].map(|dir| {
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        ShelfStore::open(&config, DeviceId::new("mac")).unwrap()
+    });
+    let mut png = Cursor::new(Vec::new());
+    image::RgbImage::new(40, 30)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let copied = [vec![RawRepresentation {
+        uti: "public.png".into(),
+        bytes: png.into_inner(),
+    }]];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let capture = |store: &mut ShelfStore, force_local_only| {
+        let options = IngestOptions {
+            force_local_only,
+            ..Default::default()
+        };
+        let (policy, device) = (PrivacyPolicy::default(), DeviceId::new("mac"));
+        clock.advance(1);
+        let stored =
+            ingest_clipboard_items(store, &copied, None, &policy, &device, &clock, &options);
+        let IngestOutcome::Stored { item, .. } = stored.unwrap() else {
+            panic!("not stored");
+        };
+        *item
+    };
+    let item = capture(&mut lost, false);
+    assert!(item.details.thumb_hash().is_some());
+    let sent = |store: &ShelfStore| {
+        let batch = collect_outgoing_batch(store, 0, None, 10).unwrap();
+        (batch.ops.len(), batch.inline_thumbs.len())
+    };
+    assert_eq!(sent(&lost), (1, 1));
+    // The same clip on a store that lost its files.
+    mac.insert_batch(&[item], &[], DedupeMode::PreserveHistory, &clock, true)
+        .unwrap();
+    capture(&mut mac, true);
+    assert_eq!(sent(&mac), (1, 0));
+}
+
+#[test]
+fn a_picture_that_is_not_one_is_left_out_and_its_clip_still_comes() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [mut mac, mut linux] = [("mac", &dirs[0]), ("linux", &dirs[1])].map(|(name, dir)| {
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        ShelfStore::open(&config, DeviceId::new(name)).unwrap()
+    });
+    let mut icon = Cursor::new(Vec::new());
+    image::RgbImage::new(4, 4)
+        .write_to(&mut icon, image::ImageFormat::Png)
+        .unwrap();
+    let app = IngestSourceApp {
+        bundle_id: "org.app".into(),
+        name: "App".into(),
+        accent_argb: None,
+        icon_png: Some(icon.into_inner()),
+    };
+    let copied = [vec![RawRepresentation {
+        uti: "public.utf8-plain-text".into(),
+        bytes: b"words".to_vec(),
+    }]];
+    ingest_clipboard_items(
+        &mut mac,
+        &copied,
+        Some(&app),
+        &PrivacyPolicy::default(),
+        &DeviceId::new("mac"),
+        &SystemClock,
+        &IngestOptions::default(),
+    )
+    .unwrap();
+
+    let mut batch = collect_outgoing_batch(&mac, 0, None, 10).unwrap();
+    let junk = noise(MIB, 1);
+    let hash = hash_bytes(&junk);
+    if let SyncOpKind::InsertItem { item } = &mut batch.ops[0].1.kind {
+        item.source_app.as_mut().unwrap().icon_hash = Some(hash);
+    }
+    batch.inline_thumbs = vec![InlineBlob { hash, bytes: junk }];
+    apply_received_batch(
+        &mut linux,
+        &batch.ops,
+        &batch.inline_blobs,
+        &batch.inline_thumbs,
+        &SystemClock,
+    )
+    .unwrap();
+    let item = linux.get_item(batch.ops[0].1.item_id).unwrap().unwrap();
+    assert_eq!(linux.item_presence(&item), ItemPresence::Here);
+    assert_eq!(item.source_app.unwrap().icon_hash, None);
+    assert_eq!(linux.blobs().get_thumb(hash).unwrap(), None);
 }
 
 #[tokio::test]

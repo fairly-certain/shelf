@@ -18,8 +18,8 @@ use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
-use crate::db::{ShelfStore, append_sync_op, to_i64};
-use crate::schema::{ROLE_BLOB, ROLE_THUMB};
+use crate::db::{ShelfStore, append_sync_op, lossy_text, to_i64};
+use crate::schema::{ROLE_BLOB, ROLE_THUMB, is_rewrite_ahead, take_in_left_behind};
 use crate::site_icons::forget_site;
 
 /// How long emptying the write-ahead log waits for other connections to finish reading.
@@ -81,7 +81,7 @@ impl ShelfStore {
             .prepare_cached(
                 "SELECT id FROM items INDEXED BY idx_items_hidden WHERE deleted_at_ms <= ?1",
             )?
-            .query_map(params![to_i64(cutoff_ms)], |r| r.get(0))?
+            .query_map(params![to_i64(cutoff_ms)], |r| lossy_text(r, 0))?
             .collect::<Result<_, _>>()?;
         let ids: Vec<ItemId> = ids.iter().filter_map(|id| id.parse().ok()).collect();
         self.erase_items(&ids, clock)
@@ -95,7 +95,7 @@ impl ShelfStore {
         let mut erased = 0;
         if !ids.is_empty() {
             let now = clock.now_unix_ms();
-            let tx = self.conn.transaction()?;
+            let tx = self.begin_erase()?;
             for id in ids {
                 let Some(row) = erase_in_tx(&tx, *id, now)? else {
                     continue;
@@ -112,6 +112,14 @@ impl ShelfStore {
             erased,
             unfinished: self.finish_erasing(),
         })
+    }
+
+    /// Starts a transaction that may remove clips or files. An older Shelf that is still running adds
+    /// clips without saying which files they need, so that is found out first.
+    pub(crate) fn begin_erase(&self) -> Result<Transaction<'_>, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        take_in_left_behind(&tx, &self.blobs)?;
+        Ok(tx)
     }
 
     /// Removes the files of erased clips and the old database pages that held their text. Whatever
@@ -133,7 +141,7 @@ impl ShelfStore {
 
         // Capture writes its files and its row under this same lock, so a file cannot be removed
         // just as a new clip starts to need it.
-        let tx = self.conn.transaction()?;
+        let tx = self.begin_erase()?;
         let mut stuck = self
             .blobs
             .clear_unfinished()
@@ -155,21 +163,22 @@ impl ShelfStore {
                 Err(err) => stuck = Some(err.into()),
             }
         }
+        if queue.iter().any(|(kind, _)| kind == "pages") && index_has_lost_words(&tx)? {
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_erase
+                 SELECT 'index', target FROM pending_erase WHERE kind = 'pages'",
+                [],
+            )?;
+        }
         tx.commit()?;
 
-        // The one-time rewrite of the whole file after an upgrade. The log is emptied whether or
-        // not this works.
-        if queue.iter().any(|(kind, _)| kind == "vacuum") {
-            match self.conn.execute_batch("VACUUM") {
+        // The rewrite of the whole file after an upgrade, or of the index now and then. The log is
+        // emptied whether or not this works.
+        if is_rewrite_ahead(&self.conn)? {
+            match self.rewrite_file() {
                 // Only the log is left to empty.
-                Ok(()) => {
-                    self.conn.execute(
-                        "UPDATE OR REPLACE pending_erase SET kind = 'pages' WHERE kind = 'vacuum'",
-                        [],
-                    )?;
-                    queue.push(("pages".to_owned(), String::new()));
-                }
-                Err(err) => stuck = Some(StoreError::from(err).into()),
+                Ok(done) => queue.extend(done.into_iter().map(|(_, t)| ("pages".to_owned(), t))),
+                Err(err) => stuck = Some(err.into()),
             }
         }
         // The write-ahead log still holds the pages as they were before the erase.
@@ -184,6 +193,42 @@ impl ShelfStore {
             }
         }
         Ok(stuck)
+    }
+
+    /// Rewrites the index, and the whole file if that was asked for, unless another process has done
+    /// so since the queue was read. Returns the requests this answers. SQLite would let several wait
+    /// their turn to do it again, each holding up every copy for seconds, so this takes a lock of its
+    /// own on Shelf's folder. It goes with the process, however that ends.
+    pub(crate) fn rewrite_file(&self) -> Result<Vec<(String, String)>, StoreError> {
+        let folder = fs::File::open(self.db_path.parent().unwrap_or_else(|| Path::new(".")))?;
+        match folder.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Err(StoreError::Busy),
+            Err(fs::TryLockError::Error(err)) => return Err(err.into()),
+        }
+        let asked: Vec<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT kind, target FROM pending_erase WHERE kind IN ('vacuum', 'index')",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        if !asked.is_empty() {
+            self.conn
+                .execute_batch("INSERT INTO items_fts(items_fts) VALUES ('rebuild')")?;
+        }
+        if asked.iter().any(|(kind, _)| kind == "vacuum") {
+            self.conn.execute_batch("VACUUM")?;
+        }
+        // One made since is for a clip erased since, whose words this may have copied.
+        for (kind, target) in &asked {
+            self.conn.execute(
+                "UPDATE OR REPLACE pending_erase SET kind = 'pages'
+                 WHERE kind = ?1 AND target = ?2",
+                params![kind, target],
+            )?;
+        }
+        Ok(asked)
     }
 
     /// Returns `false` when another connection was still reading. SQLite holds every writer up while
@@ -257,6 +302,40 @@ impl fmt::Display for Unfinished {
             Self::Failed(reason) => f.write_str(reason),
         }
     }
+}
+
+/// Whether the index still holds a word, or the start of one, that no clip has any more.
+///
+/// FTS5 takes an erased clip's words out of its pages, but not out of `items_fts_idx`, which says
+/// where each page starts: usually by the first letters of a word, now and then by all of it. Only
+/// building the index again removes those.
+fn index_has_lost_words(tx: &Transaction<'_>) -> Result<bool, StoreError> {
+    tx.execute_batch(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS temp.index_words
+             USING fts5vocab('main', 'items_fts', 'instance')",
+    )?;
+    let mut next_word = tx.prepare_cached(
+        "SELECT CAST(term AS BLOB) FROM temp.index_words WHERE term >= CAST(?1 AS TEXT) LIMIT 1",
+    )?;
+    // The first byte says which index an entry is for: all words, or their first few letters.
+    let starts: Vec<Vec<u8>> = tx
+        .prepare_cached(
+            "SELECT DISTINCT substr(term, 2) FROM items_fts_idx WHERE length(term) > 1 ORDER BY 1",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    let mut word: Vec<u8> = Vec::new();
+    for start in starts {
+        // In this order, one word often answers for several.
+        if !word.starts_with(&start) {
+            let next = next_word.query_row(params![start], |r| r.get(0));
+            word = next.optional()?.unwrap_or_default();
+            if !word.starts_with(&start) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn forget(conn: &Connection, kind: &str, target: &str) -> Result<(), StoreError> {

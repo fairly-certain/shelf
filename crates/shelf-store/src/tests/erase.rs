@@ -1,19 +1,19 @@
 //! After a delete, nothing of the clip is left in any file, here or on the other device.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, File};
 use std::ops::Range;
 use std::path::Path;
 use std::time::Duration;
 
 use super::{
-    capture, erase, files_containing, files_under, open, png, rename, rep, send, text, try_capture,
-    write,
+    browser, capture, erase, files_containing, files_under, open, png, rename, rep, send, text,
+    try_capture, write,
 };
 use crate::schema::BUSY_WAIT;
-use crate::{EraseReport, IngestOptions, IngestSourceApp, ShelfStore, Unfinished};
+use crate::{DedupeMode, EraseReport, IngestOptions, ShelfStore, Unfinished};
 use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery, SystemClock};
-use shelf_protocol::{ClipItem, ItemId, SyncOpKind};
+use shelf_protocol::{ClipItem, DeviceId, ItemId, SyncOpKind};
 
 const CANARY: &str = "zebrafinch-quartz-7731";
 
@@ -27,15 +27,6 @@ fn traces(picture: &[u8], thumb: &[u8]) -> Vec<Vec<u8>> {
         picture.to_vec(),
         thumb.to_vec(),
     ]
-}
-
-fn browser() -> IngestSourceApp {
-    IngestSourceApp {
-        bundle_id: "com.google.Chrome".into(),
-        name: "Chrome".into(),
-        accent_argb: None,
-        icon_png: Some(png(99)),
-    }
 }
 
 /// Other clips around the planted ones, so index and table pages are shared.
@@ -390,6 +381,132 @@ fn a_rewrite_that_worked_is_not_repeated() {
     let done = store.erase_hidden_older_than(0, &clock).unwrap();
     assert_eq!(done, EraseReport::default());
     assert_eq!(queue(&store), []);
+}
+
+/// The app and the CLI often start together, and both find the rewrite waiting.
+#[test]
+fn only_one_of_two_processes_rewrites_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    capture(&mut store, &[vec![text("something to keep")]], None, &clock);
+    // Every rewrite raises this number by one.
+    let rewrites = |store: &ShelfStore| -> i64 {
+        let sql = "PRAGMA schema_version";
+        store.conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    };
+    let before = rewrites(&store);
+    let queued = "INSERT INTO pending_erase VALUES ('vacuum', '')";
+    store.conn.execute(queued, []).unwrap();
+    // While another is at it, this one leaves it alone and says that it is not done.
+    let other = File::open(dir.path()).unwrap();
+    other.try_lock().unwrap();
+    let waiting = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(waiting.unfinished, Some(Unfinished::InUse));
+    assert_eq!(rewrites(&store), before);
+    drop(other);
+
+    // Another that finished just before this one got its turn has left nothing to do.
+    let mut process = open(dir.path(), "mac");
+    let done = process.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert_eq!(rewrites(&store), before + 1);
+    assert_eq!(store.rewrite_file().unwrap(), []);
+    assert_eq!(rewrites(&store), before + 1);
+    assert_eq!(queue(&store), []);
+}
+
+/// The trigger stands in for another process that erases a clip while the file is being rewritten.
+/// The index was built with that clip's words in it, so it has to be built again.
+#[test]
+fn a_rewrite_does_not_answer_for_a_clip_erased_during_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    capture(&mut store, &[vec![text("something to keep")]], None, &clock);
+    store
+        .conn
+        .execute_batch(
+            "INSERT INTO pending_erase VALUES ('vacuum', 'one clip');
+             CREATE TEMP TRIGGER other AFTER INSERT ON items_fts_idx BEGIN
+                 INSERT OR IGNORE INTO pending_erase VALUES ('vacuum', 'another clip');
+             END",
+        )
+        .unwrap();
+    drop(store.erase_hidden_older_than(0, &clock).unwrap());
+    let other = ("vacuum".to_owned(), "another clip".to_owned());
+    assert_eq!(queue(&store), [other]);
+    store.conn.execute("DROP TRIGGER other", []).unwrap();
+    let done = store.erase_hidden_older_than(0, &clock).unwrap();
+    assert_eq!(done, EraseReport::default());
+    assert_eq!(queue(&store), []);
+}
+
+/// FTS5 notes which word each page of its index starts with, and forgets to erase that.
+#[test]
+fn no_word_of_an_erased_clip_stays_in_the_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let word = |i: u64| shelf_core::hash_bytes(&i.to_be_bytes()).to_hex()[..16].to_owned();
+    let mut clips = Vec::new();
+    for i in 0..3_000 {
+        let body = format!("the note {}", word(i));
+        let cls = shelf_core::classify_text(&body);
+        clips.push(ClipItem {
+            id: ItemId::from_unix_ms(1_760_000_000_000 + i, [3; 10]),
+            created_at_ms: 1_760_000_000_000 + i,
+            updated_at_ms: 1_760_000_000_000 + i,
+            origin_device: DeviceId::new("mac"),
+            kind: cls.kind,
+            details: cls.details,
+            title: cls.title,
+            preview_text: cls.preview_text,
+            search_text: cls.search_text,
+            content_hash: shelf_core::hash_bytes(body.as_bytes()),
+            source_app: None,
+            source_url: None,
+            representations: Vec::new(),
+            is_saved: false,
+            is_local_only: false,
+            deleted_at_ms: None,
+        });
+    }
+    let mode = DedupeMode::PreserveHistory;
+    for some in clips.chunks(100) {
+        store.insert_batch(some, &[], mode, &clock, false).unwrap();
+    }
+    // The small steps in which FTS5 tidies up after enough copies. Each notes a whole word.
+    let merge = "INSERT INTO items_fts(items_fts, rank) VALUES ('merge', ?1)";
+    store.conn.execute(merge, [-1]).unwrap();
+    for _ in 0..20 {
+        store.conn.execute(merge, [1]).unwrap();
+    }
+    let noted = |store: &ShelfStore| -> Vec<String> {
+        let sql = "SELECT substr(CAST(term AS TEXT), 2) FROM items_fts_idx";
+        let mut read = store.conn.prepare(sql).unwrap();
+        let rows = read.query_map([], |r| r.get(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    };
+    let terms = noted(&store);
+    let whole = (0..3_000).find(|i| terms.contains(&word(*i))).unwrap();
+    // Enough of them are alone in how they start.
+    let part = (0..3_000)
+        .find(|i| *i != whole && terms.contains(&word(*i)[..4].to_owned()))
+        .unwrap();
+
+    for i in [whole, part] {
+        erase(&mut store, clips[i as usize].id, &clock);
+        for term in noted(&store) {
+            let is_lost = !term.is_empty() && word(i).starts_with(&term);
+            let has_clip = |other| other != i && other != whole && word(other).starts_with(&term);
+            assert!(!is_lost || (0..3_000).any(has_clip), "{term}");
+        }
+        assert_clean(dir.path(), &[word(i).into_bytes()]);
+        assert_eq!(queue(&store), []);
+    }
+    let found = store.search(&ParsedQuery::parse("note"), 5_000, 0).unwrap();
+    assert_eq!(found.items.len(), 2_998);
 }
 
 fn too_big_to_write_at_once() -> Vec<u8> {

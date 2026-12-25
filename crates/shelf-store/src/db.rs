@@ -263,7 +263,8 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<(ItemId, bool), StoreError> {
         let tx = self.conn.transaction()?;
-        let res = insert_item_in_tx(&tx, &self.device_id, item, mode, clock)?;
+        let none = Landing::default();
+        let res = insert_item_in_tx(&tx, &self.device_id, item, &none, mode, clock)?;
         tx.commit()?;
         Ok(res)
     }
@@ -277,12 +278,16 @@ impl ShelfStore {
     ) -> Result<(ItemId, bool), StoreError> {
         let tx = schema::begin_capture(&self.conn)?;
         let mut landing = Landing::plan(&tx, files)?;
+        let mode = DedupeMode::BumpExisting;
         let (id, deduplicated) =
-            insert_item_in_tx(&tx, &self.device_id, item, DedupeMode::BumpExisting, clock)?;
+            insert_item_in_tx(&tx, &self.device_id, item, &landing, mode, clock)?;
         if deduplicated {
             // The clip may have come from another device without its content. Now that is here.
             if let Some(seq) = item_seq(&tx, &id.to_string())? {
-                add_refs(&tx, seq, &item.representations, Some(&item.details))?;
+                let details = Some(&item.details);
+                add_refs(&tx, seq, &item.representations, details, |hash, role| {
+                    landing.brings(hash, role)
+                })?;
             }
             if item.is_saved {
                 set_saved_in_tx(&tx, &self.device_id, id, true, clock)?;
@@ -311,9 +316,10 @@ impl ShelfStore {
         let mut deduped = 0u64;
         for item in items {
             let (_, was_deduped) = if record_sync_ops {
-                insert_item_in_tx(&tx, &self.device_id, item, mode, clock)?
+                insert_item_in_tx(&tx, &self.device_id, item, &landing, mode, clock)?
             } else {
-                let (id, placed) = insert_item_no_op_in_tx(&tx, item, mode, clock.now_unix_ms())?;
+                let now_ms = clock.now_unix_ms();
+                let (id, placed) = insert_item_no_op_in_tx(&tx, item, &landing, mode, now_ms)?;
                 (id, placed != Placed::New)
             };
             if was_deduped {
@@ -791,7 +797,9 @@ impl ShelfStore {
             "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3 WHERE seq = ?4",
             params![serde_json::to_string(details)?, title, preview_text, seq],
         )?;
-        add_refs(&tx, seq, &[], Some(details))?;
+        add_refs(&tx, seq, &[], Some(details), |hash, role| {
+            landing.brings(hash, role)
+        })?;
         landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
         Ok(true)
@@ -1107,15 +1115,36 @@ fn upsert_app_in_conn(
     Ok(())
 }
 
+/// Adds an app another device named, unless one is known here by that ID. What this device has seen
+/// of an app always counts for more, whichever came first.
+fn introduce_app(
+    conn: &Connection,
+    app: &SourceAppMeta,
+    updated_at_ms: u64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT OR IGNORE INTO apps (bundle_id, name, accent_argb, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            app.bundle_id,
+            app.name,
+            app.accent_argb,
+            to_i64(updated_at_ms)
+        ],
+    )?;
+    Ok(())
+}
+
 fn insert_item_in_tx(
     tx: &Transaction<'_>,
     device: &DeviceId,
     item: &ClipItem,
+    landing: &Landing<'_>,
     mode: DedupeMode,
     clock: &dyn Clock,
 ) -> Result<(ItemId, bool), StoreError> {
     let now_ms = clock.now_unix_ms();
-    let (stored_id, placed) = insert_item_no_op_in_tx(tx, item, mode, now_ms)?;
+    let (stored_id, placed) = insert_item_no_op_in_tx(tx, item, landing, mode, now_ms)?;
     let op = match placed {
         Placed::Known => None,
         _ if item.is_local_only => None,
@@ -1178,6 +1207,7 @@ enum Placed {
 fn insert_item_no_op_in_tx(
     tx: &Transaction<'_>,
     item: &ClipItem,
+    landing: &Landing<'_>,
     mode: DedupeMode,
     now_ms: u64,
 ) -> Result<(ItemId, Placed), StoreError> {
@@ -1229,7 +1259,10 @@ fn insert_item_no_op_in_tx(
         item.updated_at_ms = item.updated_at_ms.max(heard.used_ms);
     }
     let seq = insert_item_row(tx, &item, false)?;
-    add_refs(tx, seq, &item.representations, Some(&item.details))?;
+    let details = Some(&item.details);
+    add_refs(tx, seq, &item.representations, details, |hash, role| {
+        landing.brings(hash, role)
+    })?;
     Ok((item.id, Placed::New))
 }
 
@@ -1285,7 +1318,11 @@ pub(crate) fn insert_item_row(
     received: bool,
 ) -> Result<i64, StoreError> {
     if let Some(app) = &item.source_app {
-        upsert_app_in_conn(tx, app, item.updated_at_ms)?;
+        if received {
+            introduce_app(tx, app, item.updated_at_ms)?;
+        } else {
+            upsert_app_in_conn(tx, app, item.updated_at_ms)?;
+        }
     }
     let used = to_i64(item.updated_at_ms);
     tx.prepare_cached(

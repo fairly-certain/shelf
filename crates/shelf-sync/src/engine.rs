@@ -11,10 +11,7 @@ use iroh::Endpoint;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
 use serde::{Deserialize, Serialize};
 use shelf_core::{Clock, SystemClock};
-use shelf_protocol::{
-    ClipItem, ContentHash, DeviceId, FetchState, ItemDetails, ItemId, RepresentationMeta, SyncOp,
-    SyncOpKind,
-};
+use shelf_protocol::{DeviceId, FetchState, ItemId, RepresentationMeta, SyncOp, SyncOpKind};
 use shelf_store::{
     ContentPart, MissingPart, ShareState, ShelfStore, StagedFile, StoreError, SyncPeerRecord,
 };
@@ -667,16 +664,6 @@ fn crosses_by_itself(rep: &RepresentationMeta) -> bool {
     rep.byte_size <= EAGER_MAX_BYTES || (is_text && rep.byte_size <= EAGER_TEXT_MAX_BYTES)
 }
 
-fn thumb_hashes(item: &ClipItem) -> impl Iterator<Item = ContentHash> {
-    let thumb = match &item.details {
-        ItemDetails::Image(meta) => meta.thumb_hash,
-        ItemDetails::File(meta) => meta.thumb_hash,
-        _ => None,
-    };
-    let icon = item.source_app.as_ref().and_then(|app| app.icon_hash);
-    [thumb, icon].into_iter().flatten()
-}
-
 pub(crate) fn collect_outgoing_batch(
     store: &ShelfStore,
     after_seq: i64,
@@ -716,7 +703,13 @@ pub(crate) fn collect_outgoing_batch(
         let mut blobs = Vec::new();
         let mut thumbs = Vec::new();
         if let SyncOpKind::InsertItem { item } = &op.kind {
-            for hash in thumb_hashes(item).filter(|hash| !seen_thumbs.contains(hash)) {
+            let preview = match item.details.thumb_hash() {
+                Some(hash) if store.has_preview(op.item_id, hash)? => Some(hash),
+                _ => None,
+            };
+            let icon = item.source_app.as_ref().and_then(|app| app.icon_hash);
+            let pictures = preview.into_iter().chain(icon);
+            for hash in pictures.filter(|hash| !seen_thumbs.contains(hash)) {
                 if let Some(bytes) = store.blobs().get_thumb(hash)?
                     && bytes.len() as u64 <= EAGER_MAX_BYTES
                 {
@@ -780,25 +773,28 @@ pub(crate) struct ReceivedBatch {
     eager: Vec<(ItemId, MissingPart)>,
 }
 
-/// Checks inline content against the digests it was sent under, and readies it for the store.
+/// Checks inline content against the digests it was sent under, and readies it for the store. What
+/// `stage` will not have is left out: a clip without its thumbnail is better than no clip.
 fn stage_inline(
     supplied: &[InlineBlob],
-    stage: impl Fn(&[u8]) -> Result<StagedFile, StoreError>,
+    stage: impl Fn(&[u8]) -> Result<Option<StagedFile>, StoreError>,
 ) -> Result<Vec<StagedFile>, SyncError> {
     supplied
         .iter()
-        .map(|blob| {
+        .filter_map(|blob| {
             if blob.bytes.len() as u64 > EAGER_MAX_BYTES {
-                return Err(SyncError::Wire("inline content is too large".into()));
+                return Some(Err(SyncError::Wire("inline content is too large".into())));
             }
-            let staged = stage(&blob.bytes)?;
-            if staged.hash() == blob.hash {
-                Ok(staged)
-            } else {
-                Err(SyncError::Integrity {
-                    expected: blob.hash.to_hex(),
-                })
-            }
+            let staged = stage(&blob.bytes).map_err(SyncError::from).transpose()?;
+            Some(staged.and_then(|staged| {
+                if staged.hash() == blob.hash {
+                    Ok(staged)
+                } else {
+                    Err(SyncError::Integrity {
+                        expected: blob.hash.to_hex(),
+                    })
+                }
+            }))
         })
         .collect()
 }
@@ -810,7 +806,7 @@ pub(crate) fn apply_received_batch(
     inline_thumbs: &[InlineBlob],
     clock: &dyn Clock,
 ) -> Result<ReceivedBatch, SyncError> {
-    let mut arrived = stage_inline(inline_blobs, |raw| store.blobs().stage_blob(raw))?;
+    let mut arrived = stage_inline(inline_blobs, |raw| store.blobs().stage_blob(raw).map(Some))?;
     arrived.extend(stage_inline(inline_thumbs, |webp| {
         Ok(store.blobs().stage_thumb(webp.to_vec()))
     })?);

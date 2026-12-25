@@ -5,8 +5,8 @@ use shelf_core::{
     CaptureDecision, ClassificationInput, Clock, PrivacyPolicy, classify, hash_bytes,
 };
 use shelf_protocol::{
-    ClipItem, ContentKind, DeviceId, FileEntry, ItemDetails, ItemId, RepresentationMeta,
-    SourceAppMeta,
+    ClipItem, ContentHash, ContentKind, DeviceId, FileEntry, ItemDetails, ItemId,
+    RepresentationMeta, SourceAppMeta,
 };
 
 use crate::address::{SOURCE_URL_UTI, copied_from};
@@ -253,13 +253,9 @@ pub fn ingest_clipboard_items(
 
     let now_ms = clock.now_unix_ms();
     let content_hash = hash_bytes(&hash_inputs);
-    let mut rand = [0u8; 10];
-    let id_seed = hash_bytes(&[&content_hash.0[..], &now_ms.to_be_bytes()[..]].concat());
-    rand.copy_from_slice(&id_seed.0[..10]);
-    let id = ItemId::from_unix_ms(now_ms, rand);
 
     let candidate = ClipItem {
-        id,
+        id: capture_id(content_hash, now_ms),
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
         origin_device: device_id.clone(),
@@ -285,6 +281,15 @@ pub fn ingest_clipboard_items(
         deduplicated,
         unreadable,
     })
+}
+
+/// The ID a capture gets. Every version has made it this way and gave imported clips others, so it
+/// also tells the two apart: do not change it while stores of schema 4 may still be upgraded.
+pub(crate) fn capture_id(content_hash: ContentHash, at_ms: u64) -> ItemId {
+    let seed = hash_bytes(&[&content_hash.0[..], &at_ms.to_be_bytes()[..]].concat());
+    let mut rand = [0u8; 10];
+    rand.copy_from_slice(&seed.0[..10]);
+    ItemId::from_unix_ms(at_ms, rand)
 }
 
 /// Notes a copied file's size and modified time as they are now, so a later fetch from another

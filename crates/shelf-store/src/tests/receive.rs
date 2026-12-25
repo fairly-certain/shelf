@@ -3,12 +3,13 @@
 use std::path::Path;
 
 use super::{
-    capture, erase, files_containing, files_under, open, png, rep, text, try_capture, write,
+    browser, capture, capture_local_only, erase, files_containing, files_under, open, png, rep,
+    text, write,
 };
 use crate::transfer::LEGACY_ORIGIN;
 use crate::{
-    ContentPart, DedupeMode, Grant, IngestOptions, Partial, PartialAccess, ShelfStore, StagedFile,
-    StoreError, Unavailable,
+    ContentPart, DedupeMode, Grant, IngestSourceApp, Partial, PartialAccess, ShelfStore,
+    StagedFile, StoreError, Unavailable,
 };
 use shelf_core::{FakeClock, ParsedQuery};
 use shelf_protocol::{
@@ -92,6 +93,71 @@ fn naming_content_gives_a_peer_no_hold_on_it() {
     assert!(granted(&store, named.1.item_id, hash));
     erase(&mut store, named.1.item_id, &clock);
     assert!(!store.blobs().has_blob(hash));
+}
+
+/// The same for a clip this device brought in itself: only the files that came with it are its own.
+#[test]
+fn a_clip_stored_without_its_files_has_no_hold_on_them() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut paste = open(dirs[0].path(), "paste");
+    let item = capture(&mut paste, &[vec![text(CANARY)]], None, &clock);
+    let hash = item.representations[0].blob_hash;
+    let mut store = open(dirs[1].path(), "mac");
+    let one = std::slice::from_ref(&item);
+    store
+        .insert_batch(one, &[], DedupeMode::PreserveHistory, &clock, false)
+        .unwrap();
+
+    clock.advance(1);
+    let private = capture_local_only(&mut store, CANARY, &clock);
+    assert!(!granted(&store, item.id, hash));
+    erase(&mut store, private.id, &clock);
+    assert!(!store.blobs().has_blob(hash));
+}
+
+#[test]
+fn a_peer_can_introduce_an_app_but_not_change_one_known_here() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut other = open(dirs[0].path(), "other");
+    let mut store = open(dirs[1].path(), "mac");
+    let app = |bundle_id: &str, name: &str, icon| IngestSourceApp {
+        bundle_id: bundle_id.into(),
+        name: name.into(),
+        accent_argb: Some(icon),
+        icon_png: Some(png(icon)),
+    };
+    let mine = capture(&mut store, &[vec![text("mine")]], Some(&browser()), &clock);
+    let known = mine.source_app.unwrap();
+    let icons = || files_under(&dirs[1].path().join("thumbs")).len();
+    assert_eq!(icons(), 1);
+
+    let mut tell = |store: &mut ShelfStore, app: &IngestSourceApp, id: u8| {
+        let body = [vec![text(&format!("theirs {id}"))]];
+        let item = capture(&mut other, &body, Some(app), &clock);
+        let icon = app.icon_png.as_ref().unwrap();
+        let icon = store.blobs().stage_app_icon(icon).unwrap();
+        let op = announce(&item, id, &clock);
+        receive(store, &op, &[icon], &clock);
+        let there = store.get_item(op.1.item_id).unwrap().unwrap();
+        (item.source_app.unwrap(), there.source_app.unwrap())
+    };
+    let (_, shown) = tell(&mut store, &app(&known.bundle_id, "Bank login", 5), 1);
+    assert_eq!(shown, known);
+    assert_eq!(icons(), 1);
+
+    // An app that was never used here can only be known from the peer.
+    let (told, shown) = tell(&mut store, &app("org.new", "New", 6), 2);
+    assert_eq!(shown, told);
+    assert_eq!(icons(), 2);
+    // Until it is.
+    let real = app("org.new", "Newer", 7);
+    let used = capture(&mut store, &[vec![text("used")]], Some(&real), &clock);
+    let used = used.source_app.unwrap();
+    assert_eq!(used.name, "Newer");
+    assert_ne!(used.icon_hash, told.icon_hash);
+    assert_eq!(tell(&mut store, &app("org.new", "New", 6), 3).1, used);
 }
 
 #[test]
@@ -271,12 +337,8 @@ fn using_a_received_clip_does_not_make_it_a_capture_of_ours() {
     write(&key, "PRIVATE KEY");
     let source = copy_file(&mut store, &key, &clock);
     erase(&mut store, source.id, &clock);
-    let options = IngestOptions {
-        force_local_only: true,
-        ..Default::default()
-    };
     let secret = [vec![text(CANARY)]];
-    try_capture(&mut store, &secret, None, &clock, &options).unwrap();
+    capture_local_only(&mut store, CANARY, &clock);
 
     let words = [vec![text("git status")]];
     let honest = capture(&mut evil, &words, None, &clock);

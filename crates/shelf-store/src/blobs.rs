@@ -5,8 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
-use image::ImageFormat as ImgCrateFormat;
 use image::imageops::FilterType;
+use image::{ImageFormat as ImgCrateFormat, ImageReader, Limits};
 use shelf_core::hash_bytes;
 use shelf_protocol::ContentHash;
 
@@ -90,24 +90,44 @@ impl BlobStore {
     /// Removes what older versions left when they were killed: they wrote beside the finished files
     /// and without the lock, so one that is still running may own the newest.
     pub(crate) fn clear_unfinished_by_older_versions(&self) {
-        let shards = [&self.blobs_dir, &self.thumbs_dir]
-            .into_iter()
-            .filter_map(|dir| fs::read_dir(dir).ok())
-            .flat_map(Iterator::flatten);
-        for file in shards
-            .filter_map(|shard| fs::read_dir(shard.path()).ok())
-            .flat_map(Iterator::flatten)
-        {
+        for (_, file) in self.stored_files() {
             let name = file.file_name();
             let name = name.to_string_lossy();
-            let is_old = || {
-                let modified = file.metadata().and_then(|meta| meta.modified());
-                modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() > 60))
-            };
-            if name.starts_with('.') && name.ends_with(".tmp") && is_old() {
+            if name.starts_with('.') && name.ends_with(".tmp") && is_older_than(&file, 60) {
                 drop(fs::remove_file(file.path()));
             }
         }
+    }
+
+    /// Everything in `blobs/` and `thumbs/`, with the role of its folder.
+    fn stored_files(&self) -> impl Iterator<Item = (i64, fs::DirEntry)> {
+        let entries = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+        [(ROLE_BLOB, &self.blobs_dir), (ROLE_THUMB, &self.thumbs_dir)]
+            .into_iter()
+            .flat_map(move |(role, dir)| entries(dir).map(move |shard| (role, shard)))
+            .flat_map(move |(role, shard)| entries(&shard.path()).map(move |file| (role, file)))
+    }
+
+    /// The content that was already here an hour ago, by hash and role, as far as `is_wanted` says.
+    /// An older version that is still running may be about to add the clip a newer file is for.
+    pub(crate) fn settled_content(
+        &self,
+        mut is_wanted: impl FnMut(ContentHash, i64) -> Result<bool, StoreError>,
+    ) -> Result<Vec<(ContentHash, i64)>, StoreError> {
+        let mut found = Vec::new();
+        for (role, file) in self.stored_files() {
+            let name = file.path();
+            let hash = name
+                .file_stem()
+                .and_then(|stem| stem.to_str()?.parse().ok());
+            if let Some(hash) = hash
+                && is_wanted(hash, role)?
+                && is_older_than(&file, 3_600)
+            {
+                found.push((hash, role));
+            }
+        }
+        Ok(found)
     }
 
     /// Returns the sharded filesystem path for a raw compressed blob.
@@ -137,9 +157,21 @@ impl BlobStore {
         })
     }
 
-    /// Names WebP bytes by their hash without touching the disk.
+    /// Names a thumbnail or icon another device made by its hash, without touching the disk.
+    /// Returns `None` for anything but a picture such as Shelf makes itself.
     #[must_use]
-    pub fn stage_thumb(&self, webp: Vec<u8>) -> StagedFile {
+    pub fn stage_thumb(&self, webp: Vec<u8>) -> Option<StagedFile> {
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_THUMB_EDGE_PX);
+        limits.max_image_height = Some(MAX_THUMB_EDGE_PX);
+        let mut reader = ImageReader::with_format(Cursor::new(&webp), ImgCrateFormat::WebP);
+        reader.limits(limits);
+        reader.decode().ok()?;
+        Some(self.name_thumb(webp))
+    }
+
+    /// Names a picture Shelf has just made itself.
+    pub(crate) fn name_thumb(&self, webp: Vec<u8>) -> StagedFile {
         let hash = hash_bytes(&webp);
         StagedFile {
             hash,
@@ -151,11 +183,10 @@ impl BlobStore {
 
     /// Reads and Zstd-decompresses the blob identified by `hash`.
     pub fn get_blob(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
-        let path = self.blob_path(hash);
-        if !path.exists() {
+        if !self.has_blob(hash) {
             return Ok(None);
         }
-        let compressed = fs::read(&path)?;
+        let compressed = fs::read(self.blob_path(hash))?;
         let decoded = zstd::stream::decode_all(Cursor::new(compressed))
             .map_err(|e| StoreError::Compression(e.to_string()))?;
         Ok(Some(decoded))
@@ -171,11 +202,10 @@ impl BlobStore {
         hash: ContentHash,
         max_bytes: usize,
     ) -> Result<Option<(Vec<u8>, bool)>, StoreError> {
-        let path = self.blob_path(hash);
-        if !path.exists() {
+        if !self.has_blob(hash) {
             return Ok(None);
         }
-        let file = File::open(&path)?;
+        let file = File::open(self.blob_path(hash))?;
         let decoder =
             zstd::stream::Decoder::new(file).map_err(|e| StoreError::Compression(e.to_string()))?;
         let cap = max_bytes.saturating_add(1);
@@ -194,7 +224,18 @@ impl BlobStore {
     /// Checks whether a blob exists on disk without reading or decompressing it.
     #[must_use]
     pub fn has_blob(&self, hash: ContentHash) -> bool {
-        self.blob_path(hash).exists()
+        self.has(hash, ROLE_BLOB)
+    }
+
+    /// Whether the file is on disk in the folder for its role. An empty one holds no content: it is
+    /// what a damaged disk leaves, and its content is as gone as if there were no file.
+    pub(crate) fn has(&self, hash: ContentHash, role: i64) -> bool {
+        let path = if role == ROLE_BLOB {
+            self.blob_path(hash)
+        } else {
+            self.thumb_path(hash)
+        };
+        fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
     }
 
     /// Decodes a raster image (PNG, JPEG, WebP, GIF, TIFF, BMP) and re-encodes it as WebP with its
@@ -230,17 +271,21 @@ impl BlobStore {
         resized
             .write_to(&mut buf, ImgCrateFormat::WebP)
             .map_err(|e| StoreError::Image(e.to_string()))?;
-        Ok((self.stage_thumb(buf.into_inner()), width, height))
+        Ok((self.name_thumb(buf.into_inner()), width, height))
     }
 
     /// Reads raw WebP thumbnail bytes from `thumbs/` if present.
     pub fn get_thumb(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
-        let path = self.thumb_path(hash);
-        if !path.exists() {
+        if !self.has(hash, ROLE_THUMB) {
             return Ok(None);
         }
-        Ok(Some(fs::read(&path)?))
+        Ok(Some(fs::read(self.thumb_path(hash))?))
     }
+}
+
+fn is_older_than(file: &fs::DirEntry, secs: u64) -> bool {
+    let modified = file.metadata().and_then(|meta| meta.modified());
+    modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() > secs))
 }
 
 #[cfg(test)]
