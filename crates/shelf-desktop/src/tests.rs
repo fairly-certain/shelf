@@ -218,7 +218,7 @@ impl Rig {
                 && self.rt.state.panel == Panel::NoticeBar;
         }
         // A bar would take the keyboard, and with it the paste keys they are told to press.
-        self.desk.asked_to_paste() == 1 && self.rt.state.panel == Panel::Closed
+        self.desk.asked_to_paste() == 1 && !self.rt.state.is_open()
     }
 
     fn toggle(&mut self) {

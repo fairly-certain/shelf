@@ -1357,9 +1357,8 @@ pub(crate) mod tests {
         bench.ops("codex").copy(&short, false).unwrap();
         let pasted = bench.pasted();
         assert_eq!(pasted[0].0, "public.file-url");
-        let there = std::fs::canonicalize(&landed).unwrap();
-        let there = there.to_string_lossy().replace(' ', "%20");
-        assert!(pasted[0].1.ends_with(&there), "{pasted:?}");
+        let there = landed.to_string_lossy().replace(' ', "%20");
+        assert_eq!(pasted[0].1, format!("file://{there}"));
         let mut ops = bench.ops("codex");
         let got = ops.get(&short, None).unwrap().text;
         assert_eq!(got.as_deref(), landed.to_str());
