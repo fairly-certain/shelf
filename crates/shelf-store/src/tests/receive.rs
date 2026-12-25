@@ -43,7 +43,7 @@ fn receive(store: &mut ShelfStore, op: &(i64, SyncOp), content: &[StagedFile], c
 
 fn granted(store: &ShelfStore, id: ItemId, hash: ContentHash) -> bool {
     match store.grant(id, ContentPart::Blob(hash)).unwrap() {
-        Ok(Grant::Blob { .. }) => true,
+        Ok(Grant::Inline { .. } | Grant::Blob { .. }) => true,
         Err(Unavailable::Elsewhere) => false,
         other => panic!("{other:?}"),
     }
@@ -83,7 +83,7 @@ fn naming_content_gives_a_peer_no_hold_on_it() {
     assert!(!granted(&store, named.1.item_id, hash));
 
     erase(&mut store, own.id, &clock);
-    assert!(!store.blobs().has_blob(hash));
+    assert!(!store.has_stored_blob(hash).unwrap());
     assert_clean(dir.path());
     assert_eq!(files_under(&dir.path().join("thumbs")), [] as [&Path; 0]);
 
@@ -92,7 +92,7 @@ fn naming_content_gives_a_peer_no_hold_on_it() {
     receive(&mut store, &named, &content, &clock);
     assert!(granted(&store, named.1.item_id, hash));
     erase(&mut store, named.1.item_id, &clock);
-    assert!(!store.blobs().has_blob(hash));
+    assert!(!store.has_stored_blob(hash).unwrap());
 }
 
 /// The same for a clip this device brought in itself: only the files that came with it are its own.
@@ -113,7 +113,7 @@ fn a_clip_stored_without_its_files_has_no_hold_on_them() {
     let private = capture_local_only(&mut store, CANARY, &clock);
     assert!(!granted(&store, item.id, hash));
     erase(&mut store, private.id, &clock);
-    assert!(!store.blobs().has_blob(hash));
+    assert!(!store.has_stored_blob(hash).unwrap());
 }
 
 #[test]
@@ -198,18 +198,20 @@ fn content_and_clip_arrive_together_or_not_at_all() {
     let clock = FakeClock::new(1_766_586_000_000);
     let mut other = open(dirs[0].path(), "mac");
     let mut store = open(dirs[1].path(), "linux");
-    let formats = [vec![text(CANARY), rep("public.png", png(1))]];
+    // Larger than INLINE_BLOB_MAX_BYTES so at least one representation lands on disk in blobs/.
+    let big = format!("{CANARY} {}", "x".repeat(4_500));
+    let formats = [vec![text(&big), rep("public.png", png(1))]];
     let item = capture(&mut other, &formats, None, &clock);
     let ops = other.sync_ops_since(0, 10).unwrap();
     let content: Vec<StagedFile> = item
         .representations
         .iter()
-        .map(|rep| other.blobs().get_blob(rep.blob_hash).unwrap().unwrap())
+        .map(|rep| other.content(item.id, rep.blob_hash).unwrap().unwrap())
         .map(|bytes| store.blobs().stage_blob(&bytes).unwrap())
         .collect();
 
     // One of the two files cannot be written.
-    let blocked = store.blobs().blob_path(item.representations[1].blob_hash);
+    let blocked = store.blobs().blob_path(item.representations[0].blob_hash);
     write(blocked.parent().unwrap(), "in the way");
     let failed = store.apply_remote_sync_ops_batch(&ops, &content, &clock);
     assert!(matches!(failed, Err(StoreError::Io(_))), "{failed:?}");
@@ -544,4 +546,36 @@ fn an_imported_clip_reaches_other_devices_once_it_is_used_or_starred() {
     let here = store.search(&ParsedQuery::default(), 2, 0).unwrap().items;
     assert_eq!(there, here);
     assert!(there.iter().all(|item| item.is_saved));
+}
+
+#[test]
+fn grant_inline_opens_and_reads_exact_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let item = capture(
+        &mut store,
+        &[vec![text("short inline payload")]],
+        None,
+        &clock,
+    );
+    let hash = item.representations[0].blob_hash;
+    assert!(!store.blobs().has_blob(hash));
+    assert!(store.has_stored_blob(hash).unwrap());
+
+    let grant = store
+        .grant(item.id, ContentPart::Blob(hash))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(grant, Grant::Inline { .. }));
+    let mut src = grant.open().unwrap();
+    assert_eq!(src.byte_size(), b"short inline payload".len() as u64);
+    let bytes = src.read_chunk(1024).unwrap();
+    assert_eq!(bytes, b"short inline payload");
+    assert_eq!(src.hash(), hash);
+    src.check_unchanged().unwrap();
+
+    let (prefix, truncated) = store.content_prefix(item.id, hash, 5).unwrap().unwrap();
+    assert!(truncated);
+    assert_eq!(prefix, b"short");
 }

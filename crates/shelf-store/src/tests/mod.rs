@@ -120,7 +120,7 @@ pub(crate) fn send(
     for (_, op) in &ops {
         if let SyncOpKind::InsertItem { item } = &op.kind {
             for rep in &item.representations {
-                let bytes = from.blobs().get_blob(rep.blob_hash).unwrap().unwrap();
+                let bytes = from.content(item.id, rep.blob_hash).unwrap().unwrap();
                 content.push(to.blobs().stage_blob(&bytes).unwrap());
             }
             let icon = item.source_app.as_ref().and_then(|a| a.icon_hash);

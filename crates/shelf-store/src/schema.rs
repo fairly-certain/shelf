@@ -1,5 +1,5 @@
-//! Schema step 6: an order of use that both the table and the search index share, blob references,
-//! and what erasing needs.
+//! Schema steps 6 and 7: shared recency ordering, blob references, erasing, inline tiny blobs,
+//! code language filter column, local-only source context, and clip lifecycle events.
 //!
 //! `items.recency` is the time a clip was last used in Unix milliseconds, nudged forward to the next
 //! free value when two clips share one. It is also the clip's row number in the search index, so a
@@ -20,7 +20,7 @@ use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
-pub(crate) const SCHEMA_VERSION: i64 = 6;
+pub(crate) const SCHEMA_VERSION: i64 = 7;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
@@ -72,10 +72,14 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         conn.busy_timeout(UPGRADE_WAIT)?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         // Another process may have upgraded while this one waited for the lock.
-        if user_version(&tx)? < SCHEMA_VERSION {
+        let found = user_version(&tx)?;
+        if found < 6 {
             migrate_schema(&tx)?;
             apply_step_6(&tx, blobs)?;
             blobs.clear_unfinished_by_older_versions();
+        }
+        if found < 7 {
+            apply_step_7(&tx)?;
         }
         tx.commit()?;
     } else if is_any_left_behind(conn)? {
@@ -196,6 +200,61 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
              SELECT new.recency, new.title, new.search_text, new.source_name
              WHERE new.recency IS NOT NULL;
          END;",
+    )?;
+    tx.pragma_update(None, "user_version", 6)?;
+    Ok(())
+}
+
+/// Applies schema step 7 idempotently inside `tx`: adds `items.lang` (backfilled from code
+/// details), widens `idx_items_recency` to cover all filter columns, and creates local-only
+/// `item_context`, `clip_events`, and `inline_blobs` tables.
+pub(crate) fn apply_step_7(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let has_lang: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'lang')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_lang {
+        tx.execute_batch("ALTER TABLE items ADD COLUMN lang TEXT;")?;
+    }
+    tx.execute_batch(
+        "UPDATE items SET lang = json_extract(details_json, '$.language')
+         WHERE kind = 'code' AND lang IS NULL AND json_valid(details_json);
+
+         DROP INDEX IF EXISTS idx_items_recency;
+         CREATE INDEX idx_items_recency ON items
+             (recency, deleted_at_ms, is_local_only, kind, is_saved, source_bundle_id, site, lang, origin_device);
+
+         -- Local-only capture context (never synced, never exposed to agents by default).
+         CREATE TABLE IF NOT EXISTS item_context (
+             item_seq      INTEGER PRIMARY KEY REFERENCES items(seq) ON DELETE CASCADE,
+             window_title  TEXT,
+             document_path TEXT,
+             git_repo      TEXT,
+             git_branch    TEXT,
+             page_title    TEXT
+         ) WITHOUT ROWID;
+
+         -- Local append-only lifecycle trail for paste counts, destinations, and search misses.
+         CREATE TABLE IF NOT EXISTS clip_events (
+             seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+             at_ms         INTEGER NOT NULL,
+             item_id       TEXT,
+             kind          TEXT NOT NULL,
+             app_bundle_id TEXT,
+             app_name      TEXT,
+             detail        TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_clip_events_item ON clip_events (item_id, at_ms DESC);
+
+         -- Raw tiny representations (<= 4096 bytes) kept inside SQLite to avoid tiny files and
+         -- extra F_FULLFSYNC calls on capture. Stored as a rowid table (not WITHOUT ROWID) so
+         -- random BLAKE3 hash inserts never split/rebalance payload bytes into unallocated index
+         -- gaps where deleted text could survive `PRAGMA secure_delete = ON`.
+         CREATE TABLE IF NOT EXISTS inline_blobs (
+             hash  BLOB PRIMARY KEY,
+             bytes BLOB NOT NULL
+         );",
     )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -1113,7 +1172,7 @@ mod tests {
         let clock = FakeClock::new(1_766_586_000_000);
         for (i, id) in ids.into_iter().enumerate() {
             let private = capture_local_only(&mut store, secrets[i], &clock);
-            assert!(store.blobs().has_blob(hash(i)));
+            assert!(store.has_stored_blob(hash(i)).unwrap());
             let grant = store.grant(id, ContentPart::Blob(hash(i))).unwrap();
             assert_eq!(grant, Err(Unavailable::Elsewhere), "{i}");
             let item = store.get_item(id).unwrap().unwrap();
@@ -1124,7 +1183,7 @@ mod tests {
                 assert_eq!(store.item_presence(&item), away, "{i}");
             }
             erase(&mut store, private.id, &clock);
-            assert!(!store.blobs().has_blob(hash(i)), "{i}");
+            assert!(!store.has_stored_blob(hash(i)).unwrap(), "{i}");
         }
 
         // Each can still be fetched, and then it is the clip's own.
@@ -1287,7 +1346,8 @@ mod tests {
     /// What a disk that failed leaves: a file that is empty, cut short, or full of zeros.
     #[test]
     fn copying_something_again_repairs_its_damaged_file() {
-        let whole = "enough words to make a file of some length";
+        // Larger than INLINE_BLOB_MAX_BYTES so it lives on disk in blobs/.
+        let whole = "enough words to make a file of some length ".repeat(110);
         let hash = hash_bytes(whole.as_bytes());
         for keep in 0..3 {
             let dir = tempfile::tempdir().unwrap();
@@ -1313,7 +1373,7 @@ mod tests {
             let is_here = store.item_presence(&item) == ItemPresence::Here;
             assert_eq!(is_here, keep > 0);
             assert_eq!(store.blobs().get_blob(hash).is_ok(), keep == 0);
-            capture(&mut store, &[vec![text(whole)]], None, &clock);
+            capture(&mut store, &[vec![text(&whole)]], None, &clock);
             let read = store.blobs().get_blob(hash).unwrap().unwrap();
             assert_eq!(read, whole.as_bytes());
         }
@@ -1546,5 +1606,73 @@ mod tests {
             refused,
             Err(StoreError::NewerSchema { found: 99, .. })
         ));
+    }
+
+    #[test]
+    fn upgrading_from_schema_6_to_7_preserves_rows_and_backfills_lang() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        build_v4(dir.path(), 50);
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
+        apply_step_6(&tx, &blobs).unwrap();
+        tx.execute(
+            "UPDATE items SET kind = 'code', details_json = ?1 WHERE seq = 10",
+            [r#"{"kind":"code","language":"rust","line_count":3,"char_count":42}"#],
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 6);
+        let before = dump_v4_columns(&conn);
+        let peers_before: i64 = conn
+            .query_row("SELECT count(*) FROM sync_peers", [], |r| r.get(0))
+            .unwrap();
+        let refs_before: i64 = conn
+            .query_row("SELECT count(*) FROM blob_refs", [], |r| r.get(0))
+            .unwrap();
+        drop(conn);
+
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), 7);
+        assert_eq!(dump_v4_columns(&store.conn), before);
+        let peers_after: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM sync_peers", [], |r| r.get(0))
+            .unwrap();
+        let refs_after: i64 = store
+            .conn
+            .query_row("SELECT count(*) FROM blob_refs", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(peers_after, peers_before);
+        assert_eq!(refs_after, refs_before);
+        let lang: Option<String> = store
+            .conn
+            .query_row("SELECT lang FROM items WHERE seq = 10", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(lang.as_deref(), Some("rust"));
+        let other_lang: Option<String> = store
+            .conn
+            .query_row("SELECT lang FROM items WHERE seq = 11", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(other_lang, None);
+        // Re-running step 7 directly is idempotent.
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        apply_step_7(&tx).unwrap();
+        tx.commit().unwrap();
+        // New tables exist and are usable.
+        for table in ["item_context", "clip_events", "inline_blobs"] {
+            let exists: bool = store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1)",
+                    [table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "{table} missing");
+        }
+        check_index(&store.conn);
     }
 }

@@ -102,11 +102,11 @@ fn row(
     for f in clip.formats.iter().filter(|f| f.uti != SOURCE_URL_UTI) {
         let blob_hash = hash_bytes(&f.bytes);
         if let Some(blobs) = blobs {
-            write_quickly(
-                &blobs.blob_path(blob_hash),
-                &zstd::bulk::compress(&f.bytes, 3)?,
-            )?;
-            files_made.push(blobs.stage_blob(&f.bytes)?);
+            let staged = blobs.stage_blob(&f.bytes)?;
+            if !staged.is_inline() {
+                write_quickly(&blobs.blob_path(blob_hash), staged.stored_bytes())?;
+            }
+            files_made.push(staged);
         }
         hashes.extend_from_slice(&blob_hash.0);
         representations.push(RepresentationMeta {

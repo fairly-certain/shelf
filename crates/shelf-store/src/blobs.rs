@@ -2,7 +2,7 @@
 //! (`thumbs/<2>/<62>.webp`).
 
 use std::fs::{self, File};
-use std::io::{self, Cursor, Read};
+use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
@@ -15,10 +15,27 @@ use crate::schema::{ROLE_BLOB, ROLE_THUMB};
 
 /// Maximum width or height in pixels for generated card thumbnails.
 pub const MAX_THUMB_EDGE_PX: u32 = 480;
+/// Maximum raw byte size stored directly inside SQLite's `inline_blobs` table instead of a file
+/// in `blobs/`.
+pub const INLINE_BLOB_MAX_BYTES: usize = 4_096;
+/// Zstd frame magic header bytes (RFC 8878).
+pub(crate) const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 /// Longest edge of the icons kept for apps and sites.
 pub(crate) const ICON_EDGE_PX: u32 = 64;
 /// Zstd compression level balancing speed (~400 MB/s) and ratio.
 const ZSTD_LEVEL: i32 = 3;
+
+/// Returns `true` when `raw` starts with a magic header for an already-compressed media or archive
+/// container where Zstd wastes CPU for near-zero size reduction.
+pub(crate) fn is_incompressible_media(raw: &[u8]) -> bool {
+    raw.starts_with(b"\x89PNG\r\n\x1a\n")
+        || raw.starts_with(b"\xFF\xD8\xFF")
+        || (raw.len() >= 12 && &raw[..4] == b"RIFF" && &raw[8..12] == b"WEBP")
+        || raw.starts_with(b"GIF87a")
+        || raw.starts_with(b"GIF89a")
+        || raw.starts_with(b"PK\x03\x04")
+        || (raw.len() >= 8 && &raw[4..8] == b"ftyp")
+}
 
 /// A blob or thumbnail ready to write. Only the store writes it, in the transaction that adds or
 /// finds the clip it belongs to, so an erase can never be followed by a file it did not see.
@@ -29,6 +46,8 @@ pub struct StagedFile {
     pub(crate) role: i64,
     pub(crate) path: PathBuf,
     pub(crate) bytes: Vec<u8>,
+    /// When `true`, `bytes` are raw (uncompressed) and land in SQLite's `inline_blobs` table.
+    pub(crate) inline: bool,
 }
 
 impl StagedFile {
@@ -38,10 +57,22 @@ impl StagedFile {
         self.hash
     }
 
-    /// Bytes this will take on disk.
+    /// Bytes this will take in storage.
     #[must_use]
     pub const fn stored_len(&self) -> usize {
         self.bytes.len()
+    }
+
+    /// Whether this staged representation will be stored inline in SQLite rather than on disk.
+    #[must_use]
+    pub const fn is_inline(&self) -> bool {
+        self.inline
+    }
+
+    /// Prepared bytes (raw for inline/incompressible media, Zstd-compressed otherwise).
+    #[must_use]
+    pub fn stored_bytes(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -144,16 +175,26 @@ impl BlobStore {
         self.thumbs_dir.join(&hex[..2]).join(format!("{hex}.webp"))
     }
 
-    /// Hashes and compresses `raw` without touching the disk.
+    /// Hashes and prepares `raw` without touching the disk.
+    ///
+    /// Small payloads (`<= INLINE_BLOB_MAX_BYTES`) stay raw and are marked inline for SQLite's
+    /// `inline_blobs` table. Already-compressed media/archive payloads stay raw on disk. All other
+    /// payloads are Zstd-compressed.
     pub fn stage_blob(&self, raw: &[u8]) -> Result<StagedFile, StoreError> {
         let hash = hash_bytes(raw);
-        let bytes = zstd::bulk::compress(raw, ZSTD_LEVEL)
-            .map_err(|e| StoreError::Compression(e.to_string()))?;
+        let inline = raw.len() <= INLINE_BLOB_MAX_BYTES;
+        let bytes = if inline || is_incompressible_media(raw) {
+            raw.to_vec()
+        } else {
+            zstd::bulk::compress(raw, ZSTD_LEVEL)
+                .map_err(|e| StoreError::Compression(e.to_string()))?
+        };
         Ok(StagedFile {
             hash,
             role: ROLE_BLOB,
             path: self.blob_path(hash),
             bytes,
+            inline,
         })
     }
 
@@ -178,26 +219,37 @@ impl BlobStore {
             role: ROLE_THUMB,
             path: self.thumb_path(hash),
             bytes: webp,
+            inline: false,
         }
     }
 
-    /// Reads and Zstd-decompresses the blob identified by `hash`. Whose it is matters to everyone
-    /// but the store itself, so others go through [`crate::ShelfStore::content`].
+    /// Reads the blob identified by `hash`, decompressing only when the stored bytes carry the
+    /// Zstd frame magic header. Whose it is matters to everyone but the store itself, so others go
+    /// through [`crate::ShelfStore::content`].
     pub(crate) fn get_blob(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
         if !self.has_blob(hash) {
             return Ok(None);
         }
-        let compressed = fs::read(self.blob_path(hash))?;
-        let decoded = zstd::stream::decode_all(Cursor::new(compressed))
-            .map_err(|e| StoreError::Compression(e.to_string()))?;
-        Ok(Some(decoded))
+        let stored = fs::read(self.blob_path(hash))?;
+        if stored.starts_with(&ZSTD_MAGIC) {
+            let decoded = zstd::stream::decode_all(Cursor::new(stored))
+                .map_err(|e| StoreError::Compression(e.to_string()))?;
+            Ok(Some(decoded))
+        } else if hash_bytes(&stored) == hash {
+            Ok(Some(stored))
+        } else {
+            Err(StoreError::Compression(
+                "stored blob failed integrity check".to_owned(),
+            ))
+        }
     }
 
-    /// Reads and Zstd-decompresses at most `max_bytes` of the blob identified by `hash`,
-    /// streaming directly from disk so huge blobs never allocate unbounded RAM.
+    /// Reads at most `max_bytes` of the blob identified by `hash`, streaming directly from disk
+    /// (and decompressing only when the stored bytes carry the Zstd frame magic header) so huge
+    /// blobs never allocate unbounded RAM.
     ///
-    /// Returns `Ok(Some((bytes, truncated)))` where `truncated` is `true` if more decompressed
-    /// bytes existed past `max_bytes`.
+    /// Returns `Ok(Some((bytes, truncated)))` where `truncated` is `true` if more bytes existed
+    /// past `max_bytes`.
     pub(crate) fn get_blob_prefix(
         &self,
         hash: ContentHash,
@@ -207,14 +259,20 @@ impl BlobStore {
             return Ok(None);
         }
         let file = File::open(self.blob_path(hash))?;
-        let decoder =
-            zstd::stream::Decoder::new(file).map_err(|e| StoreError::Compression(e.to_string()))?;
+        let mut reader = BufReader::new(file);
+        let is_zstd = reader.fill_buf()?.starts_with(&ZSTD_MAGIC);
         let cap = max_bytes.saturating_add(1);
         let mut buf = Vec::with_capacity(cap.min(64 * 1024));
-        decoder
-            .take(cap as u64)
-            .read_to_end(&mut buf)
-            .map_err(|e| StoreError::Compression(e.to_string()))?;
+        if is_zstd {
+            let decoder = zstd::stream::Decoder::with_buffer(reader)
+                .map_err(|e| StoreError::Compression(e.to_string()))?;
+            decoder
+                .take(cap as u64)
+                .read_to_end(&mut buf)
+                .map_err(|e| StoreError::Compression(e.to_string()))?;
+        } else {
+            reader.take(cap as u64).read_to_end(&mut buf)?;
+        }
         let truncated = buf.len() > max_bytes;
         if truncated {
             buf.truncate(max_bytes);
@@ -385,6 +443,39 @@ mod tests {
         let (full, truncated_full) = store.get_blob_prefix(h1, payload.len()).unwrap().unwrap();
         assert!(!truncated_full);
         assert_eq!(full, payload);
+    }
+
+    #[test]
+    fn incompressible_media_skips_zstd_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::open(dir.path()).unwrap();
+
+        let pad = vec![0xAB; INLINE_BLOB_MAX_BYTES + 256];
+        let cases: Vec<Vec<u8>> = vec![
+            [b"\x89PNG\r\n\x1a\n".as_slice(), &pad].concat(),
+            [b"\xFF\xD8\xFF\xE0".as_slice(), &pad].concat(),
+            [b"RIFF\x00\x00\x00\x00WEBP".as_slice(), &pad].concat(),
+            [b"GIF89a".as_slice(), &pad].concat(),
+            [b"GIF87a".as_slice(), &pad].concat(),
+            [b"PK\x03\x04".as_slice(), &pad].concat(),
+            [b"\x00\x00\x00\x18ftypisom".as_slice(), &pad].concat(),
+        ];
+        for raw in cases {
+            let staged = store.stage_blob(&raw).unwrap();
+            assert!(!staged.is_inline());
+            assert_eq!(staged.bytes, raw);
+            let h = put(&staged);
+            assert_eq!(store.get_blob(h).unwrap().unwrap(), raw);
+            let (prefix, truncated) = store.get_blob_prefix(h, 32).unwrap().unwrap();
+            assert!(truncated);
+            assert_eq!(prefix, &raw[..32]);
+        }
+
+        // Tiny payloads stay raw and are marked inline.
+        let tiny = b"hello inline";
+        let staged_tiny = store.stage_blob(tiny).unwrap();
+        assert!(staged_tiny.is_inline());
+        assert_eq!(staged_tiny.bytes, tiny);
     }
 
     #[test]

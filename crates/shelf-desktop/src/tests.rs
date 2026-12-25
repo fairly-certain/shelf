@@ -109,7 +109,7 @@ impl Elsewhere {
 
     fn lose_bytes(&self, id: ItemId) {
         for rep in self.item(id).representations {
-            std::fs::remove_file(self.store.blobs().blob_path(rep.blob_hash)).unwrap();
+            self.store.drop_stored_blob_for_test(rep.blob_hash).unwrap();
         }
     }
 
@@ -641,7 +641,7 @@ impl Remote {
         let (other, [_, _, id]) = abc();
         let blob = |rep: &shelf_protocol::RepresentationMeta| {
             let path = other.store.blobs().blob_path(rep.blob_hash);
-            let bytes = std::fs::read(&path).unwrap();
+            let bytes = other.store.content(id, rep.blob_hash).unwrap().unwrap();
             (path, bytes)
         };
         let kept = other.item(id).representations.iter().map(blob).collect();

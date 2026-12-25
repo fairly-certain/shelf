@@ -2,6 +2,7 @@
 //! `sync_ops` journal (designated `home(sqlite)` for workspace lints).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -15,8 +16,9 @@ use shelf_core::{
     AgentAction, AgentAuditEntry, AgentPolicy, Clock, PrivacyPolicy, TIME_ALLOWANCE_MS, hash_bytes,
 };
 use shelf_protocol::{
-    ClipItem, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, RepresentationMeta,
-    SourceAppMeta, SyncOp, SyncOpKind, TextMeta,
+    ClipEvent, ClipEventKind, ClipItem, ClipTrailSummary, ContentHash, ContentKind, DeviceId, Hlc,
+    ItemDetails, ItemId, RepresentationMeta, SourceAppMeta, SourceContext, SyncOp, SyncOpKind,
+    TextMeta,
 };
 
 use crate::StoreError;
@@ -819,8 +821,15 @@ impl ShelfStore {
             return Ok(false);
         };
         tx.execute(
-            "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3 WHERE seq = ?4",
-            params![serde_json::to_string(details)?, title, preview_text, seq],
+            "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3, lang = ?4
+             WHERE seq = ?5",
+            params![
+                serde_json::to_string(details)?,
+                title,
+                preview_text,
+                lang_of(details),
+                seq
+            ],
         )?;
         add_refs(&tx, seq, &[], Some(details), |hash, role| {
             landing.brings(hash, role)
@@ -828,6 +837,244 @@ impl ShelfStore {
         landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
         Ok(true)
+    }
+
+    /// Generates and attaches a WebP thumbnail to an existing image clip (two-stage deferred
+    /// thumbnailing). Decodes the image outside SQLite's write lock, then updates `details_json`,
+    /// dimensions/label, and `blob_refs` atomically. Returns `Ok(None)` when the item is missing
+    /// or not an image.
+    pub fn attach_thumbnail(
+        &mut self,
+        item_id: ItemId,
+        raw_image: &[u8],
+    ) -> Result<Option<ContentHash>, StoreError> {
+        let (thumb, orig_w, orig_h) = self.blobs.stage_image_thumb(raw_image)?;
+        let thumb_hash = thumb.hash;
+        let tx = schema::begin_capture(&self.conn)?;
+        let row: Option<(i64, String, Option<String>, String)> = tx
+            .prepare_cached(
+                "SELECT seq, details_json, title, preview_text FROM items WHERE id = ?1",
+            )?
+            .query_row(params![item_id.to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .optional()?;
+        let Some((seq, details_json, mut title, mut preview_text)) = row else {
+            return Ok(None);
+        };
+        let Ok(mut details) = serde_json::from_str::<ItemDetails>(&details_json) else {
+            return Ok(None);
+        };
+        let ItemDetails::Image(meta) = &mut details else {
+            return Ok(None);
+        };
+        meta.thumb_hash = Some(thumb_hash);
+        if meta.width == 0 {
+            meta.width = orig_w;
+        }
+        if meta.height == 0 {
+            meta.height = orig_h;
+        }
+        if meta.width > 0 && meta.height > 0 {
+            let label = format!("{} · {}×{}", meta.format.label(), meta.width, meta.height);
+            if title.is_none() || title.as_deref() == Some(preview_text.as_str()) {
+                title = Some(label.clone());
+            }
+            preview_text = label;
+        }
+        let files = [thumb];
+        let mut landing = Landing::plan(&tx, &files)?;
+        tx.execute(
+            "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3 WHERE seq = ?4",
+            params![serde_json::to_string(&details)?, title, preview_text, seq],
+        )?;
+        add_refs(&tx, seq, &[], Some(&details), |hash, role| {
+            landing.brings(hash, role)
+        })?;
+        landing.write(&tx, &self.blobs)?;
+        landing::commit(tx, landing)?;
+        Ok(Some(thumb_hash))
+    }
+
+    /// Stores local-only window/document/git/page context for `id`. Never synced and never
+    /// exposed to agents by default. Returns `false` if `id` does not exist.
+    pub fn set_item_context(&self, id: ItemId, ctx: &SourceContext) -> Result<bool, StoreError> {
+        let Some(seq) = item_seq(&self.conn, &id.to_string())? else {
+            return Ok(false);
+        };
+        if ctx.is_empty() {
+            self.conn
+                .prepare_cached("DELETE FROM item_context WHERE item_seq = ?1")?
+                .execute(params![seq])?;
+        } else {
+            self.conn
+                .prepare_cached(
+                    "INSERT OR REPLACE INTO item_context
+                         (item_seq, window_title, document_path, git_repo, git_branch, page_title)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    seq,
+                    ctx.window_title,
+                    ctx.document_path,
+                    ctx.git_repo,
+                    ctx.git_branch,
+                    ctx.page_title
+                ])?;
+        }
+        Ok(true)
+    }
+
+    /// Reads local-only [`SourceContext`] for `id`.
+    pub fn get_item_context(&self, id: ItemId) -> Result<Option<SourceContext>, StoreError> {
+        let ctx = self
+            .conn
+            .prepare_cached(
+                "SELECT c.window_title, c.document_path, c.git_repo, c.git_branch, c.page_title
+                 FROM item_context c
+                 JOIN items i ON i.seq = c.item_seq
+                 WHERE i.id = ?1",
+            )?
+            .query_row(params![id.to_string()], row_to_source_context)
+            .optional()?;
+        Ok(ctx)
+    }
+
+    /// Batch-loads local-only [`SourceContext`] rows for `ids`.
+    pub fn get_item_contexts(
+        &self,
+        ids: &[ItemId],
+    ) -> Result<HashMap<ItemId, SourceContext>, StoreError> {
+        let mut out = HashMap::new();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT i.id, c.window_title, c.document_path, c.git_repo, c.git_branch, c.page_title
+                 FROM item_context c
+                 JOIN items i ON i.seq = c.item_seq
+                 WHERE i.id IN ({marks})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_vec: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+                let id_str = lossy_text(r, 0)?;
+                let ctx = SourceContext {
+                    window_title: r.get(1)?,
+                    document_path: r.get(2)?,
+                    git_repo: r.get(3)?,
+                    git_branch: r.get(4)?,
+                    page_title: r.get(5)?,
+                };
+                Ok((id_str, ctx))
+            })?;
+            for row in rows {
+                let (id_str, ctx) = row?;
+                if let Ok(id) = ItemId::from_str(&id_str) {
+                    out.insert(id, ctx);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Appends a local-only lifecycle event to `clip_events`.
+    pub fn record_event(&self, event: &ClipEvent) -> Result<(), StoreError> {
+        let id_str = event.item_id.map(|id| id.to_string());
+        self.conn
+            .prepare_cached(
+                "INSERT INTO clip_events (at_ms, item_id, kind, app_bundle_id, app_name, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                to_i64(event.at_ms),
+                id_str,
+                event.kind.as_str(),
+                event.app_bundle_id,
+                event.app_name,
+                event.detail
+            ])?;
+        Ok(())
+    }
+
+    /// Summarises paste count, last paste time, and recent destination apps for `id`.
+    pub fn item_trail(&self, id: ItemId) -> Result<ClipTrailSummary, StoreError> {
+        let id_str = id.to_string();
+        let (paste_count, last_pasted_ms): (i64, Option<i64>) = self
+            .conn
+            .prepare_cached(
+                "SELECT count(*), max(at_ms) FROM clip_events
+                 WHERE item_id = ?1 AND kind = 'pasted'",
+            )?
+            .query_row(params![id_str], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT coalesce(nullif(app_name, ''), nullif(app_bundle_id, ''))
+             FROM clip_events
+             WHERE item_id = ?1 AND kind IN ('pasted', 'copied_out')
+               AND coalesce(nullif(app_name, ''), nullif(app_bundle_id, '')) IS NOT NULL
+             ORDER BY at_ms DESC, seq DESC
+             LIMIT 32",
+        )?;
+        let mut recent_targets: Vec<String> = Vec::new();
+        let rows = stmt.query_map(params![id_str], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let target = row?;
+            if !recent_targets.contains(&target) {
+                recent_targets.push(target);
+                if recent_targets.len() >= 5 {
+                    break;
+                }
+            }
+        }
+        Ok(ClipTrailSummary {
+            paste_count: u32::try_from(paste_count).unwrap_or(u32::MAX),
+            last_pasted_ms: last_pasted_ms.and_then(|ms| u64::try_from(ms).ok()),
+            recent_targets,
+        })
+    }
+
+    /// Reads the newest `limit` lifecycle events from `clip_events`.
+    pub fn recent_events(&self, limit: usize) -> Result<Vec<ClipEvent>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT at_ms, item_id, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             ORDER BY seq DESC
+             LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(50)], |r| {
+            let at_ms = u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0);
+            let item_str: Option<String> = r.get(1)?;
+            let item_id = item_str
+                .as_deref()
+                .map(ItemId::from_str)
+                .transpose()
+                .map_err(sql_conv_err)?;
+            let kind_str = lossy_text(r, 2)?;
+            let kind = parse_event_kind(&kind_str);
+            let app_bundle_id: Option<String> = r.get(3)?;
+            let app_name: Option<String> = r.get(4)?;
+            let detail: Option<String> = r.get(5)?;
+            Ok(kind.map(|kind| ClipEvent {
+                at_ms,
+                item_id,
+                kind,
+                app_bundle_id,
+                app_name,
+                detail,
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(event) = row? {
+                out.push(event);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Clears all rows from the local `clip_events` table.
+    pub fn clear_events(&self) -> Result<(), StoreError> {
+        self.conn.execute("DELETE FROM clip_events", [])?;
+        Ok(())
     }
 
     /// Returns all active image items whose `thumb_hash` is currently unset.
@@ -1358,9 +1605,9 @@ pub(crate) fn insert_item_row(
              id, created_at_ms, updated_at_ms, origin_device, kind, details_json, title,
              preview_text, search_text, content_hash, source_bundle_id, source_name,
              representations_json, is_saved, is_local_only, deleted_at_ms, source_url, recency,
-             received, site
+             received, site, lang
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
-             ?19, ?20)",
+             ?19, ?20, ?21)",
     )?
     .execute(params![
         item.id.to_string(),
@@ -1383,6 +1630,7 @@ pub(crate) fn insert_item_row(
         free_recency(tx, used)?,
         received,
         item.source_url.as_deref().and_then(site_of),
+        lang_of(&item.details),
     ])?;
     Ok(tx.last_insert_rowid())
 }
@@ -1673,6 +1921,35 @@ fn row_to_sync_peer(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncPeerRecord>
 
 fn sql_conv_err<E: std::error::Error + Send + Sync + 'static>(err: E) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(err))
+}
+
+pub(crate) const fn lang_of(details: &ItemDetails) -> Option<&'static str> {
+    match details {
+        ItemDetails::Code(meta) => Some(meta.language.as_str()),
+        _ => None,
+    }
+}
+
+fn row_to_source_context(row: &rusqlite::Row<'_>) -> rusqlite::Result<SourceContext> {
+    Ok(SourceContext {
+        window_title: row.get(0)?,
+        document_path: row.get(1)?,
+        git_repo: row.get(2)?,
+        git_branch: row.get(3)?,
+        page_title: row.get(4)?,
+    })
+}
+
+fn parse_event_kind(raw: &str) -> Option<ClipEventKind> {
+    match raw {
+        "copied" => Some(ClipEventKind::Copied),
+        "copied_again" => Some(ClipEventKind::CopiedAgain),
+        "pasted" => Some(ClipEventKind::Pasted),
+        "copied_out" => Some(ClipEventKind::CopiedOut),
+        "agent_read" => Some(ClipEventKind::AgentRead),
+        "search_miss" => Some(ClipEventKind::SearchMiss),
+        _ => None,
+    }
 }
 
 pub(crate) fn to_i64(v: u64) -> i64 {
