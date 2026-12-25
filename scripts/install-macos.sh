@@ -120,6 +120,9 @@ DEST_APP="$INSTALL_DIR/$APP_NAME"
 CLI_LINK="$HOME/.local/bin/shelf"
 STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.shelf-stage.XXXXXX")"
 STOPPED=""
+# The apps that were asked to quit, and until when to wait for them.
+QUITTING=""
+QUIT_BY=0
 
 # Processes running from the installed app.
 running_from_app() {
@@ -127,11 +130,25 @@ running_from_app() {
     { pid = $1; sub(/^ *[0-9]+ +/, ""); if (index($0, ENVIRON["DIR"]) == 1) print pid }'
 }
 
-# However this ends, copies are only kept while the app runs.
+# However this ends, copies are only kept while the app runs, and what was stopped is named.
 finish() {
-  rm -rf "$STAGE_DIR" "$CLI_LINK.$$"
+  trap '' INT TERM HUP
+  rm -rf "$STAGE_DIR" "$CLI_LINK.$$" || true
+  if [[ -n "$QUITTING" ]]; then
+    # shellcheck disable=SC2086 # One argument for each.
+    while kill -0 $QUITTING 2>/dev/null; do
+      if ((SECONDS >= QUIT_BY + 2)); then
+        echo "Shelf was asked to quit and has not. If it still does, open it again: it keeps no copies until then." >&2
+        break
+      fi
+      sleep 0.1
+    done
+  fi
   if [[ "$OPEN_AFTER" -eq 1 && -d "$DEST_APP" && -z "$(running_from_app)" ]]; then
-    open -a "$DEST_APP"
+    open -a "$DEST_APP" || echo "Shelf is not running and could not be opened. It keeps no copies until it is." >&2
+  fi
+  if [[ -n "$STOPPED" ]]; then
+    printf 'Stopped these. Start them again, or reconnect the program that uses them:\n%s' "$STOPPED"
   fi
 }
 trap finish EXIT
@@ -159,9 +176,10 @@ EOF
 # Asks everything that uses Shelf to stop, and waits until it has. `$1` says what state a failure
 # leaves things in.
 stop_shelf() {
-  local left pid command asked=" " deadline=$((SECONDS + 10))
+  local left pid command asked=" "
+  QUIT_BY=$((SECONDS + 10))
   while left="$(users_of_shelf)" && [[ -n "$left" ]]; do
-    if ((SECONDS >= deadline)); then
+    if ((SECONDS >= QUIT_BY)); then
       echo "$1 These would not stop using Shelf's history within 10 seconds. Quit them and run this again:" >&2
       ps -o pid=,command= -p "$(paste -sd, - <<<"$left")" >&2 || true
       return 1
@@ -173,10 +191,12 @@ stop_shelf() {
       case "$(basename "$(ps -o comm= -p "$pid")")" in
         "$BIN_NAME")
           OPEN_AFTER=1
+          QUITTING+=" $pid"
           quit_app "$pid" || kill "$pid" 2>/dev/null || true
           ;;
         shelf)
-          STOPPED+="  $command"$'\n'
+          # Something may start it again and again.
+          [[ "$STOPPED" == *"  $command"$'\n'* ]] || STOPPED+="  $command"$'\n'
           kill "$pid" 2>/dev/null || true
           ;;
       esac
@@ -264,6 +284,3 @@ fi
 stop_shelf "The new version is installed."
 
 echo "Installed $DEST_APP and $CLI_LINK ($PROFILE, $PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')"
-if [[ -n "$STOPPED" ]]; then
-  printf 'Stopped these. Start them again, or reconnect the program that uses them:\n%s' "$STOPPED"
-fi

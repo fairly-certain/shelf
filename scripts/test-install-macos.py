@@ -28,6 +28,7 @@ static void note(const char *what) {
 @end
 @implementation Delegate
 - (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+  note("asked");
   if (getenv("DUMMY_REFUSES")) return NSTerminateCancel;
   usleep(800000);  // Longer than the installer used to wait.
   note("quit");
@@ -153,7 +154,7 @@ def replaces_everything_that_runs(home: Home) -> None:
     # The old one quit by itself, and only then did the new one start.
     time.sleep(0.5)  # The new one is running. Give it time to say so.
     log = home.log.read_text().split("\n")
-    assert log == ["start one", "quit one", "start two", ""], log
+    assert log == ["start one", "asked one", "quit one", "start two", ""], log
     assert home.left_behind() == []
 
 
@@ -163,7 +164,48 @@ def replaces_nothing_when_the_app_will_not_quit(home: Home) -> None:
     old = home.wait_for_apps(1)
     code, out = home.install("two")
     assert code != 0 and "Nothing was replaced" in out and str(old[0]) in out, out
+    assert "asked to quit and has not" in out, out
     assert home.apps() == old
+    assert home.version() == "one"
+    assert home.left_behind() == []
+
+
+def says_what_it_stopped_when_it_refuses(home: Home) -> None:
+    assert home.install("one", "--open")[0] == 0
+    home.wait_for_apps(1)
+    # Not even being unable to clean up may keep the app from opening again.
+    (home.root / "bin/rm").write_text("#!/bin/sh\nexit 1\n")
+    (home.root / "bin/rm").chmod(0o755)
+    # Starts again as soon as it is stopped, as whatever runs `shelf mcp serve` may do.
+    again = f'while :; do "{home.command}" watch; done'
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    loop = subprocess.Popen(["/bin/sh", "-c", again], env=home.env, start_new_session=True, **quiet)
+    try:
+        time.sleep(0.3)
+        code, out = home.install("two")
+    finally:
+        os.killpg(loop.pid, signal.SIGKILL)
+        loop.wait()
+    assert code != 0 and "Nothing was replaced" in out, out
+    assert len(re.findall(r"Stopped these.*\n.*shelf watch\n", out)) == 1, out
+    assert out.count("shelf watch") <= 2, out  # Stopped, and running again.
+    home.wait_for_apps(1)
+    assert home.version() == "one"
+
+
+def opens_the_app_again_when_interrupted_while_it_quits(home: Home) -> None:
+    assert home.install("one", "--open")[0] == 0
+    old = home.wait_for_apps(1)
+    process = home.start("two")
+    deadline = time.monotonic() + 20
+    # The app takes 0.8 s to quit, from this moment.
+    while "asked one" not in home.log.read_text() and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert home.apps() == old
+    os.killpg(process.pid, signal.SIGINT)
+    out = process.communicate(timeout=20)[0]
+    assert process.returncode != 0, out
+    assert home.wait_for_apps(1) != old
     assert home.version() == "one"
     assert home.left_behind() == []
 
@@ -198,6 +240,8 @@ def main() -> int:
     for test in (
         replaces_everything_that_runs,
         replaces_nothing_when_the_app_will_not_quit,
+        says_what_it_stopped_when_it_refuses,
+        opens_the_app_again_when_interrupted_while_it_quits,
         is_whole_when_killed_at_any_moment,
     ):
         with tempfile.TemporaryDirectory(prefix="shelf-install-test-") as folder:
