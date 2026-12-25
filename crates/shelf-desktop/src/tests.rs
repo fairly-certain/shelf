@@ -167,10 +167,26 @@ impl Rig {
         self.rt.frame(1.0 / 60.0);
     }
 
-    /// Runs until the worker has gone quiet.
+    /// Runs until the worker has gone quiet, however slow the machine is.
     fn settle(&mut self) {
-        for _ in 0..25 {
+        for _ in 0..5 {
+            self.await_worker();
+            self.turns(5);
+        }
+    }
+
+    fn turns(&mut self, count: usize) {
+        for _ in 0..count {
             self.turn();
+        }
+    }
+
+    /// Waits until the worker has done what it was asked, unless something keeps it from that.
+    fn await_worker(&self) {
+        let (say, done) = std::sync::mpsc::channel();
+        if let Some(worker) = &self.rt.state.worker {
+            worker.send(WorkerCommand::SayWhenDone(say));
+            done.recv_timeout(Duration::from_secs(1)).ok();
         }
     }
 
@@ -1241,13 +1257,17 @@ fn text_selected_in_the_search_box_or_the_preview_is_what_command_c_copies() {
 
     rig.press(Key::Escape);
     rig.press(Key::Text(" ".to_owned()));
+    let shown = |rig: &Rig| {
+        let words = rig.rt.elements();
+        let word = words
+            .iter()
+            .find(|e| e.path.contains("preview-scroll") && e.text.as_deref() == Some("charlie"));
+        word.map(|e| e.rect)
+    };
+    rig.until("the preview shows the clip", |r| shown(r).is_some());
     rig.settle();
-    let words = rig.rt.elements();
-    let shown = words
-        .iter()
-        .find(|e| e.path.contains("preview-scroll") && e.text.as_deref() == Some("charlie"))
-        .expect("the preview shows the clip");
-    let (x, y) = (shown.rect[0] + 10.0, shown.rect[1] + 8.0);
+    let at = shown(&rig).unwrap();
+    let (x, y) = (at[0] + 10.0, at[1] + 8.0);
     for _ in 0..2 {
         rig.rt.pointer_down(x, y);
         rig.rt.pointer_up(x, y);

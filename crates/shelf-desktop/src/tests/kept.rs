@@ -247,9 +247,9 @@ fn an_undo_pressed_in_time_is_not_overtaken_by_the_erase() {
     rig.other.clock.advance(9_500);
     let program = lock(&rig);
     rig.command('s');
-    rig.settle();
+    rig.turns(25);
     rig.command('z');
-    rig.settle();
+    rig.turns(25);
     assert!(rig.order().contains(&bravo));
     rig.other.clock.advance(2_000);
     drop(program);
@@ -460,4 +460,29 @@ fn quitting_waits_a_while_for_a_busy_history() {
     });
     rig.settle();
     assert_eq!(rig.other.store.count_items(None).unwrap(), 4);
+}
+
+#[test]
+fn what_an_agent_deleted_can_be_brought_back_for_as_long_as_it_was_told() {
+    let (mut other, [alpha, bravo, charlie]) = abc();
+    let clock = other.clock.clone();
+    other.store.hide_item(alpha, clock.as_ref()).unwrap();
+    let mut rig = other.open_shelf();
+    let is_kept = |rig: &Rig, id| rig.other.store.get_item(id).unwrap().is_some();
+    assert_eq!(rig.order(), [charlie, bravo]);
+
+    rig.key(Key::Backspace, command());
+    rig.until("it is hidden", |r| !r.other.is_listed(charlie));
+    rig.settle();
+    rig.pass(12_000);
+    rig.until("the person's own is erased", |r| !is_kept(r, charlie));
+    assert!(is_kept(&rig, alpha));
+
+    // Nobody touches Shelf until then.
+    let left = shelf_cli::ops::UNDO_TIME_MS - 12_000;
+    rig.pass(left - 60_000);
+    rig.settle();
+    assert!(is_kept(&rig, alpha));
+    rig.pass(60_000);
+    rig.until("the agent's is erased too", |r| !is_kept(r, alpha));
 }

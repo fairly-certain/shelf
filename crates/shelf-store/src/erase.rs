@@ -87,6 +87,38 @@ impl ShelfStore {
         self.erase_items(&ids, clock)
     }
 
+    /// When the item that has been hidden longest was hidden.
+    pub fn oldest_hidden_ms(&self) -> Result<Option<u64>, StoreError> {
+        let oldest: Option<i64> = self
+            .conn
+            .prepare_cached(
+                "SELECT min(deleted_at_ms) FROM items INDEXED BY idx_items_hidden
+                 WHERE deleted_at_ms IS NOT NULL",
+            )?
+            .query_row([], |r| r.get(0))?;
+        Ok(oldest.map(|ms| u64::try_from(ms).unwrap_or(0)))
+    }
+
+    /// Erases those of `ids` that were hidden at or before `cutoff_ms`, and no other hidden item.
+    pub fn erase_hidden_of(
+        &mut self,
+        ids: &[ItemId],
+        cutoff_ms: u64,
+        clock: &dyn Clock,
+    ) -> Result<EraseReport, StoreError> {
+        let mut is_due = self.conn.prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM items WHERE id = ?1 AND deleted_at_ms <= ?2)",
+        )?;
+        let mut due = Vec::new();
+        for id in ids {
+            if is_due.query_row(params![id.to_string(), to_i64(cutoff_ms)], |r| r.get(0))? {
+                due.push(*id);
+            }
+        }
+        drop(is_due);
+        self.erase_items(&due, clock)
+    }
+
     fn erase_items(
         &mut self,
         ids: &[ItemId],

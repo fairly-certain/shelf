@@ -17,6 +17,7 @@ use rune_highlights::Highlighter;
 use shelf_cli::content::{NotReady, for_clipboard, plain_text_of};
 use shelf_cli::files::sweep_exports;
 use shelf_cli::ipc::{IpcListener, IpcThread, ShelfNotifyEvent};
+use shelf_cli::ops::UNDO_TIME_MS;
 use shelf_core::{AgentPolicy, Clock, Page, ParsedQuery};
 use shelf_platform::{
     ClipboardRepresentation, ClipboardSnapshot, MissingReason, PasteInjectorBackend,
@@ -118,6 +119,9 @@ pub(crate) enum Timer {
 /// Requests sent from the UI thread to the background [`ShelfWorker`].
 #[derive(Debug)]
 pub(crate) enum WorkerCommand {
+    /// Says when everything sent before this has been done.
+    #[cfg(test)]
+    SayWhenDone(mpsc::Sender<()>),
     /// Read `count` clips of `search`, newest first, from the top or from where an earlier
     /// reading ended. Builds cards for those in `detail`, counted from the start of this reading.
     Query {
@@ -482,7 +486,9 @@ struct Worker {
     write_at: Option<u64>,
     /// Readings that failed since the last search, and when to try them again.
     unread: Vec<(u64, WorkerCommand)>,
-    /// When each hidden clip stops being recoverable.
+    /// The clips hidden in this app, and when. Others were deleted elsewhere, where undo lasts longer.
+    hidden_here: Vec<(u64, ItemId)>,
+    /// When each of those stops being recoverable, or to try again what could not be erased.
     erase_at: Vec<u64>,
     next_store_check: u64,
     housekeep_at: Option<u64>,
@@ -544,12 +550,13 @@ impl Worker {
             unwritten: VecDeque::new(),
             write_at: None,
             unread: Vec::new(),
+            hidden_here: Vec::new(),
             erase_at: Vec::new(),
             next_store_check: 0,
             housekeep_at: None,
         };
-        // Clips deleted just before the app last quit can no longer be brought back.
-        worker.erase_hidden(worker.clock.now_unix_ms());
+        // What was deleted before the app last quit, once that is long enough ago.
+        worker.erase_hidden();
         worker.reconcile_sync();
         worker.emit_status();
         Some(worker)
@@ -650,12 +657,12 @@ impl Worker {
         let waiting = self.erase_at.len();
         self.erase_at.retain(|at| *at > now);
         if self.erase_at.len() < waiting {
-            self.erase_hidden(now.saturating_sub(UNDO_WINDOW_MS + ERASE_GRACE_MS));
+            self.erase_hidden();
         }
 
         if self.housekeep_at.is_some_and(|at| at <= now) {
             self.housekeep_at = None;
-            self.erase_hidden(now.saturating_sub(UNDO_WINDOW_MS + ERASE_GRACE_MS));
+            self.erase_hidden();
             sweep_exports(&self.store, &self.data_dir, now);
             drop(self.store.trim_memory());
         }
@@ -832,6 +839,8 @@ impl Worker {
                 drop(self.store.save_agent_policy(&policy));
                 self.emit_status();
             }
+            #[cfg(test)]
+            WorkerCommand::SayWhenDone(done) => drop(done.send(())),
             WorkerCommand::RefreshStatus => {
                 self.reconcile_sync();
                 self.emit_status();
@@ -935,8 +944,9 @@ impl Worker {
             // A clip that is gone already is what the person wanted.
             Write::Hide(id) => {
                 if self.store.hide_item(*id, clock.as_ref())? {
-                    let at = clock.now_unix_ms() + UNDO_WINDOW_MS + ERASE_GRACE_MS;
-                    self.erase_at.push(at);
+                    let now = clock.now_unix_ms();
+                    self.hidden_here.push((now, *id));
+                    self.erase_at.push(now + UNDO_WINDOW_MS + ERASE_GRACE_MS);
                 }
             }
             Write::Restore(id) => {
@@ -949,25 +959,45 @@ impl Worker {
         Ok(())
     }
 
-    fn erase_hidden(&mut self, cutoff_ms: u64) {
+    /// Erases every deleted clip whose undo time is over.
+    fn erase_hidden(&mut self) {
         if let Some(at) = self.write_at {
             self.erase_at.push(at);
             return;
         }
-        let report = match self
+        let clock = self.clock.as_ref();
+        let ago = |ms| clock.now_unix_ms().saturating_sub(ms);
+        let own = ago(UNDO_WINDOW_MS + ERASE_GRACE_MS);
+        let is_due = |hidden: &&(u64, ItemId)| hidden.0 <= own;
+        let due = self.hidden_here.iter().filter(is_due);
+        let due: Vec<ItemId> = due.map(|hidden| hidden.1).collect();
+        let reports = self
             .store
-            .erase_hidden_older_than(cutoff_ms, self.clock.as_ref())
-        {
-            Ok(report) => report,
+            .erase_hidden_of(&due, own, clock)
+            .and_then(|own| {
+                let others = self
+                    .store
+                    .erase_hidden_older_than(ago(UNDO_TIME_MS), clock)?;
+                Ok((own, others))
+            });
+        let (erased, unfinished) = match reports {
+            Ok((own, others)) => (own.erased + others.erased, others.unfinished),
             Err(err) => {
                 eprintln!("shelf-desktop: could not erase deleted clips ({err})");
                 return;
             }
         };
-        if report.erased > 0 {
+        self.hidden_here.retain(|hidden| hidden.0 > own);
+        if let Ok(Some(oldest)) = self.store.oldest_hidden_ms() {
+            let at = oldest.saturating_add(UNDO_TIME_MS);
+            if !self.erase_at.contains(&at) {
+                self.erase_at.push(at);
+            }
+        }
+        if erased > 0 {
             self.sync_soon();
         }
-        if let Some(unfinished) = report.unfinished {
+        if let Some(unfinished) = unfinished {
             // Traces stay queued in the store, so keep asking until they are gone.
             let wait = match unfinished {
                 Unfinished::InUse => RETRY_MS,

@@ -29,8 +29,8 @@ use crate::ipc::{ShelfNotifyEvent, notify_listener};
 /// these twelve, so a short ID printed now stays unique unless a clip is made in the same
 /// millisecond. Fewer digits would clash with the next clip a minute later.
 const SHORT_ID_DIGITS: usize = 12;
-/// How long a clip an agent deleted can still be brought back.
-pub(crate) const UNDO_TIME_MS: u64 = 10 * 60_000;
+/// How long a clip deleted outside the app can still be brought back.
+pub const UNDO_TIME_MS: u64 = 10 * 60_000;
 /// Fewest digits accepted, so a stray word or number is not taken for a clip.
 const MIN_ID_DIGITS: usize = 6;
 
