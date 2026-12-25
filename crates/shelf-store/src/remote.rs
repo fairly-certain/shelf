@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use shelf_core::{Clock, Marks};
 use shelf_protocol::{ClipItem, DeviceId, Hlc, RepresentationMeta, SyncOp, SyncOpKind};
 
+use crate::address::SOURCE_URL_UTI;
 use crate::blobs::StagedFile;
 use crate::db::{
     RemoteApplyOutcome, RemoteBatchOutcome, ShelfStore, insert_item_row, item_seq, read_item,
@@ -221,7 +222,9 @@ fn receive_content(
     for rep in item.representations {
         if has_arrived(rep.blob_hash, ROLE_BLOB) {
             add_ref(tx, seq, rep.blob_hash, ROLE_BLOB)?;
-        } else if !has_ref(tx, seq, rep.blob_hash)? || !blobs.has_blob(rep.blob_hash) {
+        } else if rep.uti != SOURCE_URL_UTI
+            && (!has_ref(tx, seq, rep.blob_hash)? || !blobs.has_blob(rep.blob_hash))
+        {
             missing.push(rep);
         }
     }

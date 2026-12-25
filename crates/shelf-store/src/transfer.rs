@@ -17,6 +17,7 @@ use shelf_protocol::{
     ClipItem, ContentHash, FileEntry, ItemDetails, ItemId, ItemPresence, SyncOp, SyncOpKind,
 };
 
+use crate::address;
 use crate::db::item_seq;
 use crate::erase::is_erased;
 use crate::landing::{self, Landing};
@@ -92,7 +93,7 @@ impl ShelfStore {
             seq.is_some_and(|seq| has_ref(&self.conn, seq, hash).unwrap_or(false))
                 && self.blobs().has_blob(hash)
         };
-        for rep in &item.representations {
+        for rep in address::content(&item.representations) {
             let part = ContentPart::Blob(rep.blob_hash);
             if !is_here(rep.blob_hash) && missing.iter().all(|m| m.part != part) {
                 missing.push(MissingPart {

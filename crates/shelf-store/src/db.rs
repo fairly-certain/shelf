@@ -20,7 +20,7 @@ use shelf_protocol::{
 };
 
 use crate::StoreError;
-use crate::address::site_of;
+use crate::address::{self, site_of};
 use crate::blobs::{BlobStore, StagedFile};
 use crate::erase::is_erased;
 use crate::landing::{self, Landing};
@@ -1204,15 +1204,13 @@ fn insert_item_no_op_in_tx(
             .optional()?;
         // Another device can claim any digest for a clip, so look at what it is made of too.
         if let Some((seq, id, reps)) = existing
-            && serde_json::from_str::<Vec<RepresentationMeta>>(&reps).is_ok_and(|reps| {
-                reps.iter()
-                    .map(|rep| rep.blob_hash)
-                    .eq(item.representations.iter().map(|rep| rep.blob_hash))
-            })
+            && serde_json::from_str::<Vec<RepresentationMeta>>(&reps)
+                .is_ok_and(|reps| address::is_same_content(&reps, &item.representations))
         {
             if let Some(app) = &item.source_app {
                 upsert_app_in_conn(tx, app, now_ms)?;
             }
+            address::follow(tx, seq, &item)?;
             set_used(tx, seq, to_i64(at_ms))?;
             return Ok((ItemId::from_str(&id)?, Placed::Bumped { at_ms }));
         }

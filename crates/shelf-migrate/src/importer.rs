@@ -9,7 +9,7 @@ use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use shelf_core::{ClassificationInput, Clock, classify, hash_bytes};
 use shelf_protocol::{ClipItem, DeviceId, ItemDetails, ItemId, RepresentationMeta, SourceAppMeta};
-use shelf_store::{BlobStore, DedupeMode, ShelfStore, StagedFile, StoreConfig};
+use shelf_store::{BlobStore, DedupeMode, SOURCE_URL_UTI, ShelfStore, StagedFile, StoreConfig};
 
 use crate::MigrateError;
 use crate::decode::{
@@ -441,8 +441,12 @@ fn build_clip_item(
                 }
             }
 
-            if source_url.is_none() && uti == "org.chromium.source-url" {
-                source_url = decode_text_bytes(uti, bytes).map(|u| u.trim().to_owned());
+            // Where it came from is not part of what it is.
+            if uti == SOURCE_URL_UTI {
+                if source_url.is_none() {
+                    source_url = decode_text_bytes(uti, bytes).map(|u| u.trim().to_owned());
+                }
+                continue;
             }
 
             if uti == "public.file-url"

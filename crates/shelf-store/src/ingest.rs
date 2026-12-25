@@ -9,7 +9,7 @@ use shelf_protocol::{
     SourceAppMeta,
 };
 
-use crate::address::page_address;
+use crate::address::{SOURCE_URL_UTI, copied_from};
 use crate::blobs::StagedFile;
 use crate::{ShelfStore, StoreError};
 
@@ -103,7 +103,9 @@ pub fn ingest_clipboard_items(
 
     for (item_index, pb_item) in (0u32..).zip(pasteboard_items) {
         for rep in pb_item {
-            if should_skip_live_uti(&rep.uti) {
+            // Where a clip came from says nothing about what it is, so it is kept beside the formats
+            // and not as one of them.
+            if should_skip_live_uti(&rep.uti) || rep.uti == SOURCE_URL_UTI {
                 continue;
             }
             if rep.bytes.is_empty() {
@@ -230,15 +232,6 @@ pub fn ingest_clipboard_items(
         }
     }
 
-    // The page a clip came from says nothing about what the clip is.
-    let source_url = page_address(
-        pasteboard_items
-            .iter()
-            .flatten()
-            .map(|rep| (rep.uti.as_str(), rep.bytes.as_slice())),
-        |bytes| Some(bytes.into()),
-    );
-
     let app_meta = source_app.map(|app| {
         let icon_hash = app
             .icon_png
@@ -277,7 +270,7 @@ pub fn ingest_clipboard_items(
         search_text: cls.search_text,
         content_hash,
         source_app: app_meta,
-        source_url,
+        source_url: copied_from(pasteboard_items),
         representations,
         is_saved: options.mark_saved,
         is_local_only,

@@ -12,7 +12,7 @@ use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
-use crate::address::{page_address, site_of};
+use crate::address::{digest_without_address, page_address, site_of};
 use crate::blobs::BlobStore;
 use crate::db::{item_id_or_digest, lossy_text, migrate_schema};
 use crate::transfer::LEGACY_ORIGIN;
@@ -199,8 +199,10 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut read =
-        tx.prepare("SELECT representations_json, details_json, id FROM items WHERE seq = ?1")?;
+    let mut read = tx.prepare(
+        "SELECT representations_json, details_json, id, content_hash FROM items WHERE seq = ?1",
+    )?;
+    let mut know_by = tx.prepare("UPDATE items SET content_hash = ?1 WHERE seq = ?2")?;
     // Older versions journalled every clip captured here, and wrote `item_sync_state` for every clip
     // that came from elsewhere. Imported clips have neither until they are starred.
     let mut write = tx.prepare(
@@ -217,8 +219,9 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
     ];
     let mut last = i64::MIN;
     for (seq, updated_at_ms) in rows {
-        let (reps_json, details_json, id) = read.query_row(params![seq], |r| {
-            Ok((lossy_text(r, 0)?, lossy_text(r, 1)?, lossy_text(r, 2)?))
+        let (reps_json, details_json, id, digest) = read.query_row(params![seq], |r| {
+            let text = |column| lossy_text(r, column);
+            Ok((text(0)?, text(1)?, text(2)?, text(3)?))
         })?;
         // A clip whose ID cannot be read is known by another from now on, so it can be deleted.
         let readable_id = item_id_or_digest(&id).to_string();
@@ -248,6 +251,11 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
             |hash| blobs.get_blob(hash).ok().flatten().map(Cow::Owned),
         );
         let site = source_url.as_deref().and_then(site_of);
+        // Copying the same thing from another page is not another clip.
+        let digest = digest.parse().ok();
+        if let Some(digest) = digest.and_then(|old| digest_without_address(old, &reps)) {
+            know_by.execute(params![digest.to_hex(), seq])?;
+        }
         last = free_recency(tx, updated_at_ms.max(last.saturating_add(1)))?;
         write.execute(params![last, source_url, seq, LEGACY_ORIGIN, site])?;
         add_refs(tx, seq, &reps, details.as_ref())?;
@@ -334,6 +342,8 @@ mod tests {
 
     use super::*;
     use crate::address::SOURCE_URL_UTI;
+    use crate::db::item_seq;
+    use crate::tests::{capture, rep, text};
     use crate::{ShelfStore, StoreConfig};
     use shelf_core::{FakeClock, ParsedQuery, classify_text, hash_bytes};
     use shelf_protocol::{DeviceId, Hlc, ImageFormat, ImageMeta, ItemId, SyncOp, SyncOpKind};
@@ -854,6 +864,65 @@ mod tests {
             found.items[0].source_url.as_deref(),
             Some("https://page/50")
         );
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn a_clip_that_counted_its_page_in_is_the_same_clip_from_another_page() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 3);
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let conn = raw(dir.path());
+        let kept = |uti: &str, content: &str| {
+            let staged = blobs.stage_blob(content.as_bytes()).unwrap();
+            crate::durable::write_atomic(&staged.path, &staged.bytes).unwrap();
+            RepresentationMeta {
+                uti: uti.into(),
+                mime: "text/plain".into(),
+                blob_hash: staged.hash(),
+                byte_size: content.len() as u64,
+                item_index: 0,
+            }
+        };
+        let old = format!("https://{CANARY}.example/{CANARY}");
+        // What the first Shelf to know of addresses made of words, and of an address copied by itself
+        // on the page it leads to.
+        let clips = [("fish and chips", "text", 2), (old.as_str(), "link", 3)];
+        for (words, kind, seq) in clips {
+            let formats = [
+                kept("public.utf8-plain-text", words),
+                kept(SOURCE_URL_UTI, &old),
+            ];
+            let parts: Vec<u8> = formats.iter().flat_map(|rep| rep.blob_hash.0).collect();
+            conn.execute(
+                "UPDATE items SET content_hash = ?1, representations_json = ?2, kind = ?3 WHERE seq = ?4",
+                params![
+                    hash_bytes(&parts).to_hex(),
+                    serde_json::to_string(&formats).unwrap(),
+                    kind,
+                    seq
+                ],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let mut store = open(dir.path());
+        let clock = FakeClock::new(1_766_586_000_000);
+        let page = "https://docs.example/two";
+        for (words, kind, seq) in clips {
+            let copy = [vec![text(words), rep(SOURCE_URL_UTI, page)]];
+            let item = capture(&mut store, &copy, None, &clock);
+            let id = item.id.to_string();
+            assert_eq!(item_seq(&store.conn, &id).unwrap(), Some(seq));
+            assert_eq!(item.kind.as_str(), kind);
+            assert_eq!(item.source_url.as_deref(), Some(page));
+            assert_eq!(item.representations.len(), 1);
+            let kept = store.blobs().get_blob(item.representations[0].blob_hash);
+            assert_eq!(kept.unwrap().unwrap(), words.as_bytes());
+        }
+        // The clip that is that address still has it.
+        assert!(store.blobs().has_blob(hash_bytes(old.as_bytes())));
         check_index(&store.conn);
     }
 

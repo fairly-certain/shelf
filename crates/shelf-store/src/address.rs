@@ -10,12 +10,104 @@
 
 use std::borrow::Cow;
 
-use shelf_core::Page;
+use rusqlite::{Transaction, params};
 use shelf_core::page::MAX_ADDRESS_BYTES;
+use shelf_core::{Page, hash_bytes};
+use shelf_protocol::{ClipItem, ContentHash, RepresentationMeta};
+
+use crate::StoreError;
+use crate::ingest::RawRepresentation;
+use crate::site_icons::forget_site;
 
 /// UTI under which Chromium browsers record the page a clip was copied from.
 pub const SOURCE_URL_UTI: &str = "org.chromium.source-url";
 const WEB_ARCHIVE_UTI: &str = "com.apple.webarchive";
+
+/// The page a copy says it was made on.
+#[must_use]
+pub fn copied_from(items: &[Vec<RawRepresentation>]) -> Option<String> {
+    let formats = items.iter().flatten();
+    page_address(
+        formats.map(|rep| (rep.uti.as_str(), rep.bytes.as_slice())),
+        |bytes| Some(bytes.into()),
+    )
+}
+
+/// The formats a clip is made of. Older versions kept the address among them, where it says nothing
+/// about what was copied.
+pub(crate) fn content(
+    formats: &[RepresentationMeta],
+) -> impl Iterator<Item = &RepresentationMeta> + Clone {
+    formats.iter().filter(|rep| rep.uti != SOURCE_URL_UTI)
+}
+
+/// Whether two clips are made of the same bytes.
+pub(crate) fn is_same_content(a: &[RepresentationMeta], b: &[RepresentationMeta]) -> bool {
+    content(a)
+        .map(|rep| rep.blob_hash)
+        .eq(content(b).map(|rep| rep.blob_hash))
+}
+
+/// The digest to know a clip by when `old` counted the address in. `None` when it did not, or counted
+/// something else in too.
+pub(crate) fn digest_without_address(
+    old: ContentHash,
+    formats: &[RepresentationMeta],
+) -> Option<ContentHash> {
+    let digest = |formats: Vec<&RepresentationMeta>| {
+        let parts: Vec<u8> = formats.iter().flat_map(|rep| rep.blob_hash.0).collect();
+        hash_bytes(&parts)
+    };
+    let kept: Vec<_> = content(formats).collect();
+    let is_known = !kept.is_empty() && old == digest(formats.iter().collect());
+    let new = digest(kept);
+    (is_known && new != old).then_some(new)
+}
+
+/// Clip `seq` was just copied again as `copy`. If that was on a page, it now comes from there, by way
+/// of the app used there. Other devices keep the page they were told of, where the words are too.
+pub(crate) fn follow(tx: &Transaction<'_>, seq: i64, copy: &ClipItem) -> Result<(), StoreError> {
+    let Some(site) = copy.source_url.as_deref().and_then(site_of) else {
+        return Ok(());
+    };
+    let (before, formats): (Option<String>, String) = tx
+        .prepare_cached("SELECT site, representations_json FROM items WHERE seq = ?1")?
+        .query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // An address kept among the formats is the old one.
+    let mut formats: Vec<RepresentationMeta> = serde_json::from_str(&formats)?;
+    let old: Vec<ContentHash> = formats
+        .extract_if(.., |rep| rep.uti == SOURCE_URL_UTI)
+        .map(|rep| rep.blob_hash)
+        .filter(|hash| content(&copy.representations).all(|rep| rep.blob_hash != *hash))
+        .collect();
+    for hash in old {
+        tx.execute(
+            "INSERT OR IGNORE INTO pending_erase VALUES ('blob', ?1)",
+            params![hash.to_hex()],
+        )?;
+        tx.execute(
+            "DELETE FROM blob_refs WHERE item_seq = ?1 AND hash = ?2 AND role = 0",
+            params![seq, hash.0],
+        )?;
+    }
+    tx.prepare_cached(
+        "UPDATE items SET source_url = ?1, site = ?2, source_bundle_id = ?3, source_name = ?4,
+             representations_json = ?5
+         WHERE seq = ?6",
+    )?
+    .execute(params![
+        copy.source_url,
+        site,
+        copy.source_app.as_ref().map(|app| &app.bundle_id),
+        copy.source_app.as_ref().map_or("", |app| &app.name),
+        serde_json::to_string(&formats)?,
+        seq
+    ])?;
+    match before {
+        Some(before) if before != site => forget_site(tx, &before),
+        _ => Ok(()),
+    }
+}
 
 /// Finds the address among a clip's formats, using `read` for the content of those that may have it.
 pub(crate) fn page_address<'a, K: Copy>(

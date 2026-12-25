@@ -19,7 +19,7 @@ pub mod transfer;
 
 use thiserror::Error;
 
-pub use address::SOURCE_URL_UTI;
+pub use address::{SOURCE_URL_UTI, copied_from};
 pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX, StagedFile};
 pub use db::{
     DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig,
