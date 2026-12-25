@@ -2,19 +2,21 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::str::FromStr;
 
 use serde::Serialize;
 use serde_json::Value;
 use shelf_core::page::site_filter;
-use shelf_core::{AgentAction, ParsedQuery, WireErrorCode};
-use shelf_protocol::{CodeMeta, ContentKind};
+use shelf_core::{AgentAction, ParsedQuery, WireErrorCode, format_utc_timestamp};
+use shelf_protocol::{CodeLanguage, ContentKind};
 
 use crate::args::{Args, Command, Surface};
 use crate::content::{representations, resolve_type, type_name};
 use crate::files;
 use crate::ipc::{SocketQuery, SocketReply, query_listener};
 use crate::ops::{
-    AppStatus, AuditRow, CmdError, ItemSummary, ListResult, Offer, ShelfOps, StatusResult,
+    AppStatus, AuditRow, CmdError, EventRow, ItemSummary, ListResult, Offer, PathCheck, ShelfOps,
+    StalenessStatus, StatusResult, WhyResult,
 };
 
 const DEFAULT_LIMIT: u64 = 20;
@@ -81,7 +83,12 @@ pub fn try_socket_query(
         "list"
             if args.text("app").is_none()
                 && args.text("site").is_none()
-                && !args.switch("saved") =>
+                && args.text("lang").is_none()
+                && args.text("device").is_none()
+                && !args.switch("saved")
+                && !args.switch("from-agent")
+                && !args.switch("has-page")
+                && !args.switch("away") =>
         {
             (
                 SocketQuery::List {
@@ -96,7 +103,12 @@ pub fn try_socket_query(
         "search"
             if args.text("app").is_none()
                 && args.text("site").is_none()
+                && args.text("lang").is_none()
+                && args.text("device").is_none()
                 && !args.switch("saved")
+                && !args.switch("from-agent")
+                && !args.switch("has-page")
+                && !args.switch("away")
                 && args.kind().is_none() =>
         {
             let words = args.text("query")?;
@@ -208,6 +220,28 @@ pub fn run(
             let status = ops.status()?;
             Reply::new(&status, status_text(&status))
         }
+        "why" => {
+            let why = ops.why(id)?;
+            Reply::about_clips(&why, why_text(&why, now))
+        }
+        "events" if args.switch("clear") => {
+            if args.count("limit").is_some() {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    "--limit cannot be used with --clear",
+                ));
+            }
+            ops.clear_events()?;
+            Reply::new(
+                &serde_json::json!({ "cleared": true }),
+                "cleared local clip events\n".to_owned(),
+            )
+        }
+        "events" => {
+            let limit = args.count("limit").unwrap_or(50);
+            let rows = ops.events(usize::try_from(limit).unwrap_or(usize::MAX))?;
+            Reply::about_clips(&rows, rows.iter().map(|row| event_line(row, now)).collect())
+        }
         "audit" => {
             let limit = args.count("limit").unwrap_or(50);
             let rows = ops.audit(usize::try_from(limit).unwrap_or(usize::MAX))?;
@@ -230,16 +264,28 @@ fn find(
     let words = args.text("query").unwrap_or_default();
     let mut query = ops.store.parse_query(words, ops.clock)?;
     if let Some(slip) = mistyped_filter(words) {
-        return Err(CmdError::new(
-            WireErrorCode::InvalidArgument,
-            format!("{slip} is not a kind; use text, code, link, image, file or colour"),
-        ));
+        return Err(CmdError::new(WireErrorCode::InvalidArgument, slip));
     }
     query.kind = args.kind().or(query.kind);
+    if let Some(lang) = args.text("lang") {
+        let parsed = CodeLanguage::from_str(lang).map_err(|_| {
+            CmdError::new(
+                WireErrorCode::InvalidArgument,
+                format!(
+                    "--lang must be a known language such as rust, python, ts or json; got {lang}"
+                ),
+            )
+        })?;
+        query.lang = Some(parsed);
+    }
     query.app = args.text("app").map(str::to_lowercase).or(query.app);
     let site = args.text("site").map(site_filter);
     query.site = site.filter(|site| !site.is_empty()).or(query.site);
+    query.device = args.text("device").map(str::to_lowercase).or(query.device);
     query.saved_only |= args.switch("saved");
+    query.agent_only |= args.switch("from-agent");
+    query.has_page |= args.switch("has-page");
+    query.away_only |= args.switch("away");
     if action == AgentAction::Search && query == ParsedQuery::default() {
         return Err(CmdError::new(
             WireErrorCode::InvalidArgument,
@@ -265,17 +311,30 @@ fn find(
     Ok(reply)
 }
 
-/// `type:imge` would otherwise be searched for as a word and quietly find nothing.
-fn mistyped_filter(words: &str) -> Option<&str> {
+/// `type:imge` or `lang:rsut` would otherwise be searched for as a word and quietly find nothing.
+fn mistyped_filter(words: &str) -> Option<String> {
     if words.contains('"') {
         return None;
     }
-    words.split_whitespace().find(|word| {
-        word.split_once(':').is_some_and(|(name, kind)| {
-            matches!(name.to_ascii_lowercase().as_str(), "type" | "kind")
-                && kind.parse::<ContentKind>().is_err()
-        })
-    })
+    for word in words.split_whitespace() {
+        let Some((name, value)) = word.split_once(':') else {
+            continue;
+        };
+        match name.to_ascii_lowercase().as_str() {
+            "type" | "kind" if value.parse::<ContentKind>().is_err() => {
+                return Some(format!(
+                    "{word} is not a kind; use text, code, link, image, file or colour"
+                ));
+            }
+            "lang" | "l" if value.parse::<CodeLanguage>().is_err() => {
+                return Some(format!(
+                    "{word} is not a known language; use rust, python, ts, js, sql, json, shell, diff, etc."
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError> {
@@ -384,7 +443,7 @@ fn label(item: &ItemSummary) -> String {
     let preview = one_line(&item.preview_text);
     let title = item.title.as_deref().map(one_line).filter(|title| {
         // Shelf titles code with its language and links with their host. Neither adds anything.
-        let is_language = serde_json::from_value::<CodeMeta>(item.details.clone())
+        let is_language = serde_json::from_value::<shelf_protocol::CodeMeta>(item.details.clone())
             .is_ok_and(|code| code.language.label() == title);
         !title.is_empty() && !preview.contains(title.as_str()) && !is_language
     });
@@ -552,6 +611,154 @@ fn audit_line(row: &AuditRow, now: u64) -> String {
         row.action,
         row.item_id.as_deref().unwrap_or("-"),
         one_line(row.detail.as_deref().unwrap_or("")),
+    )
+}
+
+fn event_line(row: &EventRow, now: u64) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}\n",
+        age(row.at_ms, now),
+        row.kind,
+        row.item_id.as_deref().unwrap_or("-"),
+        one_line(row.app_name.as_deref().unwrap_or("-")),
+        one_line(row.detail.as_deref().unwrap_or("")),
+    )
+}
+
+fn clean_field(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if is_trick(ch) {
+            continue;
+        }
+        if ch.is_whitespace() || ch.is_control() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn utc_time(ms: u64) -> String {
+    let secs = i64::try_from(ms / 1_000).unwrap_or(0);
+    format_utc_timestamp(secs)
+}
+
+fn why_text(why: &WhyResult, now: u64) -> String {
+    let mut out = format!("id         {} ({})\n", why.id, why.short_id);
+    let mut flags = vec![why.kind.as_str()];
+    if why.is_saved {
+        flags.push("saved");
+    }
+    if why.is_local_only {
+        flags.push("local-only");
+    }
+    out.push_str(&format!("kind       {}\n", flags.join(", ")));
+    out.push_str(&format!(
+        "copied     {} ({} ago)\n",
+        utc_time(why.created_at_ms),
+        age(why.created_at_ms, now)
+    ));
+    if why.updated_at_ms != why.created_at_ms {
+        out.push_str(&format!(
+            "updated    {} ({} ago)\n",
+            utc_time(why.updated_at_ms),
+            age(why.updated_at_ms, now)
+        ));
+    }
+    match (&why.source_app, &why.source_bundle_id) {
+        (Some(app), Some(bundle)) => {
+            out.push_str(&format!(
+                "app        {} ({})\n",
+                clean_field(app),
+                clean_field(bundle)
+            ));
+        }
+        (Some(app), None) => out.push_str(&format!("app        {}\n", clean_field(app))),
+        (None, Some(bundle)) => out.push_str(&format!("app        {}\n", clean_field(bundle))),
+        (None, None) => out.push_str("app        -\n"),
+    }
+    out.push_str(&format!("device     {}\n", clean_field(&why.origin_device)));
+    if let Some(url) = &why.source_url {
+        out.push_str(&format!("page       {}\n", clean_field(url)));
+    }
+    if let Some(ctx) = &why.context {
+        if let Some(window) = &ctx.window_title {
+            out.push_str(&format!("window     {}\n", clean_field(window)));
+        }
+        if let Some(doc) = &ctx.document_path {
+            out.push_str(&format!("document   {}\n", clean_field(doc)));
+        }
+        match (&ctx.git_repo, &ctx.git_branch) {
+            (Some(repo), Some(branch)) => {
+                out.push_str(&format!(
+                    "repo       {} ({})\n",
+                    clean_field(repo),
+                    clean_field(branch)
+                ));
+            }
+            (Some(repo), None) => out.push_str(&format!("repo       {}\n", clean_field(repo))),
+            (None, Some(branch)) => out.push_str(&format!("branch     {}\n", clean_field(branch))),
+            (None, None) => {}
+        }
+        if let Some(title) = &ctx.page_title {
+            out.push_str(&format!("title      {}\n", clean_field(title)));
+        }
+    }
+    let noun = if why.trail.paste_count == 1 {
+        "time"
+    } else {
+        "times"
+    };
+    if let Some(last_ms) = why.trail.last_pasted_ms {
+        out.push_str(&format!(
+            "pasted     {} {noun} (last {} ago)\n",
+            why.trail.paste_count,
+            age(last_ms, now)
+        ));
+    } else {
+        out.push_str(&format!("pasted     {} {noun}\n", why.trail.paste_count));
+    }
+    if !why.trail.recent_targets.is_empty() {
+        let targets: Vec<String> = why
+            .trail
+            .recent_targets
+            .iter()
+            .map(|t| clean_field(t))
+            .collect();
+        out.push_str(&format!("targets    {}\n", targets.join(", ")));
+    }
+    for check in &why.staleness {
+        out.push_str(&staleness_line(check));
+    }
+    out
+}
+
+fn staleness_line(check: &PathCheck) -> String {
+    let label = format!("{:<10}", check.role);
+    let state = match check.status {
+        StalenessStatus::Unchanged => "unchanged",
+        StalenessStatus::Modified => "modified since copied",
+        StalenessStatus::Missing => "missing or moved",
+    };
+    let branch_note = if check.branch_changed {
+        let was = check.recorded_branch.as_deref().unwrap_or("none");
+        let now = check.current_branch.as_deref().unwrap_or("none");
+        format!("; branch {was} -> {now}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{label} {} ({state}{branch_note})\n",
+        clean_field(&check.path)
     )
 }
 

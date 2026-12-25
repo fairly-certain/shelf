@@ -248,3 +248,164 @@ fn read_commands_use_socket_fast_path_without_opening_sqlite() {
     assert_eq!(sh.run(&["search", "empty"]).status.code(), Some(3));
     assert!(!store_dir.join("history.sqlite").exists());
 }
+
+#[test]
+fn why_shows_local_context_trail_and_staleness_without_exposing_to_mcp() {
+    use shelf_protocol::{ClipEvent, ClipEventKind, SourceContext};
+
+    let sh = Shell::new();
+    let repo_dir = sh.0.path().join("demo-repo");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    write_atomic(&repo_dir.join(".git/HEAD"), b"ref: refs/heads/feat/next\n").unwrap();
+    let doc_path = repo_dir.join("notes.rs");
+    write_atomic(&doc_path, b"fn before() {}\n").unwrap();
+
+    let id = sh.ok(&["put", "fn before() {}\n"], b"");
+    let item_id = id.parse().unwrap();
+
+    // Seed local-only SourceContext (recorded on branch `main`) and ClipEvent trail.
+    let store_dir = sh.0.path().join("store");
+    let store = ShelfStore::open(&StoreConfig::new(store_dir), DeviceId::new("mac:local")).unwrap();
+    let ctx = SourceContext {
+        window_title: Some("notes.rs — Zed".to_owned()),
+        document_path: Some(doc_path.to_string_lossy().into_owned()),
+        git_repo: Some("demo-repo".to_owned()),
+        git_branch: Some("main".to_owned()),
+        page_title: Some("Shelf Docs".to_owned()),
+    };
+    assert!(store.set_item_context(item_id, &ctx).unwrap());
+    store
+        .record_event(&ClipEvent {
+            at_ms: 1_766_586_001_000,
+            item_id: Some(item_id),
+            kind: ClipEventKind::Pasted,
+            app_bundle_id: Some("com.apple.Terminal".to_owned()),
+            app_name: Some("Terminal".to_owned()),
+            detail: Some("Return".to_owned()),
+        })
+        .unwrap();
+    drop(store);
+
+    // Mutate file so staleness check sees a modification and branch change.
+    write_atomic(&doc_path, b"fn after() {}\n").unwrap();
+
+    let why_json = sh.json(&["why", &id, "--json"]);
+    assert_eq!(why_json["context"]["window_title"], "notes.rs — Zed");
+    assert_eq!(why_json["context"]["git_repo"], "demo-repo");
+    assert_eq!(why_json["context"]["git_branch"], "main");
+    assert_eq!(why_json["context"]["page_title"], "Shelf Docs");
+    assert_eq!(why_json["trail"]["paste_count"], 1);
+    assert_eq!(why_json["trail"]["recent_targets"][0], "Terminal");
+    assert_eq!(why_json["staleness"][0]["role"], "document");
+    assert_eq!(why_json["staleness"][0]["branch_changed"], true);
+    assert_eq!(why_json["staleness"][0]["recorded_branch"], "main");
+    assert_eq!(why_json["staleness"][0]["current_branch"], "feat/next");
+
+    let why_plain = sh.ok(&["why", &id], b"");
+    assert!(why_plain.contains("notes.rs — Zed"), "{why_plain}");
+    assert!(why_plain.contains("demo-repo (main)"), "{why_plain}");
+    assert!(why_plain.contains("pasted     1 time"), "{why_plain}");
+    assert!(why_plain.contains("Terminal"), "{why_plain}");
+    assert!(
+        why_plain.contains("branch main -> feat/next"),
+        "{why_plain}"
+    );
+
+    // Removing the file turns staleness into missing.
+    std::fs::remove_file(&doc_path).unwrap();
+    let missing = sh.json(&["why", &id, "--json"]);
+    assert_eq!(missing["staleness"][0]["status"], "missing");
+
+    // `get --meta` never leaks local-only SourceContext fields.
+    let meta = sh.json(&["get", &id, "--meta"]);
+    assert!(meta.get("context").is_none());
+    assert!(!meta.to_string().contains("notes.rs — Zed"));
+}
+
+#[test]
+fn events_lists_recent_rows_and_clear_wipes_them() {
+    use shelf_protocol::{ClipEvent, ClipEventKind};
+
+    let sh = Shell::new();
+    let id = sh.ok(&["put", "hello events"], b"");
+    let item_id = id.parse().unwrap();
+
+    let store_dir = sh.0.path().join("store");
+    let store = ShelfStore::open(&StoreConfig::new(store_dir), DeviceId::new("mac:local")).unwrap();
+    for i in 0..3u64 {
+        store
+            .record_event(&ClipEvent {
+                at_ms: 1_766_586_000_000 + i * 1_000,
+                item_id: Some(item_id),
+                kind: ClipEventKind::Pasted,
+                app_bundle_id: Some("dev.zed.Zed".to_owned()),
+                app_name: Some("Zed".to_owned()),
+                detail: Some(format!("paste-{i}")),
+            })
+            .unwrap();
+    }
+    drop(store);
+
+    let limited = sh.json(&["events", "--limit", "2", "--json"]);
+    assert_eq!(limited.as_array().unwrap().len(), 2);
+    assert_eq!(limited[0]["kind"], "pasted");
+    assert_eq!(limited[0]["app_name"], "Zed");
+    assert_eq!(limited[0]["detail"], "paste-2");
+    assert_eq!(limited[1]["detail"], "paste-1");
+
+    let text = sh.ok(&["events", "--limit", "2"], b"");
+    assert!(text.contains("\tpasted\t"), "{text}");
+    assert!(text.contains("\tZed\tpaste-2"), "{text}");
+
+    assert_eq!(
+        sh.run(&["events", "--clear", "--limit", "5"]).status.code(),
+        Some(2)
+    );
+    let cleared = sh.json(&["events", "--clear", "--json"]);
+    assert_eq!(cleared["cleared"], true);
+
+    let after = sh.json(&["events", "--json"]);
+    assert_eq!(after.as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn search_supports_lang_and_new_inline_filters() {
+    let sh = Shell::new();
+    let rust_id = sh.ok(
+        &[
+            "put",
+            "pub fn answer() -> u32 {\n    let x: u32 = 42;\n    x\n}",
+        ],
+        b"",
+    );
+    let _text_id = sh.ok(&["put", "just a plain sentence with no code"], b"");
+
+    let found = sh.json(&["search", "lang:rust", "--json"]);
+    assert_eq!(found["count"], 1);
+    assert_eq!(found["items"][0]["id"], rust_id);
+
+    let by_flag = sh.json(&["list", "--lang", "rust", "--json"]);
+    assert_eq!(by_flag["count"], 1);
+    assert_eq!(by_flag["items"][0]["id"], rust_id);
+
+    let agent_only = sh.json(&["search", "from:agent", "--json"]);
+    assert_eq!(agent_only["count"], 2);
+
+    assert_eq!(sh.run(&["search", "lang:notalang"]).status.code(), Some(2));
+    assert_eq!(
+        sh.run(&["list", "--lang", "notalang"]).status.code(),
+        Some(2)
+    );
+
+    let help = sh.ok(&["search", "--help"], b"");
+    for token in [
+        "lang:",
+        "device:",
+        "from:agent",
+        "has:page",
+        "is:away",
+        "after:",
+    ] {
+        assert!(help.contains(token), "missing {token} in:\n{help}");
+    }
+}
