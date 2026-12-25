@@ -9,11 +9,27 @@ use std::time::Duration;
 use crate::linux::x11::{self, ActiveWindow, X11};
 use crate::{ActiveAppBackend, ActiveAppInfo, FilePreviewBackend, FileQuickInfo, PlatformError};
 
-const HYPRLAND_TIMEOUT: Duration = Duration::from_millis(100);
+const HYPRLAND_TIMEOUT: Duration = Duration::from_millis(15);
 
 /// Native Linux desktop workspace and file metadata adapter.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxWorkspace;
+
+impl LinuxWorkspace {
+    /// Fast, icon-free `(bundle_id, name)` lookup for the active window matching `pid`
+    /// without reading icon PNGs from disk.
+    pub fn app_identity_for_pid(pid: i32) -> Option<(Option<String>, String)> {
+        let ActiveWindow {
+            pid: active_pid,
+            class,
+        } = hyprland_active().or_else(|| x11::with(X11::active))?;
+        if active_pid != pid {
+            return None;
+        }
+        let bundle_id = format!("linux.{}", class.to_ascii_lowercase());
+        Some((Some(bundle_id), friendly_app_name(&class)))
+    }
+}
 
 impl ActiveAppBackend for LinuxWorkspace {
     /// `None` when the desktop does not say, which on GNOME is whenever a Wayland app is in front.
@@ -55,6 +71,7 @@ fn hyprland_active() -> Option<ActiveWindow> {
         .join(".socket.sock");
     let mut stream = UnixStream::connect(socket).ok()?;
     stream.set_read_timeout(Some(HYPRLAND_TIMEOUT)).ok()?;
+    stream.set_write_timeout(Some(HYPRLAND_TIMEOUT)).ok()?;
     stream.write_all(b"j/activewindow").ok()?;
     let mut body = String::new();
     stream.take(32 * 1024).read_to_string(&mut body).ok()?;

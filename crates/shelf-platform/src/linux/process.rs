@@ -6,6 +6,18 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+const FAST_POLL_INTERVAL: Duration = Duration::from_millis(1);
+const SLOW_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const FAST_POLL_WINDOW: Duration = Duration::from_millis(15);
+
+fn poll_interval(elapsed: Duration) -> Duration {
+    if elapsed < FAST_POLL_WINDOW {
+        FAST_POLL_INTERVAL
+    } else {
+        SLOW_POLL_INTERVAL
+    }
+}
+
 /// Checks whether an executable `name` exists on the current `PATH`.
 #[must_use]
 pub(crate) fn command_exists(name: &str) -> bool {
@@ -44,12 +56,23 @@ fn run(program: &str, args: &[&str], stdout: Stdio, timeout: Duration) -> Option
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     loop {
         match child.try_wait() {
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return None;
+                }
+                let sleep_for = poll_interval(now.saturating_duration_since(started))
+                    .min(deadline.saturating_duration_since(now));
+                thread::sleep(sleep_for);
+            }
             Ok(Some(status)) => return status.success().then_some(child),
-            Ok(None) | Err(_) => {
+            Err(_) => {
                 drop(child.kill());
                 drop(child.wait());
                 return None;
@@ -70,5 +93,27 @@ mod tests {
         assert_eq!(output("false", &[], long), None);
         assert_eq!(output("sleep", &["30"], short), None);
         assert!(!run_status("sleep", &["30"], short));
+    }
+
+    #[test]
+    fn adaptive_poll_interval_ramps_from_1ms_to_5ms() {
+        assert_eq!(poll_interval(Duration::ZERO), FAST_POLL_INTERVAL);
+        assert_eq!(poll_interval(Duration::from_millis(14)), FAST_POLL_INTERVAL);
+        assert_eq!(poll_interval(Duration::from_millis(15)), SLOW_POLL_INTERVAL);
+        assert_eq!(
+            poll_interval(Duration::from_millis(100)),
+            SLOW_POLL_INTERVAL
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(time): verifies fast command exit latency"
+    )]
+    fn fast_command_exits_without_excessive_poll_delay() {
+        let started = Instant::now();
+        assert!(run_status("true", &[], Duration::from_secs(5)));
+        assert!(started.elapsed() < Duration::from_millis(250));
     }
 }

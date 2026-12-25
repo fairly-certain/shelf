@@ -8,16 +8,15 @@ mod settings;
 mod stack;
 
 use std::borrow::Cow;
-use std::rc::Rc;
 
 use rune::{
-    Color, Cx, El, InputMode, IntoTextStr, LiveRegion, Mods, Span, SystemMaterial, TextStyle, Tx,
-    col, row, text, text_input,
+    Color, Cx, El, InputMode, IntoTextStr, LiveRegion, Mods, SystemMaterial, TextStyle, Tx, col,
+    row, text, text_input,
 };
 
 use crate::filters::{FilterEvent, SourceBit, TimeScope, format_day_label};
 use crate::menu::CardMenu;
-use crate::model::{FilterTab, SharedSpans};
+use crate::model::FilterTab;
 use crate::notice::Notice;
 use crate::state::{Panel, ShelfState, ViewMode};
 use crate::theme::{
@@ -29,14 +28,6 @@ use crate::theme::{
 
 fn words(content: impl IntoTextStr, style: TextStyle, color: Color) -> El {
     text(content).font(style).color(color)
-}
-
-/// The syntax colours for this theme, or none.
-fn spans_for(spans: Option<&SharedSpans>, dark: bool) -> Rc<[Span]> {
-    spans.map_or_else(
-        || Rc::from([]),
-        |(on_dark, on_light)| Rc::clone(if dark { on_dark } else { on_light }),
-    )
 }
 
 /// A word that can be pressed.

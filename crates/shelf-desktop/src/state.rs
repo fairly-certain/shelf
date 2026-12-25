@@ -1,13 +1,15 @@
 //! What Shelf is showing and what each key, click, clip and answer does to it.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use rune::{
-    AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
-    OverlayPlacement, PopupAnchor, PopupMenuRequest, TextEdit, Tx, Waker,
+    AppHandle, DisplayTarget, GpuBudget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
+    OverlayPlacement, PopupAnchor, PopupMenuRequest, Span, TextEdit, Tx, WakeKey, Waker,
 };
 use shelf_core::{AgentPolicy, Clock, LocalTime, SystemClock};
 use shelf_platform::{
@@ -27,14 +29,14 @@ use crate::desktop::Desktop;
 use crate::filters::{EscStep, FilterEvent, FilterState};
 use crate::list::{PAGE, ResultList, Slot};
 use crate::menu::{Action, CardMenu};
-use crate::model::{CardItem, CodeSpans, Row, SharedSpans};
+use crate::model::{CardItem, CodeSpans, Row, SharedSpans, merged_highlight_spans};
 use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::press::Commands;
 use crate::theme::{
-    CARD_READING_WIDTH, CardWidth, Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_CHROME_HEIGHT,
+    CARD_READING_WIDTH, CardWidth, Faint, Look, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_CHROME_HEIGHT,
     PREVIEW_HEIGHT, PREVIEW_LINE_HEIGHT, PREVIEW_LINK_HEIGHT, PREVIEW_MIN_HEIGHT,
-    PREVIEW_WRAP_CHARS, SHELF_HEIGHT, STACK_HEIGHT, STACK_WIDTH,
+    PREVIEW_WRAP_CHARS, SHELF_HEIGHT, STACK_HEIGHT, STACK_WIDTH, format_age,
 };
 use crate::timings::{Timings, Wait};
 #[cfg(debug_assertions)]
@@ -50,6 +52,18 @@ const MAX_THUMBS: usize = 32;
 const MAX_ICONS: usize = 48;
 /// Bounded in-memory cache of rendered `CardItem`s for zero-hop UI-thread `MemIndex` search.
 const CARD_CACHE_CAP: usize = 256;
+/// Bounded LRU cache of loaded preview payloads across arrow-key steps.
+const PREVIEW_CACHE_CAP: usize = 16;
+/// Bounded LRU cache of merged syntax + search highlight spans.
+const SPAN_CACHE_CAP: usize = 64;
+/// Bounded LRU cache of per-card formatted strings (age, spoken label, micro-fact, context label).
+const CARD_RENDER_CACHE_CAP: usize = 64;
+/// Bounded LRU cache of `shelf_core::preview_extra_facts` results.
+const EXTRA_FACTS_CACHE_CAP: usize = 16;
+/// Debounce window before issuing cold preview/prefetch requests while a navigation key is held.
+const HOLD_SETTLE_MS: u64 = 45;
+/// Rune wake key for settling cold preview/prefetch requests after rapid key repeat.
+const HOLD_SETTLE_WAKE_KEY: WakeKey = WakeKey::new(0x5348_454C_4600_0002);
 /// Minimum interval between automatic background status refreshes on hotkey open (30 s).
 const STATUS_REFRESH_INTERVAL_MS: u64 = 30_000;
 /// Cards whose pictures stay ready while hidden, so the next open is complete on its first frame.
@@ -58,9 +72,19 @@ const FIRST_SCREEN: usize = 14;
 pub(crate) const SLICE: usize = 1_000;
 /// Cards that ⌘1 to ⌘9 paste.
 const NUMBERED: usize = 9;
-/// How often, and how many times, to look again for the app being pasted into.
-const PASTE_CHECK_MS: u64 = 4;
-const PASTE_CHECKS: u8 = 40;
+/// Adaptive paste-handoff polling intervals and deadline.
+const PASTE_POLL_FAST_MS: u64 = 2;
+const PASTE_POLL_FAST_WINDOW_MS: u64 = 30;
+const PASTE_POLL_SLOW_MS: u64 = 5;
+const PASTE_DEADLINE_MS: u64 = 160;
+const PASTE_CHECKS_CAP: u8 = 60;
+/// Multi-slot speculative paste payload LRU limits.
+const PREFETCH_CACHE_CAP: usize = 8;
+const PREFETCH_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Delay after hiding before idle caches, GPU budget and SQLite scratch pages are evicted.
+const IDLE_EVICT_AFTER_MS: u64 = 9_000;
+/// Rune wake key for post-hide idle eviction.
+const IDLE_EVICT_WAKE_KEY: WakeKey = WakeKey::new(0x5348_454C_4600_0001);
 /// How long cards stay in view before anyone can be said to be looking at them.
 const LOOK_MS: u64 = 400;
 /// How long the keyboard may be away before another window has it for good. A system menu gives it
@@ -126,6 +150,17 @@ impl ViewMode {
     }
 }
 
+/// Why the panel is being hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseReason {
+    /// Explicit close by the person (Escape or toggle): restore focus to the previous app.
+    User,
+    /// Paste flow: `apply_paste_content` handles target activation itself.
+    Paste,
+    /// External dismissal (focus moved elsewhere, URL opened, or keyboard never arrived).
+    External,
+}
+
 /// Where a paste has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Paste {
@@ -136,9 +171,99 @@ enum Paste {
         id: ItemId,
         target: Option<i32>,
         checks_left: u8,
+        started_ms: u64,
         deadline_ms: u64,
         may_press_keys: bool,
     },
+}
+
+/// Adaptive polling delay for `Paste::Leaving`, clamped to remaining deadline budget.
+const fn paste_poll_delay_ms(elapsed_ms: u64, remaining_ms: u64) -> u64 {
+    let base = if elapsed_ms < PASTE_POLL_FAST_WINDOW_MS {
+        PASTE_POLL_FAST_MS
+    } else {
+        PASTE_POLL_SLOW_MS
+    };
+    if base < remaining_ms {
+        base
+    } else {
+        remaining_ms
+    }
+}
+
+/// Approximate heap footprint of a clipboard payload for LRU byte budgeting.
+fn payload_bytes(items: &[Vec<ClipboardRepresentation>]) -> usize {
+    items
+        .iter()
+        .flatten()
+        .map(|rep| rep.uti.len().saturating_add(rep.bytes.len()))
+        .sum()
+}
+
+/// Bounded multi-slot LRU cache of speculative paste payloads.
+#[derive(Debug, Default)]
+struct PrefetchCache {
+    /// Most-recently-used entries sit at the back.
+    entries: VecDeque<(ItemId, Vec<Vec<ClipboardRepresentation>>, usize)>,
+    total_bytes: usize,
+}
+
+impl PrefetchCache {
+    fn contains(&self, id: ItemId) -> bool {
+        self.entries.iter().any(|(entry_id, _, _)| *entry_id == id)
+    }
+
+    fn get_cloned(&mut self, id: ItemId) -> Option<Vec<Vec<ClipboardRepresentation>>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(entry_id, _, _)| *entry_id == id)?;
+        let entry = self.entries.remove(pos)?;
+        let cloned = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(cloned)
+    }
+
+    fn insert(&mut self, id: ItemId, items: Vec<Vec<ClipboardRepresentation>>) {
+        let bytes = payload_bytes(&items);
+        if bytes > PREFETCH_CACHE_MAX_BYTES {
+            self.remove(id);
+            return;
+        }
+        self.remove(id);
+        while self.entries.len() >= PREFETCH_CACHE_CAP
+            || self.total_bytes.saturating_add(bytes) > PREFETCH_CACHE_MAX_BYTES
+        {
+            let Some((_, _, evicted_bytes)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back((id, items, bytes));
+    }
+
+    fn remove(&mut self, id: ItemId) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(entry_id, _, _)| *entry_id == id)
+            && let Some((_, _, bytes)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.total_bytes = 0;
+    }
 }
 
 /// Bounded LRU-ish cache of `Rc<CardItem>` reused across synchronous UI-thread `MemIndex` searches.
@@ -183,6 +308,357 @@ impl CardCache {
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+}
+
+/// Counts wrapped visual lines for preview pane sizing.
+fn count_visual_lines(text: &str) -> usize {
+    text.lines()
+        .map(|l| l.chars().count().div_ceil(PREVIEW_WRAP_CHARS).max(1))
+        .sum()
+}
+
+/// Cached full preview payload (both themes' syntax spans share one entry).
+#[derive(Clone, Default)]
+struct CachedPreview {
+    text: Option<Rc<str>>,
+    spans: Option<SharedSpans>,
+    image: Option<Image>,
+    trail: Option<ClipTrailSummary>,
+    staleness: Option<String>,
+    visual_lines: Option<usize>,
+}
+
+impl CachedPreview {
+    const fn is_complete(&self) -> bool {
+        self.trail.is_some() && (self.text.is_some() || self.image.is_some())
+    }
+}
+
+/// Bounded 16-entry LRU cache of preview payloads keyed logically by `(ItemId, recency_ms)`.
+#[derive(Default)]
+struct PreviewCache {
+    map: HashMap<ItemId, (u64, CachedPreview)>,
+    order: VecDeque<ItemId>,
+}
+
+impl PreviewCache {
+    fn touch(&mut self, id: ItemId) {
+        if let Some(pos) = self.order.iter().position(|&k| k == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id);
+    }
+
+    fn get_cloned(&mut self, id: ItemId, recency_ms: u64) -> Option<CachedPreview> {
+        let entry = self
+            .map
+            .get(&id)
+            .filter(|(r, _)| *r == recency_ms)
+            .map(|(_, v)| v.clone())?;
+        self.touch(id);
+        Some(entry)
+    }
+
+    fn is_complete(&self, id: ItemId, recency_ms: u64) -> bool {
+        self.map
+            .get(&id)
+            .is_some_and(|(r, v)| *r == recency_ms && v.is_complete())
+    }
+
+    fn upsert(&mut self, id: ItemId, recency_ms: u64) -> &mut CachedPreview {
+        let exists = self.map.contains_key(&id);
+        if !exists
+            && self.map.len() >= PREVIEW_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.touch(id);
+        let entry = self
+            .map
+            .entry(id)
+            .or_insert_with(|| (recency_ms, CachedPreview::default()));
+        if entry.0 != recency_ms {
+            *entry = (recency_ms, CachedPreview::default());
+        }
+        &mut entry.1
+    }
+
+    fn remove_id(&mut self, id: ItemId) {
+        if self.map.remove(&id).is_some()
+            && let Some(pos) = self.order.iter().position(|&k| k == id)
+        {
+            self.order.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+}
+
+/// Which text surface a cached merged-span slice belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum SpanSlot {
+    Card,
+    PreviewExcerpt,
+    PreviewFull,
+    StackExpanded,
+}
+
+/// Identifies which clip and text surface a cached merged-span slice belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SpanTarget {
+    pub(crate) id: ItemId,
+    pub(crate) recency_ms: u64,
+    pub(crate) slot: SpanSlot,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SpanKey {
+    target: SpanTarget,
+    dark: bool,
+    terms_rev: u64,
+}
+
+/// Bounded 64-entry LRU cache of merged syntax + search highlight spans.
+#[derive(Debug, Default)]
+struct SpanCache {
+    map: HashMap<SpanKey, Option<Rc<[Span]>>>,
+    order: VecDeque<SpanKey>,
+}
+
+impl SpanCache {
+    fn get(&mut self, key: SpanKey) -> Option<Option<Rc<[Span]>>> {
+        let entry = self.map.get(&key).cloned()?;
+        if let Some(pos) = self.order.iter().position(|&k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(key);
+        }
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: SpanKey, value: Option<Rc<[Span]>>) {
+        if self.map.insert(key, value).is_some() {
+            if let Some(pos) = self.order.iter().position(|&k| k == key) {
+                self.order.remove(pos);
+            }
+        } else if self.map.len() > SPAN_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(key);
+    }
+
+    fn remove_id(&mut self, id: ItemId) {
+        self.map.retain(|k, _| k.target.id != id);
+        self.order.retain(|k| k.target.id != id);
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+}
+
+/// Shared formatted strings reused across frames for a visible card or stack row.
+#[derive(Debug, Clone)]
+pub(crate) struct CardStrings {
+    pub(crate) age: Rc<str>,
+    pub(crate) spoken: Rc<str>,
+    pub(crate) micro_fact: Option<Rc<str>>,
+    pub(crate) context_label: Option<Rc<str>>,
+}
+
+#[derive(Debug)]
+struct CachedCardStrings {
+    recency_ms: u64,
+    now_ms: u64,
+    away: Option<String>,
+    strings: CardStrings,
+}
+
+/// Bounded 64-entry LRU cache of per-card formatted strings.
+#[derive(Debug, Default)]
+struct CardRenderCache {
+    map: HashMap<ItemId, CachedCardStrings>,
+    order: VecDeque<ItemId>,
+}
+
+impl CardRenderCache {
+    fn touch(&mut self, id: ItemId) {
+        if let Some(pos) = self.order.iter().position(|&k| k == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id);
+    }
+
+    fn get(
+        &mut self,
+        id: ItemId,
+        recency_ms: u64,
+        now_ms: u64,
+        away: Option<&str>,
+    ) -> Option<CardStrings> {
+        let strings = self
+            .map
+            .get(&id)
+            .filter(|e| {
+                e.recency_ms == recency_ms && e.now_ms == now_ms && e.away.as_deref() == away
+            })
+            .map(|e| e.strings.clone())?;
+        self.touch(id);
+        Some(strings)
+    }
+
+    fn insert(
+        &mut self,
+        id: ItemId,
+        recency_ms: u64,
+        now_ms: u64,
+        away: Option<&str>,
+        strings: CardStrings,
+    ) {
+        let entry = CachedCardStrings {
+            recency_ms,
+            now_ms,
+            away: away.map(ToOwned::to_owned),
+            strings,
+        };
+        if self.map.insert(id, entry).is_none()
+            && self.map.len() > CARD_RENDER_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.touch(id);
+    }
+
+    fn remove_id(&mut self, id: ItemId) {
+        if self.map.remove(&id).is_some()
+            && let Some(pos) = self.order.iter().position(|&k| k == id)
+        {
+            self.order.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
+    }
+}
+
+#[derive(Debug)]
+struct CachedExtraFacts {
+    recency_ms: u64,
+    now_ms: u64,
+    has_full: bool,
+    facts: Rc<[String]>,
+}
+
+/// Bounded 16-entry LRU cache of `shelf_core::preview_extra_facts` output.
+#[derive(Debug, Default)]
+struct ExtraFactsCache {
+    map: HashMap<ItemId, CachedExtraFacts>,
+    order: VecDeque<ItemId>,
+}
+
+impl ExtraFactsCache {
+    fn touch(&mut self, id: ItemId) {
+        if let Some(pos) = self.order.iter().position(|&k| k == id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(id);
+    }
+
+    fn get(
+        &mut self,
+        id: ItemId,
+        recency_ms: u64,
+        now_ms: u64,
+        has_full: bool,
+    ) -> Option<Rc<[String]>> {
+        let facts = self
+            .map
+            .get(&id)
+            .filter(|e| e.recency_ms == recency_ms && e.now_ms == now_ms && e.has_full == has_full)
+            .map(|e| Rc::clone(&e.facts))?;
+        self.touch(id);
+        Some(facts)
+    }
+
+    fn insert(
+        &mut self,
+        id: ItemId,
+        recency_ms: u64,
+        now_ms: u64,
+        has_full: bool,
+        facts: Rc<[String]>,
+    ) {
+        let entry = CachedExtraFacts {
+            recency_ms,
+            now_ms,
+            has_full,
+            facts,
+        };
+        if self.map.insert(id, entry).is_none()
+            && self.map.len() > EXTRA_FACTS_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.touch(id);
+    }
+
+    fn remove_id(&mut self, id: ItemId) {
+        if self.map.remove(&id).is_some()
+            && let Some(pos) = self.order.iter().position(|&k| k == id)
+        {
+            self.order.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
     }
 }
 
@@ -253,11 +729,13 @@ pub(crate) struct ShelfState {
     pub(crate) icons: Pictures,
     pub(crate) image_cache: Option<ImageCache>,
     pub(crate) preview_open: bool,
-    pub(crate) preview_full_text: Option<String>,
+    pub(crate) preview_full_text: Option<Rc<str>>,
     pub(crate) preview_spans: Option<SharedSpans>,
     pub(crate) preview_image: Option<Image>,
     pub(crate) preview_trail: Option<ClipTrailSummary>,
     pub(crate) preview_staleness: Option<String>,
+    /// Precomputed wrapped visual line count for `preview_full_text`.
+    pub(crate) preview_visual_lines: Option<usize>,
     /// Shared SIMD in-memory search index populated by `ShelfWorker` on startup.
     pub(crate) mem_index: Option<Arc<RwLock<MemIndex>>>,
     /// Exact total hits from the most recent `MemIndex` search.
@@ -338,6 +816,18 @@ pub(crate) struct ShelfState {
     local_utc_offset_secs: i64,
     /// Bounded cache of `Rc<CardItem>` reused across synchronous UI-thread searches.
     card_cache: CardCache,
+    /// Bounded LRU cache of loaded preview payloads for instant back-and-forth stepping.
+    preview_cache: PreviewCache,
+    /// Monotonic revision bumped whenever `highlight_terms` changes.
+    terms_rev: u64,
+    /// Bounded LRU cache of merged syntax + search highlight spans.
+    span_cache: RefCell<SpanCache>,
+    /// Bounded LRU cache of per-card formatted strings (age, spoken, micro-fact, context label).
+    card_render_cache: RefCell<CardRenderCache>,
+    /// Bounded LRU cache of `shelf_core::preview_extra_facts` output.
+    extra_facts_cache: RefCell<ExtraFactsCache>,
+    /// Unix ms timestamp when deferred cold preview/prefetch requests flush after key repeat.
+    hold_settle_at_ms: Option<u64>,
     /// Set when `StoreMutated` arrives while hidden so next `show_shelf()` refreshes.
     dirty_while_hidden: bool,
     /// Set when a mutation bumped recency or changed order while open, so `hide_shelf()` rebuilds
@@ -345,10 +835,16 @@ pub(crate) struct ShelfState {
     order_changed: bool,
     /// Timestamp of the last `WorkerCommand::RefreshStatus` request (throttled to 30 s on open).
     last_status_refresh_ms: Option<u64>,
-    /// Single-slot speculative paste payload cache for the selected clip (`<= 4 MiB`).
-    prefetched: Option<(ItemId, Vec<Vec<ClipboardRepresentation>>)>,
-    /// Post-paste rewind/search/trim deferred until `press_paste()` finishes.
-    post_paste_cleanup: bool,
+    /// Multi-slot speculative paste payload LRU cache (`<= 8` items, `<= 8 MiB`).
+    prefetched: PrefetchCache,
+    /// In-flight `WorkerCommand::PrefetchContent` requests to avoid duplicates.
+    prefetch_in_flight: HashSet<ItemId>,
+    /// Deferred list-rewind/scroll reset consumed on the next open or idle eviction.
+    pending_reset: bool,
+    /// Unix ms timestamp when idle caches should be evicted while hidden.
+    idle_evict_at_ms: Option<u64>,
+    /// Saved Rune GPU image budget while throttled to zero during hide-idle eviction.
+    saved_gpu_budget: Option<GpuBudget>,
     /// Next offset when paginating directly from `MemIndex`.
     mem_next_offset: Option<usize>,
 }
@@ -392,6 +888,7 @@ impl ShelfState {
             preview_image: None,
             preview_trail: None,
             preview_staleness: None,
+            preview_visual_lines: None,
             mem_index: None,
             match_count: None,
             match_oldest_ms: None,
@@ -449,11 +946,20 @@ impl ShelfState {
             keyboard_asks: 0,
             local_utc_offset_secs: 0,
             card_cache: CardCache::default(),
+            preview_cache: PreviewCache::default(),
+            terms_rev: 0,
+            span_cache: RefCell::new(SpanCache::default()),
+            card_render_cache: RefCell::new(CardRenderCache::default()),
+            extra_facts_cache: RefCell::new(ExtraFactsCache::default()),
+            hold_settle_at_ms: None,
             dirty_while_hidden: false,
             order_changed: false,
             last_status_refresh_ms: None,
-            prefetched: None,
-            post_paste_cleanup: false,
+            prefetched: PrefetchCache::default(),
+            prefetch_in_flight: HashSet::new(),
+            pending_reset: false,
+            idle_evict_at_ms: None,
+            saved_gpu_budget: None,
             mem_next_offset: None,
         }
     }
@@ -551,6 +1057,21 @@ impl ShelfState {
             self.advance_mem_seek_end(tx);
             changed = true;
         }
+        if self.is_open()
+            && self
+                .hold_settle_at_ms
+                .is_some_and(|at| self.clock.now_unix_ms() >= at)
+        {
+            changed |= self.flush_hold_settle();
+        }
+        if !self.is_open()
+            && self
+                .idle_evict_at_ms
+                .is_some_and(|at| self.clock.now_unix_ms() >= at)
+        {
+            self.evict_idle_caches();
+            changed = true;
+        }
         changed
     }
 
@@ -590,10 +1111,7 @@ impl ShelfState {
                     self.card_cache.insert(Rc::clone(card));
                 }
                 for id in &gone {
-                    self.card_cache.remove(*id);
-                    if self.prefetched.as_ref().is_some_and(|(pid, _)| pid == id) {
-                        self.prefetched = None;
-                    }
+                    self.invalidate_item_caches(*id);
                 }
                 self.list.adopt_shared_cards(shared);
                 self.list.drop_gone(&gone);
@@ -603,8 +1121,9 @@ impl ShelfState {
                 true
             }
             WorkerEvent::PrefetchedContent { id, items } => {
-                if self.is_open() && self.list.selected() == Some(id) {
-                    self.prefetched = Some((id, items));
+                self.prefetch_in_flight.remove(&id);
+                if self.is_open() {
+                    self.prefetched.insert(id, items);
                 }
                 false
             }
@@ -613,12 +1132,26 @@ impl ShelfState {
                 trail,
                 staleness,
             } => {
-                if self.list.selected() != Some(id) || !self.preview_open {
+                if !self.preview_open {
                     return false;
                 }
-                self.preview_trail = Some(trail);
-                self.preview_staleness = staleness;
-                true
+                let Some(at) = self.list.position(id) else {
+                    return false;
+                };
+                let recency_ms = self.list.slots()[at].recency_ms;
+                let selected = self.list.selected() == Some(id);
+                let entry = self.preview_cache.upsert(id, recency_ms);
+                if selected {
+                    entry.trail = Some(trail.clone());
+                    entry.staleness.clone_from(&staleness);
+                    self.preview_trail = Some(trail);
+                    self.preview_staleness = staleness;
+                    true
+                } else {
+                    entry.trail = Some(trail);
+                    entry.staleness = staleness;
+                    false
+                }
             }
             WorkerEvent::Pictures { thumbs, icons } => {
                 if let Some(ref cache) = self.image_cache {
@@ -640,13 +1173,12 @@ impl ShelfState {
             WorkerEvent::Page { address } => {
                 // Whatever was after the site and path may be secret, so no log gets it.
                 if self.is_open() && tx.open_url_redacted(&address).is_ok() {
-                    self.hide_shelf(tx);
+                    self.hide_panel(tx, CloseReason::External);
                 }
                 true
             }
             WorkerEvent::StoreMutated => {
-                self.card_cache.clear();
-                self.prefetched = None;
+                self.clear_derived_caches();
                 if !self.is_open() {
                     if self.mem_index.is_some() {
                         self.start_search();
@@ -669,10 +1201,7 @@ impl ShelfState {
                 true
             }
             WorkerEvent::Gone(id) => {
-                self.card_cache.remove(id);
-                if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
-                    self.prefetched = None;
-                }
+                self.invalidate_item_caches(id);
                 self.list.drop_gone(&[id]);
                 self.tell(Notice::Gone, tx);
                 true
@@ -729,19 +1258,55 @@ impl ShelfState {
                 true
             }
             WorkerEvent::FullTextPreviewLoaded { id, text, code } => {
-                if self.list.selected() != Some(id) || !self.preview_open {
+                if !self.preview_open {
                     return false;
                 }
-                self.preview_spans = code.as_ref().map(CodeSpans::share);
-                self.preview_full_text = Some(text);
-                true
+                let Some(at) = self.list.position(id) else {
+                    return false;
+                };
+                let recency_ms = self.list.slots()[at].recency_ms;
+                let rc_text: Rc<str> = Rc::from(text);
+                let spans = code.as_ref().map(CodeSpans::share);
+                let visual_lines = count_visual_lines(&rc_text);
+                let selected = self.list.selected() == Some(id);
+                let entry = self.preview_cache.upsert(id, recency_ms);
+                entry.visual_lines = Some(visual_lines);
+                if selected {
+                    entry.text = Some(Rc::clone(&rc_text));
+                    entry.spans.clone_from(&spans);
+                    self.preview_spans = spans;
+                    self.preview_full_text = Some(rc_text);
+                    self.preview_visual_lines = Some(visual_lines);
+                    true
+                } else {
+                    entry.text = Some(rc_text);
+                    entry.spans = spans;
+                    false
+                }
             }
             WorkerEvent::FullImagePreviewLoaded { id, bytes } => {
-                if self.list.selected() != Some(id) || !self.preview_open {
+                if !self.preview_open {
                     return false;
                 }
-                self.preview_image = self.image_cache.as_ref().map(|c| c.load(bytes));
-                true
+                let Some(at) = self.list.position(id) else {
+                    return false;
+                };
+                let recency_ms = self.list.slots()[at].recency_ms;
+                let image = self.image_cache.as_ref().map(|c| c.load(bytes));
+                let selected = self.list.selected() == Some(id);
+                let entry = self.preview_cache.upsert(id, recency_ms);
+                if selected {
+                    if let Some(ref img) = image {
+                        entry.image = Some(img.clone());
+                    }
+                    self.preview_image = image;
+                    true
+                } else {
+                    if image.is_some() {
+                        entry.image = image;
+                    }
+                    false
+                }
             }
             WorkerEvent::StatusUpdated {
                 agent_policy,
@@ -816,7 +1381,10 @@ impl ShelfState {
                     self.reset_preview_payload();
                 }
                 if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
-                    self.send(WorkerCommand::LoadFullPreview { id });
+                    let complete = self.restore_preview_from_cache(id);
+                    if !complete {
+                        self.send(WorkerCommand::LoadFullPreview { id });
+                    }
                 }
             }
             Reading::Again => {
@@ -927,11 +1495,14 @@ impl ShelfState {
             if self.readings.loading_more || self.readings.refreshing || self.readings.awaiting {
                 return;
             }
+            let guard = match idx.try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
             let parsed = self.parse_local_search(&search);
-            let res = idx
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .search(&parsed, None, how_many, offset);
+            let res = guard.search(&parsed, None, how_many, offset);
+            drop(guard);
             let (rows, cached, missing) = self.build_mem_rows(&res.ids, how_many == PAGE);
             self.list.append(rows, None);
             if !cached.is_empty() {
@@ -1029,60 +1600,71 @@ impl ShelfState {
         if self.menu.is_none()
             && let Some(idx) = self.mem_index.clone()
         {
-            let parsed = self.parse_local_search(&search);
-            let guard = idx
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.has_other_device_clips = guard.has_other_device_clips();
-            let res = guard.search(&parsed, None, PAGE, 0);
-            drop(guard);
-            self.match_count = Some(res.total_matches);
-            self.match_oldest_ms = res.oldest_ms;
-            self.match_newest_ms = res.newest_ms;
-            self.saved_count = res.saved_count;
-            self.top_apps = res.top_apps;
-            self.top_sites = res.top_sites;
-            self.top_langs = res.top_langs;
-            self.top_devices = res.top_devices;
-            self.day_histogram = res.day_histogram;
-            self.highlight_terms = parsed.highlight_terms();
-            if search.0.text.is_empty() && !search.0.is_narrowed() {
-                self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
-            }
-            let (rows, cached, missing) = self.build_mem_rows(&res.ids, true);
-            let ringed = self.list.selected();
-            self.now_ms = self.clock.now_unix_ms();
-            self.list.replace(rows, None);
-            if !cached.is_empty() {
-                self.list.adopt_shared_cards(cached);
-            }
-            self.mem_next_offset = (res.total_matches > res.ids.len()).then_some(res.ids.len());
-            self.readings = Readings {
-                generation: self.readings.generation + 1,
-                awaiting: false,
-                searched: Some(search.clone()),
-                ..Readings::default()
+            let guard = match idx.try_read() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
             };
-            self.shown = Some(search);
-            self.dirty_while_hidden = false;
-            self.show_numbers(self.numbers_shown());
-            if !self.chose {
-                self.list.select_first();
-                self.on_screen = 0..self.on_screen.len();
+            if let Some(guard) = guard {
+                let parsed = self.parse_local_search(&search);
+                self.has_other_device_clips = guard.has_other_device_clips();
+                let res = guard.search(&parsed, None, PAGE, 0);
+                drop(guard);
+                self.match_count = Some(res.total_matches);
+                self.match_oldest_ms = res.oldest_ms;
+                self.match_newest_ms = res.newest_ms;
+                self.saved_count = res.saved_count;
+                self.top_apps = res.top_apps;
+                self.top_sites = res.top_sites;
+                self.top_langs = res.top_langs;
+                self.top_devices = res.top_devices;
+                self.day_histogram = res.day_histogram;
+                let next_terms = parsed.highlight_terms();
+                if next_terms != self.highlight_terms {
+                    self.highlight_terms = next_terms;
+                    self.terms_rev = self.terms_rev.wrapping_add(1);
+                }
+                if search.0.text.is_empty() && !search.0.is_narrowed() {
+                    self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
+                }
+                let (rows, cached, missing) = self.build_mem_rows(&res.ids, true);
+                let ringed = self.list.selected();
+                self.now_ms = self.clock.now_unix_ms();
+                self.list.replace(rows, None);
+                if !cached.is_empty() {
+                    self.list.adopt_shared_cards(cached);
+                }
+                self.mem_next_offset = (res.total_matches > res.ids.len()).then_some(res.ids.len());
+                self.readings = Readings {
+                    generation: self.readings.generation + 1,
+                    awaiting: false,
+                    searched: Some(search.clone()),
+                    ..Readings::default()
+                };
+                self.shown = Some(search);
+                self.dirty_while_hidden = false;
+                self.show_numbers(self.numbers_shown());
+                if !self.chose {
+                    self.list.select_first();
+                    self.on_screen = 0..self.on_screen.len();
+                }
+                if self.list.selected() != ringed {
+                    self.reset_preview_payload();
+                }
+                if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
+                    let complete = self.restore_preview_from_cache(id);
+                    if !complete {
+                        self.send(WorkerCommand::LoadFullPreview { id });
+                    }
+                }
+                if !missing.is_empty() {
+                    self.send(WorkerCommand::LoadCards { ids: missing });
+                }
+                self.settle_window();
+                self.maybe_prefetch_selected();
+                self.load_what_waits();
+                return;
             }
-            if self.list.selected() != ringed {
-                self.reset_preview_payload();
-            }
-            if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
-                self.send(WorkerCommand::LoadFullPreview { id });
-            }
-            if !missing.is_empty() {
-                self.send(WorkerCommand::LoadCards { ids: missing });
-            }
-            self.settle_window();
-            self.maybe_prefetch_selected();
-            self.load_what_waits();
-            return;
         }
         self.mem_next_offset = None;
         self.readings = Readings {
@@ -1179,6 +1761,7 @@ impl ShelfState {
             .as_ref()
             .is_some_and(|s| s.0 != self.filters);
         if edited || self.readings.searched.is_none() && !self.filters.text.is_empty() {
+            self.cancel_hold_settle(tx);
             self.reset_preview_payload();
             tx.scroll_to_instant("strip", 0.0, 0.0);
             self.timings.start(Wait::Search);
@@ -1206,6 +1789,7 @@ impl ShelfState {
             tx.scroll_into_view_in("filter-scroll", self.filters.kind.label());
         }
         if transition.changed {
+            self.cancel_hold_settle(tx);
             self.reset_preview_payload();
             tx.scroll_to_instant("strip", 0.0, 0.0);
             self.timings.start(Wait::Search);
@@ -1285,11 +1869,15 @@ impl ShelfState {
                     .clamp(PREVIEW_MIN_HEIGHT, max_pane)
             }
             shelf_protocol::ItemDetails::Text(_) | shelf_protocol::ItemDetails::Code(_) => {
-                let shown = self.preview_full_text.as_deref().unwrap_or(&item.excerpt);
-                let visual_lines: usize = shown
-                    .lines()
-                    .map(|l| l.chars().count().div_ceil(PREVIEW_WRAP_CHARS).max(1))
-                    .sum();
+                let visual_lines = if self.preview_full_text.is_some() {
+                    self.preview_visual_lines.unwrap_or_else(|| {
+                        self.preview_full_text
+                            .as_deref()
+                            .map_or(0, count_visual_lines)
+                    })
+                } else {
+                    count_visual_lines(&item.excerpt)
+                };
                 let lines = visual_lines.max(1) as f32;
                 (PREVIEW_CHROME_HEIGHT + passport_pad + lines * PREVIEW_LINE_HEIGHT * scale)
                     .clamp(PREVIEW_MIN_HEIGHT, max_pane)
@@ -1300,11 +1888,13 @@ impl ShelfState {
     // Choosing one.
 
     /// Moves the selection by `delta` cards and brings the new one into view.
-    pub(crate) fn move_selection(&mut self, delta: isize, tx: &mut Tx) {
+    fn move_selection_with_repeat(&mut self, delta: isize, is_repeat: bool, tx: &mut Tx) {
         self.move_on();
         if self.list.step(delta).is_some() {
             self.timings.start(Wait::Step);
-            self.show_selected(tx);
+            self.show_selected_with_repeat(is_repeat, tx);
+        } else if !is_repeat {
+            self.cancel_hold_settle(tx);
         }
     }
 
@@ -1377,6 +1967,10 @@ impl ShelfState {
     }
 
     fn show_selected(&mut self, tx: &mut Tx) {
+        self.show_selected_with_repeat(false, tx);
+    }
+
+    fn show_selected_with_repeat(&mut self, is_repeat: bool, tx: &mut Tx) {
         self.chose = self.list.selected().is_some();
         self.reset_preview_payload();
         if let Some(id) = self.list.selected() {
@@ -1386,10 +1980,18 @@ impl ShelfState {
                 "strip"
             };
             tx.scroll_into_view_in(target, id.to_string());
-            self.maybe_prefetch_selected();
-            if self.preview_open {
-                self.send(WorkerCommand::LoadFullPreview { id });
+            let preview_complete = self.preview_open && self.restore_preview_from_cache(id);
+            if is_repeat {
+                self.schedule_hold_settle(tx);
+            } else {
+                self.cancel_hold_settle(tx);
+                self.maybe_prefetch_selected();
+                if self.preview_open && !preview_complete {
+                    self.send(WorkerCommand::LoadFullPreview { id });
+                }
             }
+        } else {
+            self.cancel_hold_settle(tx);
         }
     }
 
@@ -1397,21 +1999,36 @@ impl ShelfState {
         if !self.is_open() {
             return;
         }
-        let Some(id) = self.list.selected() else {
+        let Some(selected_idx) = self.list.selected_index() else {
             return;
         };
-        if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
-            return;
+        if let Some(id) = self.list.selected()
+            && self.can_prefetch(id, false)
+        {
+            self.prefetch_in_flight.insert(id);
+            self.send(WorkerCommand::PrefetchContent { id });
+        }
+        if self.prefetch_in_flight.len() < 2
+            && let Some(next_idx) = selected_idx.checked_add(1)
+            && let Some(next_id) = self.list.slots().get(next_idx).map(|s| s.id)
+            && self.can_prefetch(next_id, true)
+        {
+            self.prefetch_in_flight.insert(next_id);
+            self.send(WorkerCommand::PrefetchContent { id: next_id });
+        }
+    }
+
+    fn can_prefetch(&self, id: ItemId, require_loaded: bool) -> bool {
+        if self.prefetched.contains(id) || self.prefetch_in_flight.contains(&id) {
+            return false;
         }
         if !matches!(self.whereabouts(id), Whereabouts::Here) {
-            return;
+            return false;
         }
-        if let Some(card) = self.list.card(id)
-            && card.estimated_bytes > MAX_PREFETCH_BYTES
-        {
-            return;
+        match self.list.card(id) {
+            Some(card) => card.estimated_bytes <= MAX_PREFETCH_BYTES,
+            None => !require_loaded,
         }
-        self.send(WorkerCommand::PrefetchContent { id });
     }
 
     /// A click selects a card, and a click on the selected one pastes it.
@@ -1441,6 +2058,7 @@ impl ShelfState {
         if tx.key_repeat() {
             return true;
         }
+        self.cancel_hold_settle(tx);
         self.search_if_edited(tx);
         let seen = self.seen();
         let numbered = |at: usize| match &self.numbered {
@@ -1572,11 +2190,8 @@ impl ShelfState {
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         self.dismiss_notice(tx);
         self.timings.start(Wait::Paste);
-        // Zero-hop fast path: paste straight from the single-slot speculative RAM prefetch cache.
-        if !plain_only
-            && self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id)
-            && let Some((_, items)) = self.prefetched.take()
-        {
+        // Zero-hop fast path: paste straight from the multi-slot speculative RAM prefetch cache.
+        if !plain_only && let Some(items) = self.prefetched.get_cloned(id) {
             self.apply_paste_content(id, Ok(items), tx);
             return;
         }
@@ -1622,24 +2237,23 @@ impl ShelfState {
             false => Err(WhyNot::Refused),
         });
         if let Err(why) = put {
+            self.timings.cancel(Wait::Paste);
             return self.say(Notice::NotDone(Purpose::Paste, why));
         }
         let target = self.previous_app_pid;
-        // Defer rewind/search/trim until after `press_paste()` runs to avoid SQLite contention.
-        self.hide_panel(tx, true);
+        self.hide_panel(tx, CloseReason::Paste);
         if let Some(pid) = target
             && self.desktop.front_pid() != Some(pid)
         {
             self.desktop.activate(pid);
         }
+        let started_ms = self.clock.now_unix_ms();
         self.paste = Some(Paste::Leaving {
             id,
             target,
-            checks_left: PASTE_CHECKS,
-            deadline_ms: self
-                .clock
-                .now_unix_ms()
-                .saturating_add(u64::from(PASTE_CHECKS) * PASTE_CHECK_MS),
+            checks_left: PASTE_CHECKS_CAP,
+            started_ms,
+            deadline_ms: started_ms.saturating_add(PASTE_DEADLINE_MS),
             may_press_keys: self.desktop.may_press_keys(),
         });
         self.finish_paste(false, tx);
@@ -1654,6 +2268,7 @@ impl ShelfState {
             id,
             target,
             checks_left,
+            started_ms,
             deadline_ms,
             may_press_keys,
         }) = self.paste
@@ -1680,29 +2295,38 @@ impl ShelfState {
                     self.record_paste(id, target);
                 }
                 Some(PasteOutcome::PastedDuringSecureInput) => {
+                    self.timings.end(Wait::Paste);
                     self.record_paste(id, target);
                     self.tell(Notice::SecureInput, tx);
                 }
                 // The Linux backend has already said this with a desktop notification.
-                Some(PasteOutcome::CopiedOnlyNoAccessibility) if cfg!(target_os = "linux") => {}
+                Some(PasteOutcome::CopiedOnlyNoAccessibility) if cfg!(target_os = "linux") => {
+                    self.timings.cancel(Wait::Paste);
+                }
                 Some(PasteOutcome::CopiedOnlyNoAccessibility) | None => {
+                    self.timings.cancel(Wait::Paste);
                     self.tell(Notice::MayNotPressKeys, tx);
                 }
             }
-            self.run_post_paste_cleanup(tx);
         } else if checks_left == 0 || self.clock.now_unix_ms() >= deadline_ms {
             self.paste = None;
+            self.timings.cancel(Wait::Paste);
             self.tell(Notice::PasteYourself, tx);
-            self.run_post_paste_cleanup(tx);
         } else {
+            let now_ms = self.clock.now_unix_ms();
+            let delay_ms = paste_poll_delay_ms(
+                now_ms.saturating_sub(started_ms),
+                deadline_ms.saturating_sub(now_ms),
+            );
             self.paste = Some(Paste::Leaving {
                 id,
                 target,
                 checks_left: checks_left - 1,
+                started_ms,
                 deadline_ms,
                 may_press_keys,
             });
-            self.start_timer(Timer::PasteCheck, PASTE_CHECK_MS);
+            self.start_timer(Timer::PasteCheck, delay_ms);
         }
     }
 
@@ -1922,6 +2546,7 @@ impl ShelfState {
         match state {
             FetchState::Done => {
                 self.fetches.remove(&id);
+                self.invalidate_item_caches(id);
                 self.list.edit_card(id, |card| card.away = None);
                 self.read_afresh();
                 self.on_arrival(id, tx);
@@ -1998,7 +2623,7 @@ impl ShelfState {
     // Keeping and deleting.
 
     fn set_saved(&mut self, id: ItemId, saved: bool) {
-        self.card_cache.remove(id);
+        self.invalidate_item_render_and_preview(id);
         self.list.edit_card(id, |card| card.is_saved = saved);
         self.list.hold(id);
         self.change(WorkerCommand::ToggleSaved { id, saved });
@@ -2006,10 +2631,7 @@ impl ShelfState {
 
     /// Takes a clip away, with ten seconds to change your mind.
     pub(crate) fn delete(&mut self, id: ItemId, tx: &mut Tx) {
-        self.card_cache.remove(id);
-        if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
-            self.prefetched = None;
-        }
+        self.invalidate_item_caches(id);
         // Pressed just before, when this clip had the ring.
         let ringed = Some(id);
         let sooner = |w: &mut (Act, Aim)| w.1 == Aim::Newest { ringed };
@@ -2234,7 +2856,7 @@ impl ShelfState {
                 self.wait_for_keyboard(KEYBOARD_BACK_WITHIN_MS);
             }
             (Panel::Open, false) => {
-                self.hide_shelf(tx);
+                self.hide_panel(tx, CloseReason::External);
                 self.panel = Panel::Closed;
             }
             (Panel::Closing, false) => {
@@ -2264,7 +2886,7 @@ impl ShelfState {
             return;
         }
         if self.keyboard_asks == 0 {
-            self.hide_shelf(tx);
+            self.hide_panel(tx, CloseReason::External);
             return;
         }
         trace_lifecycle("asking for the keyboard again");
@@ -2275,25 +2897,32 @@ impl ShelfState {
         self.wait_for_keyboard(KEYBOARD_COMES_WITHIN_MS);
     }
 
-    /// Shows the shelf on the active display. Search, filter and selection were reset when it was
-    /// last hidden, so the first frame is already the right one.
+    /// Shows the shelf on the active display. Panel reveal and focus happen first; metadata,
+    /// keyboard watches and any needed search follow.
     fn show_shelf(&mut self, activation_token: Option<String>, tx: &mut Tx) {
+        self.timings.start(Wait::Open);
+        self.idle_evict_at_ms = None;
+        tx.cancel_wake(IDLE_EVICT_WAKE_KEY);
+        self.cancel_hold_settle(tx);
+        if let Some(budget) = self.saved_gpu_budget.take() {
+            ImageCache::set_gpu_budget(Some(budget));
+        }
         let now_ms = self.clock.now_unix_ms();
         trace_lifecycle(&format!(
             "show_shelf (has_token={})",
             activation_token.as_deref().is_some_and(|t| !t.is_empty())
         ));
-        if self.post_paste_cleanup {
-            self.run_post_paste_cleanup(tx);
-        }
-        self.timings.start(Wait::Open);
         self.previous_app_pid = self.desktop.front_pid();
-        self.invoked_app_name = self
-            .previous_app_pid
-            .and_then(|pid| self.desktop.app_identity_for_pid(pid).map(|(_, name)| name));
-        self.last_caret_bounds = self
-            .previous_app_pid
-            .and_then(|pid| self.desktop.focused_caret_bounds(pid));
+        if self.pending_reset {
+            self.run_lightweight_reset(tx);
+        }
+        // Only query focused caret bounds in Stack mode where it positions the panel.
+        self.last_caret_bounds = match self.view_mode {
+            ViewMode::Stack => self
+                .previous_app_pid
+                .and_then(|pid| self.desktop.focused_caret_bounds(pid)),
+            ViewMode::Strip | ViewMode::River => None,
+        };
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
         self.panel = Panel::Waiting;
@@ -2319,10 +2948,14 @@ impl ShelfState {
                 None => handle.open(),
             }
         }
+        tx.focus("search-input", false);
+
+        self.invoked_app_name = self
+            .previous_app_pid
+            .and_then(|pid| self.desktop.app_identity_for_pid(pid).map(|(_, name)| name));
         self.expect_keyboard();
         let sees_keys = self.desktop.watch_keys(true);
         self.commands.watch(sees_keys);
-        tx.focus("search-input", false);
         // Zero-work open: skip redundant search when the list is already warm and clean.
         if self.shown.is_none() || self.dirty_while_hidden {
             self.start_search();
@@ -2340,17 +2973,38 @@ impl ShelfState {
     }
 
     /// Hides the panel (never calling `[NSApp hide:]` so `.accessory()` + `nonactivating_panel` can
-    /// always reveal cleanly) and gets the next open ready.
+    /// always reveal cleanly) and restores focus to the previous app.
     pub(crate) fn hide_shelf(&mut self, tx: &mut Tx) {
-        self.hide_panel(tx, false);
+        self.hide_panel(tx, CloseReason::User);
     }
 
-    fn hide_panel(&mut self, tx: &mut Tx, defer_cleanup: bool) {
+    fn hide_panel(&mut self, tx: &mut Tx, reason: CloseReason) {
         trace_lifecycle("hide_shelf");
+        let was_open = self.is_open();
+        if was_open {
+            self.timings.start(Wait::Close);
+            self.timings.cancel(Wait::Open);
+            self.timings.cancel(Wait::Step);
+        }
+        if reason != CloseReason::Paste {
+            self.timings.cancel(Wait::Paste);
+        }
         self.panel = match self.panel {
             Panel::Open => Panel::Closing,
             _ => Panel::Closed,
         };
+        if let Some(ref handle) = self.app_handle {
+            handle.hide();
+        }
+        if reason == CloseReason::User
+            && let Some(pid) = self.previous_app_pid
+        {
+            self.desktop.activate(pid);
+        }
+        if was_open {
+            self.timings.end(Wait::Close);
+        }
+
         self.closing = None;
         self.commands.see(self.desktop.key_moves());
         self.commands.watch(false);
@@ -2361,43 +3015,103 @@ impl ShelfState {
         }
         self.paste = None;
         self.paste_on_arrival = None;
-        self.prefetched = None;
+        self.cancel_hold_settle(tx);
+        self.prefetched.clear();
+        self.prefetch_in_flight.clear();
         // What was so then may not be when it is next asked for.
         self.fetches.retain(|_, state| !has_failed(state));
-        self.close_preview();
+        self.clear_preview_state();
         self.settings_open = false;
         self.take_notice_down();
-        if let Some(ref handle) = self.app_handle {
-            handle.hide();
-        }
-        if defer_cleanup {
-            self.post_paste_cleanup = true;
-            return;
-        }
-        self.reset_and_cleanup(tx);
-    }
 
-    fn run_post_paste_cleanup(&mut self, tx: &mut Tx) {
-        if !self.post_paste_cleanup {
-            return;
-        }
-        self.post_paste_cleanup = false;
-        self.reset_and_cleanup(tx);
-    }
-
-    fn reset_and_cleanup(&mut self, tx: &mut Tx) {
+        // Cheap query/filter clear now so hidden-store mutations match against the clean view.
+        // Heavy rewind, texture eviction, GPU budget release and TrimMemory are deferred.
         let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
-        let needs_reset = had_query || self.dirty_while_hidden || self.order_changed;
-        self.order_changed = false;
+        if had_query || self.order_changed {
+            self.order_changed = false;
+            self.dirty_while_hidden = true;
+        }
+        self.filters.apply(FilterEvent::ResetAll);
+        self.search_edit = TextEdit::new("");
+        self.pending_reset = true;
+
+        self.idle_evict_at_ms = Some(self.clock.now_unix_ms().saturating_add(IDLE_EVICT_AFTER_MS));
+        tx.wake_after_key(
+            IDLE_EVICT_WAKE_KEY,
+            Duration::from_millis(IDLE_EVICT_AFTER_MS),
+        );
+    }
+
+    /// Lightweight reset run on open when `pending_reset` is still set (never trims memory).
+    fn run_lightweight_reset(&mut self, tx: &mut Tx) {
+        if !self.pending_reset {
+            return;
+        }
+        self.pending_reset = false;
+        let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
         self.filters.apply(FilterEvent::ResetAll);
         self.search_edit = TextEdit::new("");
         self.list.rewind();
         self.on_screen = 0..self.on_screen.len();
         tx.scroll_to_instant("strip", 0.0, 0.0);
-        if needs_reset {
-            self.start_search();
+        if had_query || self.order_changed {
+            self.order_changed = false;
+            self.dirty_while_hidden = true;
         }
-        self.trim_memory(false);
+    }
+
+    /// Releases decoded textures, transient caches, GPU budget and SQLite scratch pages after
+    /// the panel has remained hidden past [`IDLE_EVICT_AFTER_MS`].
+    pub(crate) fn evict_idle_caches(&mut self) {
+        if self.is_open() {
+            return;
+        }
+        self.idle_evict_at_ms = None;
+        if self.pending_reset {
+            self.pending_reset = false;
+            let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
+            self.filters.apply(FilterEvent::ResetAll);
+            self.search_edit = TextEdit::new("");
+            self.list.rewind();
+            self.on_screen = 0..self.on_screen.len();
+            if had_query {
+                self.dirty_while_hidden = true;
+            }
+        }
+        self.thumbs.keep_only(&HashSet::new());
+        self.icons.keep_only(&HashSet::new());
+        self.preview_image = None;
+        self.clear_and_shrink_derived_caches();
+        self.reset_preview_payload();
+        self.top_apps.clear();
+        self.top_apps.shrink_to_fit();
+        self.top_sites.clear();
+        self.top_sites.shrink_to_fit();
+        self.top_langs.clear();
+        self.top_langs.shrink_to_fit();
+        self.top_devices.clear();
+        self.top_devices.shrink_to_fit();
+        self.day_histogram.clear();
+        self.day_histogram.shrink_to_fit();
+        if !self.highlight_terms.is_empty() {
+            self.terms_rev = self.terms_rev.wrapping_add(1);
+        }
+        self.highlight_terms.clear();
+        self.highlight_terms.shrink_to_fit();
+        if self.shown.is_some() {
+            self.dirty_while_hidden = true;
+        }
+        if self.saved_gpu_budget.is_none()
+            && let Some(budget) = ImageCache::gpu_budget()
+        {
+            self.saved_gpu_budget = Some(budget);
+            ImageCache::set_gpu_budget(Some(GpuBudget {
+                resident: 0,
+                volatile: 0,
+            }));
+        }
+        self.send(WorkerCommand::TrimMemory);
+        // Lane 1 hook: call release_unused_heap() and unload_idle() here once exposed.
     }
 
     /// A frame of this state is on its way to the screen.
@@ -2427,11 +3141,11 @@ impl ShelfState {
     /// hooks. While hidden the first screen's pictures stay, unless memory is short.
     pub(crate) fn trim_memory(&mut self, urgent: bool) -> bool {
         if !self.is_open() {
-            let first = if urgent {
-                0
-            } else {
-                FIRST_SCREEN.max(self.on_screen.len())
-            };
+            if urgent {
+                self.evict_idle_caches();
+                return false;
+            }
+            let first = FIRST_SCREEN.max(self.on_screen.len());
             let (thumbs, icons) = self.pictures_in(0..first);
             self.thumbs.keep_only(&thumbs);
             self.icons.keep_only(&icons);
@@ -2442,12 +3156,19 @@ impl ShelfState {
 
     // Preview.
 
+    /// Clears preview state and loaded preview payload without resizing the panel.
+    fn clear_preview_state(&mut self) {
+        self.preview_open = false;
+        self.reset_preview_payload();
+    }
+
     /// Closes the quick preview and releases what it had loaded.
     pub(crate) fn close_preview(&mut self) {
         if self.preview_open {
-            self.preview_open = false;
-            self.reset_preview_payload();
-            self.place_panel();
+            self.clear_preview_state();
+            if self.is_open() {
+                self.place_panel();
+            }
         }
     }
 
@@ -2463,13 +3184,16 @@ impl ShelfState {
         self.chose = true;
         self.preview_open = true;
         self.settings_open = false;
+        let complete = self.restore_preview_from_cache(id);
         self.place_panel();
         if self.preview_needs_bytes(id)
             && matches!(self.whereabouts(id), Whereabouts::Away(away) if away.device.is_some())
         {
             self.fetch(id);
         }
-        self.send(WorkerCommand::LoadFullPreview { id });
+        if !complete {
+            self.send(WorkerCommand::LoadFullPreview { id });
+        }
     }
 
     /// A file's preview is its name, size and thumbnail, which are already here.
@@ -2485,6 +3209,192 @@ impl ShelfState {
         self.preview_image = None;
         self.preview_trail = None;
         self.preview_staleness = None;
+        self.preview_visual_lines = None;
+    }
+
+    fn invalidate_item_render_and_preview(&mut self, id: ItemId) {
+        self.card_cache.remove(id);
+        self.preview_cache.remove_id(id);
+        self.span_cache.borrow_mut().remove_id(id);
+        self.card_render_cache.borrow_mut().remove_id(id);
+        self.extra_facts_cache.borrow_mut().remove_id(id);
+    }
+
+    fn invalidate_item_caches(&mut self, id: ItemId) {
+        self.invalidate_item_render_and_preview(id);
+        self.prefetched.remove(id);
+        self.prefetch_in_flight.remove(&id);
+    }
+
+    fn clear_derived_caches(&mut self) {
+        self.card_cache.clear();
+        self.preview_cache.clear();
+        self.span_cache.borrow_mut().clear();
+        self.card_render_cache.borrow_mut().clear();
+        self.extra_facts_cache.borrow_mut().clear();
+        self.prefetched.clear();
+        self.prefetch_in_flight.clear();
+    }
+
+    fn clear_and_shrink_derived_caches(&mut self) {
+        self.card_cache.clear_and_shrink();
+        self.preview_cache.clear_and_shrink();
+        self.span_cache.borrow_mut().clear_and_shrink();
+        self.card_render_cache.borrow_mut().clear_and_shrink();
+        self.extra_facts_cache.borrow_mut().clear_and_shrink();
+        self.prefetched.clear_and_shrink();
+        self.prefetch_in_flight.clear();
+        self.prefetch_in_flight.shrink_to_fit();
+    }
+
+    fn restore_preview_from_cache(&mut self, id: ItemId) -> bool {
+        let Some(at) = self.list.position(id) else {
+            return false;
+        };
+        let recency_ms = self.list.slots()[at].recency_ms;
+        let Some(entry) = self.preview_cache.get_cloned(id, recency_ms) else {
+            return false;
+        };
+        let complete = entry.is_complete();
+        self.preview_full_text = entry.text;
+        self.preview_spans = entry.spans;
+        self.preview_image = entry.image;
+        self.preview_trail = entry.trail;
+        self.preview_staleness = entry.staleness;
+        self.preview_visual_lines = entry.visual_lines;
+        complete
+    }
+
+    fn has_complete_preview(&self, id: ItemId) -> bool {
+        let Some(at) = self.list.position(id) else {
+            return false;
+        };
+        self.preview_cache
+            .is_complete(id, self.list.slots()[at].recency_ms)
+    }
+
+    fn schedule_hold_settle(&mut self, tx: &mut Tx) {
+        self.hold_settle_at_ms = Some(self.clock.now_unix_ms().saturating_add(HOLD_SETTLE_MS));
+        tx.wake_after_key(HOLD_SETTLE_WAKE_KEY, Duration::from_millis(HOLD_SETTLE_MS));
+    }
+
+    fn cancel_hold_settle(&mut self, tx: &mut Tx) {
+        if self.hold_settle_at_ms.take().is_some() {
+            tx.cancel_wake(HOLD_SETTLE_WAKE_KEY);
+        }
+    }
+
+    fn flush_hold_settle(&mut self) -> bool {
+        if !self.is_open() {
+            self.hold_settle_at_ms = None;
+            return false;
+        }
+        self.hold_settle_at_ms = None;
+        self.maybe_prefetch_selected();
+        if self.preview_open
+            && let Some(id) = self.list.selected()
+            && !self.has_complete_preview(id)
+        {
+            self.send(WorkerCommand::LoadFullPreview { id });
+        }
+        false
+    }
+
+    /// Returns cached merged syntax + search highlight spans (or base spans directly when no
+    /// highlight terms are active).
+    #[must_use]
+    pub(crate) fn merged_spans_cached(
+        &self,
+        target: SpanTarget,
+        text: &str,
+        base: Option<&SharedSpans>,
+        mono: bool,
+        look: &Look,
+    ) -> Option<Rc<[Span]>> {
+        let base_rc =
+            base.map(|(on_dark, on_light)| Rc::clone(if look.dark { on_dark } else { on_light }));
+        if self.highlight_terms.is_empty() {
+            return base_rc;
+        }
+        let key = SpanKey {
+            target,
+            dark: look.dark,
+            terms_rev: self.terms_rev,
+        };
+        if let Some(cached) = self.span_cache.borrow_mut().get(key) {
+            return cached.or(base_rc);
+        }
+        let computed: Option<Rc<[Span]>> =
+            merged_highlight_spans(text, base, &self.highlight_terms, mono, look).map(Rc::from);
+        self.span_cache.borrow_mut().insert(key, computed.clone());
+        computed.or(base_rc)
+    }
+
+    /// Returns cached formatted card strings (`age`, `spoken`, `micro_fact`, `context_label`).
+    #[must_use]
+    pub(crate) fn card_strings_cached(
+        &self,
+        item: &CardItem,
+        recency_ms: u64,
+        away: Option<&str>,
+    ) -> CardStrings {
+        if let Some(hit) =
+            self.card_render_cache
+                .borrow_mut()
+                .get(item.id, recency_ms, self.now_ms, away)
+        {
+            return hit;
+        }
+        let age: Rc<str> = Rc::from(format_age(recency_ms, self.now_ms));
+        let spoken: Rc<str> = Rc::from(item.spoken(&age, away));
+        let micro_fact: Option<Rc<str>> = item.micro_fact(self.now_ms).map(Rc::from);
+        let context_label: Option<Rc<str>> = item.context_label().map(Rc::from);
+        let strings = CardStrings {
+            age,
+            spoken,
+            micro_fact,
+            context_label,
+        };
+        self.card_render_cache.borrow_mut().insert(
+            item.id,
+            recency_ms,
+            self.now_ms,
+            away,
+            strings.clone(),
+        );
+        strings
+    }
+
+    /// Returns cached `shelf_core::preview_extra_facts` output for the preview passport.
+    #[must_use]
+    pub(crate) fn preview_extra_facts_cached(
+        &self,
+        id: ItemId,
+        recency_ms: u64,
+        details: &shelf_protocol::ItemDetails,
+        full_text: &str,
+        has_full: bool,
+    ) -> Rc<[String]> {
+        if let Some(hit) =
+            self.extra_facts_cache
+                .borrow_mut()
+                .get(id, recency_ms, self.now_ms, has_full)
+        {
+            return hit;
+        }
+        let facts: Rc<[String]> = Rc::from(shelf_core::preview_extra_facts(
+            details,
+            full_text,
+            self.now_ms,
+        ));
+        self.extra_facts_cache.borrow_mut().insert(
+            id,
+            recency_ms,
+            self.now_ms,
+            has_full,
+            Rc::clone(&facts),
+        );
+        facts
     }
 
     pub(crate) fn toggle_settings(&mut self, tx: &mut Tx) {
@@ -2552,6 +3462,7 @@ impl ShelfState {
         // With text in the box, a modifier still moves the text caret.
         let moves = plain_key || self.search_edit.text.is_empty();
         let page = isize::try_from(self.on_screen.len().saturating_sub(2)).unwrap_or(1);
+        let is_repeat = tx.key_repeat();
         match ev.key {
             Key::Command('c') if !ev.mods.shift => {
                 // Selected text wins, in the search box and in the preview.
@@ -2567,14 +3478,22 @@ impl ShelfState {
                 let plain = ev.mods.shift;
                 self.press(Act::Paste { plain }, Pointer::Ring, tx);
             }
-            Key::Home if moves => self.move_selection(isize::MIN, tx),
-            Key::Left if moves && ev.mods.cmd => self.move_selection(isize::MIN, tx),
-            Key::End if moves => self.select_last(tx),
-            Key::Right if moves && ev.mods.cmd => self.select_last(tx),
-            Key::Left | Key::Up if moves => self.move_selection(-1, tx),
-            Key::Right | Key::Down if moves => self.move_selection(1, tx),
-            Key::PageUp => self.move_selection(-page.max(1), tx),
-            Key::PageDown => self.move_selection(page.max(1), tx),
+            Key::Home if moves => self.move_selection_with_repeat(isize::MIN, is_repeat, tx),
+            Key::Left if moves && ev.mods.cmd => {
+                self.move_selection_with_repeat(isize::MIN, is_repeat, tx);
+            }
+            Key::End if moves => {
+                self.cancel_hold_settle(tx);
+                self.select_last(tx);
+            }
+            Key::Right if moves && ev.mods.cmd => {
+                self.cancel_hold_settle(tx);
+                self.select_last(tx);
+            }
+            Key::Left | Key::Up if moves => self.move_selection_with_repeat(-1, is_repeat, tx),
+            Key::Right | Key::Down if moves => self.move_selection_with_repeat(1, is_repeat, tx),
+            Key::PageUp => self.move_selection_with_repeat(-page.max(1), is_repeat, tx),
+            Key::PageDown => self.move_selection_with_repeat(page.max(1), is_repeat, tx),
             Key::Tab => {
                 self.dispatch_filter(
                     FilterEvent::StepKind {
@@ -2610,6 +3529,7 @@ impl ShelfState {
                     && !ev.mods.cmd
                     && (self.search_edit.text.is_empty() || self.preview_open) =>
             {
+                self.cancel_hold_settle(tx);
                 self.toggle_preview();
             }
             _ => return false,

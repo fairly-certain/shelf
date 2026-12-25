@@ -2578,3 +2578,595 @@ fn desktop_caches_front_app_name_and_reads_caret_bounds() {
     assert_eq!(desktop.front_app_name().as_deref(), Some("TextEdit"));
     assert_eq!(desktop.focused_caret_bounds(EDITOR), Some(expected));
 }
+
+#[test]
+fn timings_record_close_and_paste_alongside_open_step_and_search() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.rt.state.on_drawn();
+    rig.press(Key::Right);
+    rig.rt.state.on_drawn();
+    rig.type_text("alpha");
+    rig.rt.frame(1.0 / 60.0);
+    rig.rt.state.on_drawn();
+
+    // First Escape clears the search query; second Escape closes the panel.
+    rig.press(Key::Escape);
+    assert!(rig.rt.state.is_open());
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+
+    rig.toggle();
+    rig.settle();
+    rig.press(Key::Enter);
+    rig.until("the panel has gone", |r| !r.rt.state.is_open());
+    rig.lose_focus();
+    assert_eq!(rig.desk.paste_count(), 1);
+
+    let file = rig.other.dir.path().join("timings.json");
+    rig.rt.state.save_timings();
+    rig.settle();
+    let waited: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    for key in ["open", "step", "search", "paste", "close"] {
+        let len = waited[key]
+            .as_array()
+            .unwrap_or_else(|| panic!("missing timings key {key}: {waited}"))
+            .len();
+        assert!(len >= 1, "expected >= 1 sample for {key}, got {waited}");
+    }
+}
+
+#[test]
+fn open_skips_caret_probe_in_strip_and_caches_multi_pid_identities() {
+    let expected = shelf_platform::CaretBounds {
+        x: 120.0,
+        y: 240.0,
+        width: 2.0,
+        height: 18.0,
+        source: shelf_platform::CaretSource::SelectedRange,
+    };
+
+    let fake = FakePlatform::new();
+    fake.set_caret_bounds(Some(expected));
+    let desktop = Desktop::fake(&fake);
+    let apps = [
+        (101, "com.example.one", "AppOne"),
+        (102, "com.example.two", "AppTwo"),
+        (103, "com.example.three", "AppThree"),
+    ];
+    for (pid, bundle_id, name) in apps {
+        fake.set_frontmost_app(Some(ActiveAppInfo {
+            bundle_id: bundle_id.to_owned(),
+            name: name.to_owned(),
+            pid,
+            icon_png: None,
+        }));
+        assert_eq!(
+            desktop.app_identity_for_pid(pid),
+            Some((Some(bundle_id.to_owned()), name.to_owned()))
+        );
+    }
+    // Clear frontmost app so only cached identities can answer.
+    fake.set_frontmost_app(None);
+    for (pid, bundle_id, name) in apps {
+        assert_eq!(
+            desktop.app_identity_for_pid(pid),
+            Some((Some(bundle_id.to_owned()), name.to_owned()))
+        );
+    }
+
+    let mut rig = Elsewhere::new().start();
+    rig.desk.set_caret_bounds(Some(expected));
+    assert_eq!(rig.rt.state.view_mode, crate::state::ViewMode::Strip);
+    rig.toggle();
+    rig.settle();
+    assert_eq!(rig.rt.state.last_caret_bounds, None);
+
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.toggle();
+    rig.settle();
+    assert_eq!(rig.rt.state.last_caret_bounds, Some(expected));
+}
+
+#[test]
+fn hide_idle_timer_evicts_caches_and_cancels_on_reopen() {
+    let mut other = Elsewhere::new();
+    other.copy_text("plain note about release notes");
+    other.copy_text("https://example.com/docs/shelf");
+    other.copy_text("{\"service\":\"shelf\",\"ok\":true}");
+    let newest = other.copy_text("fn main() { println!(\"hello shelf\"); }");
+    let mut rig = other.open_shelf();
+
+    rig.press(Key::Text(" ".to_owned()));
+    rig.until("preview text loaded", |r| {
+        r.rt.state.preview_full_text.is_some()
+    });
+    rig.settle();
+    assert_eq!(rig.selected(), Some(newest));
+    assert!(!rig.rt.state.top_apps.is_empty());
+
+    // First Escape closes preview; second Escape hides panel.
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.preview_open && rig.rt.state.is_open());
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+    assert!(rig.rt.state.preview_full_text.is_none());
+    assert!(!rig.rt.state.top_apps.is_empty());
+
+    // Before 9 s, idle eviction must not fire.
+    rig.other.clock.advance(4_000);
+    rig.turn();
+    assert!(!rig.rt.state.top_apps.is_empty());
+
+    // Reopening cancels the pending idle timer; preview cache is still warm.
+    rig.toggle();
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Text(" ".to_owned()),
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert!(rig.rt.state.preview_full_text.is_some());
+    rig.other.clock.advance(6_000);
+    rig.turn();
+    assert!(!rig.rt.state.top_apps.is_empty());
+
+    // Hide again and let the 9 s idle timer expire.
+    rig.press(Key::Escape);
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+    rig.other.clock.advance(9_500);
+    rig.turn();
+    assert!(rig.rt.state.preview_full_text.is_none());
+    assert!(rig.rt.state.top_apps.is_empty());
+    assert!(rig.rt.state.top_sites.is_empty());
+    assert!(rig.rt.state.top_langs.is_empty());
+    assert!(rig.rt.state.top_devices.is_empty());
+    assert!(rig.rt.state.day_histogram.is_empty());
+    assert!(rig.rt.state.highlight_terms.is_empty());
+    assert_eq!(rig.rt.state.thumbs.len(), 0);
+    assert_eq!(rig.rt.state.icons.len(), 0);
+
+    // Reopening after eviction still settles and displays all clips cleanly.
+    rig.toggle();
+    rig.settle();
+    assert_eq!(rig.order().len(), 4);
+    assert!(!rig.rt.state.top_apps.is_empty());
+    rig.press(Key::Text(" ".to_owned()));
+    rig.until("preview reloads after idle eviction", |r| {
+        r.rt.state.preview_full_text.is_some()
+    });
+}
+
+#[test]
+fn preview_cache_restores_synchronously_evicts_lru_and_invalidates_on_mutation() {
+    use std::collections::HashMap;
+
+    let mut other = Elsewhere::new();
+    let mut expected = HashMap::new();
+    for i in 0..18usize {
+        let text =
+            format!("fn clip_{i:02}() {{\n    let value = {i};\n    println!(\"{{value}}\");\n}}");
+        let id = other.copy_text(&text);
+        expected.insert(id, text);
+    }
+
+    let mut rig = other.open_shelf();
+    let order = rig.order();
+    assert_eq!(order.len(), 18);
+
+    rig.press(Key::Text(" ".to_owned()));
+    rig.until("clip 0 preview loaded", |r| {
+        r.rt.state.preview_full_text.as_deref() == Some(expected[&order[0]].as_str())
+            && r.rt.state.preview_trail.is_some()
+    });
+
+    rig.press(Key::Right);
+    rig.until("clip 1 preview loaded", |r| {
+        r.rt.state.preview_full_text.as_deref() == Some(expected[&order[1]].as_str())
+            && r.rt.state.preview_trail.is_some()
+    });
+
+    // Stepping back to clip 0 must restore cached preview text immediately without worker settle.
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Left,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.selected(), Some(order[0]));
+    assert_eq!(
+        rig.rt.state.preview_full_text.as_deref(),
+        Some(expected[&order[0]].as_str())
+    );
+
+    // Visit all remaining 17 clips so clip 0 is evicted from the 16-entry LRU cache.
+    for &id in &order[1..] {
+        rig.press(Key::Right);
+        rig.until("clip preview settled", |r| {
+            r.selected() == Some(id)
+                && r.rt.state.preview_full_text.as_deref() == Some(expected[&id].as_str())
+                && r.rt.state.preview_trail.is_some()
+        });
+    }
+
+    // Jumping back to clip 0 without awaiting worker settle must miss the evicted LRU entry.
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Home,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.selected(), Some(order[0]));
+    assert!(rig.rt.state.preview_full_text.is_none());
+
+    rig.until("clip 0 preview reloaded", |r| {
+        r.rt.state.preview_full_text.as_deref() == Some(expected[&order[0]].as_str())
+            && r.rt.state.preview_trail.is_some()
+    });
+
+    // Starring invalidates cached preview for the starred clip.
+    rig.command('s');
+    rig.rt.frame(1.0 / 60.0);
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Left,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.selected(), Some(order[0]));
+    assert!(rig.rt.state.preview_full_text.is_none());
+
+    rig.until("clip 0 preview reloaded after star", |r| {
+        r.rt.state.preview_full_text.as_deref() == Some(expected[&order[0]].as_str())
+    });
+
+    // Deleting removes the clip and never leaves stale deleted preview text on screen.
+    let deleted_id = order[0];
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Backspace,
+                mods: Mods {
+                    cmd: true,
+                    shift: true,
+                    ..Mods::default()
+                },
+            },
+            tx,
+        );
+    });
+    assert_ne!(rig.selected(), Some(deleted_id));
+    assert!(!rig.order().contains(&deleted_id));
+    assert_ne!(
+        rig.rt.state.preview_full_text.as_deref(),
+        Some(expected[&deleted_id].as_str())
+    );
+}
+
+#[test]
+fn span_and_card_render_caches_work_across_search_steps() {
+    let mut other = Elsewhere::new();
+    let n1 = other.copy_text("fn find_needle_one() { let x = \"needle\"; }");
+    let _o1 = other.copy_text("fn other_alpha() { let x = \"other\"; }");
+    let n2 = other.copy_text("fn find_needle_two() { let y = \"needle\"; }");
+    let o2 = other.copy_text("fn other_beta() { let y = \"other\"; }");
+    let n3 = other.copy_text("plain line containing needle here");
+    let o3 = other.copy_text("plain line containing other here");
+
+    let mut rig = other.open_shelf();
+    rig.type_text("needle");
+    rig.rt.frame(1.0 / 60.0);
+    assert_eq!(rig.order(), [n3, n2, n1]);
+    assert_eq!(rig.selected(), Some(n3));
+
+    rig.press(Key::Right);
+    assert_eq!(rig.selected(), Some(n2));
+    rig.rt.frame(1.0 / 60.0);
+    rig.press(Key::Right);
+    assert_eq!(rig.selected(), Some(n1));
+    rig.press(Key::Left);
+    assert_eq!(rig.selected(), Some(n2));
+    rig.rt.frame(1.0 / 60.0);
+
+    // Clear "needle" with Escape and switch to "other".
+    rig.press(Key::Escape);
+    assert!(rig.rt.state.is_open());
+    rig.rt.update(|s, tx| {
+        s.search_edit = rune::TextEdit::new("other");
+        s.search_if_edited(tx);
+    });
+    rig.rt.frame(1.0 / 60.0);
+    assert_eq!(rig.order().len(), 3);
+    assert_eq!(rig.selected(), Some(o3));
+
+    rig.press(Key::Right);
+    assert_eq!(rig.selected(), Some(o2));
+    rig.press(Key::Left);
+    assert_eq!(rig.selected(), Some(o3));
+    rig.rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn prefetch_cache_and_adaptive_paste_handoff_respects_deadline() {
+    let (other, [_alpha, bravo, charlie]) = abc();
+    let mut rig = other.open_shelf();
+    rig.settle();
+
+    // Stepping Right keeps charlie warm in the multi-slot PrefetchCache.
+    rig.press(Key::Right);
+    assert_eq!(rig.selected(), Some(bravo));
+    rig.settle();
+
+    // Zero-hop paste from PrefetchCache after stepping back to charlie.
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Left,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.selected(), Some(charlie));
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.clipboard_text(), "charlie");
+    assert!(!rig.rt.state.is_open());
+    rig.lose_focus();
+    assert_eq!(rig.desk.paste_count(), 1);
+
+    // Hiding clears prefetched payloads.
+    rig.toggle();
+    rig.settle();
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+    rig.toggle();
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Right,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.selected(), Some(bravo));
+    rig.rt.update(|s, tx| {
+        s.handle_key_capture(
+            &KeyEvent {
+                key: Key::Enter,
+                mods: Mods::default(),
+            },
+            tx,
+        );
+    });
+    assert_ne!(rig.clipboard_text(), "bravo");
+    assert!(rig.rt.state.is_open());
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+
+    // Adaptive paste handoff times out cleanly at 160 ms without sending keys to the wrong app.
+    rig.toggle();
+    rig.settle();
+    rig.desk.set_frontmost_app(Some(ActiveAppInfo {
+        bundle_id: "com.example.other".to_owned(),
+        name: "Other".to_owned(),
+        pid: EDITOR + 1,
+        icon_png: None,
+    }));
+    rig.press(Key::Enter);
+    rig.until("clip copied", |r| r.clipboard_text() == "charlie");
+    rig.lose_focus();
+    assert_eq!(rig.desk.last_activated_pid(), Some(EDITOR));
+
+    rig.other.clock.advance(100);
+    rig.turns(12);
+    assert_eq!(rig.desk.paste_count(), 1);
+    assert!(!rig.says_paste_yourself());
+
+    rig.other.clock.advance(80);
+    rig.until("paste handoff timed out", |r| r.says_paste_yourself());
+    assert_eq!(rig.desk.paste_count(), 1);
+}
+
+#[test]
+#[ignore = "prints phase-2 latency benchmarks; run with --release -- --ignored --nocapture"]
+fn phase2_latency_benchmarks() {
+    let report = |name: &str, mut samples: Vec<Duration>| {
+        samples.sort_unstable();
+        let n = samples.len();
+        let med = samples[n / 2].as_secs_f64() * 1_000_000.0;
+        let p99_idx = ((n * 99).div_ceil(100)).saturating_sub(1).min(n - 1);
+        let p99 = samples[p99_idx].as_secs_f64() * 1_000_000.0;
+        eprintln!("phase2_bench {name}: median={med:.2}us p99={p99:.2}us (n={n})");
+    };
+
+    let mut other = Elsewhere::new();
+    let rust_body: String = (0..300)
+        .map(|j| {
+            format!(
+                "pub fn dispatch_item_{j}(value: usize) -> usize {{ value.wrapping_mul({j} + 3) }}\n"
+            )
+        })
+        .collect();
+    let json_body: String = (0..360)
+        .map(|j| format!("  \"dispatch_field_{j}\": {{\"index\": {j}, \"enabled\": true}},\n"))
+        .collect();
+    let ts_body: String = (0..320)
+        .map(|j| {
+            format!("export const dispatchHandler{j} = (input: number): number => input + {j};\n")
+        })
+        .collect();
+
+    for i in 0..120usize {
+        let clip = match i % 6 {
+            0 => format!("// clip {i}\n{rust_body}"),
+            1 => format!("{{\n  \"id\": {i},\n{json_body}  \"ok\": true\n}}"),
+            2 => format!("// ts clip {i}\n{ts_body}"),
+            3 => format!(
+                "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiaWF0IjoxNzY2NTg2MDAwfQ.sig_{i}"
+            ),
+            4 => format!(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -10,3 +10,3 @@\n-let old = {i};\n+let dispatch = {i};\n 1766586000"
+            ),
+            _ => format!("https://example.com/shelf/clip/{i}?ref=dispatch"),
+        };
+        other.copy_text(&clip);
+    }
+
+    let mut rig = other.open_shelf();
+    rig.settle();
+
+    // open (30 warm toggle-open + frame iterations)
+    rig.press(Key::Escape);
+    let mut open_samples = Vec::with_capacity(30);
+    for _ in 0..30 {
+        rig.settle();
+        let t0 = real_time();
+        rig.toggle();
+        rig.rt.frame(1.0 / 60.0);
+        open_samples.push(t0.elapsed());
+        rig.press(Key::Escape);
+    }
+    report("open", open_samples);
+
+    // close (30 Escape hide_panel iterations)
+    let mut close_samples = Vec::with_capacity(30);
+    for _ in 0..30 {
+        rig.toggle();
+        rig.settle();
+        let t0 = real_time();
+        rig.press(Key::Escape);
+        close_samples.push(t0.elapsed());
+    }
+    report("close", close_samples);
+
+    // evict_idle_caches (20 direct iterations)
+    let mut evict_samples = Vec::with_capacity(20);
+    for _ in 0..20 {
+        rig.toggle();
+        rig.settle();
+        rig.press(Key::Text(" ".to_owned()));
+        rig.until("preview loaded before evict", |r| {
+            r.rt.state.preview_full_text.is_some()
+        });
+        rig.press(Key::Escape);
+        rig.press(Key::Escape);
+        let t0 = real_time();
+        rig.rt.state.evict_idle_caches();
+        evict_samples.push(t0.elapsed());
+    }
+    report("evict_idle_caches", evict_samples);
+
+    // step_strip (100 Right/Left + frame iterations with preview closed)
+    rig.toggle();
+    rig.settle();
+    let mut step_strip_samples = Vec::with_capacity(100);
+    for i in 0..100 {
+        let key = if i % 2 == 0 { Key::Right } else { Key::Left };
+        let t0 = real_time();
+        rig.press(key);
+        step_strip_samples.push(t0.elapsed());
+    }
+    report("step_strip", step_strip_samples);
+
+    // step_search (100 Right/Left + frame iterations with active search query)
+    rig.type_text("dispatch");
+    rig.rt.frame(1.0 / 60.0);
+    rig.settle();
+    let mut step_search_samples = Vec::with_capacity(100);
+    for i in 0..100 {
+        let key = if i % 2 == 0 { Key::Right } else { Key::Left };
+        let t0 = real_time();
+        rig.press(key);
+        step_search_samples.push(t0.elapsed());
+    }
+    report("step_search", step_search_samples);
+    rig.press(Key::Escape);
+    rig.settle();
+
+    // step_preview_warm (prime 16 clips with preview open, then 100 warm steps)
+    rig.press(Key::Text(" ".to_owned()));
+    rig.until("clip 0 preview loaded", |r| {
+        r.rt.state.preview_full_text.is_some() && r.rt.state.preview_trail.is_some()
+    });
+    let warm_order = rig.order();
+    for &id in &warm_order[1..16] {
+        rig.press(Key::Right);
+        rig.until("warm preview loaded", |r| {
+            r.selected() == Some(id)
+                && r.rt.state.preview_full_text.is_some()
+                && r.rt.state.preview_trail.is_some()
+        });
+    }
+    let mut pos = 15usize;
+    let mut dir = -1isize;
+    let mut step_preview_samples = Vec::with_capacity(100);
+    for _ in 0..100 {
+        if pos == 0 {
+            dir = 1;
+        } else if pos == 15 {
+            dir = -1;
+        }
+        let key = if dir > 0 { Key::Right } else { Key::Left };
+        pos = pos.saturating_add_signed(dir);
+        let t0 = real_time();
+        rig.press(key);
+        step_preview_samples.push(t0.elapsed());
+    }
+    report("step_preview_warm", step_preview_samples);
+    rig.press(Key::Escape);
+    rig.settle();
+
+    // paste_handoff (20 prefetched Enter -> paste_count increment iterations)
+    let mut paste_samples = Vec::with_capacity(20);
+    for _ in 0..20 {
+        rig.settle();
+        let before = rig.desk.paste_count();
+        let t0 = real_time();
+        rig.rt.update(|s, tx| {
+            s.handle_key_capture(
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                },
+                tx,
+            );
+        });
+        rig.lose_focus();
+        paste_samples.push(t0.elapsed());
+        assert_eq!(rig.desk.paste_count(), before + 1);
+        rig.toggle();
+    }
+    report("paste_handoff", paste_samples);
+}

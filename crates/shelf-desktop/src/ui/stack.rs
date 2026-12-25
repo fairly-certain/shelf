@@ -4,15 +4,15 @@ use rune::{El, HasPopup, InputMode, ScrollSpec, Tx, col, el, row, text_input};
 use shelf_protocol::ItemDetails;
 
 use super::card::{address_highlighted, icon_of_ref, picture, swatch};
-use super::{nothing_here, spans_for, words};
+use super::{nothing_here, words};
 use crate::menu::CardMenu;
-use crate::model::{CardItem, file_names, merged_highlight_spans};
-use crate::state::ShelfState;
+use crate::model::{CardItem, file_names};
+use crate::state::{ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
     APP_ICON, BAR_HEIGHT, CARD_GLOW_ALPHA, CARD_GLOW_HEIGHT, CARD_RADIUS, CHIP_HEIGHT,
     CONTROL_RADIUS, EDGE, HAIRLINE, INSET, Look, MICRO_GAP, NEAR, RING, RING_GAP, SEARCH_PAD, SNUG,
     STACK_CODE_LINES, STACK_EXPANDED_MAX_HEIGHT, STACK_ROW_HEIGHT, STACK_WIDTH, TEXT_FADE, TIGHT,
-    format_age, swatch_wash,
+    swatch_wash,
 };
 
 pub(super) fn view(s: &ShelfState, look: &Look) -> El {
@@ -146,11 +146,18 @@ fn stack_list(s: &ShelfState, look: &Look) -> El {
             continue;
         };
         let chosen = s.list.selected() == Some(slot.id);
-        let age = format_age(slot.recency_ms, s.now_ms);
         let row_el = if chosen {
-            expanded_row(s, at, slot.id, item, slot.spans.as_ref(), &age, look)
+            expanded_row(
+                s,
+                at,
+                slot.id,
+                slot.recency_ms,
+                item,
+                slot.spans.as_ref(),
+                look,
+            )
         } else {
-            compact_row(s, at, slot.id, item, &age, look)
+            compact_row(s, at, slot.id, slot.recency_ms, item, look)
         };
         list = list.child(row_el);
     }
@@ -161,12 +168,13 @@ fn compact_row(
     s: &ShelfState,
     at: usize,
     id: shelf_protocol::ItemId,
+    recency_ms: u64,
     item: &CardItem,
-    age: &str,
     look: &Look,
 ) -> El {
     let p = look.p;
     let away = s.whereabouts_of(item).line();
+    let strings = s.card_strings_cached(item, recency_ms, away.as_deref());
     let line_text = one_line_summary(item);
     let mut inner = row()
         .w_full()
@@ -191,11 +199,11 @@ fn compact_row(
                 .shrink()
                 .truncate(),
         )
-        .child(words(age.to_owned(), look.detail(), p.tertiary));
+        .child(words(&strings.age, look.detail(), p.tertiary));
     row()
         .key(id.to_string())
         .role("option")
-        .label(item.spoken(age, away.as_deref()))
+        .label(strings.spoken.as_ref())
         .checked(false)
         .position_in_set(at + 1, s.list.len())
         .w_full()
@@ -220,14 +228,15 @@ fn expanded_row(
     s: &ShelfState,
     at: usize,
     id: shelf_protocol::ItemId,
+    recency_ms: u64,
     item: &CardItem,
     spans: Option<&crate::model::SharedSpans>,
-    age: &str,
     look: &Look,
 ) -> El {
     let p = look.p;
     let place = s.whereabouts_of(item);
     let away = place.line();
+    let strings = s.card_strings_cached(item, recency_ms, away.as_deref());
     let glow = match &item.details {
         ItemDetails::Colour(c) => swatch_wash(c, CARD_GLOW_ALPHA),
         _ => p.selected_wash,
@@ -256,10 +265,19 @@ fn expanded_row(
         ItemDetails::Code(_) => {
             let text = first_lines(&item.excerpt, STACK_CODE_LINES);
             let mut body = words(text.as_str(), look.code(), p.text).wrap_anywhere();
-            body = match merged_highlight_spans(&text, spans, &s.highlight_terms, true, look) {
-                Some(merged) => body.spans(merged),
-                None => body.spans_shared(spans_for(spans, look.dark)),
-            };
+            if let Some(merged) = s.merged_spans_cached(
+                SpanTarget {
+                    id,
+                    recency_ms,
+                    slot: SpanSlot::StackExpanded,
+                },
+                &text,
+                spans,
+                true,
+                look,
+            ) {
+                body = body.spans_shared(merged);
+            }
             col().w_full().px(NEAR).pt(SNUG).pb(INSET).child(body)
         }
         ItemDetails::Text(meta) => {
@@ -267,15 +285,23 @@ fn expanded_row(
             let text = first_lines(&item.excerpt, STACK_CODE_LINES);
             let style = if is_mono { look.code() } else { look.body() };
             let mut body = words(text.as_str(), style, p.text).wrap_anywhere();
-            if let Some(merged) =
-                merged_highlight_spans(&text, None, &s.highlight_terms, is_mono, look)
-            {
-                body = body.spans(merged);
+            if let Some(merged) = s.merged_spans_cached(
+                SpanTarget {
+                    id,
+                    recency_ms,
+                    slot: SpanSlot::StackExpanded,
+                },
+                &text,
+                None,
+                is_mono,
+                look,
+            ) {
+                body = body.spans_shared(merged);
             }
             col().w_full().px(NEAR).pt(SNUG).pb(INSET).child(body)
         }
     };
-    let origin = match item.context_label() {
+    let origin = match strings.context_label.as_deref() {
         Some(ctx) => format!("{} · {ctx}", item.source),
         None => item.source.clone(),
     };
@@ -292,18 +318,18 @@ fn expanded_row(
                 .shrink()
                 .truncate(),
         );
-    if let Some(fact) = item.micro_fact(s.now_ms) {
+    if let Some(fact) = strings.micro_fact.as_ref() {
         footer = footer.child(words(fact, look.detail(), p.tertiary).shrink().truncate());
     }
     if item.is_saved {
         footer = footer.child(words("★", look.detail(), p.star));
     }
-    footer = footer.child(words(age.to_owned(), look.detail(), p.tertiary));
+    footer = footer.child(words(&strings.age, look.detail(), p.tertiary));
 
     col()
         .key(id.to_string())
         .role("option")
-        .label(item.spoken(age, away.as_deref()))
+        .label(strings.spoken.as_ref())
         .checked(true)
         .position_in_set(at + 1, s.list.len())
         .w_full()
