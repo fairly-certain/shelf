@@ -11,9 +11,11 @@ use shelf_core::{
 use shelf_platform::{
     ClipboardBackend, ClipboardRepresentation, PasteInjectorBackend, resolve_git_context,
 };
+use shelf_protocol::formats::is_textual_mime;
 use shelf_protocol::{
-    ClipEventKind, ClipItem, ClipTrailSummary, ContentKind, DeviceId, FileMeta, ImageMeta,
-    ItemDetails, ItemId, ItemPresence, RepresentationMeta, SourceContext,
+    ActorMeta, ClipEventKind, ClipItem, ClipProvenance, ClipTrailSummary, ContentKind, DeviceId,
+    FileMeta, ImageMeta, ItemDetails, ItemId, ItemOccurrence, ItemPresence, RepresentationMeta,
+    SourceContext, StalenessVerdict,
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SOURCE_URL_UTI, ShelfStore,
@@ -159,6 +161,10 @@ pub struct Offer {
     pub title: Option<String>,
     pub save: bool,
     pub copy: bool,
+    pub source_path: Option<PathBuf>,
+    pub in_reply_to: Option<ItemId>,
+    pub explicit_agent: bool,
+    pub is_mcp: bool,
 }
 
 /// Result of `put`. `item` carries the title and source of *this* put, even when the content was
@@ -321,6 +327,16 @@ pub struct WhyResult {
     pub source_url: Option<String>,
     pub is_saved: bool,
     pub is_local_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<ActorMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ClipProvenance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub occurrences: Vec<ItemOccurrence>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staleness_verdict: Option<StalenessVerdict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<SourceContext>,
     pub trail: ClipTrailSummary,
@@ -550,6 +566,7 @@ impl ShelfOps<'_> {
     /// The clip is stored first. If the clipboard cannot be written the result says so in
     /// `copy_error` rather than failing, because the caller must not store it again.
     pub fn put(&mut self, offer: Offer) -> Result<PutResult, CmdError> {
+        self.check_client_allowed()?;
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
             return Err(denied("agents may not add clips (Shelf settings)"));
@@ -568,6 +585,16 @@ impl ShelfOps<'_> {
             icon_png: None,
         };
         let pasteboard_items = [offer.representations];
+        let actor = crate::provenance::detect_actor(
+            &self.agent_name,
+            offer.explicit_agent,
+            offer.is_mcp,
+            Some(source.bundle_id.clone()),
+        );
+        let prov = crate::provenance::collect_provenance(
+            offer.source_path.as_deref(),
+            offer.in_reply_to,
+        );
         let outcome = ingest_clipboard_items(
             self.store,
             &pasteboard_items,
@@ -581,6 +608,8 @@ impl ShelfOps<'_> {
                 force_local_only: false,
                 bypass_privacy_policy: true,
                 defer_thumbnail: false,
+                actor: Some(actor),
+                provenance: prov,
             },
         )?;
         let IngestOutcome::Stored {
@@ -644,6 +673,7 @@ impl ShelfOps<'_> {
     /// Promotes an existing clip onto the live OS clipboard, keeping its pasteboard items apart
     /// and marking it so the watcher does not capture it again.
     pub fn copy(&mut self, target: &str, plain_only: bool) -> Result<CopyResult, CmdError> {
+        self.check_client_allowed()?;
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_read || !policy.allow_live_clipboard_write {
             return Err(denied(
@@ -675,6 +705,7 @@ impl ShelfOps<'_> {
 
     /// Sets or clears the saved mark on an item.
     pub fn set_saved(&mut self, target: &str, saved: bool) -> Result<ItemSummary, CmdError> {
+        self.check_client_allowed()?;
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
             return Err(denied("agents may not change clips (Shelf settings)"));
@@ -710,6 +741,7 @@ impl ShelfOps<'_> {
         target: &str,
         at_once: bool,
     ) -> Result<(String, Option<Unfinished>), CmdError> {
+        self.check_client_allowed()?;
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
             return Err(denied("agents may not delete clips (Shelf settings)"));
@@ -805,6 +837,20 @@ impl ShelfOps<'_> {
             .get_item_context(item.id)?
             .filter(|ctx| !ctx.is_empty());
         let trail = self.store.item_trail(item.id)?;
+        let (actor, provenance) = self.store.item_provenance(item.id)?;
+        let occurrences = self.store.item_occurrences(item.id)?;
+        let base_dir = context
+            .as_ref()
+            .and_then(|c| c.document_path.as_deref())
+            .and_then(|p| Path::new(p).parent());
+        let staleness_verdict = provenance
+            .as_ref()
+            .and_then(|p| p.source_ref.as_ref())
+            .map(|sref| crate::provenance::verify_source_ref(sref, base_dir));
+        let warnings = crate::provenance::scan_secret_warnings(
+            Some(&item.preview_text),
+            item.source_url.as_deref(),
+        );
         let staleness = collect_staleness(&item, context.as_ref());
         Ok(WhyResult {
             id: item.id.to_string(),
@@ -818,13 +864,25 @@ impl ShelfOps<'_> {
             source_url: item.source_url,
             is_saved: item.is_saved,
             is_local_only: item.is_local_only,
+            actor,
+            provenance,
+            occurrences,
+            staleness_verdict,
+            warnings,
             context,
             trail,
             staleness,
         })
     }
 
+    fn check_client_allowed(&self) -> Result<(), CmdError> {
+        self.store
+            .check_agent_client_allowed(&self.agent_name)
+            .map_err(denied)
+    }
+
     fn reading_policy(&self) -> Result<AgentPolicy, CmdError> {
+        self.check_client_allowed()?;
         let policy = self.store.load_agent_policy()?;
         if policy.allow_read {
             Ok(policy)
@@ -1168,11 +1226,7 @@ fn select_representation<'a>(
 }
 
 fn is_textual(mime: &str) -> bool {
-    mime.starts_with("text/")
-        || matches!(
-            mime,
-            "application/json" | "image/svg+xml" | "application/xml"
-        )
+    is_textual_mime(mime)
 }
 
 #[cfg(test)]

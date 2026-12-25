@@ -681,4 +681,35 @@ mod tests {
         assert!(text(&answers[4]).contains("needs type"));
         assert!(text(&answers[5]).contains("did you mean id?"));
     }
+
+    #[test]
+    fn mcp_defaults_to_24h_window_and_allows_all_history_opt_in() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops(DEFAULT_AGENT);
+        talk(&mut ops, &[call("shelf_put", &json!({"text": "old note"}))]);
+        // Advance 3 days so the first clip falls outside the default 24h window.
+        bench.clock.advance(3 * 24 * 60 * 60 * 1_000);
+        let mut ops = bench.ops(DEFAULT_AGENT);
+        talk(&mut ops, &[call("shelf_put", &json!({"text": "fresh note"}))]);
+
+        let recent = talk(&mut ops, &[call("shelf_list", &json!({}))]);
+        assert!(text(&recent[0]).contains("fresh note"));
+        assert!(!text(&recent[0]).contains("old note"));
+
+        let all = talk(&mut ops, &[call("shelf_list", &json!({"all-history": true}))]);
+        assert!(text(&all[0]).contains("fresh note"));
+        assert!(text(&all[0]).contains("old note"));
+    }
+
+    #[test]
+    fn mcp_client_revocation_blocks_calls_until_reapproved() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("revoked-agent");
+        ops.store
+            .revoke_agent_client("revoked-agent", ops.clock)
+            .unwrap();
+        let denied = talk(&mut ops, &[call("shelf_list", &json!({}))]);
+        assert_eq!(denied[0]["result"]["isError"], true);
+        assert!(text(&denied[0]).contains("revoked"));
+    }
 }
