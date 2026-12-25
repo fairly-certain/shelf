@@ -8,6 +8,7 @@ mod git;
 pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
+pub mod memory;
 pub mod traits;
 
 use thiserror::Error;
