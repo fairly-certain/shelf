@@ -27,11 +27,12 @@ pub(crate) struct Landing<'a> {
 impl<'a> Landing<'a> {
     /// Picks the files that are not already safely stored. Call it before the transaction adds rows
     /// that refer to them: only a file that a committed row relies on is known to have reached the
-    /// drive.
+    /// drive. One that has been damaged since is replaced, so copying a thing again repairs it.
     pub(crate) fn plan(conn: &Connection, files: &'a [StagedFile]) -> Result<Self, StoreError> {
         let mut wanted: Vec<&StagedFile> = Vec::new();
         for file in files {
-            let settled = file.path.exists() && is_referenced(conn, file.hash, file.role)?;
+            let settled = is_referenced(conn, file.hash, file.role)?
+                && std::fs::read(&file.path).is_ok_and(|stored| stored == file.bytes);
             if !settled && wanted.iter().all(|other| other.path != file.path) {
                 wanted.push(file);
             }

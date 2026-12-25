@@ -162,11 +162,10 @@ impl BlobStore {
 
     /// Reads and Zstd-decompresses the blob identified by `hash`.
     pub fn get_blob(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
-        let path = self.blob_path(hash);
-        if !path.exists() {
+        if !self.has_blob(hash) {
             return Ok(None);
         }
-        let compressed = fs::read(&path)?;
+        let compressed = fs::read(self.blob_path(hash))?;
         let decoded = zstd::stream::decode_all(Cursor::new(compressed))
             .map_err(|e| StoreError::Compression(e.to_string()))?;
         Ok(Some(decoded))
@@ -182,11 +181,10 @@ impl BlobStore {
         hash: ContentHash,
         max_bytes: usize,
     ) -> Result<Option<(Vec<u8>, bool)>, StoreError> {
-        let path = self.blob_path(hash);
-        if !path.exists() {
+        if !self.has_blob(hash) {
             return Ok(None);
         }
-        let file = File::open(&path)?;
+        let file = File::open(self.blob_path(hash))?;
         let decoder =
             zstd::stream::Decoder::new(file).map_err(|e| StoreError::Compression(e.to_string()))?;
         let cap = max_bytes.saturating_add(1);
@@ -205,16 +203,18 @@ impl BlobStore {
     /// Checks whether a blob exists on disk without reading or decompressing it.
     #[must_use]
     pub fn has_blob(&self, hash: ContentHash) -> bool {
-        self.blob_path(hash).exists()
+        self.has(hash, ROLE_BLOB)
     }
 
-    /// Whether the file is on disk in the folder for its role.
+    /// Whether the file is on disk in the folder for its role. An empty one holds no content: it is
+    /// what a damaged disk leaves, and its content is as gone as if there were no file.
     pub(crate) fn has(&self, hash: ContentHash, role: i64) -> bool {
-        if role == ROLE_BLOB {
-            self.has_blob(hash)
+        let path = if role == ROLE_BLOB {
+            self.blob_path(hash)
         } else {
-            self.thumb_path(hash).exists()
-        }
+            self.thumb_path(hash)
+        };
+        fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
     }
 
     /// Decodes a raster image (PNG, JPEG, WebP, GIF, TIFF, BMP) and re-encodes it as WebP with its
@@ -255,11 +255,10 @@ impl BlobStore {
 
     /// Reads raw WebP thumbnail bytes from `thumbs/` if present.
     pub fn get_thumb(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
-        let path = self.thumb_path(hash);
-        if !path.exists() {
+        if !self.has(hash, ROLE_THUMB) {
             return Ok(None);
         }
-        Ok(Some(fs::read(&path)?))
+        Ok(Some(fs::read(self.thumb_path(hash))?))
     }
 }
 

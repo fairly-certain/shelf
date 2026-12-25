@@ -426,7 +426,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::tests::{capture_local_only, erase};
+    use crate::tests::{capture, capture_local_only, erase, text};
     use crate::transfer::LEGACY_ORIGIN;
     use crate::{ContentPart, PartialAccess, ShelfStore, StoreConfig, Unavailable};
     use shelf_core::{Clock, FakeClock, ParsedQuery, classify_text, hash_bytes};
@@ -1179,6 +1179,41 @@ mod tests {
                 (20 - live as u64, None),
                 "{what}"
             );
+        }
+    }
+
+    /// What a disk that failed leaves: a file that is empty, cut short, or full of zeros.
+    #[test]
+    fn copying_something_again_repairs_its_damaged_file() {
+        let whole = "enough words to make a file of some length";
+        let hash = hash_bytes(whole.as_bytes());
+        for keep in 0..3 {
+            let dir = tempfile::tempdir().unwrap();
+            build_v4(dir.path(), 20);
+            let staged = BlobStore::open(dir.path()).unwrap();
+            let staged = staged.stage_blob(whole.as_bytes()).unwrap();
+            let damaged = match keep {
+                0 => Vec::new(),
+                1 => staged.bytes[..9].to_vec(),
+                _ => vec![0; staged.bytes.len()],
+            };
+            put(&staged.path, &damaged);
+            let conn = raw(dir.path());
+            set(&conn, 10, "representations_json", &text_rep(hash));
+            let id = id_of(&conn, 10);
+            drop(conn);
+
+            let mut store = open(dir.path());
+            let clock = FakeClock::new(1_766_586_000_000);
+            let item = store.get_item(id).unwrap().unwrap();
+            // Nothing is in an empty one, so another device is asked. The others look right until
+            // they are read.
+            let is_here = store.item_presence(&item) == ItemPresence::Here;
+            assert_eq!(is_here, keep > 0);
+            assert_eq!(store.blobs().get_blob(hash).is_ok(), keep == 0);
+            capture(&mut store, &[vec![text(whole)]], None, &clock);
+            let read = store.blobs().get_blob(hash).unwrap().unwrap();
+            assert_eq!(read, whole.as_bytes());
         }
     }
 
