@@ -19,8 +19,8 @@ use crate::menu::{Action, CardMenu};
 use crate::model::{CardItem, Row, card_width};
 use crate::notice::Notice;
 use crate::state::{Panel, ShelfState};
-use crate::theme::format_when;
-use crate::worker::Peer;
+use crate::theme::Faint;
+use crate::worker::{Peer, copied};
 
 const FIXTURE_NOW_MS: u64 = 1_766_586_000_000;
 
@@ -56,6 +56,15 @@ pub(crate) const SCENES: &[Scene] = &[
     ("page-app", |s| *s = scene_pages(Some(3))),
     ("page-elsewhere", |s| *s = scene_pages(Some(4))),
     ("page-picture", |s| *s = scene_pages(Some(5))),
+    ("marks", |s| *s = scene_marks(None)),
+    ("mark-dark", |s| *s = scene_marks(Some(0))),
+    ("mark-light", |s| *s = scene_marks(Some(1))),
+    ("addresses", |s| *s = scene_addresses(None)),
+    ("address-colour", |s| *s = scene_addresses(Some(1))),
+    ("address-arabic", |s| *s = scene_addresses(Some(2))),
+    ("address-accents", |s| *s = scene_addresses(Some(3))),
+    ("address-away", |s| *s = scene_addresses(Some(5))),
+    ("menu-page", |s| *s = scene_menu_page()),
 ];
 
 /// Puts `cards` on the strip, newest first.
@@ -65,7 +74,9 @@ fn show(state: &mut ShelfState, cards: Vec<ClipItem>) {
         .iter()
         .map(|item| {
             let mut card = CardItem::from_clip(item, None, &mut hl);
-            card.copied = format_when(wall_time(item.created_at_ms), wall_time(FIXTURE_NOW_MS));
+            let [first, last, now] =
+                [item.created_at_ms, item.updated_at_ms, FIXTURE_NOW_MS].map(wall_time);
+            card.copied = copied(first, last, now);
             Row {
                 id: item.id,
                 recency_ms: item.updated_at_ms,
@@ -108,7 +119,7 @@ fn scene_in_order(order: [usize; 7]) -> ShelfState {
     let mut state = ShelfState::headless_base();
 
     let (thumb_hash, thumb_img) = synthetic_preview_image();
-    state.thumbs.insert(thumb_hash, thumb_img);
+    state.thumbs.insert(thumb_hash, thumb_img, Faint::default());
 
     let items = [
         make_fixture_card(
@@ -367,7 +378,7 @@ fn scene_pages(previewed: Option<usize>) -> ShelfState {
     };
     let mut state = ShelfState::headless_base();
     let (thumb_hash, thumb) = synthetic_preview_image();
-    state.thumbs.insert(thumb_hash, thumb);
+    state.thumbs.insert(thumb_hash, thumb, Faint::default());
     let mut picture = make_image_card(6, FIXTURE_NOW_MS - 200 * 60_000, thumb_hash);
     picture.source_app = app(BRAVE.0, BRAVE.1);
     let clips = vec![
@@ -441,19 +452,19 @@ fn scene_pages(previewed: Option<usize>) -> ShelfState {
         (4, [245, 245, 243], [40, 40, 40]),
         (5, [20, 20, 20], [250, 250, 250]),
     ];
-    let slack = synthetic_icon([97, 31, 105], [54, 197, 240]);
+    let slack = hold(&mut state, |at| {
+        tile_with_dot(at, [97, 31, 105], [54, 197, 240])
+    });
     for (at, tile, mark) in icons {
-        let icon = synthetic_icon(tile, mark);
+        let icon = hold(&mut state, |at| tile_with_dot(at, tile, mark));
         let id = state.list.slots()[at].id;
         state.list.edit_card(id, |card| {
             if let Some(page) = &mut card.page {
-                page.icon = Some(icon.0);
+                page.icon = Some(icon);
             }
-            card.icon_hash = Some(slack.0);
+            card.icon_hash = Some(slack);
         });
-        state.icons.insert(icon.0, icon.1);
     }
-    state.icons.insert(slack.0, slack.1);
     for at in 0..state.list.len() {
         let id = state.list.slots()[at].id;
         let machine = if at == 4 { "MacBook" } else { "this computer" };
@@ -461,9 +472,112 @@ fn scene_pages(previewed: Option<usize>) -> ShelfState {
         state.list.edit_card(id, |card| card.machine = machine);
     }
     state.total_active = 23_095;
-    if let Some(at) = previewed {
+    preview_at(&mut state, previewed);
+    state
+}
+
+/// Icons that would vanish on one card or the other, beside some that would not.
+#[must_use]
+fn scene_marks(previewed: Option<usize>) -> ShelfState {
+    let said = [
+        ("A black mark", "https://github.com/a/b"),
+        ("A white mark", "https://x.com/a/status/1"),
+        ("A dark green mark", "https://gov.ie/a"),
+        ("A yellow mark", "https://yellowpages.example/a"),
+        ("A black tile", "https://uber.com/a"),
+        ("A white tile", "https://notion.so/a"),
+    ];
+    let mut state = scene_from_pages(&said);
+    let icons = [
+        hold(&mut state, |at| mark_alone(at, [0x1F, 0x23, 0x28])),
+        hold(&mut state, |at| mark_alone(at, [255, 255, 255])),
+        hold(&mut state, |at| mark_alone(at, [0, 0x4D, 0x44])),
+        hold(&mut state, |at| mark_alone(at, [0xFF, 0xD5, 0])),
+        hold(&mut state, |at| tile_with_dot(at, [10; 3], [255; 3])),
+        hold(&mut state, |at| tile_with_dot(at, [255; 3], [10; 3])),
+    ];
+    for (at, icon) in icons.into_iter().enumerate() {
+        let id = state.list.slots()[at].id;
+        state.list.edit_card(id, |card| {
+            if let Some(page) = &mut card.page {
+                page.icon = Some(icon);
+            }
+        });
+    }
+    preview_at(&mut state, previewed);
+    state
+}
+
+/// Addresses that are hard to write: long ones on narrow cards, other scripts, and a clip whose
+/// content is on another machine.
+#[must_use]
+fn scene_addresses(previewed: Option<usize>) -> ShelfState {
+    let said = [
+        ("OK", "https://console.cloud.engineering.example.com/a/b"),
+        ("#2563EB", "https://tailwindcss.com/docs/colors"),
+        (
+            "حافظة",
+            "https://ar.wikipedia.org/%D8%AD%D8%A7%D9%81%D8%B8%D8%A9/%D9%85%D9%82%D8%A7%D9%84",
+        ),
+        ("Fáilte", "https://xn--filte-xqa.ie/nuacht"),
+        (
+            "192.168.1.20",
+            "http://192.168.1.5:8123/lovelace/default_view",
+        ),
+        ("Away from here", "https://docs.rs/url/latest/url"),
+    ];
+    let mut state = scene_from_pages(&said);
+    let id = state.list.slots()[5].id;
+    state.list.edit_card(id, |card| {
+        let device = "Reception iMac";
+        card.machine = Some(device.to_owned());
+        card.away = Some(Away {
+            device: Some(device.to_owned()),
+            missing_bytes: 42 * MB,
+        });
+    });
+    preview_at(&mut state, previewed);
+    state
+}
+
+/// Clips copied in a browser on this machine, seven minutes apart: what was copied, and where.
+fn scene_from_pages(said: &[(&str, &str)]) -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    let clips = (1..).zip(said).map(|(seq, (text, address))| {
+        let at = FIXTURE_NOW_MS - u64::from(seq) * 7 * 60_000;
+        let app = app("com.google.Chrome", "Google Chrome");
+        let mut clip = make_fixture_card(seq, at, text, app, false);
+        clip.source_url = Some((*address).to_owned());
+        clip
+    });
+    show(&mut state, clips.collect());
+    for at in 0..state.list.len() {
+        let id = state.list.slots()[at].id;
+        let machine = Some("this computer".to_owned());
+        state.list.edit_card(id, |card| card.machine = machine);
+    }
+    state.total_active = 23_095;
+    state
+}
+
+fn preview_at(state: &mut ShelfState, place: Option<usize>) {
+    if let Some(at) = place {
         state.list.select_index(at);
         state.preview_open = true;
+    }
+}
+
+/// The longest menu there is, on a clip from a page.
+#[must_use]
+fn scene_menu_page() -> ShelfState {
+    let mut state = scene_pages(None);
+    if let Some(card) = state.list.selected_card() {
+        let mut card = card.as_ref().clone();
+        card.plain_differs = true;
+        let mut menu = CardMenu::new(&card, Whereabouts::Here);
+        menu.drawn_at = Some((160.0, 110.0));
+        menu.lit = Some(0);
+        state.menu = Some(menu);
     }
     state
 }
@@ -655,19 +769,35 @@ fn make_image_card(seq: u8, ts: u64, thumb_hash: ContentHash) -> ClipItem {
 }
 
 /// A round mark on a tile, as many sites have.
-fn synthetic_icon(tile: [u8; 3], mark: [u8; 3]) -> (ContentHash, Image) {
+/// Puts an icon in `state`, drawn by giving each dot its colour by how far it is from the middle.
+fn hold(state: &mut ShelfState, dot: impl Fn((f32, f32)) -> [u8; 4]) -> ContentHash {
     const SIDE: u32 = 32;
-    let rgba: Vec<u8> = (0..SIDE * SIDE)
-        .flat_map(|at| {
-            let from_middle = |v: u32| (v as f32 + 0.5 - SIDE as f32 / 2.0).powi(2);
-            let is_mark = from_middle(at % SIDE) + from_middle(at / SIDE) < 90.0;
-            let [r, g, b] = if is_mark { mark } else { tile };
-            [r, g, b, 255]
-        })
+    let from_middle = |v: u32| v as f32 + 0.5 - SIDE as f32 / 2.0;
+    let dots: Vec<[u8; 4]> = (0..SIDE * SIDE)
+        .map(|at| dot((from_middle(at % SIDE), from_middle(at / SIDE))))
         .collect();
-    let cache = rune::ImageCache::new(Arc::new(|| {}));
+    let rgba = dots.concat();
     let hash = hash_bytes(&rgba);
-    (hash, cache.rgba(SIDE, SIDE, Arc::<[u8]>::from(rgba)))
+    let cache = rune::ImageCache::new(Arc::new(|| {}));
+    let icon = cache.rgba(SIDE, SIDE, Arc::<[u8]>::from(rgba));
+    state.icons.insert(hash, icon, Faint::of(&dots));
+    hash
+}
+
+fn is_within((x, y): (f32, f32), radius: f32) -> bool {
+    x * x + y * y < radius * radius
+}
+
+/// An icon that fills its square.
+fn tile_with_dot(at: (f32, f32), tile: [u8; 3], mark: [u8; 3]) -> [u8; 4] {
+    let [r, g, b] = if is_within(at, 9.5) { mark } else { tile };
+    [r, g, b, 255]
+}
+
+/// An icon with nothing around it: a ring, a little open at the bottom.
+fn mark_alone(at: (f32, f32), [r, g, b]: [u8; 3]) -> [u8; 4] {
+    let is_ink = is_within(at, 15.5) && !is_within((at.0, at.1 - 5.0), 8.0);
+    [r, g, b, if is_ink { 255 } else { 0 }]
 }
 
 fn synthetic_preview_image() -> (ContentHash, Image) {

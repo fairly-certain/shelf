@@ -52,6 +52,8 @@ pub(crate) const SETTING_HEIGHT: f32 = 40.0;
 pub(crate) const MENU_WIDTH: f32 = 230.0;
 pub(crate) const APP_ICON: f32 = 14.0;
 pub(crate) const APP_ICON_RADIUS: f32 = 3.0;
+/// Between an icon and the edge of the tile behind it.
+pub(crate) const TILE_INSET: f32 = 2.0;
 /// The site's icon beside its address in a preview.
 pub(crate) const PAGE_ICON: f32 = 16.0;
 pub(crate) const SWITCH_WIDTH: f32 = 34.0;
@@ -65,7 +67,8 @@ pub(crate) const STRIP_FADE: f32 = 24.0;
 pub(crate) const AWAY_DIM: f32 = 0.35;
 
 // Card widths follow content between these.
-pub(crate) const CARD_MIN_WIDTH: f32 = 164.0;
+/// Room for a site's name with its icon and age.
+pub(crate) const CARD_MIN_WIDTH: f32 = 200.0;
 pub(crate) const CARD_READING_WIDTH: f32 = 264.0;
 pub(crate) const CARD_MAX_WIDTH: f32 = 360.0;
 /// Height of a card at the shelf's normal height, for giving pictures their shape.
@@ -73,6 +76,8 @@ pub(crate) const PICTURE_HEIGHT: f32 = 222.0;
 /// Average width of a character of body text and of code.
 pub(crate) const BODY_CHAR: f32 = 6.7;
 pub(crate) const CODE_CHAR: f32 = 7.2;
+/// The same for a site's name in the small line below a card.
+pub(crate) const DETAIL_CHAR: f32 = 5.7;
 /// A clip up to this long is set larger, at this average width.
 pub(crate) const FEW_WORDS: usize = 60;
 pub(crate) const FEW_WORDS_CHAR: f32 = 8.8;
@@ -156,11 +161,6 @@ impl Look {
     /// The first letter of a site that has no icon, on a tile as wide as `side`.
     pub(crate) fn tile_letter(&self, side: f32) -> TextStyle {
         self.style(side * 0.65, side, STRONG)
-    }
-
-    /// The site in an address.
-    pub(crate) fn site(&self) -> TextStyle {
-        self.style(13.0, 18.0, STRONG)
     }
 
     /// A colour's value on its swatch.
@@ -279,6 +279,39 @@ pub(crate) fn contrast(a: Color, b: Color) -> f32 {
     a.max(b) / a.min(b)
 }
 
+/// On which cards an icon is hard to make out. There it is drawn on a tile the colour of text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Faint {
+    on_dark: bool,
+    on_light: bool,
+}
+
+impl Faint {
+    /// From the dots of an icon: red, green, blue and opacity, in sRGB. An eighth of what there is to
+    /// see has to stand out from the card, at 3 to 1.
+    pub(crate) fn of(dots: &[[u8; 4]]) -> Self {
+        let is_faint = |dark| {
+            let card = Palette::new(dark, false, false).card;
+            let seen = dots.iter().filter(|dot| dot[3] > 127);
+            let stands_out = |dot: &&[u8; 4]| {
+                contrast(Color::srgb_u8(dot[0], dot[1], dot[2]), card) >= ICON_CONTRAST
+            };
+            seen.clone().filter(stands_out).count() * 8 < seen.count()
+        };
+        Self {
+            on_dark: is_faint(true),
+            on_light: is_faint(false),
+        }
+    }
+
+    pub(crate) const fn here(self, dark: bool) -> bool {
+        if dark { self.on_dark } else { self.on_light }
+    }
+}
+
+/// What WCAG asks of anything that is not text.
+const ICON_CONTRAST: f32 = 3.0;
+
 /// Maps a `rune-highlights` [`Token`] into a colour that reads on a card.
 #[must_use]
 pub(crate) fn syntax_color(token: Token, dark: bool) -> Option<Color> {
@@ -372,6 +405,18 @@ pub(crate) fn format_when(then: WallTime, now: WallTime) -> String {
         }
     };
     format!("{day} at {}:{:02}", then.hour, then.minute)
+}
+
+/// The same, or anything that begins with it, further on in a sentence.
+#[must_use]
+pub(crate) fn in_a_sentence(when: &str) -> String {
+    // Days and months keep their capital.
+    match when.split(' ').next() {
+        Some(first @ ("Today" | "Yesterday" | "First")) => {
+            format!("{}{}", first.to_lowercase(), &when[first.len()..])
+        }
+        _ => when.to_owned(),
+    }
 }
 
 /// Formats an integer with thousands commas (`23095` -> `"23,095"`).
@@ -515,6 +560,31 @@ mod tests {
                 assert!(contrast(ink, card) >= 4.5, "{name}, dark={dark}");
             }
         }
+    }
+
+    #[test]
+    fn every_icon_can_be_made_out_on_every_card() {
+        let shades: Vec<u8> = (0..=255).step_by(17).collect();
+        for dark in [true, false] {
+            let p = Palette::new(dark, false, false);
+            for &r in &shades {
+                for &g in &shades {
+                    for &b in &shades {
+                        let mark = [r, g, b, 255];
+                        // A mark on nothing, and dots too faint to count.
+                        let faint = Faint::of(&[mark, [0, 0, 0, 0], [255, 255, 255, 90]]);
+                        let behind = if faint.here(dark) { p.text } else { p.card };
+                        let got = contrast(Color::srgb_u8(r, g, b), behind);
+                        assert!(got >= 3.0, "{mark:?} is {got:.2} to 1, dark={dark}");
+                    }
+                }
+            }
+            assert!(contrast(p.text, p.card) >= 3.0, "the tile itself");
+        }
+        // A picture that carries its own ground is left as it is.
+        let mut solid = vec![[43, 45, 48, 255]; 80];
+        solid.extend([[250, 250, 250, 255]; 20]);
+        assert_eq!(Faint::of(&solid), Faint::default());
     }
 
     #[test]

@@ -6,9 +6,12 @@ use std::sync::Arc;
 use rune::{Image, ImageCache};
 use shelf_protocol::ContentHash;
 
+use crate::theme::Faint;
+
 #[derive(Debug)]
 struct Held {
     image: Image,
+    faint: Faint,
     shown_at: u64,
 }
 
@@ -39,6 +42,11 @@ impl Pictures {
         self.held.get(&hash).map(|h| &h.image)
     }
 
+    /// An icon, and on which cards it needs something behind it.
+    pub(crate) fn icon(&self, hash: ContentHash) -> Option<(&Image, Faint)> {
+        self.held.get(&hash).map(|h| (&h.image, h.faint))
+    }
+
     /// Marks `on_screen` as in use and returns the ones that still need loading.
     pub(crate) fn want(
         &mut self,
@@ -61,20 +69,27 @@ impl Pictures {
         &mut self,
         cache: &ImageCache,
         hash: ContentHash,
-        bytes: Option<Arc<[u8]>>,
+        picture: Option<(Arc<[u8]>, Faint)>,
     ) {
         self.asked.remove(&hash);
-        match bytes {
-            Some(bytes) => self.insert(hash, cache.load(bytes)),
+        match picture {
+            Some((bytes, faint)) => self.insert(hash, cache.load(bytes), faint),
             None => {
                 self.absent.insert(hash);
             }
         }
     }
 
-    pub(crate) fn insert(&mut self, hash: ContentHash, image: Image) {
+    pub(crate) fn insert(&mut self, hash: ContentHash, image: Image, faint: Faint) {
         let shown_at = self.now;
-        self.held.insert(hash, Held { image, shown_at });
+        self.held.insert(
+            hash,
+            Held {
+                image,
+                faint,
+                shown_at,
+            },
+        );
         while self.held.len() > self.capacity {
             let oldest = self
                 .held
@@ -115,17 +130,17 @@ mod tests {
         let mut p = Pictures::new(3);
         for hash in &h[..3] {
             assert_eq!(p.want([*hash]), [*hash]);
-            p.insert(*hash, px(&cache));
+            p.insert(*hash, px(&cache), Faint::default());
         }
         assert!(p.want([h[0]]).is_empty(), "already held");
         p.want([h[3]]);
-        p.insert(h[3], px(&cache));
+        p.insert(h[3], px(&cache), Faint::default());
         assert!(p.get(h[1]).is_none(), "1 was shown longest ago");
         assert!(p.get(h[0]).is_some() && p.get(h[2]).is_some());
 
         p.want(h.iter().copied());
         for hash in &h {
-            p.insert(*hash, px(&cache));
+            p.insert(*hash, px(&cache), Faint::default());
         }
         assert_eq!(p.len(), 5, "all five are on screen");
     }

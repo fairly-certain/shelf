@@ -14,7 +14,7 @@ use crate::away::Away;
 use crate::theme::{
     BODY_CHAR, CARD_LINES, CARD_MAX_WIDTH, CARD_MIN_WIDTH, CARD_READING_WIDTH, CARD_TEXT_CHARS,
     CARD_TEXT_LINES, CODE_CHAR, CardWidth, FEW_WORDS, FEW_WORDS_CHAR, INSET, PICTURE_HEIGHT,
-    format_bytes, format_count, syntax_color,
+    format_bytes, format_count, in_a_sentence, syntax_color,
 };
 
 /// Top-bar filter chips.
@@ -134,11 +134,36 @@ impl CodeSpans {
 /// The web page a clip was copied from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CardPage {
-    /// `github.com`
+    /// What its icon is kept under: `xn--filte-xqa.ie`
     pub(crate) site: String,
+    /// The same as people write it: `fáilte.ie`
+    pub(crate) name: String,
     /// `/fairly-certain/rune`, or nothing for a front page.
     pub(crate) path: String,
     pub(crate) icon: Option<ContentHash>,
+}
+
+impl CardPage {
+    /// The name in about `letters` letters. The end says whose site it is, so whole parts go from the
+    /// front: `…example.com`.
+    pub(crate) fn short_name(&self, letters: usize) -> String {
+        let parts: Vec<&str> = self.name.split('.').collect();
+        // `example.com`, `example.co.uk`, or a whole address in numbers.
+        let own = match parts[..] {
+            [.., last] if last.starts_with(|c: char| c.is_ascii_digit()) => parts.len(),
+            [.., second, last] if second.len() <= 3 && last.len() == 2 => 3,
+            _ => 2,
+        };
+        let count = |name: &str| name.chars().count();
+        if count(&self.name) <= letters || parts.len() <= own {
+            return self.name.clone();
+        }
+        let rest = (1..=parts.len() - own)
+            .map(|from| parts[from..].join("."))
+            .find(|rest| count(rest) < letters);
+        let rest = rest.unwrap_or_else(|| parts[parts.len() - own..].join("."));
+        format!("…{rest}")
+    }
 }
 
 /// What a card draws. Built on the worker so highlighting never runs on the main thread.
@@ -208,6 +233,7 @@ impl CardItem {
                 .is_some_and(|(page, app)| page.is_app(&app.name)),
             page: page.map(|page| CardPage {
                 site: page.site().to_owned(),
+                name: page.name(),
                 path: page.path(),
                 icon: None,
             }),
@@ -236,6 +262,29 @@ impl CardItem {
         self.page.as_ref().filter(|_| !self.is_site_app)
     }
 
+    /// Everything known about where the clip came from, in one go for a screen reader. `away` is where
+    /// its content is, when that is not here.
+    pub(crate) fn passport(&self, away: Option<&str>) -> String {
+        let page = self.page.as_ref();
+        let mut said = match page {
+            Some(page) => format!("Copied from {}{} in {}", page.name, page.path, self.source),
+            None => format!("Copied from {}", self.source),
+        };
+        if let Some(machine) = self.machine.as_ref().filter(|_| away.is_none()) {
+            said.push_str(&format!(" on {machine}"));
+        }
+        if !self.copied.is_empty() {
+            said.push_str(&format!(", {}", in_a_sentence(&self.copied)));
+        }
+        let known = facts(&self.details).join(", ");
+        for more in [known.as_str(), away.unwrap_or_default()] {
+            if !more.is_empty() {
+                said.push_str(&format!(". {more}"));
+            }
+        }
+        said
+    }
+
     /// One sentence for a screen reader: the content first, then what it is and where it is from.
     pub(crate) fn spoken(&self, age: &str, away: Option<&str>) -> String {
         let content = match &self.details {
@@ -259,7 +308,7 @@ impl CardItem {
         } else {
             format!("{age} ago")
         };
-        let source = self.named_page().map_or(&self.source, |page| &page.site);
+        let source = self.named_page().map_or(&self.source, |page| &page.name);
         let mut said = format!("{content}. {kind} from {source}, {when}");
         if self.is_saved {
             said.push_str(", starred");
@@ -534,6 +583,28 @@ mod tests {
         assert_eq!(folder_of("/Users/ana/Desktop/a.pdf"), "~/Desktop");
         assert_eq!(folder_of("/home/ana/a.pdf"), "~");
         assert_eq!(folder_of("/tmp/a/b.txt"), "/tmp/a");
+    }
+
+    #[test]
+    fn a_long_site_keeps_the_end_that_says_whose_it_is() {
+        let short = |name: &str, letters| {
+            let page = CardPage {
+                site: name.to_owned(),
+                name: name.to_owned(),
+                path: String::new(),
+                icon: None,
+            };
+            page.short_name(letters)
+        };
+        let long = "console.cloud.engineering.example.com";
+        assert_eq!(short(long, 40), long);
+        assert_eq!(short(long, 24), "…engineering.example.com");
+        assert_eq!(short(long, 23), "…example.com");
+        assert_eq!(short(long, 4), "…example.com");
+        assert_eq!(short("www2.shop.example.co.uk", 16), "…example.co.uk");
+        for whole in ["example.com", "192.168.1.5:8123", "intranet"] {
+            assert_eq!(short(whole, 3), whole);
+        }
     }
 
     #[test]

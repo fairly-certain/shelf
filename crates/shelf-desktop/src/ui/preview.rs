@@ -51,7 +51,7 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             }
         }
         ItemDetails::Colour(colour) => swatch(colour, look),
-        ItemDetails::Link(link) => reading(link_lines(link, look)),
+        ItemDetails::Link(link) => reading(link_lines(link, look), look),
         ItemDetails::File(files) => reading(
             files
                 .entries
@@ -63,6 +63,7 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
                         .selectable(true)
                 })
                 .collect(),
+            look,
         ),
         ItemDetails::Text(_) | ItemDetails::Code(_) => {
             let full = s.preview_full_text.as_deref();
@@ -88,7 +89,7 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             } else {
                 body = body.dir_by_paragraph();
             }
-            reading(vec![body])
+            reading(vec![body], look)
         }
     }
 }
@@ -100,7 +101,7 @@ fn link_lines(link: &LinkMeta, look: &Look) -> Vec<El> {
         .collect()
 }
 
-fn reading(lines: Vec<El>) -> El {
+fn reading(lines: Vec<El>, look: &Look) -> El {
     col()
         .key("preview-scroll")
         .w_full()
@@ -111,7 +112,7 @@ fn reading(lines: Vec<El>) -> El {
         .child(
             col()
                 .w_full()
-                .max_w(PREVIEW_MEASURE)
+                .max_w(look.with_text(PREVIEW_MEASURE))
                 .px(INSET)
                 .pt(INSET)
                 .gap(NEAR)
@@ -124,30 +125,53 @@ fn reading(lines: Vec<El>) -> El {
 fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     let p = look.p;
     let quiet = |said: String| words(said, look.detail(), p.secondary);
+    let away = s.whereabouts(item.id).line();
     let app = match &item.machine {
-        Some(machine) => format!("{} on {machine}", item.source),
-        None => item.source.clone(),
+        // Where the content is names the machine already.
+        Some(machine) if away.is_none() => format!("{} on {machine}", item.source),
+        _ => item.source.clone(),
     };
     let mut line = row()
         .key("preview-facts")
         .w_full()
         .px(INSET)
-        .gap(APART)
-        .child(quiet(app).shrink().truncate());
+        .flex_wrap()
+        .gaps(SNUG, APART)
+        .a11y_hidden()
+        .child(quiet(app).max_w_full().truncate());
     for fact in facts(&item.details) {
-        line = line.child(quiet(fact));
+        line = line.child(quiet(fact).max_w_full());
     }
-    if let Some(away) = s.whereabouts(item.id).line() {
-        line = line.child(words(away, look.detail(), p.text));
-    }
-    let copied = words(item.copied.as_str(), look.detail(), p.tertiary);
-    line = line.child(el().grow(1.0)).child(copied);
+    line = line.children(
+        away.as_ref()
+            .map(|away| words(away.clone(), look.detail(), p.text).max_w_full()),
+    );
+    line = line.child(words(item.copied.as_str(), look.detail(), p.tertiary).max_w_full());
 
-    let mut known = col().w_full().pt(APART).pb(INSET - HAIRLINE).gap(SNUG);
+    let mut known = col()
+        .key("preview-known")
+        .role("group")
+        .label(item.passport(away.as_deref()))
+        .w_full()
+        // No further than the text above it, so the button stays by the page it opens.
+        .max_w(look.with_text(PREVIEW_MEASURE))
+        .pt(APART)
+        .pb(INSET - HAIRLINE)
+        .gap(SNUG);
     if let Some(page) = &item.page {
         known = known.child(way_back(s, item.id, page, look));
     }
     known.child(line)
+}
+
+/// A path to draw. Its parts follow one another from left to right, whatever each is written in, which
+/// takes a mark that is not seen (U+200E) after every slash.
+fn running_one_way(path: &str) -> String {
+    if path.is_ascii() {
+        path.to_owned()
+    } else {
+        path.replace('/', "/\u{200e}")
+    }
 }
 
 /// The page, and a button that opens it.
@@ -175,15 +199,16 @@ fn way_back(s: &ShelfState, id: ItemId, page: &CardPage, look: &Look) -> El {
             row()
                 .grow(1.0)
                 .shrink()
-                // The path gives way first, down to nothing. Only then is the site cut, in the
-                // middle, because its end says whose it is.
+                .a11y_hidden()
+                // The path gives way first, down to nothing. Only then is the site cut, at the
+                // front, because its end says whose it is.
                 .child(
                     row()
                         .max_w_frac(1.0)
-                        .child(words(page.site.as_str(), look.site(), p.text).truncate_middle()),
+                        .child(words(page.name.as_str(), look.body(), p.text).truncate_head()),
                 )
                 .child(
-                    words(page.path.as_str(), look.body(), p.tertiary)
+                    words(running_one_way(&page.path), look.body(), p.tertiary)
                         .shrink()
                         .truncate_middle_options(MiddleTruncateOptions::new().path()),
                 ),

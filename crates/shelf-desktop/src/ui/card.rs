@@ -11,8 +11,9 @@ use crate::list::Slot;
 use crate::model::{CardItem, CardPage, file_names, folder_of, is_few_words};
 use crate::state::ShelfState;
 use crate::theme::{
-    APP_ICON, APP_ICON_RADIUS, AWAY_DIM, CARD_RADIUS, HAIRLINE, INSET, Look, NEAR, RING, RING_GAP,
-    SNUG, TEXT_FADE, format_age, format_bytes, swatch_fill, text_on,
+    APP_ICON, APP_ICON_RADIUS, AWAY_DIM, CARD_RADIUS, DETAIL_CHAR, Faint, HAIRLINE, INSET, Look,
+    NEAR, RING, RING_GAP, SNUG, TEXT_FADE, TILE_INSET, format_age, format_bytes, swatch_fill,
+    text_on,
 };
 
 /// Cards that ⌘1 to ⌘9 paste.
@@ -98,23 +99,32 @@ fn origin(
         );
     } else {
         let mut from = row().grow(1.0).shrink().gap(NEAR).center_y();
-        let source = if let Some(page) = item.named_page() {
-            from = from.child(site_icon(s, page, APP_ICON, look));
-            page.site.as_str()
+        let name = |name: String| words(name, look.detail(), p.secondary).shrink();
+        let mut fact = item.fact.as_deref();
+        if let Some(page) = item.named_page() {
+            let around = INSET + look.with_text(APP_ICON) + NEAR + NEAR + NEAR + INSET;
+            let room = look.card_width(item.width) - around;
+            let letters = (room / look.with_text(DETAIL_CHAR)).max(0.0) as usize;
+            let count = |text: &str| text.chars().count();
+            let letters = letters.saturating_sub(count(age) + usize::from(item.is_saved) * 2);
+            // The site matters more than the fact, which the preview says too.
+            let beside_fact = letters.saturating_sub(fact.map_or(0, |fact| count(fact) + 2));
+            let mut short = page.short_name(beside_fact);
+            if fact.is_some() && count(&short) > beside_fact {
+                fact = None;
+                short = page.short_name(letters);
+            }
+            from = from
+                .child(site_icon(s, page, APP_ICON, look))
+                .child(name(short).truncate_head());
         } else {
-            let icon = item.icon_hash.and_then(|h| s.icons.get(h));
-            from = from.children(icon.map(|icon| icon_of(icon, look.with_text(APP_ICON))));
-            item.source.as_str()
-        };
-        let name = words(source, look.detail(), p.secondary).shrink();
-        from = from.child(if item.named_page().is_some() {
-            // The end of a site's name says whose it is.
-            name.truncate_middle()
-        } else {
-            name.truncate()
-        });
-        if let Some(fact) = &item.fact {
-            from = from.child(words(fact.as_str(), look.detail(), p.tertiary));
+            let icon = item.icon_hash.and_then(|h| s.icons.icon(h));
+            from = from
+                .children(icon.map(|icon| icon_of(icon, look.with_text(APP_ICON), look)))
+                .child(name(item.source.clone()).truncate());
+        }
+        if let Some(fact) = fact {
+            from = from.child(words(fact, look.detail(), p.tertiary));
         }
         line = line.child(from);
     }
@@ -132,20 +142,32 @@ fn origin(
     })
 }
 
-fn icon_of(icon: &Image, side: f32) -> El {
-    el().size(side, side)
+/// An icon, on a tile where the card would swallow it.
+fn icon_of((icon, faint): (&Image, Faint), side: f32, look: &Look) -> El {
+    let drawn = |side: f32| {
+        el().size(side, side)
+            .radius(APP_ICON_RADIUS)
+            .pixels_fit(icon.pixels(), SurfaceFit::Fit)
+    };
+    if !faint.here(look.dark) {
+        return drawn(side);
+    }
+    row()
+        .size(side, side)
         .radius(APP_ICON_RADIUS)
-        .pixels_fit(icon.pixels(), SurfaceFit::Fit)
+        .center()
+        .fill(look.p.text)
+        .child(drawn(side - TILE_INSET - TILE_INSET))
 }
 
 /// A site's own icon, or its first letter on a quiet tile while there is none.
 pub(super) fn site_icon(s: &ShelfState, page: &CardPage, size: f32, look: &Look) -> El {
     let side = look.with_text(size);
     let held = page.icon.filter(|_| s.show_site_icons);
-    if let Some(icon) = held.and_then(|h| s.icons.get(h)) {
-        return icon_of(icon, side);
+    if let Some(icon) = held.and_then(|h| s.icons.icon(h)) {
+        return icon_of(icon, side, look);
     }
-    let letter = page.site.chars().find(|c| c.is_alphanumeric());
+    let letter = page.name.chars().find(|c| c.is_alphanumeric());
     let letter: String = letter.into_iter().flat_map(char::to_uppercase).collect();
     row()
         .size(side, side)

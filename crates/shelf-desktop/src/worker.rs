@@ -26,8 +26,8 @@ use shelf_protocol::{
 };
 use shelf_store::{
     DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor,
-    ShelfStore, SiteIcon, StoreConfig, StoreError, Unfinished, Wait, copied_from,
-    ingest_clipboard_items,
+    ShelfStore, SiteIcon, StoreConfig, StoreError, Unfinished, Wait, WallTime, copied_from,
+    dots_of, ingest_clipboard_items,
 };
 
 use shelf_sync::{PairingRequest, pending_pairings};
@@ -39,7 +39,7 @@ use crate::model::{
 use crate::notice::UNDO_WINDOW_MS;
 use crate::site_icons::{Answer, Ask, Net, SiteIcons};
 use crate::sync_bridge::SyncBridge;
-use crate::theme::format_when;
+use crate::theme::{Faint, format_when, in_a_sentence};
 
 /// How often the database is checked for outside changes when `shelf watch` owns the socket.
 const WATCH_STORE_MS: u64 = 1_000;
@@ -217,6 +217,9 @@ pub(crate) enum Content {
     Gone,
 }
 
+/// An encoded icon, and the cards it is hard to make out on.
+pub(crate) type Icon = (Arc<[u8]>, Faint);
+
 /// Responses pushed from [`ShelfWorker`] back to the UI thread.
 #[derive(Debug)]
 pub(crate) enum WorkerEvent {
@@ -237,7 +240,7 @@ pub(crate) enum WorkerEvent {
     /// Encoded pictures. `None` means the store does not have it.
     Pictures {
         thumbs: Vec<(ContentHash, Option<Arc<[u8]>>)>,
-        icons: Vec<(ContentHash, Option<Arc<[u8]>>)>,
+        icons: Vec<(ContentHash, Option<Icon>)>,
     },
     /// A site's icon has arrived.
     SiteIcon {
@@ -657,18 +660,18 @@ impl Worker {
                 self.out.send(WorkerEvent::Cards { cards, gone });
             }
             WorkerCommand::LoadPictures { thumbs, icons } => {
-                let read = |hashes: Vec<ContentHash>| {
-                    hashes
-                        .into_iter()
-                        .map(|h| {
-                            let bytes = self.store.blobs().get_thumb(h).ok().flatten();
-                            (h, bytes.map(Arc::from))
-                        })
-                        .collect()
+                let read = |h| self.store.blobs().get_thumb(h).ok().flatten();
+                let icon = |h| {
+                    let bytes = read(h)?;
+                    let faint = Faint::of(&dots_of(&bytes).unwrap_or_default());
+                    Some((Arc::from(bytes), faint))
                 };
                 self.out.send(WorkerEvent::Pictures {
-                    thumbs: read(thumbs),
-                    icons: read(icons),
+                    thumbs: thumbs
+                        .into_iter()
+                        .map(|h| (h, read(h).map(Arc::from)))
+                        .collect(),
+                    icons: icons.into_iter().map(|h| (h, icon(h))).collect(),
                 });
             }
             WorkerCommand::WantSiteIcons { ids } => {
@@ -851,9 +854,12 @@ impl Worker {
             page.icon = Some(icon);
         }
         let read = |unix_ms| self.store.local_time(unix_ms).ok();
-        if let (Some(then), Some(now)) = (read(item.created_at_ms), read(self.clock.now_unix_ms()))
-        {
-            card.copied = format_when(then, now);
+        if let (Some(first), Some(last), Some(now)) = (
+            read(item.created_at_ms),
+            read(item.updated_at_ms),
+            read(self.clock.now_unix_ms()),
+        ) {
+            card.copied = copied(first, last, now);
         }
         card.machine = self.machine(item);
         card
@@ -1193,6 +1199,17 @@ impl Worker {
             show_site_icons: self.show_site_icons,
             pairing: pending_pairings(&self.store, &self.data_dir).unwrap_or_default(),
         });
+    }
+}
+
+/// When a clip was copied. One that was used again since says so, because its card shows how long ago
+/// that was.
+pub(crate) fn copied(first: WallTime, last: WallTime, now: WallTime) -> String {
+    let when = format_when(first, now);
+    if when == format_when(last, now) {
+        when
+    } else {
+        format!("First copied {}", in_a_sentence(&when))
     }
 }
 

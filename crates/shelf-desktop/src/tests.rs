@@ -955,10 +955,34 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                     .map(|i| (&i.key, &i.role, &i.detail))
                     .collect();
                 assert!(issues.is_empty(), "{case}: {issues:?}");
+                if *name == "pages" && width > 3_000.0 {
+                    // Large text leaves a picture's card no room for its size beside its site.
+                    let size = rt.elements().iter().any(|e| {
+                        let text = e.text.as_deref();
+                        text.is_some_and(|text| text.starts_with("2880"))
+                    });
+                    assert_eq!(size, text_scale < 2.0, "{case}");
+                }
                 let too_wide = rt.overflow_warnings();
                 assert!(too_wide.is_empty(), "{case}: {too_wide:?}");
                 for e in rt.elements() {
                     assert!(!e.path.contains("#dup"), "{case}: {} twice", e.path);
+                    let (right, bottom) = (e.rect[0] + e.rect[2], e.rect[1] + e.rect[3]);
+                    if e.key.as_deref() == Some("open-page") {
+                        // Beside the page it opens, however wide the display.
+                        let text_ends = 20.0 + 860.0 * text_scale;
+                        assert!(right <= text_ends + 1.0, "{case}: at {:?}", e.rect);
+                    }
+                    if e.path.contains("preview-facts") {
+                        assert!(right <= width, "{case}: {:?} runs off", e.text);
+                        let machine_twice = *name == "address-away"
+                            && e.text.as_deref().is_some_and(|text| text.contains(" on "));
+                        assert!(!machine_twice, "{case}: {:?}", e.text);
+                    }
+                    if e.role == "menu" {
+                        let is_in = e.rect[1] >= 0.0 && bottom <= 336.0 && right <= width;
+                        assert!(is_in, "{case}: the menu is at {:?}", e.rect);
+                    }
                     if e.role != "button" && e.role != "switch" {
                         continue;
                     }
@@ -1486,6 +1510,96 @@ fn shows(rig: &Rig, words: &str) -> bool {
         .elements()
         .iter()
         .any(|el| el.text.as_deref() == Some(words))
+}
+
+#[test]
+fn a_menu_taller_than_the_window_keeps_the_entry_the_keyboard_is_on_in_view() {
+    let mut other = Elsewhere::new();
+    let formats: &[(&str, &[u8])] = &[
+        (TEXT, b"bravo"),
+        (RTF, b"{\\rtf1 bravo}"),
+        (PAGE, b"https://www.example.com/a"),
+    ];
+    other.copy(&[formats]);
+    let mut rig = other.start_with(true);
+    rig.rt.set_system_text_scale(2.0);
+    rig.toggle();
+    rig.settle();
+    rig.key(Key::ContextMenu, Mods::default());
+    rig.settle();
+    let last = rig.rt.find_by_role("menuitem", "Delete").unwrap().rect;
+    assert!(last[1] + last[3] > SIZE.1, "it all fits: {last:?}");
+    for (key, entry) in [(Key::End, "Delete"), (Key::Home, "Paste")] {
+        rig.press(key);
+        rig.settle();
+        let menu = rig.rt.find_by_role("menu", "Clip").unwrap().rect;
+        let entry = rig.rt.find_by_role("menuitem", entry).unwrap().rect;
+        assert!(menu[1] >= 0.0 && menu[1] + menu[3] <= SIZE.1, "{menu:?}");
+        let is_in = entry[1] >= menu[1] && entry[1] + entry[3] <= menu[1] + menu[3];
+        assert!(is_in, "{entry:?} in {menu:?}");
+    }
+}
+
+#[test]
+fn a_clip_copied_again_says_it_was_first_copied_then() {
+    let mut rig = Elsewhere::new().open_shelf();
+    let page = "https://www.example.com/a";
+    copy_in_browser(&mut rig, "same words", page);
+    rig.until("it is listed", |r| card_of(r, "same words").is_some());
+    let copied = |rig: &Rig| card_of(rig, "same words").unwrap().copied.clone();
+    let first = copied(&rig);
+    assert!(first.starts_with("Today at "), "{first}");
+
+    rig.toggle();
+    rig.settle();
+    rig.other.clock.advance(3 * 24 * 60 * 60 * 1_000);
+    copy_in_browser(&mut rig, "same words", page);
+    rig.settle();
+    rig.toggle();
+    rig.settle();
+    let slot = &rig.rt.state.list.slots()[0];
+    let age = crate::theme::format_age(slot.recency_ms, rig.rt.state.now_ms);
+    assert_eq!(age, "now");
+    let then = copied(&rig);
+    let time = first.trim_start_matches("Today at ");
+    assert!(then.starts_with("First copied ") && then.ends_with(time));
+    assert!(!then.to_lowercase().contains("today"), "{then}");
+}
+
+#[test]
+fn what_is_known_about_a_clip_is_read_out_in_one_go() {
+    let mut rig = Elsewhere::new().start();
+    let page = "https://xn--filte-xqa.ie/nuacht?token=secret";
+    copy_in_browser(&mut rig, "Dé do bheatha", page);
+    rig.until("it is listed", |r| card_of(r, "Dé do bheatha").is_some());
+    rig.toggle();
+    rig.settle();
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    let said = card_of(&rig, "Dé do bheatha").unwrap().passport(None);
+    let expected = "Copied from fáilte.ie/nuacht in Brave Browser, today at ";
+    assert!(said.starts_with(expected), "{said}");
+    assert!(said.ends_with(". 13 characters"), "{said}");
+    let known = rig.rt.find_by_role("group", &said);
+    assert!(known.is_ok(), "{:?}", rig.rt.accessibility_json());
+    assert!(rig.rt.find_by_role("button", "Open page").is_ok());
+    // Not a second time, word by word.
+    let tree = format!("{:?}", rig.rt.accessibility_json());
+    assert_eq!(tree.matches("Brave Browser").count(), 1, "{tree}");
+}
+
+#[test]
+fn an_address_runs_from_left_to_right_whatever_it_is_written_in() {
+    let mut rig = Elsewhere::new().start();
+    let page = "https://ar.example/%D8%AD%D8%A7%D9%81%D8%B8%D8%A9/%D9%85%D9%82%D8%A7%D9%84";
+    copy_in_browser(&mut rig, "words", page);
+    rig.until("it is listed", |r| card_of(r, "words").is_some());
+    rig.toggle();
+    rig.settle();
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    // Without the marks the slash between two Arabic words runs their way, and swaps them.
+    assert!(shows(&rig, "/\u{200e}حافظة/\u{200e}مقال"));
 }
 
 #[test]

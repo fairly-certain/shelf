@@ -23,7 +23,7 @@ use crate::menu::{Action, CardMenu};
 use crate::model::{CodeSpans, FilterTab, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
-use crate::theme::{NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
+use crate::theme::{Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
 #[cfg(debug_assertions)]
 use crate::turns::Turns;
 use crate::worker::{
@@ -362,10 +362,11 @@ impl ShelfState {
             WorkerEvent::Pictures { thumbs, icons } => {
                 if let Some(ref cache) = self.image_cache {
                     for (hash, bytes) in thumbs {
-                        self.thumbs.admit(cache, hash, bytes);
+                        let picture = bytes.map(|bytes| (bytes, Faint::default()));
+                        self.thumbs.admit(cache, hash, picture);
                     }
-                    for (hash, bytes) in icons {
-                        self.icons.admit(cache, hash, bytes);
+                    for (hash, icon) in icons {
+                        self.icons.admit(cache, hash, icon);
                     }
                 }
                 self.is_open()
