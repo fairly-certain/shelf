@@ -28,7 +28,7 @@ mod kept;
 mod random;
 
 const TEXT: &str = "public.utf8-plain-text";
-const SIZE: (f32, f32) = (1440.0, 336.0);
+const SIZE: (f32, f32) = (1440.0, crate::theme::SHELF_HEIGHT);
 /// The app in front when [`FakePlatform`] starts.
 const EDITOR: i32 = 4242;
 
@@ -109,7 +109,7 @@ impl Elsewhere {
 
     fn lose_bytes(&self, id: ItemId) {
         for rep in self.item(id).representations {
-            std::fs::remove_file(self.store.blobs().blob_path(rep.blob_hash)).unwrap();
+            self.store.drop_stored_blob_for_test(rep.blob_hash).unwrap();
         }
     }
 
@@ -351,6 +351,9 @@ fn return_right_after_opening_pastes_the_clip_copied_a_moment_ago() {
     let (other, _) = abc();
     let mut rig = other.start();
     rig.other.copy_text("just now");
+    // In production `shelf-cli` notifies `shelf.sock`; zero-work open relies on that signal.
+    rig.announce_change();
+    rig.settle();
     rig.toggle();
     rig.key(Key::Enter, Mods::default());
     rig.until("the newest clip is on the clipboard", |r| {
@@ -641,7 +644,7 @@ impl Remote {
         let (other, [_, _, id]) = abc();
         let blob = |rep: &shelf_protocol::RepresentationMeta| {
             let path = other.store.blobs().blob_path(rep.blob_hash);
-            let bytes = std::fs::read(&path).unwrap();
+            let bytes = other.store.content(id, rep.blob_hash).unwrap().unwrap();
             (path, bytes)
         };
         let kept = other.item(id).representations.iter().map(blob).collect();
@@ -1193,7 +1196,7 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                         scene(&mut state);
                         state
                     })
-                    .headless_runtime((width, 336.0), Env::default());
+                    .headless_runtime((width, crate::theme::SHELF_HEIGHT), Env::default());
                 rt.set_system_text_scale(text_scale);
                 for _ in 0..3 {
                     rt.frame(1.0 / 60.0);
@@ -1230,10 +1233,19 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                         assert!(!machine_twice, "{case}: {:?}", e.text);
                     }
                     if e.role == "menu" {
-                        let is_in = e.rect[1] >= 0.0 && bottom <= 336.0 && right <= width;
+                        let is_in = e.rect[1] >= 0.0
+                            && bottom <= crate::theme::SHELF_HEIGHT
+                            && right <= width;
                         assert!(is_in, "{case}: the menu is at {:?}", e.rect);
                     }
                     if e.role != "button" && e.role != "switch" {
+                        continue;
+                    }
+                    // Horizontally scrolled filter chips may sit past the viewport until scrolled.
+                    if e.path.contains("filter-scroll")
+                        || e.path.contains("scope-scroll")
+                        || e.path.contains("river-sparkline")
+                    {
                         continue;
                     }
                     let (x, w, h) = (e.rect[0], e.rect[2], e.rect[3]);
@@ -1687,7 +1699,7 @@ fn what_a_person_waited_for_is_saved_as_times_and_nothing_else() {
     rig.rt.state.on_drawn();
     rig.type_text("alpha");
     rig.rt.frame(1.0 / 60.0);
-    // The frame that shows the letters is not yet the one that shows what they found.
+    // With synchronous UI-thread `MemIndex` search, the very first frame shows the results.
     rig.rt.state.on_drawn();
     let file = rig.other.dir.path().join("timings.json");
     let times = |rig: &mut Rig| -> serde_json::Value {
@@ -1699,11 +1711,8 @@ fn what_a_person_waited_for_is_saved_as_times_and_nothing_else() {
     let count = |waited: &serde_json::Value, name: &str| waited[name].as_array().unwrap().len();
     assert_eq!(
         ["open", "step", "search", "paste"].map(|name| count(&waited, name)),
-        [1, 1, 0, 0]
+        [1, 1, 1, 0]
     );
-    rig.rt.state.on_drawn();
-    let waited = times(&mut rig);
-    assert_eq!(count(&waited, "search"), 1);
     assert!(!waited.to_string().contains("alpha"));
 }
 
@@ -1713,10 +1722,7 @@ fn timings_over_a_long_history() {
     let other = long_history(25_000);
     let worker = other.worker();
     for count in [usize::MAX / 2, crate::state::SLICE] {
-        let search = crate::worker::Search {
-            text: String::new(),
-            filter: crate::model::FilterTab::All,
-        };
+        let search = crate::worker::Search(crate::filters::FilterState::default());
         worker.send(WorkerCommand::Query {
             generation: 1,
             search,
@@ -1922,9 +1928,14 @@ fn what_is_known_about_a_clip_is_read_out_in_one_go() {
     let known = rig.rt.find_by_role("group", &said);
     assert!(known.is_ok(), "{:?}", rig.rt.accessibility_json());
     assert!(rig.rt.find_by_role("button", "Open page").is_ok());
-    // Not a second time, word by word.
+    // Not a second time, word by word, inside the preview passport.
     let tree = format!("{:?}", rig.rt.accessibility_json());
-    assert_eq!(tree.matches("Brave Browser").count(), 1, "{tree}");
+    let bar_app_mentions = usize::from(
+        rig.rt.find("scope-app").is_some()
+            && rig.rt.state.invoked_app_name.as_deref() == Some("Brave Browser"),
+    );
+    let passport_mentions = tree.matches("Brave Browser").count() - bar_app_mentions;
+    assert_eq!(passport_mentions, 1, "{tree}");
 }
 
 #[test]
@@ -2176,4 +2187,394 @@ fn a_second_app_does_not_start_on_the_same_history() {
     assert!(crate::only_app(dir.path()).is_err());
     drop(first);
     assert!(crate::only_app(dir.path()).unwrap().is_some());
+}
+
+#[test]
+fn mem_index_drives_instant_search_facets_and_chips() {
+    let mut other = Elsewhere::new();
+    let _a = other.copy_text("alpha invoice note");
+    let _b = other.copy_text("pub fn search_index() -> usize { 42 }");
+    let _c = other.copy(&[&[
+        (TEXT, b"beta link note"),
+        (PAGE, b"https://github.com/fairly-certain/shelf"),
+    ]]);
+    let mut rig = other.open_shelf();
+    assert!(rig.rt.state.mem_index.is_some());
+    assert_eq!(rig.rt.state.match_count, Some(3));
+    assert!(!rig.rt.state.top_apps.is_empty());
+    assert!(!rig.rt.state.top_sites.is_empty());
+    assert!(!rig.rt.state.day_histogram.is_empty());
+    assert!(rig.rt.state.invoked_app_name.is_some());
+
+    // Search executes synchronously on the UI thread with zero SQLite round-trip.
+    rig.rt.update(|s, tx| {
+        s.search_edit = rune::TextEdit::new("site:github.com beta");
+        s.search_if_edited(tx);
+    });
+    assert_eq!(rig.rt.state.match_count, Some(1));
+    assert_eq!(rig.rt.state.highlight_terms, vec!["beta"]);
+    assert!(rig.rt.state.filters.is_narrowed());
+}
+
+#[test]
+fn scope_pills_union_spaced_apps_and_esc_unwind_interactively() {
+    let mut other = Elsewhere::new();
+    let clock = other.clock.clone();
+    let agent_meta = shelf_core::agent_source_app("claude-code");
+    let agent_app = IngestSourceApp {
+        bundle_id: agent_meta.bundle_id,
+        name: agent_meta.name,
+        accent_argb: agent_meta.accent_argb,
+        icon_png: None,
+    };
+    let brave_app = IngestSourceApp {
+        bundle_id: "com.brave.Browser".to_owned(),
+        name: "Brave Browser".to_owned(),
+        accent_argb: None,
+        icon_png: None,
+    };
+    let local_text = other.copy_text("plain local note");
+    let agent_id = {
+        clock.advance(1_000);
+        let raw = vec![vec![RawRepresentation {
+            uti: TEXT.to_owned(),
+            bytes: b"agent output".to_vec(),
+        }]];
+        match ingest_clipboard_items(
+            &mut other.store,
+            &raw,
+            Some(&agent_app),
+            &PrivacyPolicy::default(),
+            &device(),
+            clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => item.id,
+            other => panic!("not stored: {other:?}"),
+        }
+    };
+    let web_id = {
+        clock.advance(1_000);
+        let raw = vec![vec![
+            RawRepresentation {
+                uti: TEXT.to_owned(),
+                bytes: b"web snippet".to_vec(),
+            },
+            RawRepresentation {
+                uti: PAGE.to_owned(),
+                bytes: b"https://github.com/fairly-certain/shelf".to_vec(),
+            },
+        ]];
+        match ingest_clipboard_items(
+            &mut other.store,
+            &raw,
+            Some(&brave_app),
+            &PrivacyPolicy::default(),
+            &device(),
+            clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => item.id,
+            other => panic!("not stored: {other:?}"),
+        }
+    };
+    // Insert a clip originating on another device so `Other device` pill is shown and matches.
+    let remote_id = {
+        let mut far = Elsewhere::new();
+        let id = far.copy_text("from laptop");
+        let mut item = far.item(id);
+        item.origin_device = DeviceId::new("linux:0123456789abcdef");
+        item.updated_at_ms = clock.now_unix_ms() + 2_000;
+        item.created_at_ms = item.updated_at_ms;
+        let bytes = far
+            .store
+            .content(id, item.representations[0].blob_hash)
+            .unwrap()
+            .unwrap();
+        let staged = other.store.blobs().stage_blob(&bytes).unwrap();
+        let op = shelf_protocol::SyncOp {
+            op_id: ItemId::from_unix_ms(item.updated_at_ms, [7; 10]),
+            hlc: shelf_protocol::Hlc {
+                wall_ms: item.updated_at_ms,
+                counter: 0,
+                device_id: item.origin_device.clone(),
+            },
+            item_id: id,
+            kind: shelf_protocol::SyncOpKind::InsertItem {
+                item: Box::new(item),
+            },
+        };
+        other
+            .store
+            .apply_remote_sync_ops_batch(&[(1, op)], &[staged], clock.as_ref())
+            .unwrap();
+        id
+    };
+
+    let mut rig = other.start();
+    rig.desk.set_frontmost_app(Some(ActiveAppInfo {
+        bundle_id: "com.brave.Browser".to_owned(),
+        name: "Brave Browser".to_owned(),
+        pid: EDITOR,
+        icon_png: None,
+    }));
+    rig.toggle();
+    rig.settle();
+    assert!(rig.rt.state.has_other_device_clips);
+    assert_eq!(
+        rig.rt.state.invoked_app_name.as_deref(),
+        Some("Brave Browser")
+    );
+
+    // 1. Clicking Today, Web, Agents, Other device selects all four simultaneously as OR union,
+    //    without mutating search_edit.text.
+    rig.rt.click("scope-today");
+    rig.rt.click("scope-web");
+    rig.rt.click("scope-agents");
+    rig.rt.click("scope-other-device");
+    rig.settle();
+    assert_eq!(rig.rt.state.search_edit.text, "");
+    assert_eq!(rig.rt.state.filters.time, crate::filters::TimeScope::Today);
+    assert!(
+        rig.rt
+            .state
+            .filters
+            .sources
+            .contains(crate::filters::SourceBit::Web)
+    );
+    assert!(
+        rig.rt
+            .state
+            .filters
+            .sources
+            .contains(crate::filters::SourceBit::Agents)
+    );
+    assert!(
+        rig.rt
+            .state
+            .filters
+            .sources
+            .contains(crate::filters::SourceBit::OtherDevice)
+    );
+    let shown = rig.order();
+    assert!(shown.contains(&web_id), "{shown:?}");
+    assert!(shown.contains(&agent_id), "{shown:?}");
+    assert!(shown.contains(&remote_id), "{shown:?}");
+    assert!(!shown.contains(&local_text), "{shown:?}");
+
+    // Reset clears everything cleanly.
+    rig.rt.click("scope-reset");
+    rig.settle();
+    assert!(!rig.rt.state.filters.is_narrowed());
+    assert_eq!(rig.order().len(), 4);
+
+    // 2. Clicking `In Brave Browser` toggles ON, clicking again toggles OFF, never duplicates.
+    rig.rt.click("scope-app");
+    rig.settle();
+    assert_eq!(rig.rt.state.filters.app.as_deref(), Some("Brave Browser"));
+    assert_eq!(rig.rt.state.search_edit.text, "");
+    assert_eq!(rig.order(), vec![web_id]);
+    rig.rt.click("scope-app");
+    rig.settle();
+    assert_eq!(rig.rt.state.filters.app, None);
+    assert_eq!(rig.order().len(), 4);
+
+    // 3. Pressing Esc unwinds: text -> scopes -> kind -> close.
+    rig.rt.click("Code");
+    rig.rt.click("scope-today");
+    rig.rt.click("scope-web");
+    rig.type_text("web");
+    rig.settle();
+    assert_eq!(rig.rt.state.search_edit.text, "web");
+    assert!(rig.rt.state.filters.has_scopes());
+    assert_eq!(rig.rt.state.filters.kind, crate::model::FilterTab::Code);
+
+    rig.press(Key::Escape);
+    assert_eq!(rig.rt.state.search_edit.text, "");
+    assert!(rig.rt.state.filters.has_scopes());
+    assert_eq!(rig.rt.state.filters.kind, crate::model::FilterTab::Code);
+    assert!(rig.rt.state.is_open());
+
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.filters.has_scopes());
+    assert_eq!(rig.rt.state.filters.kind, crate::model::FilterTab::Code);
+    assert!(rig.rt.state.is_open());
+
+    rig.press(Key::Escape);
+    assert_eq!(rig.rt.state.filters.kind, crate::model::FilterTab::All);
+    assert!(rig.rt.state.is_open());
+
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+}
+
+#[test]
+fn deferred_thumbnail_context_events_and_staleness_wire_end_to_end() {
+    let mut rig = Elsewhere::new().open_shelf();
+    let temp_doc = tempfile::NamedTempFile::new().unwrap();
+    shelf_store::durable::write_atomic(temp_doc.path(), b"v1").unwrap();
+    let doc_path = temp_doc.path().to_string_lossy().into_owned();
+
+    // Capture a PNG image with WindowContext (exercises deferred thumbnail + context + Copied event).
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 120, 220, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .unwrap();
+    let snap = shelf_platform::ClipboardSnapshot {
+        change_count: 1,
+        items: vec![vec![rep("public.png", &png)]],
+        source_app: Some(ActiveAppInfo {
+            bundle_id: "dev.zed.Zed".to_owned(),
+            name: "Zed".to_owned(),
+            pid: EDITOR,
+            icon_png: None,
+        }),
+        window_context: Some(shelf_platform::WindowContext {
+            window_title: Some("notes.md — shelf".to_owned()),
+            document_path: Some(doc_path),
+            document_url: None,
+            git_repo: Some("shelf".to_owned()),
+            git_branch: Some("main".to_owned()),
+        }),
+        ..Default::default()
+    };
+    rig.rt
+        .state
+        .worker
+        .as_ref()
+        .unwrap()
+        .send(WorkerCommand::IngestSnapshot(snap));
+    rig.settle();
+
+    let id = rig.order()[0];
+    let stored = rig.other.item(id);
+    assert!(
+        matches!(
+            stored.details,
+            shelf_protocol::ItemDetails::Image(shelf_protocol::ImageMeta {
+                thumb_hash: Some(_),
+                ..
+            })
+        ),
+        "deferred thumbnail should attach cleanly: {:?}",
+        stored.details
+    );
+    let card = rig.rt.state.list.card(id).unwrap();
+    assert_eq!(
+        card.context
+            .as_ref()
+            .and_then(|c| c.window_title.as_deref()),
+        Some("notes.md — shelf")
+    );
+
+    // Paste records a Pasted event, and removing the file surfaces staleness in preview.
+    rig.press(Key::Enter);
+    rig.settle();
+    rig.lose_focus();
+    rig.settle();
+    let trail = rig.other.store.item_trail(id).unwrap();
+    assert_eq!(trail.paste_count, 1);
+
+    drop(temp_doc);
+    rig.toggle();
+    rig.settle();
+    rig.press(Key::Text(" ".to_owned()));
+    rig.until("preview context loaded", |r| {
+        r.rt.state.preview_trail.is_some()
+    });
+    assert_eq!(
+        rig.rt.state.preview_staleness.as_deref(),
+        Some("File moved")
+    );
+    assert_eq!(
+        rig.rt.state.preview_trail.as_ref().map(|t| t.paste_count),
+        Some(1)
+    );
+}
+
+#[test]
+fn socket_read_queries_hit_running_worker_and_record_audit() {
+    use shelf_cli::ipc::{SocketQuery, SocketReply, query_listener};
+    let mut other = Elsewhere::new();
+    let alpha = other.copy_text("alpha needle query");
+    let _beta = other.copy_text("beta plain clip");
+    let mut rig = other.open_shelf();
+    let dir = rig.other.dir.path();
+
+    let latest = query_listener(
+        dir,
+        &SocketQuery::Latest {
+            kind: None,
+            agent: Some("test-cli".to_owned()),
+        },
+    )
+    .expect("running worker should answer Latest over shelf.sock");
+    let SocketReply::Ok { payload_json } = latest else {
+        panic!("unexpected reply: {latest:?}");
+    };
+    let summary: shelf_cli::ops::ItemSummary = serde_json::from_str(&payload_json).unwrap();
+    assert_eq!(summary.preview_text, "beta plain clip");
+
+    let search = query_listener(
+        dir,
+        &SocketQuery::Search {
+            text: "needle".to_owned(),
+            limit: 10,
+            offset: 0,
+            agent: Some("test-cli".to_owned()),
+        },
+    )
+    .expect("running worker should answer Search over shelf.sock");
+    let SocketReply::Ok { payload_json } = search else {
+        panic!("unexpected reply: {search:?}");
+    };
+    let list: shelf_cli::ops::ListResult = serde_json::from_str(&payload_json).unwrap();
+    assert_eq!(list.count, 1);
+    assert_eq!(list.items[0].id, alpha.to_string());
+
+    let get = query_listener(
+        dir,
+        &SocketQuery::Get {
+            id: alpha,
+            agent: Some("test-cli".to_owned()),
+        },
+    )
+    .expect("running worker should answer Get over shelf.sock");
+    assert!(matches!(get, SocketReply::Ok { .. }));
+
+    // Agent audit log records all 3 read queries without leaking query text.
+    rig.settle();
+    let audits = rig.other.store.recent_agent_audit(10).unwrap();
+    assert!(audits.len() >= 3);
+    assert!(
+        audits
+            .iter()
+            .all(|a| { a.detail.as_deref().is_none_or(|d| !d.contains("needle")) })
+    );
+}
+
+#[test]
+fn desktop_caches_front_app_name_and_reads_caret_bounds() {
+    let fake = FakePlatform::new();
+    fake.set_frontmost_app(Some(ActiveAppInfo {
+        bundle_id: "com.apple.TextEdit".to_owned(),
+        name: "TextEdit".to_owned(),
+        pid: EDITOR,
+        icon_png: None,
+    }));
+    let expected = shelf_platform::CaretBounds {
+        x: 120.0,
+        y: 240.0,
+        width: 2.0,
+        height: 18.0,
+        source: shelf_platform::CaretSource::SelectedRange,
+    };
+    fake.set_caret_bounds(Some(expected));
+    let desktop = Desktop::fake(&fake);
+    assert_eq!(desktop.front_app_name().as_deref(), Some("TextEdit"));
+    assert_eq!(desktop.focused_caret_bounds(EDITOR), Some(expected));
 }

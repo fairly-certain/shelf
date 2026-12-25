@@ -15,10 +15,11 @@ use shelf_store::WallTime;
 use shelf_sync::PairingRequest;
 
 use crate::away::{Away, Whereabouts};
+use crate::filters::{SourceBit, TimeScope};
 use crate::menu::{Action, CardMenu};
 use crate::model::{CardItem, Row, card_width};
 use crate::notice::Notice;
-use crate::state::{Panel, ShelfState};
+use crate::state::{Panel, ShelfState, ViewMode};
 use crate::theme::Faint;
 use crate::worker::{Peer, copied};
 
@@ -65,6 +66,10 @@ pub(crate) const SCENES: &[Scene] = &[
     ("address-accents", |s| *s = scene_addresses(Some(3))),
     ("address-away", |s| *s = scene_addresses(Some(5))),
     ("menu-page", |s| *s = scene_menu_page()),
+    ("filtered", |s| *s = scene_filtered()),
+    ("context-rich", |s| *s = scene_context_rich()),
+    ("stack", |s| *s = scene_stack()),
+    ("river", |s| *s = scene_river()),
 ];
 
 /// Puts `cards` on the strip, newest first.
@@ -184,6 +189,130 @@ fn scene_in_order(order: [usize; 7]) -> ShelfState {
 
     show(&mut state, order.map(|at| items[at].clone()).to_vec());
     state.total_active = 23_095;
+    state.saved_count = 2;
+    state
+}
+
+/// Active orthogonal scope pills, clean typed search text, match highlighting, and live counter.
+#[must_use]
+fn scene_filtered() -> ShelfState {
+    let mut state = scene_default();
+    state.filters.time = TimeScope::Today;
+    state.filters.sources.toggle(SourceBit::Web);
+    state.filters.sources.toggle(SourceBit::Agents);
+    state.filters.app = Some("Zed".to_owned());
+    state.filters.text = "search".to_owned();
+    state.search_edit = rune::TextEdit::new("search");
+    let offset = |_unix_s: i64| 0i64;
+    let local = shelf_core::LocalTime {
+        now_ms: FIXTURE_NOW_MS,
+        utc_offset_at: &offset,
+    };
+    let parsed = state.filters.compile(&local);
+    state.highlight_terms = parsed.highlight_terms();
+    state.match_count = Some(42);
+    state.match_oldest_ms = Some(FIXTURE_NOW_MS - 3 * 86_400_000);
+    state.match_newest_ms = Some(FIXTURE_NOW_MS - 35_000);
+    state.invoked_app_name = Some("Zed".to_owned());
+    state.top_sites = vec![("github.com".to_owned(), 18)];
+    state.top_langs = vec![(shelf_protocol::CodeLanguage::Rust, 31)];
+    state.peers = vec![Peer {
+        name: "MacBook".to_owned(),
+        trouble: None,
+    }];
+    state
+}
+
+/// Rich local context: git repo/branch, document path, JWT expiry, Unix timestamp, Diff stats,
+/// paste trail, staleness warning, and synced remote device cue.
+#[must_use]
+fn scene_context_rich() -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    let diff = "--- a/src/ui.rs\n+++ b/src/ui.rs\n@@ -1,3 +1,5 @@\n+let ok = true;\n-let old = false;\n fn main() {}";
+    // Unsigned fixture JWT (header {"alg":"HS256"}, payload {"iss":"shelf","sub":"demo","exp":1766593200}).
+    let jwt =
+        "eyJhbGciOiJIUzI1NiJ9.eyJpc3MiOiJzaGVsZiIsInN1YiI6ImRlbW8iLCJleHAiOjE3NjY1OTMyMDB9.sig";
+    let unix_ts = "1766582400";
+    let clips = vec![
+        make_fixture_card(
+            1,
+            FIXTURE_NOW_MS - 120_000,
+            diff,
+            app("dev.zed.Zed", "Zed"),
+            true,
+        ),
+        make_fixture_card(
+            2,
+            FIXTURE_NOW_MS - 900_000,
+            jwt,
+            app("com.apple.Terminal", "Terminal"),
+            false,
+        ),
+        make_fixture_card(
+            3,
+            FIXTURE_NOW_MS - 3_600_000,
+            unix_ts,
+            app("com.apple.Terminal", "Terminal"),
+            false,
+        ),
+        make_fixture_card(
+            4,
+            FIXTURE_NOW_MS - 8_400_000,
+            "pub fn format_passport(item: &ClipItem) -> String { item.source.clone() }",
+            app("dev.zed.Zed", "Zed"),
+            false,
+        ),
+    ];
+    show(&mut state, clips);
+    let first = state.list.slots()[0].id;
+    state.list.edit_card(first, |card| {
+        card.context = Some(shelf_protocol::SourceContext {
+            git_repo: Some("shelf".to_owned()),
+            git_branch: Some("main".to_owned()),
+            document_path: Some(
+                "/Users/micheal/Development/fairly-certain/shelf/src/ui.rs".to_owned(),
+            ),
+            window_title: Some("ui.rs — shelf".to_owned()),
+            page_title: None,
+        });
+    });
+    let fourth = state.list.slots()[3].id;
+    state.list.edit_card(fourth, |card| {
+        card.machine = Some("Linux box".to_owned());
+    });
+    state.preview_open = true;
+    state.preview_trail = Some(shelf_protocol::ClipTrailSummary {
+        paste_count: 3,
+        last_pasted_ms: Some(FIXTURE_NOW_MS - 45_000),
+        recent_targets: vec!["Zed".to_owned(), "Slack".to_owned()],
+    });
+    state.preview_staleness = Some("Edited since copied".to_owned());
+    state.saved_count = 1;
+    state.total_active = 420;
+    state
+}
+
+/// Compact vertical Caret Stack mode.
+#[must_use]
+fn scene_stack() -> ShelfState {
+    let mut state = scene_default();
+    state.view_mode = ViewMode::Stack;
+    state
+}
+
+/// Horizontal River mode with clickable daily activity sparkline.
+#[must_use]
+fn scene_river() -> ShelfState {
+    let mut state = scene_default();
+    state.view_mode = ViewMode::River;
+    let today = u32::try_from(FIXTURE_NOW_MS / 86_400_000).unwrap_or(20_446);
+    state.day_histogram = (0..14u32)
+        .map(|offset| {
+            let day = today.saturating_sub(13 - offset);
+            let count = ((offset * 7 + 5) % 23 + 2) as u16;
+            (day, count)
+        })
+        .collect();
     state
 }
 

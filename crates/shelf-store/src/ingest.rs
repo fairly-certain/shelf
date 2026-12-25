@@ -37,6 +37,9 @@ pub struct IngestOptions {
     pub force_local_only: bool,
     /// When `true`, skips `PrivacyPolicy` (used for explicit user/agent `shelf put` calls).
     pub bypass_privacy_policy: bool,
+    /// When `true`, skips generating WebP image thumbnails during ingest so the row commits
+    /// immediately; call [`ShelfStore::attach_thumbnail`] on a background worker afterwards.
+    pub defer_thumbnail: bool,
 }
 
 /// What became of a capture. Anything that went wrong instead is a [`StoreError`], and then nothing
@@ -201,7 +204,8 @@ pub fn ingest_clipboard_items(
         }
     }
 
-    if cls.kind == ContentKind::Image
+    if !options.defer_thumbnail
+        && cls.kind == ContentKind::Image
         && let Some(raw_img) = image_bytes.as_deref()
         && let Ok((thumb, orig_w, orig_h)) = store.blobs().stage_image_thumb(raw_img)
         && let ItemDetails::Image(meta) = &mut cls.details

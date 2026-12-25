@@ -3,6 +3,7 @@
 //! backend and target-gated native OS adapters (`macos`, future `linux`).
 
 pub mod fake;
+mod git;
 #[cfg(target_os = "linux")]
 pub mod linux;
 #[cfg(target_os = "macos")]
@@ -12,6 +13,7 @@ pub mod traits;
 use thiserror::Error;
 
 pub use fake::FakePlatform;
+pub use git::resolve_git_context;
 #[cfg(target_os = "linux")]
 pub use linux::{
     LinuxClipboard, LinuxDisplayGeometry, LinuxPasteInjector, LinuxPlatform, LinuxWorkspace,
@@ -19,11 +21,11 @@ pub use linux::{
 #[cfg(target_os = "macos")]
 pub use macos::{MacClipboard, MacDisplayGeometry, MacPasteInjector, MacPlatform, MacWorkspace};
 pub use traits::{
-    ActiveAppBackend, ActiveAppInfo, CONCEALED_UTIS, ClipboardBackend, ClipboardRepresentation,
-    ClipboardSnapshot, DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, KeyMove,
-    KeyWatchBackend, MAX_REPRESENTATION_BYTES, MissingReason, MissingRepresentation,
-    PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI, SOURCE_URL_UTI, ShelfBounds,
-    is_concealed_uti,
+    ActiveAppBackend, ActiveAppInfo, CONCEALED_UTIS, CaretBounds, CaretSource, ClipboardBackend,
+    ClipboardRepresentation, ClipboardSnapshot, DisplayGeometryBackend, FilePreviewBackend,
+    FileQuickInfo, KeyMove, KeyWatchBackend, MAX_REPRESENTATION_BYTES, MissingReason,
+    MissingRepresentation, PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI, SOURCE_URL_UTI,
+    ShelfBounds, WindowContext, is_concealed_uti,
 };
 
 /// Turns this process into the clipboard helper and exits, if it was started as one.

@@ -10,6 +10,7 @@ description = "SQLite WAL + FTS5 metadata store, Zstd CAS blob store, and WebP t
 [dependencies]
 blake3.workspace = true
 image.workspace = true
+memchr = "2"
 rusqlite.workspace = true
 rustix.workspace = true
 serde.workspace = true

@@ -5,7 +5,7 @@
 //! journal entry for the capture, because the `items` row can be rewritten by a remote edit.
 
 use std::fs::{self, File};
-use std::io::{self, BufReader, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Cursor, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -18,6 +18,7 @@ use shelf_protocol::{
 };
 
 use crate::address;
+use crate::blobs::{INLINE_BLOB_MAX_BYTES, ZSTD_MAGIC, is_incompressible_media};
 use crate::db::item_seq;
 use crate::erase::is_erased;
 use crate::landing::{self, Landing};
@@ -67,10 +68,13 @@ pub enum Unavailable {
     Refused(String),
 }
 
-/// Permission to read one piece of a clip, checked against the store. Opening it touches the disk,
-/// so do that without holding the store.
+/// Permission to read one piece of a clip, checked against the store. Opening it touches the disk
+/// only for on-disk blobs and files, so do that without holding the store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Grant {
+    Inline {
+        bytes: Vec<u8>,
+    },
     Blob {
         path: PathBuf,
         byte_size: u64,
@@ -90,15 +94,50 @@ impl ShelfStore {
             .map_or(Ok(false), |seq| has_ref(&self.conn, seq, hash, ROLE_BLOB))
     }
 
+    pub(crate) fn get_inline_blob(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT bytes FROM inline_blobs WHERE hash = ?1")?
+            .query_row(params![hash.0], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub(crate) fn has_inline_blob(&self, hash: ContentHash) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM inline_blobs WHERE hash = ?1)")?
+            .query_row(params![hash.0], |r| r.get(0))?)
+    }
+
+    /// Whether the bytes for `hash` exist either in `inline_blobs` or on disk in `blobs/`.
+    pub fn has_stored_blob(&self, hash: ContentHash) -> Result<bool, StoreError> {
+        Ok(self.has_inline_blob(hash)? || self.blobs().has_blob(hash))
+    }
+
+    /// Removes stored bytes for `hash` from both `inline_blobs` and `blobs/` on disk. For tests
+    /// simulating a lost or remote-only payload regardless of size.
+    #[doc(hidden)]
+    pub fn drop_stored_blob_for_test(&self, hash: ContentHash) -> Result<(), StoreError> {
+        self.conn
+            .execute("DELETE FROM inline_blobs WHERE hash = ?1", params![hash.0])?;
+        let path = self.blobs().blob_path(hash);
+        if path.exists() {
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
     /// The content `hash` of clip `id`, or `None` if that clip does not have it on this device. This
     /// and [`Self::content_prefix`] are the only ways to read content outside this crate, so nobody
     /// reads one clip through another.
     pub fn content(&self, id: ItemId, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
-        if self.has_content(id, hash)? {
-            self.blobs().get_blob(hash)
-        } else {
-            Ok(None)
+        if !self.has_content(id, hash)? {
+            return Ok(None);
         }
+        if let Some(bytes) = self.get_inline_blob(hash)? {
+            return Ok(Some(bytes));
+        }
+        self.blobs().get_blob(hash)
     }
 
     /// The first `max_bytes` of [`Self::content`], and whether there is more.
@@ -108,19 +147,27 @@ impl ShelfStore {
         hash: ContentHash,
         max_bytes: usize,
     ) -> Result<Option<(Vec<u8>, bool)>, StoreError> {
-        if self.has_content(id, hash)? {
-            self.blobs().get_blob_prefix(hash, max_bytes)
-        } else {
-            Ok(None)
+        if !self.has_content(id, hash)? {
+            return Ok(None);
         }
+        if let Some(mut bytes) = self.get_inline_blob(hash)? {
+            let truncated = bytes.len() > max_bytes;
+            if truncated {
+                bytes.truncate(max_bytes);
+            }
+            return Ok(Some((bytes, truncated)));
+        }
+        self.blobs().get_blob_prefix(hash, max_bytes)
     }
 
     /// Lists what a fetch of `item` would still have to transfer.
     #[must_use]
     pub fn missing_parts(&self, item: &ClipItem) -> Vec<MissingPart> {
         let mut missing: Vec<MissingPart> = Vec::new();
-        let is_here =
-            |hash| self.has_content(item.id, hash).unwrap_or(false) && self.blobs().has_blob(hash);
+        let is_here = |hash| {
+            self.has_content(item.id, hash).unwrap_or(false)
+                && self.has_stored_blob(hash).unwrap_or(false)
+        };
         for rep in address::content(&item.representations) {
             let part = ContentPart::Blob(rep.blob_hash);
             if !is_here(rep.blob_hash) && missing.iter().all(|m| m.part != part) {
@@ -255,15 +302,27 @@ impl ShelfStore {
         };
         Ok(match part {
             ContentPart::Blob(hash) if !self.has_content(id, hash)? => Err(lost()),
-            ContentPart::Blob(hash) => item
-                .representations
-                .iter()
-                .find(|rep| rep.blob_hash == hash && self.blobs().has_blob(hash))
-                .map(|rep| Grant::Blob {
-                    path: self.blobs().blob_path(hash),
-                    byte_size: rep.byte_size,
-                })
-                .ok_or_else(lost),
+            ContentPart::Blob(hash) => {
+                let rep = item
+                    .representations
+                    .iter()
+                    .find(|rep| rep.blob_hash == hash);
+                match rep {
+                    Some(rep) => {
+                        if let Some(bytes) = self.get_inline_blob(hash)? {
+                            Ok(Grant::Inline { bytes })
+                        } else if self.blobs().has_blob(hash) {
+                            Ok(Grant::Blob {
+                                path: self.blobs().blob_path(hash),
+                                byte_size: rep.byte_size,
+                            })
+                        } else {
+                            Err(lost())
+                        }
+                    }
+                    None => Err(lost()),
+                }
+            }
             ContentPart::File(index) => {
                 let Some(captured) = &captured else {
                     return Ok(Err(Unavailable::Elsewhere));
@@ -341,11 +400,20 @@ impl ShelfStore {
                     received.remove();
                     return Ok(false);
                 }
-                let target = self.blobs().blob_path(hash);
-                if let Some(dir) = target.parent() {
-                    fs::create_dir_all(dir)?;
+                if received.byte_size <= INLINE_BLOB_MAX_BYTES as u64 {
+                    let source = received.raw.as_deref().unwrap_or(&received.path);
+                    let bytes = fs::read(source)?;
+                    tx.prepare_cached(
+                        "INSERT OR REPLACE INTO inline_blobs (hash, bytes) VALUES (?1, ?2)",
+                    )?
+                    .execute(params![hash.0, bytes])?;
+                } else {
+                    let target = self.blobs().blob_path(hash);
+                    if let Some(dir) = target.parent() {
+                        fs::create_dir_all(dir)?;
+                    }
+                    landing.move_in(&received.path, target)?;
                 }
-                landing.move_in(&received.path, target)?;
                 add_ref(&tx, seq, hash, ROLE_BLOB)?;
             }
             ContentPart::File(index) => {
@@ -472,7 +540,9 @@ pub struct ContentSource {
 }
 
 enum SourceReader {
-    Blob(zstd::stream::Decoder<'static, BufReader<File>>),
+    Inline(Cursor<Vec<u8>>),
+    BlobCompressed(zstd::stream::Decoder<'static, BufReader<File>>),
+    BlobRaw(BufReader<File>),
     File { file: File, opened: Stamp },
 }
 
@@ -490,10 +560,25 @@ impl Grant {
     /// afterwards cannot change what is read.
     pub fn open(&self) -> Result<ContentSource, Unavailable> {
         let (reader, byte_size) = match self {
+            Self::Inline { bytes } => {
+                let len = bytes.len() as u64;
+                (SourceReader::Inline(Cursor::new(bytes.clone())), len)
+            }
             Self::Blob { path, byte_size } => {
                 let file = File::open(path).map_err(|err| unavailable(&err))?;
-                let decoder = zstd::stream::Decoder::new(file).map_err(|err| unavailable(&err))?;
-                (SourceReader::Blob(decoder), *byte_size)
+                let mut buf_reader = BufReader::new(file);
+                let is_zstd = buf_reader
+                    .fill_buf()
+                    .map_err(|err| unavailable(&err))?
+                    .starts_with(&ZSTD_MAGIC);
+                let reader = if is_zstd {
+                    let decoder = zstd::stream::Decoder::with_buffer(buf_reader)
+                        .map_err(|err| unavailable(&err))?;
+                    SourceReader::BlobCompressed(decoder)
+                } else {
+                    SourceReader::BlobRaw(buf_reader)
+                };
+                (reader, *byte_size)
             }
             Self::File {
                 path,
@@ -600,12 +685,14 @@ impl ContentSource {
         let left = usize::try_from(self.byte_size - self.position).unwrap_or(usize::MAX);
         let mut buf = vec![0; max.min(left)];
         let read = match &mut self.reader {
-            SourceReader::Blob(decoder) => decoder.read_exact(&mut buf),
+            SourceReader::Inline(cursor) => cursor.read_exact(&mut buf),
+            SourceReader::BlobCompressed(decoder) => decoder.read_exact(&mut buf),
+            SourceReader::BlobRaw(reader) => reader.read_exact(&mut buf),
             SourceReader::File { file, .. } => file.read_exact(&mut buf),
         };
         read.map_err(|err| match (&self.reader, err.kind()) {
             (SourceReader::File { .. }, ErrorKind::UnexpectedEof) => Unavailable::Changed,
-            (SourceReader::Blob(_), _) => {
+            (SourceReader::BlobCompressed(_) | SourceReader::BlobRaw(_), _) => {
                 Unavailable::Refused("The other machine's stored copy is damaged".to_owned())
             }
             _ => unavailable(&err),
@@ -618,7 +705,9 @@ impl ContentSource {
     /// Fails when the file was edited since it was opened.
     pub fn check_unchanged(&self) -> Result<(), Unavailable> {
         match &self.reader {
-            SourceReader::Blob(_) => Ok(()),
+            SourceReader::Inline(_)
+            | SourceReader::BlobCompressed(_)
+            | SourceReader::BlobRaw(_) => Ok(()),
             SourceReader::File { file, opened } => {
                 let meta = file.metadata().map_err(|err| unavailable(&err))?;
                 if stamp(&meta) == *opened {
@@ -791,9 +880,27 @@ impl Partial {
             }
             Some((packed, packed_path)) => {
                 self.file.seek(SeekFrom::Start(0))?;
-                zstd::stream::copy_encode(&mut self.file, &packed, 3)?;
-                packed.sync_all()?;
-                (packed_path, Some(self.path))
+                let mut head = [0u8; 12];
+                let mut filled = 0;
+                while filled < head.len() {
+                    match self.file.read(&mut head[filled..])? {
+                        0 => break,
+                        n => filled += n,
+                    }
+                }
+                self.file.seek(SeekFrom::Start(0))?;
+                if self.len <= INLINE_BLOB_MAX_BYTES as u64
+                    || is_incompressible_media(&head[..filled])
+                {
+                    drop(packed);
+                    ignore_missing(fs::remove_file(&packed_path))?;
+                    self.file.sync_all()?;
+                    (self.path, None)
+                } else {
+                    zstd::stream::copy_encode(&mut self.file, &packed, 3)?;
+                    packed.sync_all()?;
+                    (packed_path, Some(self.path))
+                }
             }
         };
         Ok(Received {

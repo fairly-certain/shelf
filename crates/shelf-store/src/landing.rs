@@ -7,7 +7,7 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, Transaction};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::StoreError;
 use crate::blobs::{BlobStore, StagedFile};
@@ -31,9 +31,22 @@ impl<'a> Landing<'a> {
     pub(crate) fn plan(conn: &Connection, files: &'a [StagedFile]) -> Result<Self, StoreError> {
         let mut wanted: Vec<&StagedFile> = Vec::new();
         for file in files {
-            let settled = is_referenced(conn, file.hash, file.role)?
-                && std::fs::read(&file.path).is_ok_and(|stored| stored == file.bytes);
-            if !settled && wanted.iter().all(|other| other.path != file.path) {
+            let settled = if file.inline {
+                is_referenced(conn, file.hash, file.role)?
+                    && conn
+                        .prepare_cached("SELECT bytes FROM inline_blobs WHERE hash = ?1")?
+                        .query_row(params![file.hash.0], |r| r.get::<_, Vec<u8>>(0))
+                        .optional()?
+                        .is_some_and(|stored| stored == file.bytes)
+            } else {
+                is_referenced(conn, file.hash, file.role)?
+                    && std::fs::read(&file.path).is_ok_and(|stored| stored == file.bytes)
+            };
+            if !settled
+                && wanted
+                    .iter()
+                    .all(|other| other.hash != file.hash || other.role != file.role)
+            {
                 wanted.push(file);
             }
         }
@@ -51,22 +64,35 @@ impl<'a> Landing<'a> {
             .any(|file| file.hash == hash && file.role == role)
     }
 
-    /// Writes the planned files that a clip or an app now refers to, with one flush for all of them.
-    /// They reach the drive before the rows are committed, so a crash can leave a file without a
-    /// row but never a row without its file.
+    /// Writes the planned files that a clip or an app now refers to. Inline blobs land directly in
+    /// SQLite's `inline_blobs` table inside the active transaction (zero extra temp files and zero
+    /// `F_FULLFSYNC` calls). On-disk files reach the drive before the rows are committed, with one
+    /// flush for all of them.
     pub(crate) fn write(&mut self, conn: &Connection, blobs: &BlobStore) -> Result<(), StoreError> {
-        let mut files: Vec<(&Path, &[u8])> = Vec::new();
+        let mut disk_files: Vec<(&Path, &[u8])> = Vec::new();
         for file in &self.wanted {
-            if is_referenced(conn, file.hash, file.role)? {
-                files.push((&file.path, &file.bytes));
+            if !is_referenced(conn, file.hash, file.role)? {
+                continue;
+            }
+            if file.inline {
+                conn.prepare_cached(
+                    "INSERT OR REPLACE INTO inline_blobs (hash, bytes) VALUES (?1, ?2)",
+                )?
+                .execute(params![file.hash.0, file.bytes])?;
+            } else {
+                disk_files.push((&file.path, &file.bytes));
             }
         }
-        if files.is_empty() {
+        if disk_files.is_empty() {
             return Ok(());
         }
-        let new = files.iter().filter(|(path, _)| !path.exists());
+        let new = disk_files.iter().filter(|(path, _)| !path.exists());
         self.written.extend(new.map(|(path, _)| path.to_path_buf()));
-        write_all_atomic(&files, Some(blobs.unfinished_dir()), blobs.reach_drive)?;
+        write_all_atomic(
+            &disk_files,
+            Some(blobs.unfinished_dir()),
+            blobs.reach_drive,
+        )?;
         Ok(())
     }
 

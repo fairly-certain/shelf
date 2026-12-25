@@ -8,16 +8,17 @@
 //! calling and has the event in its queue, so a client knows whether anybody heard it.
 
 use std::fs::{self, File, TryLockError};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::Shutdown;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self as std_mpsc, TrySendError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shelf_protocol::ItemId;
+use shelf_protocol::{ContentKind, ItemId};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -27,16 +28,25 @@ use tokio::time::{sleep, timeout};
 pub const SOCKET_FILENAME: &str = "shelf.sock";
 /// Maximum bytes accepted per single IPC connection (bounds memory against malformed peers).
 const MAX_IPC_CONNECTION_BYTES: u64 = 64 * 1024;
+/// Maximum bytes read from a single [`SocketReply`] line (comfortably fits 200 clip summaries).
+const MAX_IPC_REPLY_BYTES: u64 = 4 * 1024 * 1024;
 /// The listener's answer to an event it has taken.
 const TAKEN: u8 = b'+';
+/// The listener's prefix byte before a single-line JSON [`SocketReply`].
+const QUERY_REPLY: u8 = b'=';
 /// How long one client may stay connected. Real ones are done in under a millisecond.
 const CLIENT_DEADLINE: Duration = Duration::from_secs(1);
 /// How long a sender waits for its answer. Longer than [`CLIENT_DEADLINE`], so a full house of
 /// silent clients is thrown out first.
 const ANSWER_WAIT: Duration = Duration::from_secs(2);
+/// Tight read/write timeout for read-only [`query_listener`] calls so the CLI falls back to
+/// opening SQLite immediately when the app is busy or predates query RPC.
+const QUERY_WAIT: Duration = Duration::from_millis(150);
 /// Events held for a callback that is still busy with an earlier one. When it is full, senders
 /// wait.
 const MAX_WAITING_EVENTS: usize = 256;
+/// Queries held for the query thread before answering with an error so callers fall back cleanly.
+const MAX_WAITING_QUERIES: usize = 64;
 /// Clients read at the same time. More wait in the kernel's queue.
 const MAX_CLIENTS: usize = 32;
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -70,10 +80,79 @@ pub enum ShelfNotifyEvent {
     },
 }
 
+/// Read-only query sent over `shelf.sock` to bypass opening SQLite when `Shelf.app` is warm.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "query", rename_all = "snake_case")]
+pub enum SocketQuery {
+    Latest {
+        kind: Option<ContentKind>,
+        agent: Option<String>,
+    },
+    List {
+        limit: usize,
+        offset: usize,
+        kind: Option<ContentKind>,
+        agent: Option<String>,
+    },
+    Search {
+        text: String,
+        limit: usize,
+        offset: usize,
+        agent: Option<String>,
+    },
+    Get {
+        id: ItemId,
+        agent: Option<String>,
+    },
+}
+
+/// Reply returned over `shelf.sock` after a [`QUERY_REPLY`] (`b'='`) prefix byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SocketReply {
+    Ok { payload_json: String },
+    Err { message: String, code: i32 },
+}
+
+struct QueryRequest {
+    query: SocketQuery,
+    reply: oneshot::Sender<SocketReply>,
+}
+
 /// Returns the canonical path `<data_dir>/shelf.sock`.
 #[must_use]
 pub fn socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SOCKET_FILENAME)
+}
+
+/// Sends a read-only [`SocketQuery`] to `<data_dir>/shelf.sock` with a tight [`QUERY_WAIT`]
+/// timeout. Returns `None` if no listener is running, the peer predates query RPC, or the request
+/// times out.
+#[must_use]
+pub fn query_listener(data_dir: &Path, query: &SocketQuery) -> Option<SocketReply> {
+    let path = socket_path(data_dir);
+    if !path.exists() {
+        return None;
+    }
+    let mut stream = UnixStream::connect(&path).ok()?;
+    stream.set_write_timeout(Some(QUERY_WAIT)).ok()?;
+    stream.set_read_timeout(Some(QUERY_WAIT)).ok()?;
+    let mut line = serde_json::to_string(query).ok()?;
+    line.push('\n');
+    stream.write_all(line.as_bytes()).ok()?;
+    stream.shutdown(Shutdown::Write).ok()?;
+    let mut prefix = [0u8; 1];
+    stream.read_exact(&mut prefix).ok()?;
+    if prefix[0] != QUERY_REPLY {
+        return None;
+    }
+    let mut reader = BufReader::new(stream.take(MAX_IPC_REPLY_BYTES));
+    let mut reply_line = String::new();
+    let n = reader.read_line(&mut reply_line).ok()?;
+    if n == 0 || !reply_line.ends_with('\n') {
+        return None;
+    }
+    serde_json::from_str::<SocketReply>(reply_line.trim()).ok()
 }
 
 /// Sends an event to the listener at `<data_dir>/shelf.sock`, if one is running, and waits at most
@@ -158,14 +237,35 @@ impl IpcListener {
     /// Clients are read side by side, so one that connects and says nothing delays nobody. Each
     /// gets [`CLIENT_DEADLINE`] and [`MAX_IPC_CONNECTION_BYTES`], and must be the user this
     /// process runs as. A slow `on_event` delays the events after it, but no client.
+    pub fn spawn(
+        self,
+        on_event: impl FnMut(ShelfNotifyEvent) + Send + 'static,
+    ) -> std::io::Result<IpcThread> {
+        self.spawn_inner(on_event, None)
+    }
+
+    /// Starts the listener like [`Self::spawn`] and also spawns a dedicated query thread for
+    /// read-only [`SocketQuery`] requests. Queries run off the accept loop and off Tokio's
+    /// blocking pool, so no extra worker threads are created and slow queries never stall events.
+    pub fn spawn_with_queries(
+        self,
+        on_event: impl FnMut(ShelfNotifyEvent) + Send + 'static,
+        on_query: impl FnMut(SocketQuery) -> SocketReply + Send + 'static,
+    ) -> std::io::Result<IpcThread> {
+        self.spawn_inner(on_event, Some(Box::new(on_query)))
+    }
+
     #[expect(
         clippy::disallowed_methods,
         reason = "home(process): IpcThread owns these threads and joins them on drop"
     )]
-    pub fn spawn(
+    fn spawn_inner(
         self,
         mut on_event: impl FnMut(ShelfNotifyEvent) + Send + 'static,
+        on_query: Option<Box<dyn FnMut(SocketQuery) -> SocketReply + Send + 'static>>,
     ) -> std::io::Result<IpcThread> {
+        // Keep a single current-thread runtime (zero worker/blocking threads) because `rustix`
+        // lacks macOS `getpeereid`/`LOCAL_PEERCRED` and `shelf-cli` forbids unsafe code.
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_io()
             .enable_time()
@@ -180,18 +280,39 @@ impl IpcListener {
                     on_event(event);
                 }
             })?;
+        let mut threads = vec![callback];
+        let queries = if let Some(mut on_query) = on_query {
+            let (tx, rx) = std_mpsc::sync_channel::<QueryRequest>(MAX_WAITING_QUERIES);
+            let query_thread = std::thread::Builder::new()
+                .name("shelf-ipc-queries".to_owned())
+                .spawn(move || {
+                    while let Ok(req) = rx.recv() {
+                        if req.reply.is_closed() {
+                            continue;
+                        }
+                        let reply = on_query(req.query);
+                        drop(req.reply.send(reply));
+                    }
+                })?;
+            threads.push(query_thread);
+            Some(tx)
+        } else {
+            None
+        };
         let listener = std::thread::Builder::new()
             .name("shelf-ipc".to_owned())
-            .spawn(move || runtime.block_on(self.serve(events, stopped)))?;
+            .spawn(move || runtime.block_on(self.serve(events, queries, stopped)))?;
+        threads.insert(0, listener);
         Ok(IpcThread {
             stop: Some(stop),
-            threads: vec![listener, callback],
+            threads,
         })
     }
 
     async fn serve(
         self,
         events: mpsc::Sender<ShelfNotifyEvent>,
+        queries: Option<std_mpsc::SyncSender<QueryRequest>>,
         mut stopped: oneshot::Receiver<()>,
     ) {
         let Ok(listener) = self
@@ -211,8 +332,9 @@ impl IpcListener {
                     Ok((client, _)) => {
                         if client.peer_cred().is_ok_and(|peer| peer.uid() == user) {
                             let events = events.clone();
+                            let queries = queries.clone();
                             clients.spawn(async move {
-                                drop(timeout(CLIENT_DEADLINE, read_client(client, events)).await);
+                                drop(timeout(CLIENT_DEADLINE, read_client(client, events, queries)).await);
                             });
                         }
                     }
@@ -224,12 +346,57 @@ impl IpcListener {
     }
 }
 
-/// Takes one client's events, a line each, until it closes or has sent too much.
-async fn read_client(mut client: tokio::net::UnixStream, events: mpsc::Sender<ShelfNotifyEvent>) {
+/// Writes one `b'='` + JSON + `'\n'` reply for a [`SocketQuery`].
+async fn write_reply(to: &mut tokio::net::unix::WriteHalf<'_>, reply: &SocketReply) -> bool {
+    let Ok(mut line) = serde_json::to_string(reply) else {
+        return false;
+    };
+    line.push('\n');
+    to.write_all(&[QUERY_REPLY]).await.is_ok() && to.write_all(line.as_bytes()).await.is_ok()
+}
+
+/// Takes one client's events or read queries, a line each, until it closes or has sent too much.
+async fn read_client(
+    mut client: tokio::net::UnixStream,
+    events: mpsc::Sender<ShelfNotifyEvent>,
+    queries: Option<std_mpsc::SyncSender<QueryRequest>>,
+) {
     let (from, mut to) = client.split();
     let mut lines = tokio::io::BufReader::new(from.take(MAX_IPC_CONNECTION_BYTES)).lines();
     while let Ok(Some(line)) = lines.next_line().await {
-        if let Ok(event) = serde_json::from_str(line.trim())
+        let trimmed = line.trim();
+        if let Ok(query) = serde_json::from_str::<SocketQuery>(trimmed) {
+            let Some(ref tx) = queries else {
+                // Event-only listener: ignore query lines so `query_listener` falls back cleanly.
+                continue;
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            match tx.try_send(QueryRequest {
+                query,
+                reply: reply_tx,
+            }) {
+                Ok(()) => match reply_rx.await {
+                    Ok(reply) => {
+                        if !write_reply(&mut to, &reply).await {
+                            return;
+                        }
+                    }
+                    Err(_) => return,
+                },
+                Err(TrySendError::Full(_)) => {
+                    let busy = SocketReply::Err {
+                        message: "query queue full".to_owned(),
+                        code: 1,
+                    };
+                    if !write_reply(&mut to, &busy).await {
+                        return;
+                    }
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+            }
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str(trimmed)
             && (events.send(event).await.is_err() || to.write_all(&[TAKEN]).await.is_err())
         {
             return;
@@ -436,5 +603,231 @@ mod tests {
         assert!(!socket_path(dir.path()).exists());
         assert!(!notify_listener(dir.path(), &ShelfNotifyEvent::SyncUpdated));
         drop(stuck);
+    }
+
+    #[test]
+    fn socket_query_round_trips_and_coexists_with_notifications() {
+        let dir = tempfile::tempdir().unwrap();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let id = ItemId::from_unix_ms(1_766_586_000_000, [7; 10]);
+        let thread = IpcListener::bind(dir.path())
+            .unwrap()
+            .spawn_with_queries(
+                move |event| ev_tx.send(event).unwrap(),
+                move |query| match query {
+                    SocketQuery::Latest { kind, agent } => SocketReply::Ok {
+                        payload_json: serde_json::json!({
+                            "op": "latest",
+                            "kind": kind,
+                            "agent": agent,
+                        })
+                        .to_string(),
+                    },
+                    SocketQuery::List {
+                        limit,
+                        offset,
+                        kind,
+                        agent,
+                    } => SocketReply::Ok {
+                        payload_json: serde_json::json!({
+                            "op": "list",
+                            "limit": limit,
+                            "offset": offset,
+                            "kind": kind,
+                            "agent": agent,
+                        })
+                        .to_string(),
+                    },
+                    SocketQuery::Search {
+                        text,
+                        limit,
+                        offset,
+                        agent,
+                    } => SocketReply::Ok {
+                        payload_json: serde_json::json!({
+                            "op": "search",
+                            "text": text,
+                            "limit": limit,
+                            "offset": offset,
+                            "agent": agent,
+                        })
+                        .to_string(),
+                    },
+                    SocketQuery::Get { id, agent } => SocketReply::Err {
+                        message: format!("missing {id} for {agent:?}"),
+                        code: 3,
+                    },
+                },
+            )
+            .unwrap();
+
+        let latest = query_listener(
+            dir.path(),
+            &SocketQuery::Latest {
+                kind: Some(ContentKind::Code),
+                agent: Some("cli".to_owned()),
+            },
+        )
+        .unwrap();
+        assert!(matches!(latest, SocketReply::Ok { .. }));
+        if let SocketReply::Ok { payload_json } = latest {
+            let v: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+            assert_eq!(v["op"], "latest");
+            assert_eq!(v["kind"], "code");
+            assert_eq!(v["agent"], "cli");
+        }
+
+        let list = query_listener(
+            dir.path(),
+            &SocketQuery::List {
+                limit: 10,
+                offset: 2,
+                kind: None,
+                agent: None,
+            },
+        )
+        .unwrap();
+        if let SocketReply::Ok { payload_json } = list {
+            let v: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+            assert_eq!(v["limit"], 10);
+            assert_eq!(v["offset"], 2);
+        } else {
+            panic!("expected Ok reply");
+        }
+
+        let search = query_listener(
+            dir.path(),
+            &SocketQuery::Search {
+                text: "rust".to_owned(),
+                limit: 5,
+                offset: 0,
+                agent: None,
+            },
+        )
+        .unwrap();
+        if let SocketReply::Ok { payload_json } = search {
+            let v: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+            assert_eq!(v["text"], "rust");
+        } else {
+            panic!("expected Ok reply");
+        }
+
+        let err = query_listener(dir.path(), &SocketQuery::Get { id, agent: None }).unwrap();
+        assert_eq!(
+            err,
+            SocketReply::Err {
+                message: format!("missing {id} for None"),
+                code: 3,
+            }
+        );
+
+        assert!(notify_listener(dir.path(), &ShelfNotifyEvent::SyncUpdated));
+        assert_eq!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ShelfNotifyEvent::SyncUpdated
+        );
+        drop(thread);
+        assert_eq!(
+            query_listener(
+                dir.path(),
+                &SocketQuery::Latest {
+                    kind: None,
+                    agent: None,
+                },
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn query_listener_falls_back_when_no_query_handler_or_slow_or_malformed() {
+        // 1. Event-only listener (older server) ignores queries so caller gets None.
+        let dir = tempfile::tempdir().unwrap();
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let thread = IpcListener::bind(dir.path())
+            .unwrap()
+            .spawn(move |event| ev_tx.send(event).unwrap())
+            .unwrap();
+        assert_eq!(
+            query_listener(
+                dir.path(),
+                &SocketQuery::Latest {
+                    kind: None,
+                    agent: None,
+                },
+            ),
+            None
+        );
+        assert!(notify_listener(dir.path(), &ShelfNotifyEvent::SyncUpdated));
+        assert_eq!(
+            ev_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ShelfNotifyEvent::SyncUpdated
+        );
+        drop(thread);
+
+        // 2. Slow query handler times out within QUERY_WAIT without blocking events.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (ev_tx2, ev_rx2) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let thread2 = IpcListener::bind(dir2.path())
+            .unwrap()
+            .spawn_with_queries(
+                move |event| ev_tx2.send(event).unwrap(),
+                move |_query| {
+                    assert!(held.recv().is_err());
+                    SocketReply::Ok {
+                        payload_json: "{}".to_owned(),
+                    }
+                },
+            )
+            .unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(time): test checks real socket read timeout"
+        )]
+        let started = std::time::Instant::now();
+        assert_eq!(
+            query_listener(
+                dir2.path(),
+                &SocketQuery::Latest {
+                    kind: None,
+                    agent: None,
+                },
+            ),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(notify_listener(dir2.path(), &ShelfNotifyEvent::SyncUpdated));
+        assert_eq!(
+            ev_rx2.recv_timeout(Duration::from_millis(300)).unwrap(),
+            ShelfNotifyEvent::SyncUpdated
+        );
+        drop(release);
+        drop(thread2);
+
+        // 3. Malformed response bytes return None cleanly.
+        let dir3 = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(socket_path(dir3.path())).unwrap();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): test joins its one responder thread before returning"
+        )]
+        let responder = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 256];
+            drop(stream.read(&mut buf));
+            drop(stream.write_all(b"=not-json\n"));
+        });
+        assert_eq!(
+            query_listener(
+                dir3.path(),
+                &SocketQuery::Latest {
+                    kind: None,
+                    agent: None,
+                },
+            ),
+            None
+        );
+        responder.join().unwrap();
     }
 }

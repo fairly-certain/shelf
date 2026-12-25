@@ -48,6 +48,9 @@ impl Slot {
 
     /// Takes `card` unless it is what the slot already shows. Returns whether anything changed.
     fn adopt(&mut self, card: CardItem) -> bool {
+        if self.recency_ms == 0 || card.recency_ms > self.recency_ms {
+            self.recency_ms = card.recency_ms;
+        }
         if self.card.as_deref() == Some(&card) {
             return false;
         }
@@ -56,12 +59,32 @@ impl Slot {
         self.card = Some(Rc::new(card));
         true
     }
+
+    /// Takes a shared `Rc<CardItem>` without cloning when reusing from an in-memory cache.
+    fn adopt_rc(&mut self, card: Rc<CardItem>) -> bool {
+        if self.recency_ms == 0 || card.recency_ms > self.recency_ms {
+            self.recency_ms = card.recency_ms;
+        }
+        if self
+            .card
+            .as_ref()
+            .is_some_and(|cur| Rc::ptr_eq(cur, &card) || cur == &card)
+        {
+            return false;
+        }
+        self.width = card.width;
+        self.spans = card.code.as_ref().map(CodeSpans::share);
+        self.card = Some(card);
+        true
+    }
 }
 
 /// Everything found so far for the current search, newest first.
 #[derive(Debug, Default)]
 pub(crate) struct ResultList {
     slots: Vec<Slot>,
+    /// `O(1)` lookup from [`ItemId`] to index in `slots`.
+    positions: HashMap<ItemId, usize>,
     selected: Option<ItemId>,
     /// Where the selection was when its clip disappeared, so an arrow key carries on from there.
     resume_at: usize,
@@ -99,11 +122,11 @@ impl ResultList {
     }
 
     pub(crate) fn position(&self, id: ItemId) -> Option<usize> {
-        self.slots.iter().position(|s| s.id == id)
+        self.positions.get(&id).copied()
     }
 
     pub(crate) fn contains(&self, id: ItemId) -> bool {
-        self.position(id).is_some()
+        self.positions.contains_key(&id)
     }
 
     pub(crate) fn selected_index(&self) -> Option<usize> {
@@ -111,13 +134,15 @@ impl ResultList {
     }
 
     pub(crate) fn card(&self, id: ItemId) -> Option<&Rc<CardItem>> {
-        self.slots.iter().find(|s| s.id == id)?.card.as_ref()
+        let at = self.position(id)?;
+        self.slots.get(at)?.card.as_ref()
     }
 
     /// Whether `id` is listed without its card.
     pub(crate) fn lacks_card(&self, id: ItemId) -> bool {
-        let slot = self.slots.iter().find(|s| s.id == id);
-        slot.is_some_and(|s| s.card.is_none())
+        self.position(id)
+            .and_then(|at| self.slots.get(at))
+            .is_some_and(|s| s.card.is_none())
     }
 
     pub(crate) fn selected_card(&self) -> Option<&Rc<CardItem>> {
@@ -126,13 +151,29 @@ impl ResultList {
 
     /// Changes a loaded card in place.
     pub(crate) fn edit_card(&mut self, id: ItemId, edit: impl FnOnce(&mut CardItem)) {
-        if let Some(card) = self
-            .slots
-            .iter_mut()
-            .find(|s| s.id == id)
-            .and_then(|s| s.card.as_mut())
+        if let Some(at) = self.position(id)
+            && let Some(card) = self.slots.get_mut(at).and_then(|s| s.card.as_mut())
         {
             edit(Rc::make_mut(card));
+        }
+    }
+
+    /// Fills in cards already cached as `Rc<CardItem>` without cloning.
+    pub(crate) fn adopt_shared_cards(&mut self, cards: impl IntoIterator<Item = Rc<CardItem>>) {
+        for card in cards {
+            if let Some(at) = self.position(card.id)
+                && let Some(slot) = self.slots.get_mut(at)
+            {
+                slot.adopt_rc(card);
+            }
+        }
+    }
+
+    fn rebuild_positions(&mut self) {
+        self.positions.clear();
+        self.positions.reserve(self.slots.len());
+        for (idx, slot) in self.slots.iter().enumerate() {
+            self.positions.insert(slot.id, idx);
         }
     }
 
@@ -198,7 +239,9 @@ impl ResultList {
             .into_iter()
             .map(|row| match old.remove(&row.id) {
                 Some(mut slot) => {
-                    slot.recency_ms = row.recency_ms;
+                    if row.recency_ms > slot.recency_ms {
+                        slot.recency_ms = row.recency_ms;
+                    }
                     if let Some(card) = row.card {
                         slot.adopt(*card);
                     }
@@ -209,6 +252,7 @@ impl ResultList {
             .collect();
         self.next = next;
         self.held.clear();
+        self.rebuild_positions();
         self.order_version += 1;
         self.forget_missing_selection(at);
     }
@@ -229,8 +273,10 @@ impl ResultList {
             order.push(row.id);
             fresh.insert(row.id, row);
         }
-        let known: HashSet<ItemId> = self.slots.iter().map(|s| s.id).collect();
-        let arrivals: Vec<ItemId> = order.into_iter().filter(|id| !known.contains(id)).collect();
+        let arrivals: Vec<ItemId> = order
+            .into_iter()
+            .filter(|id| !self.positions.contains_key(id))
+            .collect();
         let reaches_end = next.is_none();
         let is_whole = reaches_end || arrivals.len() < asked;
         let reads_past_all = reaches_end || self.slots.last().is_none_or(|s| s.recency_ms >= reach);
@@ -257,6 +303,7 @@ impl ResultList {
             self.next = next;
         }
         if removed || !arrivals.is_empty() {
+            self.rebuild_positions();
             self.order_version += 1;
         }
         self.forget_missing_selection(at);
@@ -270,41 +317,29 @@ impl ResultList {
         }
         let at = self.selected_index();
         self.slots.retain(|s| !gone.contains(&s.id));
+        self.rebuild_positions();
         self.order_version += 1;
         self.forget_missing_selection(at);
     }
 
     /// Adds the next page.
     pub(crate) fn append(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) {
-        let mut arriving: HashSet<ItemId> = rows.iter().map(|r| r.id).collect();
-        for slot in &self.slots {
-            arriving.remove(&slot.id);
+        let mut seen: HashSet<ItemId> = HashSet::with_capacity(rows.len());
+        for row in rows {
+            if !self.positions.contains_key(&row.id) && seen.insert(row.id) {
+                let idx = self.slots.len();
+                self.positions.insert(row.id, idx);
+                self.slots.push(Slot::from_row(row));
+            }
         }
-        self.slots.extend(
-            rows.into_iter()
-                .filter(|r| arriving.contains(&r.id))
-                .map(Slot::from_row),
-        );
         self.next = next;
-    }
-
-    /// Fills in cards that were let go earlier.
-    pub(crate) fn adopt_cards(&mut self, cards: Vec<CardItem>) {
-        let mut by_id: HashMap<ItemId, CardItem> = cards.into_iter().map(|c| (c.id, c)).collect();
-        for slot in &mut self.slots {
-            if let Some(card) = by_id.remove(&slot.id) {
-                slot.adopt(card);
-            }
-            if by_id.is_empty() {
-                break;
-            }
-        }
     }
 
     /// Takes `id` off the strip and selects what moved into its place.
     pub(crate) fn remove(&mut self, id: ItemId) -> Option<Slot> {
         let at = self.position(id)?;
         let slot = self.slots.remove(at);
+        self.rebuild_positions();
         self.order_version += 1;
         if self.selected == Some(id) {
             self.selected = None;
@@ -321,6 +356,7 @@ impl ResultList {
             .position(|s| s.recency_ms <= slot.recency_ms)
             .unwrap_or(self.slots.len());
         self.slots.insert(at, slot);
+        self.rebuild_positions();
         self.order_version += 1;
     }
 
@@ -329,6 +365,7 @@ impl ResultList {
         if self.slots.len() > PAGE {
             self.slots.truncate(PAGE);
             self.slots.shrink_to_fit();
+            self.rebuild_positions();
             self.order_version += 1;
         }
         self.select_first();
@@ -478,5 +515,12 @@ mod tests {
         list.append(rows([3, 2, 1]), None);
         assert_eq!(ids(&list), [5, 4, 3, 2, 1].map(id));
         assert!(list.next_page().is_none());
+        for (idx, n) in [5u8, 4, 3, 2, 1].iter().enumerate() {
+            assert_eq!(list.position(id(*n)), Some(idx));
+        }
+        list.remove(id(4));
+        assert_eq!(list.position(id(4)), None);
+        assert_eq!(list.position(id(3)), Some(1));
+        assert_eq!(list.position(id(1)), Some(3));
     }
 }

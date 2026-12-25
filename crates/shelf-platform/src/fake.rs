@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use crate::PlatformError;
 use crate::traits::{
-    ActiveAppBackend, ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
-    DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, KeyMove, KeyWatchBackend,
-    MissingRepresentation, PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI, ShelfBounds,
-    is_concealed_uti, split_repeated_types,
+    ActiveAppBackend, ActiveAppInfo, CaretBounds, ClipboardBackend, ClipboardRepresentation,
+    ClipboardSnapshot, DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, KeyMove,
+    KeyWatchBackend, MissingRepresentation, PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI,
+    ShelfBounds, WindowContext, is_concealed_uti, split_repeated_types,
 };
 
 #[derive(Debug)]
@@ -21,6 +21,8 @@ struct FakeState {
     empty_reads: u32,
     read_delay: Duration,
     frontmost_app: Option<ActiveAppInfo>,
+    window_context: Option<WindowContext>,
+    caret_bounds: Option<CaretBounds>,
     last_activated_pid: Option<i32>,
     has_accessibility: bool,
     secure_input: bool,
@@ -44,6 +46,8 @@ impl Default for FakeState {
                 pid: 4242,
                 icon_png: None,
             }),
+            window_context: None,
+            caret_bounds: None,
             last_activated_pid: None,
             has_accessibility: true,
             secure_input: false,
@@ -142,6 +146,16 @@ impl FakePlatform {
         self.lock().frontmost_app = app;
     }
 
+    /// Configures simulated focused-window context returned by `frontmost_context` and snapshots.
+    pub fn set_window_context(&self, ctx: Option<WindowContext>) {
+        self.lock().window_context = ctx;
+    }
+
+    /// Configures simulated focused caret bounds returned by `focused_caret_bounds`.
+    pub fn set_caret_bounds(&self, bounds: Option<CaretBounds>) {
+        self.lock().caret_bounds = bounds;
+    }
+
     /// Configures whether a password field, or similar, has the keyboard.
     pub fn set_secure_input(&self, on: bool) {
         self.lock().secure_input = on;
@@ -219,6 +233,9 @@ impl FakeState {
         }
         snap.is_internal = is_internal;
         snap.is_concealed = is_concealed;
+        if !is_internal && !is_concealed {
+            snap.window_context.clone_from(&self.window_context);
+        }
         snap
     }
 }
@@ -283,6 +300,14 @@ impl ActiveAppBackend for FakePlatform {
     fn activate_pid(&self, pid: i32) -> Result<(), PlatformError> {
         self.lock().last_activated_pid = Some(pid);
         Ok(())
+    }
+
+    fn frontmost_context(&self, _pid: i32) -> WindowContext {
+        self.lock().window_context.clone().unwrap_or_default()
+    }
+
+    fn focused_caret_bounds(&self, _pid: i32) -> Option<CaretBounds> {
+        self.lock().caret_bounds
     }
 }
 
@@ -398,5 +423,46 @@ mod tests {
             let snap = fake.read_snapshot().unwrap();
             assert_eq!((snap.change_count, snap.items.len()), (count, expected));
         }
+    }
+
+    #[test]
+    fn window_context_and_caret_bounds_round_trip_and_skip_concealed() {
+        use crate::traits::CaretSource;
+
+        let fake = FakePlatform::new();
+        let ctx = WindowContext {
+            window_title: Some("main.rs — shelf".into()),
+            document_path: Some("/repo/src/main.rs".into()),
+            document_url: None,
+            git_repo: Some("shelf".into()),
+            git_branch: Some("main".into()),
+        };
+        let caret = CaretBounds {
+            x: 120.0,
+            y: 340.0,
+            width: 1.0,
+            height: 18.0,
+            source: CaretSource::SelectedRange,
+        };
+        fake.set_window_context(Some(ctx.clone()));
+        fake.set_caret_bounds(Some(caret));
+
+        assert_eq!(fake.frontmost_context(4242), ctx);
+        assert_eq!(fake.focused_caret_bounds(4242), Some(caret));
+
+        fake.simulate_user_copy(vec![text("normal")], None);
+        assert_eq!(fake.read_snapshot().unwrap().window_context, Some(ctx));
+
+        fake.simulate_user_copy(
+            vec![
+                text("secret"),
+                ClipboardRepresentation {
+                    uti: "org.nspasteboard.ConcealedType".into(),
+                    bytes: Vec::new(),
+                },
+            ],
+            None,
+        );
+        assert_eq!(fake.read_snapshot().unwrap().window_context, None);
     }
 }

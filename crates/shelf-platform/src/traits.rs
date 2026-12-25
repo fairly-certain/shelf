@@ -54,6 +54,47 @@ pub struct ActiveAppInfo {
     pub icon_png: Option<Vec<u8>>,
 }
 
+/// Focused-window metadata captured via OS Accessibility APIs alongside a clipboard copy.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowContext {
+    pub window_title: Option<String>,
+    pub document_path: Option<String>,
+    pub document_url: Option<String>,
+    pub git_repo: Option<String>,
+    pub git_branch: Option<String>,
+}
+
+impl WindowContext {
+    /// Returns `true` when no window, document, URL, or Git fields are populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.window_title.is_none()
+            && self.document_path.is_none()
+            && self.document_url.is_none()
+            && self.git_repo.is_none()
+            && self.git_branch.is_none()
+    }
+}
+
+/// Source of a [`CaretBounds`] estimate, ordered from most precise to broadest fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaretSource {
+    SelectedRange,
+    AdjacentChar,
+    FocusedElement,
+    Window,
+}
+
+/// Screen-space rectangle (logical points) of the focused caret or best fallback anchor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CaretBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    pub source: CaretSource,
+}
+
 /// Why a type that was on the clipboard has no bytes in a [`ClipboardSnapshot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingReason {
@@ -95,6 +136,8 @@ pub struct ClipboardSnapshot {
     /// Types that were on the clipboard but have no bytes here, and why.
     pub missing: Vec<MissingRepresentation>,
     pub source_app: Option<ActiveAppInfo>,
+    /// Focused window, document, URL, and Git context captured alongside the copy, if available.
+    pub window_context: Option<WindowContext>,
     /// `true` when [`SHELF_INTERNAL_UTI`] was present on the pasteboard.
     pub is_internal: bool,
     /// `true` when the source app marked the copy with one of [`CONCEALED_UTIS`].
@@ -255,6 +298,23 @@ pub trait ActiveAppBackend: Send {
 
     /// Restores OS focus to `pid` (used after dismissing Shelf before posting `⌘V`).
     fn activate_pid(&self, pid: i32) -> Result<(), PlatformError>;
+
+    /// Queries focused-window metadata (title, document path, URL, Git repo/branch) for `pid`.
+    ///
+    /// Implementations must enforce a bounded timeout and skip queries when Accessibility
+    /// permission is not granted.
+    fn frontmost_context(&self, pid: i32) -> WindowContext {
+        let _ = pid;
+        WindowContext::default()
+    }
+
+    /// Queries the screen-space bounds of the focused text caret (or best fallback) in `pid`.
+    ///
+    /// Implementations must enforce a short timeout so opening Shelf never stalls.
+    fn focused_caret_bounds(&self, pid: i32) -> Option<CaretBounds> {
+        let _ = pid;
+        None
+    }
 }
 
 /// Synthetic paste injection and OS Accessibility permission contract.

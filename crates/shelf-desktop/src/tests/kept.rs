@@ -416,6 +416,8 @@ fn meddle(rig: &Rig, sql: &str) {
 fn a_reading_that_fails_is_tried_again() {
     let (other, [_, bravo, _]) = abc();
     let mut rig = other.open_shelf();
+    // Exercise the SQLite `Query` retry path when `MemIndex` is not yet ready.
+    rig.rt.state.mem_index = None;
     let hide = "PRAGMA legacy_alter_table = ON; ALTER TABLE items RENAME TO away";
     let show = "PRAGMA legacy_alter_table = ON; ALTER TABLE away RENAME TO items";
     // A search, with a key waiting for its answer.

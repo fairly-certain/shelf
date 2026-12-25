@@ -9,6 +9,7 @@ pub mod durable;
 mod erase;
 pub mod ingest;
 mod landing;
+pub mod mem_index;
 mod remote;
 mod schema;
 mod search;
@@ -20,7 +21,7 @@ pub mod transfer;
 use thiserror::Error;
 
 pub use address::{SOURCE_URL_UTI, copied_from};
-pub use blobs::{BlobStore, MAX_THUMB_EDGE_PX, StagedFile};
+pub use blobs::{BlobStore, INLINE_BLOB_MAX_BYTES, MAX_THUMB_EDGE_PX, StagedFile};
 pub use db::{
     DedupeMode, RemoteApplyOutcome, RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig,
     StoreStats, SyncPeerRecord, default_data_dir,
@@ -29,6 +30,7 @@ pub use erase::{EraseReport, Unfinished};
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };
+pub use mem_index::{MemIndex, MemSearchResult, highlight_ranges};
 pub use search::{SearchCursor, SearchPage, SearchWork, WallTime};
 pub use site_icons::{MAX_SITE_ICON_BYTES, SiteIcon, Wait, clean_icon, dots_of};
 pub use transfer::{

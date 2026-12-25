@@ -397,6 +397,10 @@ fn remove_unneeded(
 ) -> Result<(), StoreError> {
     let hash = ContentHash::from_str(hash)?;
     if !is_referenced(tx, hash, role)? {
+        if role == ROLE_BLOB {
+            tx.prepare_cached("DELETE FROM inline_blobs WHERE hash = ?1")?
+                .execute(params![hash.0])?;
+        }
         gone(fs::remove_file(if role == ROLE_BLOB {
             blobs.blob_path(hash)
         } else {
@@ -439,6 +443,10 @@ pub(crate) fn erase_in_tx(
         .execute(params![id_str])?;
     tx.prepare_cached("DELETE FROM blob_refs WHERE item_seq = ?1")?
         .execute(params![seq])?;
+    tx.prepare_cached("DELETE FROM item_context WHERE item_seq = ?1")?
+        .execute(params![seq])?;
+    tx.prepare_cached("DELETE FROM clip_events WHERE item_id = ?1")?
+        .execute(params![id_str])?;
     tx.prepare_cached("DELETE FROM items WHERE seq = ?1")?
         .execute(params![seq])?;
     if let Some(site) = site {

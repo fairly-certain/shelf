@@ -3,7 +3,9 @@
 mod card;
 mod menu;
 mod preview;
+mod river;
 mod settings;
+mod stack;
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -13,14 +15,16 @@ use rune::{
     col, row, text, text_input,
 };
 
+use crate::filters::{FilterEvent, SourceBit, TimeScope, format_day_label};
 use crate::menu::CardMenu;
 use crate::model::{FilterTab, SharedSpans};
 use crate::notice::Notice;
-use crate::state::{Panel, ShelfState};
+use crate::state::{Panel, ShelfState, ViewMode};
 use crate::theme::{
-    APART, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CONTROL_RADIUS, EDGE, HAIRLINE, Look, NEAR,
-    PANEL_RADIUS, PREVIEW_ROOM, RING, RING_GAP, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH,
-    SHELF_HEIGHT, SNUG, STRIP_FADE, format_count,
+    APART, BADGE_DOT, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CHIP_HEIGHT, CHIP_PAD_X,
+    CONTROL_RADIUS, DIVIDER_HEIGHT, EDGE, HAIRLINE, Look, NEAR, PANEL_RADIUS, PREVIEW_ROOM, RING,
+    RING_GAP, SCOPE_BAR_HEIGHT, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH, SESSION_DIVIDER_WIDTH,
+    SESSION_GAP_MS, SHELF_HEIGHT, SNUG, STRIP_FADE, TIGHT, format_count, format_span, pill,
 };
 
 fn words(content: impl IntoTextStr, style: TextStyle, color: Color) -> El {
@@ -51,6 +55,42 @@ fn word_button(key: &str, label: &str, color: Color, look: &Look) -> El {
         .child(words(label, look.body(), color).a11y_hidden())
 }
 
+/// A compact pill-style scope toggle inside Row 2 (`scope-bar`).
+fn scope_button(key: &str, label: &str, active: bool, look: &Look) -> El {
+    let p = look.p;
+    let color = if active { p.accent } else { p.secondary };
+    let style = if active {
+        look.detail_strong()
+    } else {
+        look.detail()
+    };
+    let mut btn = row()
+        .key(key)
+        .label(label)
+        .h(look.with_text(SCOPE_BAR_HEIGHT))
+        .px(CHIP_PAD_X)
+        .radius(CONTROL_RADIUS)
+        .center()
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(p.control_hover)
+        .press_fill(p.control)
+        .child(words(label, style, color).a11y_hidden());
+    if active {
+        btn = btn.fill(p.control).border(HAIRLINE, p.accent);
+    }
+    btn
+}
+
+fn scope_divider(look: &Look) -> El {
+    rune::el()
+        .w(HAIRLINE)
+        .h(look.with_text(DIVIDER_HEIGHT))
+        .mx(SNUG)
+        .fill(look.p.session_rule)
+        .a11y_hidden()
+}
+
 pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     // Clicking a button leaves the caret in the search box, so typing always searches.
     cx.keyboard_focus_only();
@@ -72,9 +112,13 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     if s.panel == Panel::NoticeBar {
         return panel.justify_center().child(notice_bar(s, &look));
     }
+    if s.view_mode == ViewMode::Stack && !s.settings_open {
+        return panel.justify_start().child(stack::view(s, &look));
+    }
 
     let previewed = s.preview_open.then(|| s.list.selected_card()).flatten();
-    let has_room = cx.window_height() - SHELF_HEIGHT >= PREVIEW_ROOM;
+    let room = cx.window_height() - SHELF_HEIGHT;
+    let has_room = room >= PREVIEW_ROOM;
     let mut shelf = col()
         .key("shelf")
         .w_full()
@@ -84,7 +128,10 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     if let Some(card) = previewed
         && has_room
     {
-        panel = panel.child(preview::pane(s, card, &look).pt(EDGE));
+        let pane_h = s
+            .desired_preview_pane_height(card, look.with_text(1.0))
+            .min(room);
+        panel = panel.child(preview::pane(s, card, &look).h(pane_h).pt(EDGE));
     }
     shelf = if s.settings_open {
         shelf
@@ -95,9 +142,17 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     {
         shelf
             .child(bar(s, &look))
-            .child(preview::pane(s, card, &look).pt(APART - RING))
+            .child(preview::pane(s, card, &look).grow(1.0).pt(APART - RING))
+    } else if s.view_mode == ViewMode::River {
+        shelf
+            .child(bar(s, &look))
+            .child(scope_bar(s, &look))
+            .child(river::body(s, look))
     } else {
-        shelf.child(bar(s, &look)).child(strip(s, look))
+        shelf
+            .child(bar(s, &look))
+            .child(scope_bar(s, &look))
+            .child(strip(s, look))
     };
     panel = panel.child(shelf);
     if let Some(menu) = &s.menu {
@@ -170,6 +225,80 @@ fn pairing_line(peer: &shelf_sync::PairingRequest, look: &Look) -> El {
 
 fn bar(s: &ShelfState, look: &Look) -> El {
     let p = look.p;
+    let search = search_well(s, "strip", look);
+
+    // A message takes the filters' place for as long as it lasts, so nothing else has to move.
+    let middle = if let Some(notice) = &s.notice {
+        notice_line(notice, look)
+    } else if let Some(peer) = s.pairing.first() {
+        pairing_line(peer, look)
+    } else {
+        filters(s, look)
+    };
+    let mut right = row().shrink().gap(SNUG).center_y();
+    if let Some(summary) = result_summary(s) {
+        right = right.child(
+            words(summary, look.detail(), p.tertiary)
+                .shrink()
+                .truncate(),
+        );
+    }
+    let next_mode = s.view_mode.next();
+    let mode_label = format!("Switch to {} view", next_mode.label());
+    let mode_btn = row()
+        .key("view-mode")
+        .label(mode_label)
+        .h(look.with_text(BAR_HEIGHT))
+        .px(TIGHT)
+        .radius(CONTROL_RADIUS)
+        .center()
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(p.control_hover)
+        .press_fill(p.control)
+        .on_press(ShelfState::cycle_view_mode)
+        .child(words(s.view_mode.label(), look.body(), p.secondary).a11y_hidden());
+    let needs_attention = !s.accessibility_granted || !s.pairing.is_empty();
+    let mut settings_btn = row()
+        .key("settings")
+        .label("Settings")
+        .h(look.with_text(BAR_HEIGHT))
+        .px(NEAR)
+        .gap(SNUG)
+        .radius(CONTROL_RADIUS)
+        .center()
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(p.control_hover)
+        .press_fill(p.control)
+        .on_press(ShelfState::toggle_settings)
+        .child(words("Settings", look.body(), p.secondary).a11y_hidden());
+    if needs_attention {
+        settings_btn = settings_btn.child(
+            rune::el()
+                .size(BADGE_DOT, BADGE_DOT)
+                .radius(pill(BADGE_DOT))
+                .fill(p.accent)
+                .a11y_hidden(),
+        );
+    }
+    right = right.child(mode_btn).child(settings_btn);
+    row()
+        .key("bar")
+        .w_full()
+        .h(look.with_text(BAR_HEIGHT))
+        // Words that can be pressed have room around them. Take it back at the right edge.
+        .pl(EDGE)
+        .pr(EDGE - NEAR)
+        .gap(NEAR)
+        .center_y()
+        .child(search)
+        .child(middle)
+        .child(right)
+}
+
+pub(super) fn search_well(s: &ShelfState, controls: &'static str, look: &Look) -> El {
+    let p = look.p;
     let placeholder = match s.total_active {
         0 => "Search".to_owned(),
         1 => "Search 1 clip".to_owned(),
@@ -179,7 +308,7 @@ fn bar(s: &ShelfState, look: &Look) -> El {
         .key("search-input")
         .py(look.with_text(SEARCH_PAD))
         .label("Search clips")
-        .controls("strip")
+        .controls(controls)
         .grow(1.0)
         .shrink()
         .color(p.text)
@@ -195,60 +324,84 @@ fn bar(s: &ShelfState, look: &Look) -> El {
     } else if let Some(id) = s.list.selected() {
         input = input.active_descendant(id.to_string());
     }
-    let mut search = row()
+    let mut well = row()
         .key("search")
         .w(look.with_text(SEARCH_WIDTH))
         .max_w_frac(SEARCH_SHARE)
+        .h(look.with_text(BAR_HEIGHT))
+        .pl(NEAR)
+        .pr(SNUG)
+        .gap(SNUG)
+        .radius(CONTROL_RADIUS)
+        .fill(p.search_well)
+        .border(HAIRLINE, p.card_edge)
         .center_y()
+        .child(words("⌕", look.body(), p.tertiary).a11y_hidden())
         .child(input);
     if !s.search_edit.text.is_empty() {
-        search = search.child(
-            word_button("clear-search", "Clear", p.secondary, look).on_press(
-                |st: &mut ShelfState, tx: &mut Tx| {
+        well = well.child(
+            row()
+                .key("clear-search")
+                .label("Clear search")
+                .size(look.with_text(CHIP_HEIGHT), look.with_text(CHIP_HEIGHT))
+                .radius(CONTROL_RADIUS)
+                .center()
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .press_fill(p.control)
+                .on_press(|st: &mut ShelfState, tx: &mut Tx| {
                     st.clear_search(tx);
                     tx.focus("search-input", false);
-                },
-            ),
+                })
+                .child(words("×", look.body(), p.secondary).a11y_hidden()),
         );
     }
+    well
+}
 
-    // A message takes the filters' place for as long as it lasts, so nothing else has to move.
-    let middle = if let Some(notice) = &s.notice {
-        notice_line(notice, look)
-    } else if let Some(peer) = s.pairing.first() {
-        pairing_line(peer, look)
+fn result_summary(s: &ShelfState) -> Option<String> {
+    if s.filters.is_narrowed() {
+        let matched = s.match_count.unwrap_or_else(|| s.list.len()) as u64;
+        let mut out = if s.total_active > 0 {
+            format!(
+                "{} of {}",
+                format_count(matched),
+                format_count(s.total_active)
+            )
+        } else {
+            format_count(matched)
+        };
+        if let (Some(oldest), Some(newest)) = (s.match_oldest_ms, s.match_newest_ms) {
+            out.push_str(" · ");
+            out.push_str(&format_span(oldest, newest));
+        }
+        Some(out)
+    } else if s.total_active > 0 {
+        Some(format_count(s.total_active))
     } else {
-        filters(s, look)
-    };
-    row()
-        .key("bar")
-        .w_full()
-        .h(look.with_text(BAR_HEIGHT))
-        // Words that can be pressed have room around them. Take it back at the right edge.
-        .pl(EDGE)
-        .pr(EDGE - NEAR)
-        .gap(APART)
-        .center_y()
-        .child(search)
-        .child(middle)
-        .child(
-            word_button("settings", "Settings", p.secondary, look)
-                .on_press(ShelfState::toggle_settings),
-        )
+        None
+    }
 }
 
 fn filters(s: &ShelfState, look: &Look) -> El {
     let p = look.p;
-    let mut tabs = row().key("filters").role("tablist").label("Show");
-    for &tab in FilterTab::ALL {
-        let chosen = s.active_filter == tab;
+    let mut tabs = row()
+        .key("filters")
+        .role("tablist")
+        .label("Show")
+        .center_y();
+    for tab in FilterTab::visible_tabs(s.saved_count, s.filters.kind) {
+        let chosen = s.filters.kind == tab;
         let color = if chosen { p.text } else { p.secondary };
         let mut word = word_button(tab.label(), tab.label(), color, look)
             .role("tab")
             .checked(chosen)
             // Tab steps through these already.
             .tab_index(-1)
-            .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.set_filter(tab, tx));
+            .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                st.dispatch_filter(FilterEvent::SetKind(tab), tx);
+            });
         if chosen {
             word = word.fill(p.control);
         }
@@ -260,7 +413,154 @@ fn filters(s: &ShelfState, look: &Look) -> El {
         .shrink()
         .scroll_x()
         .scroll_edge_fade(STRIP_FADE)
+        .center_y()
         .child(tabs)
+}
+
+fn scope_bar(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let f = &s.filters;
+    let mut scopes = row().key("scope-filters").gap(SNUG).center_y();
+
+    // Time group.
+    scopes = scopes
+        .child(
+            scope_button("scope-today", "Today", f.time == TimeScope::Today, look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleTime(TimeScope::Today), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
+        )
+        .child(
+            scope_button("scope-week", "7 days", f.time == TimeScope::Week, look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleTime(TimeScope::Week), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
+        );
+
+    scopes = scopes.child(scope_divider(look));
+
+    // Source union group.
+    scopes = scopes
+        .child(
+            scope_button("scope-web", "Web", f.sources.contains(SourceBit::Web), look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::Web), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
+        )
+        .child(
+            scope_button(
+                "scope-agents",
+                "Agents",
+                f.sources.contains(SourceBit::Agents),
+                look,
+            )
+            .on_press(|st: &mut ShelfState, tx: &mut Tx| {
+                st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::Agents), tx);
+                tx.focus("search-input", false);
+            }),
+        );
+    let show_other_device = !s.peers.is_empty()
+        || s.has_other_device_clips
+        || f.sources.contains(SourceBit::OtherDevice);
+    if show_other_device {
+        scopes = scopes.child(
+            scope_button(
+                "scope-other-device",
+                "Other device",
+                f.sources.contains(SourceBit::OtherDevice),
+                look,
+            )
+            .on_press(|st: &mut ShelfState, tx: &mut Tx| {
+                st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::OtherDevice), tx);
+                tx.focus("search-input", false);
+            }),
+        );
+    }
+
+    // Current app toggle.
+    let app_name = f
+        .app
+        .as_deref()
+        .or(s.invoked_app_name.as_deref())
+        .filter(|a| !a.is_empty());
+    if let Some(app) = app_name {
+        let app_owned = app.to_owned();
+        let active = f
+            .app
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(app));
+        let label = format!("In {app}");
+        scopes = scopes.child(scope_divider(look)).child(
+            scope_button("scope-app", &label, active, look).on_press(
+                move |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleApp(app_owned.clone()), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
+        );
+    }
+
+    // Active River day pill.
+    if let Some(day) = f.day.clone() {
+        let short = format_day_label(&day);
+        let text_label = format!("{short} ×");
+        let spoken = format!("Remove date filter {short}");
+        scopes = scopes.child(scope_divider(look)).child(
+            scope_button("scope-day", &text_label, true, look)
+                .label(spoken)
+                .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleDay(day.clone()), tx);
+                    tx.focus("search-input", false);
+                }),
+        );
+    }
+
+    let mut row_el = row()
+        .key("scope-bar")
+        .w_full()
+        .h(look.with_text(SCOPE_BAR_HEIGHT))
+        .mt(SNUG)
+        .pl(EDGE)
+        .pr(EDGE - NEAR)
+        .gap(NEAR)
+        .center_y()
+        .child(
+            row()
+                .key("scope-scroll")
+                .grow(1.0)
+                .shrink()
+                .scroll_x()
+                .scroll_edge_fade(STRIP_FADE)
+                .center_y()
+                .child(scopes),
+        );
+    if f.is_narrowed() {
+        row_el = row_el.child(
+            row()
+                .key("scope-reset")
+                .label("Reset filters")
+                .h(look.with_text(SCOPE_BAR_HEIGHT))
+                .px(NEAR)
+                .radius(CONTROL_RADIUS)
+                .center()
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .press_fill(p.control)
+                .on_press(|st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ResetAll, tx);
+                    tx.focus("search-input", false);
+                })
+                .child(words("Reset", look.detail(), p.secondary).a11y_hidden()),
+        );
+    }
+    row_el
 }
 
 fn strip(s: &ShelfState, look: Look) -> El {
@@ -301,7 +601,16 @@ fn strip(s: &ShelfState, look: Look) -> El {
                     move |st: &ShelfState, i| card::card(st, i, look),
                 )
                 .virtual_row_heights(move |st: &ShelfState, i| {
-                    look.card_width(st.list.slots()[i].width)
+                    let slots = st.list.slots();
+                    let gap = if i > 0
+                        && slots[i - 1].recency_ms.saturating_sub(slots[i].recency_ms)
+                            >= SESSION_GAP_MS
+                    {
+                        SESSION_DIVIDER_WIDTH + CARD_GAP
+                    } else {
+                        0.0
+                    };
+                    gap + look.card_width(slots[i].width)
                 })
                 .virtual_rows_version(s.list.order_version())
                 .virtual_rows_append_only()
@@ -314,29 +623,38 @@ fn strip(s: &ShelfState, look: Look) -> El {
 
 /// What to say when there is nothing to show, and the way back.
 fn nothing_here(s: &ShelfState, look: &Look) -> Vec<El> {
-    let filter = s.active_filter;
-    let typed = s.search_edit.text.trim();
-    let (say, way_out) = match (typed.is_empty(), filter) {
-        _ if s.is_opening() => (
+    let typed = s.filters.text.trim();
+    let labels = s.filters.summary_labels();
+    let (say, way_out) = if s.is_opening() {
+        (
             "Opening your history".to_owned(),
             "The first time after an update, this can take a minute.",
-        ),
-        (true, FilterTab::All) => (
+        )
+    } else if typed.is_empty() && labels.is_empty() {
+        (
             "Nothing copied yet".to_owned(),
             "Copy something anywhere and it shows up here.",
-        ),
-        (true, _) => (
-            format!("Nothing under {}", filter.label()),
-            "Esc shows everything.",
-        ),
-        (false, FilterTab::All) => (
+        )
+    } else if typed.is_empty() {
+        let way = if s.filters.has_scopes() {
+            "Esc clears filters."
+        } else {
+            "Esc shows everything."
+        };
+        (format!("Nothing matching {}", labels.join(" · ")), way)
+    } else if labels.is_empty() {
+        (
             format!("Nothing found for “{typed}”"),
             "Esc clears the search.",
-        ),
-        (false, _) => (
-            format!("Nothing found for “{typed}” under {}", filter.label()),
-            "Esc clears the search. Tab looks under something else.",
-        ),
+        )
+    } else {
+        (
+            format!(
+                "Nothing found for “{typed}” matching {}",
+                labels.join(" · ")
+            ),
+            "Esc clears the search.",
+        )
     };
     vec![
         words(say, look.body(), look.p.text)

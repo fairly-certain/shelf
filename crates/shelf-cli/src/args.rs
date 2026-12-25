@@ -141,6 +141,36 @@ const SITE: Param = param(
     Surface::Both,
     "only copied from this website, such as github.com",
 );
+const LANG: Param = param(
+    "lang",
+    Accepts::Text,
+    Surface::Both,
+    "only code in this language, such as rust, python or ts",
+);
+const DEVICE: Param = param(
+    "device",
+    Accepts::Text,
+    Surface::Both,
+    "only from devices whose name or ID contains this",
+);
+const FROM_AGENT: Param = param(
+    "from-agent",
+    Accepts::Switch,
+    Surface::Both,
+    "only clips added by an agent",
+);
+const HAS_PAGE: Param = param(
+    "has-page",
+    Accepts::Switch,
+    Surface::Both,
+    "only clips copied from a web page",
+);
+const AWAY: Param = param(
+    "away",
+    Accepts::Switch,
+    Surface::Both,
+    "only clips whose full content lives on another device",
+);
 const SAVED: Param = param("saved", Accepts::Switch, Surface::Both, "only saved clips");
 const LIMIT: Param = param(
     "limit",
@@ -196,26 +226,33 @@ pub const COMMANDS: &[Command] = &[
         tool: reads(
             "Recent clips, newest first. One line each: ID, age, kind (* = saved), app, preview.",
         ),
-        params: &[KIND, APP, SITE, SAVED, LIMIT, OFFSET],
+        params: &[
+            KIND, LANG, APP, SITE, DEVICE, SAVED, FROM_AGENT, HAS_PAGE, AWAY, LIMIT, OFFSET,
+        ],
     },
     Command {
         name: "search",
         words: Words::Joined("query"),
-        about: "Find clips by word",
+        about: "Find clips by word or filter (lang:, device:, from:agent, has:page, is:away, after:/before:)",
         tool: reads(
-            "Find clips by word. Same lines as shelf_list. In query, -word excludes, \"a phrase\" is exact, after:tuesday or before:2026-12-01 bound the time, and site:github.com keeps to one website.",
+            "Find clips by word. Same lines as shelf_list. In query, -word excludes, \"a phrase\" is exact, lang:rust, device:mac, from:agent, has:page, is:away, is:saved, app:zed, and site:github.com filter, and after:/before: take a date (today, tuesday, 2026-12-01) or relative duration (15m, 1h, 7d, week, month).",
         ),
         params: &[
             param(
                 "query",
                 Accepts::Text,
                 Surface::Both,
-                "words; -word excludes, \"a phrase\" is exact, after: and before: take a date, site: a website",
+                "words and filters: -word, \"a phrase\", lang:, app:, site:, device:, from:agent, has:page, is:saved, is:away, after:/before: (date or 1h, 7d, week)",
             ),
             KIND,
+            LANG,
             APP,
             SITE,
+            DEVICE,
             SAVED,
+            FROM_AGENT,
+            HAS_PAGE,
+            AWAY,
             LIMIT,
             OFFSET,
         ],
@@ -370,6 +407,33 @@ pub const COMMANDS: &[Command] = &[
             Surface::Cli,
             "how long opening, stepping and pasting took in the app",
         )],
+    },
+    Command {
+        name: "why",
+        words: Words::One("id"),
+        about: "Show where a clip came from, where it was pasted, and whether its files changed",
+        tool: None,
+        params: &[required(ID)],
+    },
+    Command {
+        name: "events",
+        words: Words::None,
+        about: "Local clip lifecycle events, newest first, or --clear to wipe them",
+        tool: None,
+        params: &[
+            param(
+                "limit",
+                Accepts::Count { min: 1, max: 500 },
+                Surface::Cli,
+                "how many (default 50)",
+            ),
+            param(
+                "clear",
+                Accepts::Switch,
+                Surface::Cli,
+                "erase all local clip events",
+            ),
+        ],
     },
     Command {
         name: "audit",

@@ -3,15 +3,17 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use shelf_core::{
     AgentAction, AgentPolicy, Clock, Page, ParsedQuery, PrivacyPolicy, WireErrorCode,
     agent_source_app, classify::truncate_utf8,
 };
-use shelf_platform::{ClipboardBackend, ClipboardRepresentation, PasteInjectorBackend};
+use shelf_platform::{
+    ClipboardBackend, ClipboardRepresentation, PasteInjectorBackend, resolve_git_context,
+};
 use shelf_protocol::{
-    ClipItem, ContentKind, DeviceId, FileMeta, ImageMeta, ItemDetails, ItemId, ItemPresence,
-    RepresentationMeta,
+    ClipEventKind, ClipItem, ClipTrailSummary, ContentKind, DeviceId, FileMeta, ImageMeta,
+    ItemDetails, ItemId, ItemPresence, RepresentationMeta, SourceContext,
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SOURCE_URL_UTI, ShelfStore,
@@ -84,7 +86,7 @@ impl From<shelf_platform::PlatformError> for CmdError {
 }
 
 /// Everything `--json` says about a clip.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSummary {
     pub id: String,
     /// Shortest start of `id` worth typing. Accepted wherever an ID is.
@@ -112,7 +114,7 @@ pub struct ItemSummary {
 }
 
 /// One stored format of a clip.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepSummary {
     pub uti: String,
     pub mime: String,
@@ -120,7 +122,7 @@ pub struct RepSummary {
 }
 
 /// Result of `list` and `search`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListResult {
     pub count: usize,
     pub items: Vec<ItemSummary>,
@@ -261,6 +263,68 @@ pub struct AuditRow {
     pub item_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+}
+
+/// One local `clip_events` row for `shelf events`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventRow {
+    pub at_ms: u64,
+    pub kind: ClipEventKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Live filesystem state of a copied file or source document relative to when it was copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StalenessStatus {
+    Unchanged,
+    Modified,
+    Missing,
+}
+
+/// Live staleness check for one file or document path attached to a clip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PathCheck {
+    pub role: &'static str,
+    pub path: String,
+    pub status: StalenessStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_modified_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_modified_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recorded_branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub current_branch: Option<String>,
+    pub branch_changed: bool,
+}
+
+/// Local-only provenance, paste trail, and staleness report for `shelf why`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WhyResult {
+    pub id: String,
+    pub short_id: String,
+    pub kind: ContentKind,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    pub origin_device: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_app: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_bundle_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    pub is_saved: bool,
+    pub is_local_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<SourceContext>,
+    pub trail: ClipTrailSummary,
+    pub staleness: Vec<PathCheck>,
 }
 
 /// Runtime dependencies passed into every command handler (real macOS or fake test harness).
@@ -516,6 +580,7 @@ impl ShelfOps<'_> {
                 mark_saved: offer.save,
                 force_local_only: false,
                 bypass_privacy_policy: true,
+                defer_thumbnail: false,
             },
         )?;
         let IngestOutcome::Stored {
@@ -708,6 +773,57 @@ impl ShelfOps<'_> {
             .collect())
     }
 
+    /// Reads recent local-only `clip_events` rows (never exposed over MCP).
+    pub fn events(&self, limit: usize) -> Result<Vec<EventRow>, CmdError> {
+        let entries = self.store.recent_events(limit)?;
+        Ok(entries
+            .into_iter()
+            .map(|e| EventRow {
+                at_ms: e.at_ms,
+                kind: e.kind,
+                item_id: e.item_id.map(|id| id.to_string()),
+                app_name: e.app_name,
+                detail: e.detail,
+            })
+            .collect())
+    }
+
+    /// Erases all local-only `clip_events` rows in one command.
+    pub fn clear_events(&self) -> Result<(), CmdError> {
+        self.store.clear_events()?;
+        Ok(())
+    }
+
+    /// Builds a local-only provenance, paste-trail, and live staleness report for one clip.
+    ///
+    /// Runs strictly for human CLI inspection (`tool: None` in `args.rs`): `SourceContext` and
+    /// `clip_events` are never exposed over MCP.
+    pub fn why(&self, target: &str) -> Result<WhyResult, CmdError> {
+        let item = self.resolve_local_item(target)?;
+        let context = self
+            .store
+            .get_item_context(item.id)?
+            .filter(|ctx| !ctx.is_empty());
+        let trail = self.store.item_trail(item.id)?;
+        let staleness = collect_staleness(&item, context.as_ref());
+        Ok(WhyResult {
+            id: item.id.to_string(),
+            short_id: self.short_id(item.id)?,
+            kind: item.kind,
+            created_at_ms: item.created_at_ms,
+            updated_at_ms: item.updated_at_ms,
+            origin_device: item.origin_device.as_str().to_owned(),
+            source_app: item.source_app.as_ref().map(|a| a.name.clone()),
+            source_bundle_id: item.source_app.as_ref().map(|a| a.bundle_id.clone()),
+            source_url: item.source_url,
+            is_saved: item.is_saved,
+            is_local_only: item.is_local_only,
+            context,
+            trail,
+            staleness,
+        })
+    }
+
     fn reading_policy(&self) -> Result<AgentPolicy, CmdError> {
         let policy = self.store.load_agent_policy()?;
         if policy.allow_read {
@@ -838,6 +954,20 @@ impl ShelfOps<'_> {
             .ok_or_else(|| not_found(format!("no clip {id}")))
     }
 
+    fn resolve_local_item(&self, target: &str) -> Result<ClipItem, CmdError> {
+        if is_latest(target) {
+            return self
+                .store
+                .latest_item(None, None)?
+                .ok_or_else(|| not_found("the shelf is empty"));
+        }
+        let id = self.resolve_id(target, ShelfStore::ids_starting_with)?;
+        self.store
+            .get_item(id)?
+            .filter(|item| item.deleted_at_ms.is_none())
+            .ok_or_else(|| not_found(format!("no clip {id}")))
+    }
+
     /// The clip, deleted a moment ago or not, if agents may know of it.
     fn readable(&self, id: ItemId, policy: &AgentPolicy) -> Result<Option<ClipItem>, CmdError> {
         let item = self.store.get_item(id)?;
@@ -848,6 +978,84 @@ impl ShelfOps<'_> {
             return Err(denied("that clip is hidden from agents"));
         }
         Ok(item)
+    }
+}
+
+/// Maximum file entries stat'd during a single `shelf why` run.
+const MAX_STALENESS_FILES: usize = 50;
+
+fn collect_staleness(item: &ClipItem, context: Option<&SourceContext>) -> Vec<PathCheck> {
+    let mut checks = Vec::new();
+    let mut doc_path_seen = None;
+    if let Some(ctx) = context
+        && let Some(doc_path) = ctx.document_path.as_deref()
+        && !doc_path.is_empty()
+    {
+        let clean = doc_path.strip_prefix("file://").unwrap_or(doc_path);
+        doc_path_seen = Some(clean);
+        checks.push(check_path_staleness(
+            "document",
+            clean,
+            None,
+            item.created_at_ms,
+            ctx.git_branch.as_deref(),
+        ));
+    }
+    if let ItemDetails::File(meta) = &item.details {
+        for entry in meta.entries.iter().take(MAX_STALENESS_FILES) {
+            let clean = entry.path.strip_prefix("file://").unwrap_or(&entry.path);
+            if clean.is_empty() || doc_path_seen == Some(clean) {
+                continue;
+            }
+            checks.push(check_path_staleness(
+                "file",
+                clean,
+                entry.modified_at_ms,
+                item.created_at_ms,
+                None,
+            ));
+        }
+    }
+    checks
+}
+
+fn check_path_staleness(
+    role: &'static str,
+    raw_path: &str,
+    recorded_modified_ms: Option<u64>,
+    reference_ms: u64,
+    recorded_branch: Option<&str>,
+) -> PathCheck {
+    let path = Path::new(raw_path);
+    let current_modified_ms = std::fs::metadata(path).ok().and_then(|meta| {
+        meta.modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+    });
+    let status = match std::fs::metadata(path) {
+        Err(_) => StalenessStatus::Missing,
+        Ok(_) => match (recorded_modified_ms, current_modified_ms) {
+            (Some(rec), Some(cur)) if cur != rec => StalenessStatus::Modified,
+            (None, Some(cur)) if cur > reference_ms => StalenessStatus::Modified,
+            _ => StalenessStatus::Unchanged,
+        },
+    };
+    let current_branch = if role == "document" {
+        resolve_git_context(path).1
+    } else {
+        None
+    };
+    let branch_changed = recorded_branch.is_some() && current_branch.as_deref() != recorded_branch;
+    PathCheck {
+        role,
+        path: raw_path.to_owned(),
+        status,
+        recorded_modified_ms,
+        current_modified_ms,
+        recorded_branch: recorded_branch.map(str::to_owned),
+        current_branch,
+        branch_changed,
     }
 }
 
@@ -1310,7 +1518,7 @@ pub(crate) mod tests {
         assert_eq!(ops.copy(&id, true).unwrap_err().exit_code(), 3);
 
         let hash = shelf_core::hash_bytes(&png());
-        std::fs::remove_file(ops.store.blobs().blob_path(hash)).unwrap();
+        ops.store.drop_stored_blob_for_test(hash).unwrap();
         for err in [
             ops.get(&id, None).unwrap_err(),
             ops.copy(&id, false).unwrap_err(),

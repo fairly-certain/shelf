@@ -29,7 +29,7 @@ pub(crate) const RING_GAP: f32 = 2.0;
 
 // Sizes.
 /// Height of the shelf docked at the bottom of the display.
-pub(crate) const SHELF_HEIGHT: f32 = 336.0;
+pub(crate) const SHELF_HEIGHT: f32 = 364.0;
 /// Height of the panel while a preview is open above the shelf.
 pub(crate) const PREVIEW_HEIGHT: f32 = 700.0;
 /// The least room above the shelf worth putting a preview in.
@@ -42,11 +42,53 @@ pub(crate) const DEFAULT_WIDTH: f32 = 1360.0;
 pub(crate) const NOTICE_WIDTH: f32 = 440.0;
 pub(crate) const NOTICE_HEIGHT: f32 = 52.0;
 pub(crate) const BAR_HEIGHT: f32 = 28.0;
+pub(crate) const SCOPE_BAR_HEIGHT: f32 = 24.0;
 /// Above and below the text in the search box, which makes it as tall as the bar.
 pub(crate) const SEARCH_PAD: f32 = 5.0;
 pub(crate) const SEARCH_WIDTH: f32 = 300.0;
 /// The search box never takes more of the bar than this, however large the text.
 pub(crate) const SEARCH_SHARE: f32 = 0.35;
+/// Inline removable filter chips inside the search well.
+pub(crate) const CHIP_HEIGHT: f32 = 24.0;
+pub(crate) const CHIP_PAD_X: f32 = 6.0;
+/// Compact dot badge on Settings when an action needs attention.
+pub(crate) const BADGE_DOT: f32 = 6.0;
+/// Hairline vertical divider separating core tabs from quick filters.
+pub(crate) const DIVIDER_HEIGHT: f32 = 16.0;
+/// Small horizontal inset inside buttons/chips when tighter than `NEAR`.
+pub(crate) const TIGHT: f32 = 6.0;
+/// Subtle gap between compact micro-elements.
+pub(crate) const MICRO_GAP: f32 = 2.0;
+/// Vertical rail separating clip sessions >= 20 min apart in the strip.
+pub(crate) const SESSION_DIVIDER_WIDTH: f32 = 32.0;
+pub(crate) const SESSION_GAP_MS: u64 = 20 * 60 * 1_000;
+/// Subtle accent wash strip along the top edge of the selected card ("Clip as light").
+pub(crate) const CARD_GLOW_HEIGHT: f32 = 3.0;
+pub(crate) const CARD_GLOW_ALPHA: f32 = 0.34;
+/// Padding behind inline search match highlights.
+pub(crate) const MATCH_BG_PAD: f32 = 1.5;
+/// Minimum preview pane height above the strip, and per-line sizing metrics.
+pub(crate) const PREVIEW_MIN_HEIGHT: f32 = 176.0;
+pub(crate) const PREVIEW_LINE_HEIGHT: f32 = 18.0;
+pub(crate) const PREVIEW_CHROME_HEIGHT: f32 = 108.0;
+pub(crate) const PREVIEW_LINK_HEIGHT: f32 = 204.0;
+pub(crate) const PREVIEW_WRAP_CHARS: usize = 88;
+pub(crate) const PREVIEW_FORMAT_HEIGHT: f32 = 24.0;
+/// Caret Stack compact vertical mode.
+pub(crate) const STACK_WIDTH: f32 = 400.0;
+pub(crate) const STACK_HEIGHT: f32 = 520.0;
+pub(crate) const STACK_ROW_HEIGHT: f32 = 32.0;
+pub(crate) const STACK_EXPANDED_MAX_HEIGHT: f32 = 172.0;
+pub(crate) const STACK_CODE_LINES: usize = 7;
+/// River mode bottom activity sparkline and compact card widths.
+pub(crate) const RIVER_SPARKLINE_HEIGHT: f32 = 28.0;
+pub(crate) const RIVER_BAR_BUCKET_WIDTH: f32 = 24.0;
+pub(crate) const RIVER_BAR_WIDTH: f32 = 8.0;
+pub(crate) const RIVER_BAR_MIN_HEIGHT: f32 = 3.0;
+pub(crate) const RIVER_BAR_MAX_HEIGHT: f32 = 18.0;
+pub(crate) const RIVER_CARD_MIN_WIDTH: f32 = 148.0;
+pub(crate) const RIVER_CARD_MAX_WIDTH: f32 = 220.0;
+pub(crate) const RIVER_BAR_RADIUS: f32 = 2.0;
 pub(crate) const SETTINGS_WIDTH: f32 = 520.0;
 pub(crate) const SETTING_HEIGHT: f32 = 40.0;
 pub(crate) const MENU_WIDTH: f32 = 230.0;
@@ -158,6 +200,11 @@ impl Look {
         self.style(11.0, 16.0, REGULAR).features("'tnum' 1")
     }
 
+    /// Compact bold label for badges, chips and counters.
+    pub(crate) fn detail_strong(&self) -> TextStyle {
+        self.style(11.0, 16.0, STRONG).features("'tnum' 1")
+    }
+
     /// The first letter of a site that has no icon, on a tile as wide as `side`.
     pub(crate) fn tile_letter(&self, side: f32) -> TextStyle {
         self.style(side * 0.65, side, STRONG)
@@ -177,12 +224,25 @@ pub(crate) struct Palette {
     pub(crate) card: Color,
     pub(crate) card_hover: Color,
     pub(crate) card_press: Color,
+    pub(crate) card_selected: Color,
     pub(crate) card_edge: Color,
+    /// Recessed fill behind the search input well.
+    pub(crate) search_well: Color,
     /// Behind a chosen filter and a hovered control.
     pub(crate) control: Color,
     pub(crate) control_hover: Color,
     /// Around the selected card.
     pub(crate) ring: Color,
+    /// Subtle top accent wash inside the selected card ("Clip as light").
+    pub(crate) selected_wash: Color,
+    /// Search term match highlights inside cards and preview.
+    pub(crate) match_bg: Color,
+    pub(crate) match_text: Color,
+    /// Vertical session gap rule in the strip and river.
+    pub(crate) session_rule: Color,
+    /// Activity sparkline bars in River mode.
+    pub(crate) spark_bar: Color,
+    pub(crate) spark_bar_active: Color,
     pub(crate) text: Color,
     pub(crate) secondary: Color,
     pub(crate) tertiary: Color,
@@ -205,13 +265,21 @@ impl Palette {
                 card: Color::srgb(0x2B_2D_30),
                 card_hover: Color::srgb(0x32_34_38),
                 card_press: Color::srgb(0x27_29_2C),
+                card_selected: Color::srgb(0x31_34_39),
                 card_edge: white(0.07),
+                search_well: Color::srgb(0x16_17_19),
                 control: white(0.10),
                 control_hover: white(0.06),
                 ring: Color::srgb(0xF2_F2_F0),
+                selected_wash: Color::srgb(0x7F_B4_FF).alpha(0.32),
+                match_bg: Color::srgb(0x4E_3D_12),
+                match_text: Color::srgb(0xFF_E0_82),
+                session_rule: white(0.14),
+                spark_bar: white(0.24),
+                spark_bar_active: Color::srgb(0x7F_B4_FF),
                 text: Color::srgb(0xF2_F2_F0),
                 secondary: Color::srgb(0xB9_BA_BB),
-                tertiary: Color::srgb(0xA0_A2_A5),
+                tertiary: Color::srgb(0xA6_A8_AB),
                 accent: Color::srgb(0x7F_B4_FF),
                 star: Color::srgb(0xFF_C5_3D),
                 switch_on: Color::srgb(0x3D_7D_E0),
@@ -226,13 +294,21 @@ impl Palette {
                 card: Color::srgb(0xFF_FF_FF),
                 card_hover: Color::srgb(0xFA_FA_F8),
                 card_press: Color::srgb(0xF4_F4_F1),
+                card_selected: Color::srgb(0xF7_F9_FD),
                 card_edge: black(0.09),
+                search_well: Color::srgb(0xE8_E8_E4),
                 control: black(0.08),
                 control_hover: black(0.05),
                 ring: Color::srgb(0x1A_1B_1C),
+                selected_wash: Color::srgb(0x15_4B_AC).alpha(0.24),
+                match_bg: Color::srgb(0xFF_EC_9E),
+                match_text: Color::srgb(0x1A_1B_1C),
+                session_rule: black(0.14),
+                spark_bar: black(0.22),
+                spark_bar_active: Color::srgb(0x15_4B_AC),
                 text: Color::srgb(0x1A_1B_1C),
                 secondary: Color::srgb(0x4C_4E_51),
-                tertiary: Color::srgb(0x61_64_68),
+                tertiary: Color::srgb(0x5B_5E_62),
                 accent: Color::srgb(0x15_4B_AC),
                 star: Color::srgb(0xA6_66_00),
                 switch_on: Color::srgb(0x1F_66_D6),
@@ -246,6 +322,10 @@ impl Palette {
             let edge = if dark { white(0.55) } else { black(0.55) };
             p.panel_edge = edge;
             p.card_edge = edge;
+            p.session_rule = edge;
+            if dark {
+                p.match_text = Color::srgb(0xFF_EE_AA);
+            }
         } else if see_through {
             p.panel = p.panel.alpha(0.94);
         }
@@ -262,6 +342,12 @@ pub(crate) fn pill(high: f32) -> f32 {
 #[must_use]
 pub(crate) fn swatch_fill(colour: &ColourMeta) -> Color {
     Color::srgb_u8(colour.r, colour.g, colour.b)
+}
+
+/// Subtle translucent wash derived from a colour clip, for the selected-card highlight strip.
+#[must_use]
+pub(crate) fn swatch_wash(colour: &ColourMeta, alpha: f32) -> Color {
+    swatch_fill(colour).alpha(alpha)
 }
 
 /// Black or white, whichever reads better on `fill`.
@@ -362,6 +448,32 @@ pub(crate) fn format_age(then_ms: u64, now_ms: u64) -> String {
         DAY..2_592_000 => several(secs / DAY, "day", "days"),
         2_592_000..31_536_000 => several(secs / (30 * DAY), "month", "months"),
         _ => several(secs / (365 * DAY), "year", "years"),
+    }
+}
+
+/// Compact vertical session gap label shown between clips separated by >= 20 minutes.
+#[must_use]
+pub(crate) fn format_session_gap(newer_ms: u64, older_ms: u64) -> String {
+    let mins = newer_ms.saturating_sub(older_ms) / 60_000;
+    match mins {
+        0..60 => format!("{mins}m"),
+        60..1_440 => format!("{}h", mins / 60),
+        1_440..10_080 => format!("{}d", mins / 1_440),
+        10_080..43_200 => format!("{}w", mins / 10_080),
+        _ => format!("{}mo", (mins / 43_200).max(1)),
+    }
+}
+
+/// Compact date span across a filtered result set (`Today`, `3d`, `2w`, `4mo`, `2y`).
+#[must_use]
+pub(crate) fn format_span(oldest_ms: u64, newest_ms: u64) -> String {
+    let mins = newest_ms.saturating_sub(oldest_ms) / 60_000;
+    match mins {
+        0..1_440 => "Today".to_owned(),
+        1_440..10_080 => format!("{}d", (mins / 1_440).max(1)),
+        10_080..43_200 => format!("{}w", (mins / 10_080).max(1)),
+        43_200..525_600 => format!("{}mo", (mins / 43_200).max(1)),
+        _ => format!("{}y", (mins / 525_600).max(1)),
     }
 }
 
@@ -524,7 +636,7 @@ mod tests {
                         let got = contrast(ink, on);
                         assert!(got >= least, "{what} is {got:.2} to 1; {case}");
                     };
-                    for card in [p.card, p.card_hover, p.card_press] {
+                    for card in [p.card, p.card_hover, p.card_press, p.card_selected] {
                         for (what, ink) in [
                             ("text", p.text),
                             ("secondary", p.secondary),
@@ -536,6 +648,16 @@ mod tests {
                         check("star", p.star, card, 3.0);
                         check("ring", p.ring, card, 3.0);
                     }
+                    check("match", p.match_text, p.match_bg, 4.5);
+                    for (what, ink) in [
+                        ("search text", p.text),
+                        ("search secondary", p.secondary),
+                        ("search tertiary", p.tertiary),
+                        ("search accent", p.accent),
+                    ] {
+                        check(what, ink, p.search_well, 4.5);
+                    }
+                    check("search chip", p.text, over(p.control, p.search_well), 4.5);
                     for wall in behind {
                         let panel = over(p.panel, wall);
                         for fill in [panel, over(p.control, panel), over(p.control_hover, panel)] {
@@ -607,7 +729,9 @@ mod tests {
             include_str!("ui/card.rs"),
             include_str!("ui/menu.rs"),
             include_str!("ui/preview.rs"),
+            include_str!("ui/river.rs"),
             include_str!("ui/settings.rs"),
+            include_str!("ui/stack.rs"),
         ];
         for line in views.iter().flat_map(|v| v.lines()) {
             let code = line.split("//").next().unwrap_or_default();

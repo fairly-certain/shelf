@@ -8,33 +8,69 @@ use shelf_protocol::{ColourMeta, FileMeta, ImageMeta, ItemDetails, LinkMeta};
 use super::{spans_for, words};
 use crate::away::Whereabouts;
 use crate::list::Slot;
-use crate::model::{CardItem, CardPage, file_names, folder_of, is_few_words};
+use crate::model::{
+    CardItem, CardPage, file_names, folder_of, is_few_words, merged_highlight_spans,
+};
 use crate::state::ShelfState;
 use crate::theme::{
-    APP_ICON, APP_ICON_RADIUS, AWAY_DIM, CARD_RADIUS, DETAIL_CHAR, Faint, HAIRLINE, INSET, Look,
-    NEAR, RING, RING_GAP, SNUG, TEXT_FADE, TILE_INSET, format_age, format_bytes, swatch_fill,
-    text_on,
+    APP_ICON, APP_ICON_RADIUS, AWAY_DIM, CARD_GAP, CARD_GLOW_ALPHA, CARD_GLOW_HEIGHT, CARD_RADIUS,
+    DETAIL_CHAR, Faint, HAIRLINE, INSET, Look, NEAR, RING, RING_GAP, SESSION_DIVIDER_WIDTH,
+    SESSION_GAP_MS, SNUG, TEXT_FADE, TILE_INSET, format_age, format_bytes, format_session_gap,
+    swatch_fill, swatch_wash, text_on,
 };
 
 /// Files named on a card before the rest are counted.
 const NAMED_FILES: usize = 6;
 
 pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
-    let slot = &s.list.slots()[at];
+    let slots = s.list.slots();
+    let slot = &slots[at];
+    let session_gap = (at > 0).then(|| {
+        let prev = slots[at - 1].recency_ms;
+        (prev.saturating_sub(slot.recency_ms) >= SESSION_GAP_MS)
+            .then(|| format_session_gap(prev, slot.recency_ms))
+    });
+    let session_label = session_gap.flatten();
+    let built = build_card(s, at, slot, look.card_width(slot.width), look);
+    let Some(gap_label) = session_label else {
+        return built;
+    };
+    row()
+        .h_full()
+        .gap(CARD_GAP)
+        .center_y()
+        .child(session_divider(&gap_label, &look))
+        .child(built)
+}
+
+pub(super) fn session_divider(label: &str, look: &Look) -> El {
+    let p = look.p;
+    col()
+        .w(SESSION_DIVIDER_WIDTH)
+        .h_full()
+        .center()
+        .gap(SNUG)
+        .a11y_hidden()
+        .child(el().w(HAIRLINE).grow(1.0).fill(p.session_rule))
+        .child(words(label, look.detail(), p.tertiary))
+        .child(el().w(HAIRLINE).grow(1.0).fill(p.session_rule))
+}
+
+pub(super) fn build_card(s: &ShelfState, at: usize, slot: &Slot, width: f32, look: Look) -> El {
     let id = slot.id;
     let p = look.p;
+    let chosen = s.list.selected() == Some(id);
     let frame = col()
         .key(id.to_string())
-        .w(look.card_width(slot.width))
+        .w(width)
         .h_full()
         .radius(CARD_RADIUS)
-        .fill(p.card)
+        .fill(if chosen { p.card_selected } else { p.card })
         .border(HAIRLINE, p.card_edge);
     let Some(item) = slot.card.as_deref() else {
         return frame.a11y_hidden();
     };
 
-    let chosen = s.list.selected() == Some(id);
     let age = format_age(slot.recency_ms, s.now_ms);
     let place = s.whereabouts_of(item);
     let away = place.line();
@@ -59,22 +95,33 @@ pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
         frame = frame.outline(RING, RING_GAP, p.ring);
     }
     let number = s.number_of(id);
+    let mut inner = col()
+        .w_full()
+        .h_full()
+        .clip_rounded(CARD_RADIUS)
+        .a11y_hidden()
+        .child(content(s, slot, item, place, &look))
+        .child(origin(s, item, width, &age, away, number, &look));
+    if chosen {
+        let glow = match &item.details {
+            ItemDetails::Colour(c) => swatch_wash(c, CARD_GLOW_ALPHA),
+            _ => p.selected_wash,
+        };
+        inner = inner.child(
+            el().h(CARD_GLOW_HEIGHT)
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .fill(glow),
+        );
+    }
     // Clipped one level in, because the ring is drawn outside the card.
-    frame.child(
-        col()
-            .w_full()
-            .h_full()
-            .clip_rounded(CARD_RADIUS)
-            .a11y_hidden()
-            .child(content(s, slot, item, place, &look))
-            .child(origin(s, item, &age, away, number, &look)),
-    )
+    frame.child(inner)
 }
 
 /// Where a clip came from and when, or where its content is if that is not here.
 fn origin(
     s: &ShelfState,
     item: &CardItem,
+    card_width: f32,
     age: &str,
     away: Option<String>,
     number: Option<usize>,
@@ -98,10 +145,11 @@ fn origin(
     } else {
         let mut from = row().grow(1.0).shrink().gap(NEAR).center_y();
         let name = |name: String| words(name, look.detail(), p.secondary).shrink();
-        let mut fact = item.fact.as_deref();
+        let micro = item.micro_fact(s.now_ms);
+        let mut fact = micro.as_deref();
         if let Some(page) = item.named_page() {
             let around = INSET + look.with_text(APP_ICON) + NEAR + NEAR + NEAR + INSET;
-            let room = look.card_width(item.width) - around;
+            let room = card_width - around;
             let letters = (room / look.with_text(DETAIL_CHAR)).max(0.0) as usize;
             let count = |text: &str| text.chars().count();
             let letters = letters.saturating_sub(count(age) + usize::from(item.is_saved) * 2);
@@ -117,12 +165,22 @@ fn origin(
                 .child(name(short).truncate_head());
         } else {
             let icon = item.icon_hash.and_then(|h| s.icons.icon(h));
+            let label = match item.context_label() {
+                Some(ctx) => format!("{} · {ctx}", item.source),
+                None => item.source.clone(),
+            };
             from = from
                 .children(icon.map(|icon| icon_of(icon, look.with_text(APP_ICON), look)))
-                .child(name(item.source.clone()).truncate());
+                .child(name(label).truncate());
         }
         if let Some(fact) = fact {
-            from = from.child(words(fact, look.detail(), p.tertiary));
+            from = from.child(words(fact, look.detail(), p.tertiary).shrink().truncate());
+        } else if let Some(machine) = item.remote_machine() {
+            from = from.child(
+                words(machine, look.detail(), p.tertiary)
+                    .shrink()
+                    .truncate(),
+            );
         }
         line = line.child(from);
     }
@@ -190,26 +248,49 @@ fn content(
             Some(image) => fill_rest(el().w_full()).child(picture(image, place.progress())),
             None => reading(vec![missing_picture(meta, look)]),
         },
-        ItemDetails::Code(_) => reading(vec![
-            words(item.excerpt.as_str(), look.code(), p.text)
-                .spans_shared(spans_for(slot.spans.as_ref(), look.dark))
-                .wrap(),
-        ]),
-        ItemDetails::Link(link) => reading(address(link, look)),
+        ItemDetails::Code(_) => {
+            let mut el = words(item.excerpt.as_str(), look.code(), p.text).wrap_anywhere();
+            el = match merged_highlight_spans(
+                &item.excerpt,
+                slot.spans.as_ref(),
+                &s.highlight_terms,
+                true,
+                look,
+            ) {
+                Some(spans) => el.spans(spans),
+                None => el.spans_shared(spans_for(slot.spans.as_ref(), look.dark)),
+            };
+            reading(vec![el])
+        }
+        ItemDetails::Link(link) => reading(address_highlighted(link, &s.highlight_terms, look)),
         ItemDetails::File(files) => reading(file_list(files, look)),
         ItemDetails::Text(meta) => {
-            let style = if meta.token_hint.is_some() {
+            let is_mono = meta.token_hint.is_some();
+            let style = if is_mono {
                 look.code()
             } else {
                 sized(&item.excerpt, look)
             };
-            reading(vec![
-                words(item.excerpt.as_str(), style, p.text)
-                    .dir_by_paragraph()
-                    .wrap_anywhere(),
-            ])
+            let mut el = words(item.excerpt.as_str(), style, p.text)
+                .dir_by_paragraph()
+                .wrap_anywhere();
+            if let Some(spans) =
+                merged_highlight_spans(&item.excerpt, None, &s.highlight_terms, is_mono, look)
+            {
+                el = el.spans(spans);
+            }
+            reading(vec![el])
         }
     }
+}
+
+/// Optional compact icon for Stack rows and River cards.
+pub(super) fn icon_of_ref(s: &ShelfState, item: &CardItem, size: f32, look: &Look) -> Option<El> {
+    if let Some(page) = item.named_page() {
+        return Some(site_icon(s, page, size, look));
+    }
+    let icon = item.icon_hash.and_then(|h| s.icons.icon(h))?;
+    Some(icon_of(icon, look.with_text(size), look))
 }
 
 /// A few words are set larger than a passage.
@@ -233,7 +314,15 @@ fn reading(lines: Vec<El>) -> El {
         .scroll_edge_fade(TEXT_FADE)
         // Turning the wheel over a card moves the strip.
         .wheel_passes_below()
-        .child(col().w_full().px(INSET).pt(INSET).gap(NEAR).children(lines))
+        .child(
+            col()
+                .w_full()
+                .px(INSET)
+                .pt(INSET)
+                .pb(INSET)
+                .gap(NEAR)
+                .children(lines),
+        )
 }
 
 pub(super) fn swatch(colour: &ColourMeta, look: &Look) -> El {
@@ -274,7 +363,7 @@ fn missing_picture(meta: &ImageMeta, look: &Look) -> El {
     )
 }
 
-pub(super) fn address(link: &LinkMeta, look: &Look) -> Vec<El> {
+pub(super) fn address_highlighted(link: &LinkMeta, terms: &[String], look: &Look) -> Vec<El> {
     let p = look.p;
     let bare = link
         .url
@@ -283,13 +372,26 @@ pub(super) fn address(link: &LinkMeta, look: &Look) -> Vec<El> {
         .trim_end_matches('/');
     let title = link.title.as_deref().filter(|t| !t.trim().is_empty());
     match title {
-        Some(title) => vec![
-            words(title.to_owned(), sized(title, look), p.text)
+        Some(title) => {
+            let mut t = words(title.to_owned(), sized(title, look), p.text)
                 .dir_by_paragraph()
-                .wrap_anywhere(),
-            words(bare.to_owned(), look.body(), p.tertiary).wrap_anywhere(),
-        ],
-        None => vec![words(bare.to_owned(), look.body(), p.text).wrap_anywhere()],
+                .wrap_anywhere();
+            if let Some(spans) = merged_highlight_spans(title, None, terms, false, look) {
+                t = t.spans(spans);
+            }
+            let mut u = words(bare.to_owned(), look.body(), p.tertiary).wrap_anywhere();
+            if let Some(spans) = merged_highlight_spans(bare, None, terms, false, look) {
+                u = u.spans(spans);
+            }
+            vec![t, u]
+        }
+        None => {
+            let mut u = words(bare.to_owned(), look.body(), p.text).wrap_anywhere();
+            if let Some(spans) = merged_highlight_spans(bare, None, terms, false, look) {
+                u = u.spans(spans);
+            }
+            vec![u]
+        }
     }
 }
 

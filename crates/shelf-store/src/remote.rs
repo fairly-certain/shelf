@@ -225,10 +225,15 @@ fn receive_content(
     }
     let mut missing = Vec::new();
     for rep in item.representations {
-        if rep.uti != SOURCE_URL_UTI
-            && !has_arrived(rep.blob_hash, ROLE_BLOB)
-            && !(has_ref(tx, seq, rep.blob_hash, ROLE_BLOB)? && blobs.has_blob(rep.blob_hash))
-        {
+        let is_stored = if has_ref(tx, seq, rep.blob_hash, ROLE_BLOB)? {
+            blobs.has_blob(rep.blob_hash)
+                || tx
+                    .prepare_cached("SELECT EXISTS(SELECT 1 FROM inline_blobs WHERE hash = ?1)")?
+                    .query_row(params![rep.blob_hash.0], |r| r.get::<_, bool>(0))?
+        } else {
+            false
+        };
+        if rep.uti != SOURCE_URL_UTI && !has_arrived(rep.blob_hash, ROLE_BLOB) && !is_stored {
             missing.push(rep);
         }
     }

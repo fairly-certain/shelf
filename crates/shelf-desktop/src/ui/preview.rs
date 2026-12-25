@@ -1,16 +1,16 @@
 //! A clip shown as large as it needs to be, above the strip it came from.
 
-use rune::{El, MiddleTruncateOptions, ScrollSpec, col, el, row};
-use shelf_protocol::{ItemDetails, ItemId, LinkMeta};
+use rune::{El, MiddleTruncateOptions, ScrollSpec, Tx, col, el, row};
+use shelf_protocol::{ColourMeta, ItemDetails, ItemId, LinkMeta};
 
-use super::card::{address, picture, site_icon, sized, swatch};
+use super::card::{address_highlighted, picture, site_icon, sized, swatch};
 use super::{spans_for, word_button, words};
 use crate::menu::Action;
-use crate::model::{CardItem, CardPage, facts};
+use crate::model::{CardItem, CardPage, facts, merged_highlight_spans};
 use crate::state::ShelfState;
 use crate::theme::{
-    APART, CARD_RADIUS, EDGE, HAIRLINE, INSET, Look, NEAR, PAGE_ICON, PREVIEW_MEASURE, SNUG,
-    STRIP_FADE,
+    APART, CARD_RADIUS, CONTROL_RADIUS, EDGE, HAIRLINE, INSET, Look, NEAR, PAGE_ICON,
+    PREVIEW_FORMAT_HEIGHT, PREVIEW_MEASURE, SNUG, STRIP_FADE, TIGHT, format_count,
 };
 
 /// The preview and what is known about the clip. Takes the space it is given.
@@ -51,7 +51,7 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             }
         }
         ItemDetails::Colour(colour) => swatch(colour, look),
-        ItemDetails::Link(link) => reading(link_lines(link, look), look),
+        ItemDetails::Link(link) => reading(link_lines(link, &s.highlight_terms, look), look),
         ItemDetails::File(files) => reading(
             files
                 .entries
@@ -74,7 +74,9 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             } else {
                 sized(&shown, look)
             };
-            let mut body = words(shown, style, p.text).wrap_anywhere().selectable(true);
+            let mut body = words(shown.as_str(), style, p.text)
+                .wrap_anywhere()
+                .selectable(true);
             if is_code {
                 let excerpted = s
                     .list
@@ -85,17 +87,25 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
                 } else {
                     excerpted
                 };
-                body = body.spans_shared(spans_for(spans, look.dark));
+                body = match merged_highlight_spans(&shown, spans, &s.highlight_terms, true, look) {
+                    Some(merged) => body.spans(merged),
+                    None => body.spans_shared(spans_for(spans, look.dark)),
+                };
             } else {
                 body = body.dir_by_paragraph();
+                if let Some(merged) =
+                    merged_highlight_spans(&shown, None, &s.highlight_terms, false, look)
+                {
+                    body = body.spans(merged);
+                }
             }
             reading(vec![body], look)
         }
     }
 }
 
-fn link_lines(link: &LinkMeta, look: &Look) -> Vec<El> {
-    address(link, look)
+fn link_lines(link: &LinkMeta, terms: &[String], look: &Look) -> Vec<El> {
+    address_highlighted(link, terms, look)
         .into_iter()
         .map(|line| line.selectable(true))
         .collect()
@@ -139,8 +149,14 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
         .gaps(SNUG, APART)
         .a11y_hidden()
         .child(quiet(app).max_w_full().truncate());
-    for fact in facts(&item.details) {
-        line = line.child(quiet(fact).max_w_full());
+    if !matches!(item.details, ItemDetails::Colour(_)) {
+        for fact in facts(&item.details) {
+            line = line.child(quiet(fact).max_w_full());
+        }
+    }
+    let full_text = s.preview_full_text.as_deref().unwrap_or(&item.excerpt);
+    for extra in shelf_core::preview_extra_facts(&item.details, full_text, s.now_ms) {
+        line = line.child(words(extra, look.detail_strong(), p.text).max_w_full());
     }
     line = line.children(
         away.as_ref()
@@ -161,7 +177,132 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     if let Some(page) = &item.page {
         known = known.child(way_back(s, item.id, page, look));
     }
+    if let Some(ctx_line) = context_passport(item, s, look) {
+        known = known.child(ctx_line);
+    }
+    if let ItemDetails::Colour(colour) = &item.details {
+        known = known.child(colour_formats(colour, look));
+    } else if item.plain_differs {
+        known = known.child(plain_copy_row(item.id, look));
+    }
     known.child(line)
+}
+
+fn context_passport(item: &CardItem, s: &ShelfState, look: &Look) -> Option<El> {
+    let p = look.p;
+    let mut parts: Vec<El> = Vec::new();
+    if let Some(ctx) = &item.context {
+        if let Some(repo) = ctx.git_repo.as_deref().filter(|r| !r.is_empty()) {
+            let label = match ctx.git_branch.as_deref().filter(|b| !b.is_empty()) {
+                Some(branch) => format!("{repo} ({branch})"),
+                None => repo.to_owned(),
+            };
+            parts.push(words(label, look.detail_strong(), p.text).max_w_full());
+        }
+        if let Some(doc) = ctx.document_path.as_deref().filter(|d| !d.is_empty()) {
+            let base = doc.rsplit('/').next().unwrap_or(doc);
+            parts.push(words(base.to_owned(), look.detail(), p.secondary).max_w_full());
+        } else if item.page.is_none()
+            && let Some(title) = ctx
+                .window_title
+                .as_deref()
+                .or(ctx.page_title.as_deref())
+                .filter(|t| !t.is_empty())
+        {
+            parts.push(
+                words(title.to_owned(), look.detail(), p.secondary)
+                    .max_w_full()
+                    .truncate(),
+            );
+        }
+    }
+    if let Some(trail) = s.preview_trail.as_ref().filter(|t| t.paste_count > 0) {
+        let count = format_count(u64::from(trail.paste_count));
+        let summary = if trail.recent_targets.is_empty() {
+            format!("Pasted {count}×")
+        } else {
+            format!("Pasted {count}× · {}", trail.recent_targets.join(", "))
+        };
+        parts.push(words(summary, look.detail(), p.secondary).max_w_full());
+    }
+    if let Some(stale) = s.preview_staleness.as_deref().filter(|st| !st.is_empty()) {
+        parts.push(words(stale.to_owned(), look.detail_strong(), p.accent).max_w_full());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(
+        row()
+            .key("preview-context")
+            .w_full()
+            .px(INSET)
+            .flex_wrap()
+            .gaps(SNUG, APART)
+            .children(parts),
+    )
+}
+
+fn colour_formats(colour: &ColourMeta, look: &Look) -> El {
+    let p = look.p;
+    let options = [
+        ("copy-hex", "Hex", colour.to_hex()),
+        ("copy-rgb", "RGB", colour.to_rgb_css()),
+        ("copy-hsl", "HSL", colour.to_hsl_css()),
+        ("copy-oklch", "OKLCH", colour.to_oklch_css()),
+    ];
+    let mut bar = row()
+        .key("preview-colour-formats")
+        .w_full()
+        .px(INSET)
+        .gap(SNUG)
+        .flex_wrap()
+        .center_y();
+    for (key, name, value) in options {
+        let spoken = format!("Copy as {name} ({value})");
+        bar = bar.child(
+            row()
+                .key(key)
+                .label(spoken)
+                .h(look.with_text(PREVIEW_FORMAT_HEIGHT))
+                .px(TIGHT)
+                .radius(CONTROL_RADIUS)
+                .fill(p.control)
+                .center()
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                    st.copy_raw_text(value.clone(), tx);
+                })
+                .child(words(name, look.detail_strong(), p.text).a11y_hidden()),
+        );
+    }
+    bar
+}
+
+fn plain_copy_row(id: ItemId, look: &Look) -> El {
+    let p = look.p;
+    row()
+        .key("preview-plain-copy")
+        .w_full()
+        .pl(INSET)
+        .pr(INSET - NEAR)
+        .center_y()
+        .child(
+            row()
+                .key("copy-plain")
+                .label("Copy plain text")
+                .h(look.with_text(PREVIEW_FORMAT_HEIGHT))
+                .px(TIGHT)
+                .radius(CONTROL_RADIUS)
+                .center()
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .press_fill(p.control)
+                .on_press(move |st: &mut ShelfState| st.copy_plain_clip(id))
+                .child(words("Copy plain", look.detail_strong(), p.accent).a11y_hidden()),
+        )
 }
 
 /// A path to draw. Its parts follow one another from left to right, whatever each is written in, which

@@ -184,15 +184,53 @@ fn copying_something_again_restores_a_file_that_went_missing() {
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::new(1_766_586_000_000);
     let mut store = open(dir.path(), "mac");
-    let item = capture(&mut store, &[vec![text("words")]], None, &clock);
+    // Larger than INLINE_BLOB_MAX_BYTES so the representation lives on disk in blobs/.
+    let big = "words ".repeat(800);
+    let item = capture(&mut store, &[vec![text(&big)]], None, &clock);
     fs::remove_file(store.blobs().blob_path(item.representations[0].blob_hash)).unwrap();
     assert_eq!(
         store.item_presence(&item),
-        ItemPresence::Remote { missing_bytes: 5 }
+        ItemPresence::Remote {
+            missing_bytes: big.len() as u64
+        }
     );
     clock.advance(1_000);
-    let again = capture(&mut store, &[vec![text("words")]], None, &clock);
+    let again = capture(&mut store, &[vec![text(&big)]], None, &clock);
     assert_eq!(again.id, item.id);
     assert_eq!(again.updated_at_ms, clock.now_unix_ms());
     assert_eq!(store.item_presence(&again), ItemPresence::Here);
+}
+
+#[test]
+fn deferred_thumbnail_commits_without_thumb_and_attaches_later() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "mac");
+    let raw_png = png(42);
+    let options = IngestOptions {
+        defer_thumbnail: true,
+        ..Default::default()
+    };
+    let IngestOutcome::Stored { item, .. } = try_capture(
+        &mut store,
+        &[vec![rep("public.png", &raw_png)]],
+        None,
+        &clock,
+        &options,
+    )
+    .unwrap() else {
+        panic!("expected image to be stored");
+    };
+    assert_eq!(item.kind, ContentKind::Image);
+    assert_eq!(item.details.thumb_hash(), None);
+    let ItemDetails::Image(meta) = &item.details else {
+        panic!("expected image details");
+    };
+    assert_eq!((meta.width, meta.height), (40, 30));
+
+    let thumb_hash = store.attach_thumbnail(item.id, &raw_png).unwrap().unwrap();
+    let updated = store.get_item(item.id).unwrap().unwrap();
+    assert_eq!(updated.details.thumb_hash(), Some(thumb_hash));
+    assert!(store.blobs().get_thumb(thumb_hash).unwrap().is_some());
+    assert!(store.has_preview(item.id, thumb_hash).unwrap());
 }

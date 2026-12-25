@@ -1,42 +1,57 @@
 //! What Shelf is showing and what each key, click, clip and answer does to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 use rune::{
     AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
     OverlayPlacement, PopupAnchor, PopupMenuRequest, TextEdit, Tx, Waker,
 };
-use shelf_core::{AgentPolicy, Clock, SystemClock};
-use shelf_platform::{ClipboardBackend, ClipboardRepresentation, FakePlatform, PasteOutcome};
-use shelf_protocol::{ContentHash, ContentKind, FetchState, ItemId};
+use shelf_core::{AgentPolicy, Clock, LocalTime, SystemClock};
+use shelf_platform::{
+    CaretBounds, ClipboardBackend, ClipboardRepresentation, FakePlatform, PasteOutcome,
+};
+use shelf_protocol::{
+    ClipTrailSummary, CodeLanguage, ContentHash, ContentKind, FetchState, ItemId,
+};
 
-use shelf_store::SearchCursor;
+use shelf_store::{MemIndex, SearchCursor};
 use shelf_sync::PairingRequest;
 
 use crate::aim::{Act, Aim, Pointer, SEEN_MS, Seen};
 use crate::away::{Away, Whereabouts};
 use crate::capture::Capture;
 use crate::desktop::Desktop;
+use crate::filters::{EscStep, FilterEvent, FilterState};
 use crate::list::{PAGE, ResultList, Slot};
 use crate::menu::{Action, CardMenu};
-use crate::model::{CardItem, CodeSpans, FilterTab, SharedSpans};
+use crate::model::{CardItem, CodeSpans, Row, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::press::Commands;
-use crate::theme::{Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
+use crate::theme::{
+    CARD_READING_WIDTH, CardWidth, Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_CHROME_HEIGHT,
+    PREVIEW_HEIGHT, PREVIEW_LINE_HEIGHT, PREVIEW_LINK_HEIGHT, PREVIEW_MIN_HEIGHT,
+    PREVIEW_WRAP_CHARS, SHELF_HEIGHT, STACK_HEIGHT, STACK_WIDTH,
+};
 use crate::timings::{Timings, Wait};
 #[cfg(debug_assertions)]
 use crate::turns::Turns;
 use crate::worker::{
-    Content, Peer, Purpose, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
+    Content, MAX_PREFETCH_BYTES, Peer, Purpose, Reading, Search, ShelfWorker, Timer, WorkerCommand,
+    WorkerEvent,
 };
 
 /// Decoded thumbnails held at once, unless more than this are on screen.
 const MAX_THUMBS: usize = 32;
 /// Decoded app icons held at once, unless more than this are on screen.
 const MAX_ICONS: usize = 48;
+/// Bounded in-memory cache of rendered `CardItem`s for zero-hop UI-thread `MemIndex` search.
+const CARD_CACHE_CAP: usize = 256;
+/// Minimum interval between automatic background status refreshes on hotkey open (30 s).
+const STATUS_REFRESH_INTERVAL_MS: u64 = 30_000;
 /// Cards whose pictures stay ready while hidden, so the next open is complete on its first frame.
 const FIRST_SCREEN: usize = 14;
 /// Clips loaded at a time on the way to the last one. Other work gets its turn in between.
@@ -44,8 +59,8 @@ pub(crate) const SLICE: usize = 1_000;
 /// Cards that ⌘1 to ⌘9 paste.
 const NUMBERED: usize = 9;
 /// How often, and how many times, to look again for the app being pasted into.
-const PASTE_CHECK_MS: u64 = 20;
-const PASTE_CHECKS: u8 = 10;
+const PASTE_CHECK_MS: u64 = 4;
+const PASTE_CHECKS: u8 = 40;
 /// How long cards stay in view before anyone can be said to be looking at them.
 const LOOK_MS: u64 = 400;
 /// How long the keyboard may be away before another window has it for good. A system menu gives it
@@ -84,6 +99,33 @@ pub(crate) enum Panel {
     NoticeBar,
 }
 
+/// How Shelf arranges clips on screen (`⌘\` cycles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ViewMode {
+    #[default]
+    Strip,
+    Stack,
+    River,
+}
+
+impl ViewMode {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Strip => "Strip",
+            Self::Stack => "Stack",
+            Self::River => "River",
+        }
+    }
+
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::Strip => Self::Stack,
+            Self::Stack => Self::River,
+            Self::River => Self::Strip,
+        }
+    }
+}
+
 /// Where a paste has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Paste {
@@ -91,10 +133,57 @@ enum Paste {
     Loading { id: ItemId, plain_only: bool },
     /// On the clipboard, panel gone, waiting for the target app to have the keyboard.
     Leaving {
+        id: ItemId,
         target: Option<i32>,
         checks_left: u8,
+        deadline_ms: u64,
         may_press_keys: bool,
     },
+}
+
+/// Bounded LRU-ish cache of `Rc<CardItem>` reused across synchronous UI-thread `MemIndex` searches.
+#[derive(Debug, Default)]
+struct CardCache {
+    map: HashMap<ItemId, Rc<CardItem>>,
+    order: VecDeque<ItemId>,
+}
+
+impl CardCache {
+    fn get(&mut self, id: ItemId) -> Option<Rc<CardItem>> {
+        let card = self.map.get(&id).cloned()?;
+        if let Some(pos) = self.order.iter().position(|&k| k == id) {
+            self.order.remove(pos);
+            self.order.push_back(id);
+        }
+        Some(card)
+    }
+
+    fn insert(&mut self, card: Rc<CardItem>) {
+        let id = card.id;
+        if self.map.insert(id, card).is_some() {
+            if let Some(pos) = self.order.iter().position(|&k| k == id) {
+                self.order.remove(pos);
+            }
+        } else if self.map.len() > CARD_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(id);
+    }
+
+    fn remove(&mut self, id: ItemId) {
+        if self.map.remove(&id).is_some()
+            && let Some(pos) = self.order.iter().position(|&k| k == id)
+        {
+            self.order.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 /// The clipboard as it was when a copy was asked for.
@@ -154,7 +243,7 @@ pub(crate) struct ShelfState {
     pub(crate) panel: Panel,
     pub(crate) previous_app_pid: Option<i32>,
     pub(crate) search_edit: TextEdit,
-    pub(crate) active_filter: FilterTab,
+    pub(crate) filters: FilterState,
     pub(crate) list: ResultList,
     pub(crate) total_active: u64,
     pub(crate) now_ms: u64,
@@ -167,6 +256,29 @@ pub(crate) struct ShelfState {
     pub(crate) preview_full_text: Option<String>,
     pub(crate) preview_spans: Option<SharedSpans>,
     pub(crate) preview_image: Option<Image>,
+    pub(crate) preview_trail: Option<ClipTrailSummary>,
+    pub(crate) preview_staleness: Option<String>,
+    /// Shared SIMD in-memory search index populated by `ShelfWorker` on startup.
+    pub(crate) mem_index: Option<Arc<RwLock<MemIndex>>>,
+    /// Exact total hits from the most recent `MemIndex` search.
+    pub(crate) match_count: Option<usize>,
+    pub(crate) match_oldest_ms: Option<u64>,
+    pub(crate) match_newest_ms: Option<u64>,
+    pub(crate) saved_count: usize,
+    pub(crate) top_apps: Vec<(String, usize)>,
+    pub(crate) top_sites: Vec<(String, usize)>,
+    pub(crate) top_langs: Vec<(CodeLanguage, usize)>,
+    pub(crate) top_devices: Vec<(String, usize)>,
+    pub(crate) day_histogram: Vec<(u32, u16)>,
+    pub(crate) highlight_terms: Vec<String>,
+    /// True when the indexed history contains at least one clip originating on another device.
+    pub(crate) has_other_device_clips: bool,
+    /// Frontmost app name when Shelf opened (for the opt-in "In <App>" filter chip in Wave 3B).
+    pub(crate) invoked_app_name: Option<String>,
+    /// Focused text caret bounds captured on open (for Wave 3B's Caret Stack).
+    pub(crate) last_caret_bounds: Option<CaretBounds>,
+    /// Active layout mode (`Strip`, `Stack`, or `River`), cycled with `⌘\`.
+    pub(crate) view_mode: ViewMode,
     pub(crate) settings_open: bool,
     pub(crate) agent_policy: AgentPolicy,
     pub(crate) accessibility_granted: bool,
@@ -222,6 +334,23 @@ pub(crate) struct ShelfState {
     keyboard_waits: u64,
     /// How many more times to ask for it.
     keyboard_asks: u8,
+    /// Cached local UTC offset in seconds east of UTC (zero SQLite calls on UI thread).
+    local_utc_offset_secs: i64,
+    /// Bounded cache of `Rc<CardItem>` reused across synchronous UI-thread searches.
+    card_cache: CardCache,
+    /// Set when `StoreMutated` arrives while hidden so next `show_shelf()` refreshes.
+    dirty_while_hidden: bool,
+    /// Set when a mutation bumped recency or changed order while open, so `hide_shelf()` rebuilds
+    /// the clean newest-first order for the next open (without disturbing cards while visible).
+    order_changed: bool,
+    /// Timestamp of the last `WorkerCommand::RefreshStatus` request (throttled to 30 s on open).
+    last_status_refresh_ms: Option<u64>,
+    /// Single-slot speculative paste payload cache for the selected clip (`<= 4 MiB`).
+    prefetched: Option<(ItemId, Vec<Vec<ClipboardRepresentation>>)>,
+    /// Post-paste rewind/search/trim deferred until `press_paste()` finishes.
+    post_paste_cleanup: bool,
+    /// Next offset when paginating directly from `MemIndex`.
+    mem_next_offset: Option<usize>,
 }
 
 impl std::fmt::Debug for ShelfState {
@@ -230,7 +359,7 @@ impl std::fmt::Debug for ShelfState {
             .field("panel", &self.panel)
             .field("clips", &self.list.len())
             .field("selected", &self.list.selected())
-            .field("active_filter", &self.active_filter)
+            .field("filters", &self.filters)
             .finish_non_exhaustive()
     }
 }
@@ -249,7 +378,7 @@ impl ShelfState {
             panel: Panel::Open,
             previous_app_pid: None,
             search_edit: TextEdit::new(""),
-            active_filter: FilterTab::All,
+            filters: FilterState::default(),
             list: ResultList::default(),
             total_active: 0,
             now_ms: 0,
@@ -261,6 +390,23 @@ impl ShelfState {
             preview_full_text: None,
             preview_spans: None,
             preview_image: None,
+            preview_trail: None,
+            preview_staleness: None,
+            mem_index: None,
+            match_count: None,
+            match_oldest_ms: None,
+            match_newest_ms: None,
+            saved_count: 0,
+            top_apps: Vec::new(),
+            top_sites: Vec::new(),
+            top_langs: Vec::new(),
+            top_devices: Vec::new(),
+            day_histogram: Vec::new(),
+            highlight_terms: Vec::new(),
+            has_other_device_clips: false,
+            invoked_app_name: None,
+            last_caret_bounds: None,
+            view_mode: ViewMode::default(),
             settings_open: false,
             agent_policy: AgentPolicy::default(),
             accessibility_granted: true,
@@ -301,6 +447,14 @@ impl ShelfState {
             closing: None,
             keyboard_waits: 0,
             keyboard_asks: 0,
+            local_utc_offset_secs: 0,
+            card_cache: CardCache::default(),
+            dirty_while_hidden: false,
+            order_changed: false,
+            last_status_refresh_ms: None,
+            prefetched: None,
+            post_paste_cleanup: false,
+            mem_next_offset: None,
         }
     }
 
@@ -387,18 +541,33 @@ impl ShelfState {
         if self.is_open() {
             self.search_if_edited(tx);
         }
-        let Some(events) = self.worker.as_ref().map(ShelfWorker::drain_events) else {
-            return false;
-        };
         let mut changed = false;
-        for ev in events {
-            changed |= self.on_event(ev, tx);
+        if let Some(events) = self.worker.as_ref().map(ShelfWorker::drain_events) {
+            for ev in events {
+                changed |= self.on_event(ev, tx);
+            }
+        }
+        if self.readings.seeking_end && self.mem_index.is_some() {
+            self.advance_mem_seek_end(tx);
+            changed = true;
         }
         changed
     }
 
     pub(crate) fn on_event(&mut self, ev: WorkerEvent, tx: &mut Tx) -> bool {
         match ev {
+            WorkerEvent::IndexReady(idx) => {
+                self.mem_index = Some(idx);
+                if self.shown.is_none() || self.dirty_while_hidden {
+                    self.start_search();
+                    return true;
+                }
+                false
+            }
+            WorkerEvent::UtcOffset(offset) => {
+                self.local_utc_offset_secs = offset;
+                false
+            }
             WorkerEvent::Results {
                 generation,
                 reading,
@@ -416,10 +585,39 @@ impl ShelfState {
                 true
             }
             WorkerEvent::Cards { cards, gone } => {
-                self.list.adopt_cards(cards);
+                let shared: Vec<Rc<CardItem>> = cards.into_iter().map(Rc::new).collect();
+                for card in &shared {
+                    self.card_cache.insert(Rc::clone(card));
+                }
+                for id in &gone {
+                    self.card_cache.remove(*id);
+                    if self.prefetched.as_ref().is_some_and(|(pid, _)| pid == id) {
+                        self.prefetched = None;
+                    }
+                }
+                self.list.adopt_shared_cards(shared);
                 self.list.drop_gone(&gone);
                 self.load_pictures();
+                self.maybe_prefetch_selected();
                 self.do_what_waited(tx);
+                true
+            }
+            WorkerEvent::PrefetchedContent { id, items } => {
+                if self.is_open() && self.list.selected() == Some(id) {
+                    self.prefetched = Some((id, items));
+                }
+                false
+            }
+            WorkerEvent::PreviewContextLoaded {
+                id,
+                trail,
+                staleness,
+            } => {
+                if self.list.selected() != Some(id) || !self.preview_open {
+                    return false;
+                }
+                self.preview_trail = Some(trail);
+                self.preview_staleness = staleness;
                 true
             }
             WorkerEvent::Pictures { thumbs, icons } => {
@@ -447,6 +645,17 @@ impl ShelfState {
                 true
             }
             WorkerEvent::StoreMutated => {
+                self.card_cache.clear();
+                self.prefetched = None;
+                if !self.is_open() {
+                    if self.mem_index.is_some() {
+                        self.start_search();
+                        return false;
+                    }
+                    self.dirty_while_hidden = true;
+                    return false;
+                }
+                self.order_changed = true;
                 self.refresh();
                 false
             }
@@ -460,6 +669,10 @@ impl ShelfState {
                 true
             }
             WorkerEvent::Gone(id) => {
+                self.card_cache.remove(id);
+                if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                    self.prefetched = None;
+                }
                 self.list.drop_gone(&[id]);
                 self.tell(Notice::Gone, tx);
                 true
@@ -581,6 +794,11 @@ impl ShelfState {
         let ringed = self.list.selected();
         match reading {
             Reading::New => {
+                for row in &rows {
+                    if let Some(card) = &row.card {
+                        self.card_cache.insert(Rc::new((**card).clone()));
+                    }
+                }
                 self.list.replace(rows, next);
                 self.readings.awaiting = false;
                 if self.shown != self.readings.searched {
@@ -625,6 +843,7 @@ impl ShelfState {
             self.seek_end(tx);
         }
         self.settle_window();
+        self.maybe_prefetch_selected();
         self.do_what_waited(tx);
         self.load_what_waits();
     }
@@ -701,6 +920,31 @@ impl ShelfState {
     }
 
     fn load_more(&mut self, how_many: usize) {
+        if let Some(offset) = self.mem_next_offset
+            && let Some(idx) = self.mem_index.clone()
+            && let Some(search) = self.readings.searched.clone()
+        {
+            if self.readings.loading_more || self.readings.refreshing || self.readings.awaiting {
+                return;
+            }
+            let parsed = self.parse_local_search(&search);
+            let res = idx
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .search(&parsed, None, how_many, offset);
+            let (rows, cached, missing) = self.build_mem_rows(&res.ids, how_many == PAGE);
+            self.list.append(rows, None);
+            if !cached.is_empty() {
+                self.list.adopt_shared_cards(cached);
+            }
+            let next_off = offset + res.ids.len();
+            self.mem_next_offset =
+                (!res.ids.is_empty() && next_off < res.total_matches).then_some(next_off);
+            if !missing.is_empty() {
+                self.send(WorkerCommand::LoadCards { ids: missing });
+            }
+            return;
+        }
         let r = &mut self.readings;
         let from = self.list.next_page();
         if from.is_none() || r.loading_more || r.refreshing || r.awaiting {
@@ -723,10 +967,52 @@ impl ShelfState {
     }
 
     fn current_search(&self) -> Search {
-        Search {
-            text: self.search_edit.text.clone(),
-            filter: self.active_filter,
+        Search(self.filters.clone())
+    }
+
+    fn parse_local_search(&self, search: &Search) -> shelf_core::ParsedQuery {
+        let offset = |_unix_s: i64| self.local_utc_offset_secs;
+        let local = LocalTime {
+            now_ms: self.clock.now_unix_ms(),
+            utc_offset_at: &offset,
+        };
+        search.0.compile(&local)
+    }
+
+    fn build_mem_rows(
+        &mut self,
+        ids: &[ItemId],
+        load_cards: bool,
+    ) -> (Vec<Row>, Vec<Rc<CardItem>>, Vec<ItemId>) {
+        let default_width = CardWidth {
+            points: CARD_READING_WIDTH,
+            grows: true,
+        };
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut cached = Vec::new();
+        let mut missing = Vec::new();
+        for &id in ids {
+            if let Some(card) = self.card_cache.get(id) {
+                rows.push(Row {
+                    id,
+                    recency_ms: card.recency_ms,
+                    width: card.width,
+                    card: None,
+                });
+                cached.push(card);
+            } else {
+                rows.push(Row {
+                    id,
+                    recency_ms: id.timestamp_ms(),
+                    width: default_width,
+                    card: None,
+                });
+                if load_cards {
+                    missing.push(id);
+                }
+            }
         }
+        (rows, cached, missing)
     }
 
     /// Starts a search from the top. What waited for an earlier one is dropped.
@@ -738,12 +1024,74 @@ impl ShelfState {
 
     fn search(&mut self) {
         let search = self.current_search();
+        // A context menu opened in this same turn anchors to its card's key at the end of the
+        // frame, so let the worker answer on the next tick instead of removing the anchor now.
+        if self.menu.is_none()
+            && let Some(idx) = self.mem_index.clone()
+        {
+            let parsed = self.parse_local_search(&search);
+            let guard = idx
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.has_other_device_clips = guard.has_other_device_clips();
+            let res = guard.search(&parsed, None, PAGE, 0);
+            drop(guard);
+            self.match_count = Some(res.total_matches);
+            self.match_oldest_ms = res.oldest_ms;
+            self.match_newest_ms = res.newest_ms;
+            self.saved_count = res.saved_count;
+            self.top_apps = res.top_apps;
+            self.top_sites = res.top_sites;
+            self.top_langs = res.top_langs;
+            self.top_devices = res.top_devices;
+            self.day_histogram = res.day_histogram;
+            self.highlight_terms = parsed.highlight_terms();
+            if search.0.text.is_empty() && !search.0.is_narrowed() {
+                self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
+            }
+            let (rows, cached, missing) = self.build_mem_rows(&res.ids, true);
+            let ringed = self.list.selected();
+            self.now_ms = self.clock.now_unix_ms();
+            self.list.replace(rows, None);
+            if !cached.is_empty() {
+                self.list.adopt_shared_cards(cached);
+            }
+            self.mem_next_offset = (res.total_matches > res.ids.len()).then_some(res.ids.len());
+            self.readings = Readings {
+                generation: self.readings.generation + 1,
+                awaiting: false,
+                searched: Some(search.clone()),
+                ..Readings::default()
+            };
+            self.shown = Some(search);
+            self.dirty_while_hidden = false;
+            self.show_numbers(self.numbers_shown());
+            if !self.chose {
+                self.list.select_first();
+                self.on_screen = 0..self.on_screen.len();
+            }
+            if self.list.selected() != ringed {
+                self.reset_preview_payload();
+            }
+            if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
+                self.send(WorkerCommand::LoadFullPreview { id });
+            }
+            if !missing.is_empty() {
+                self.send(WorkerCommand::LoadCards { ids: missing });
+            }
+            self.settle_window();
+            self.maybe_prefetch_selected();
+            self.load_what_waits();
+            return;
+        }
+        self.mem_next_offset = None;
         self.readings = Readings {
             generation: self.readings.generation + 1,
             awaiting: self.worker.is_some(),
             searched: Some(search.clone()),
             ..Readings::default()
         };
+        self.dirty_while_hidden = false;
         self.send(WorkerCommand::Query {
             generation: self.readings.generation,
             search,
@@ -758,7 +1106,11 @@ impl ShelfState {
     /// the list simply starts over.
     fn refresh(&mut self) {
         if !self.is_open() {
-            self.start_search();
+            if self.mem_index.is_some() {
+                self.start_search();
+            } else {
+                self.dirty_while_hidden = true;
+            }
             return;
         }
         if self.readings.awaiting || self.readings.refreshing || self.readings.loading_more {
@@ -769,6 +1121,7 @@ impl ShelfState {
     }
 
     fn change(&mut self, cmd: WorkerCommand) {
+        self.order_changed = true;
         self.send(cmd);
         self.read_afresh();
     }
@@ -814,14 +1167,18 @@ impl ShelfState {
         }
     }
 
-    /// Searches again if the text or filter differs from the last search.
+    /// Searches again if the text or filter state differs from the last search.
     pub(crate) fn search_if_edited(&mut self, tx: &mut Tx) {
+        if self.search_edit.text != self.filters.text {
+            self.filters
+                .apply(FilterEvent::SyncText(self.search_edit.text.clone()));
+        }
         let edited = self
             .readings
             .searched
             .as_ref()
-            .is_some_and(|s| s.text != self.search_edit.text || s.filter != self.active_filter);
-        if edited || self.readings.searched.is_none() && !self.search_edit.text.is_empty() {
+            .is_some_and(|s| s.0 != self.filters);
+        if edited || self.readings.searched.is_none() && !self.filters.text.is_empty() {
             self.reset_preview_payload();
             tx.scroll_to_instant("strip", 0.0, 0.0);
             self.timings.start(Wait::Search);
@@ -829,16 +1186,115 @@ impl ShelfState {
         }
     }
 
-    /// Clears the search box and returns to the latest clips.
-    pub(crate) fn clear_search(&mut self, tx: &mut Tx) {
-        self.search_edit = TextEdit::new("");
-        self.search_if_edited(tx);
+    /// Applies a structured [`FilterEvent`], keeps `search_edit` synced, and re-runs search when
+    /// the filter state changes.
+    pub(crate) fn dispatch_filter(&mut self, event: FilterEvent, tx: &mut Tx) -> EscStep {
+        let is_sync = matches!(event, FilterEvent::SyncText(_));
+        let scrolls_kind = matches!(
+            event,
+            FilterEvent::SetKind(_) | FilterEvent::StepKind { .. }
+        );
+        if !is_sync && self.search_edit.text != self.filters.text {
+            self.filters
+                .apply(FilterEvent::SyncText(self.search_edit.text.clone()));
+        }
+        let transition = self.filters.apply(event);
+        if self.search_edit.text != self.filters.text {
+            self.search_edit = TextEdit::new(&self.filters.text);
+        }
+        if scrolls_kind {
+            tx.scroll_into_view_in("filter-scroll", self.filters.kind.label());
+        }
+        if transition.changed {
+            self.reset_preview_payload();
+            tx.scroll_to_instant("strip", 0.0, 0.0);
+            self.timings.start(Wait::Search);
+            self.start_search();
+        }
+        transition.esc.unwrap_or(EscStep::Handled)
     }
 
-    pub(crate) fn set_filter(&mut self, tab: FilterTab, tx: &mut Tx) {
-        self.active_filter = tab;
-        tx.scroll_into_view_in("filter-scroll", tab.label());
-        self.search_if_edited(tx);
+    /// Clears the search box while keeping any active filter tabs or scope pills.
+    pub(crate) fn clear_search(&mut self, tx: &mut Tx) {
+        self.dispatch_filter(FilterEvent::ClearText, tx);
+    }
+
+    /// Cycles view layout mode (`Strip` -> `Stack` -> `River` -> `Strip`).
+    pub(crate) fn cycle_view_mode(&mut self, tx: &mut Tx) {
+        self.set_view_mode(self.view_mode.next(), tx);
+    }
+
+    pub(crate) fn set_view_mode(&mut self, mode: ViewMode, tx: &mut Tx) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        if mode == ViewMode::Stack {
+            self.preview_open = false;
+            self.settings_open = false;
+        }
+        self.place_panel();
+        if let Some(id) = self.list.selected() {
+            let scroll_key = if mode == ViewMode::Stack {
+                "stack-list"
+            } else {
+                "strip"
+            };
+            tx.scroll_into_view_in(scroll_key, id.to_string());
+        }
+    }
+
+    /// Copies a literal plain-text representation directly (e.g. a colour format button).
+    pub(crate) fn copy_raw_text(&mut self, value: String, tx: &mut Tx) {
+        let items = vec![vec![ClipboardRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: value.into_bytes(),
+        }]];
+        if self.desktop.write_items(&items) {
+            self.tell(Notice::Copied, tx);
+        } else {
+            self.tell(Notice::NotDone(Purpose::Copy, WhyNot::Refused), tx);
+        }
+    }
+
+    /// Copies a clip stripped down to plain text.
+    pub(crate) fn copy_plain_clip(&mut self, id: ItemId) {
+        self.copy_clip(id, true);
+    }
+
+    /// Tight content-fitted preview pane height (above `SHELF_HEIGHT`).
+    #[must_use]
+    pub(crate) fn desired_preview_pane_height(&self, item: &CardItem, scale: f32) -> f32 {
+        let max_pane = (PREVIEW_HEIGHT - SHELF_HEIGHT).max(PREVIEW_MIN_HEIGHT);
+        let extra_passport = usize::from(item.page.is_some())
+            + usize::from(self.preview_trail.is_some())
+            + usize::from(self.preview_staleness.is_some())
+            + usize::from(item.context.is_some());
+        let passport_pad = (extra_passport as f32) * (PREVIEW_LINE_HEIGHT * scale);
+        match &item.details {
+            shelf_protocol::ItemDetails::Image(_) => max_pane,
+            shelf_protocol::ItemDetails::Colour(_) => {
+                (PREVIEW_MIN_HEIGHT + passport_pad).min(max_pane)
+            }
+            shelf_protocol::ItemDetails::Link(_) => {
+                (PREVIEW_LINK_HEIGHT + passport_pad).min(max_pane)
+            }
+            shelf_protocol::ItemDetails::File(files) => {
+                let rows = files.entries.len().clamp(1, 10) as f32;
+                (PREVIEW_CHROME_HEIGHT + passport_pad + rows * PREVIEW_LINE_HEIGHT * scale)
+                    .clamp(PREVIEW_MIN_HEIGHT, max_pane)
+            }
+            shelf_protocol::ItemDetails::Text(_) | shelf_protocol::ItemDetails::Code(_) => {
+                let shown = self.preview_full_text.as_deref().unwrap_or(&item.excerpt);
+                let visual_lines: usize = shown
+                    .lines()
+                    .map(|l| l.chars().count().div_ceil(PREVIEW_WRAP_CHARS).max(1))
+                    .sum();
+                let lines = visual_lines.max(1) as f32;
+                (PREVIEW_CHROME_HEIGHT + passport_pad + lines * PREVIEW_LINE_HEIGHT * scale)
+                    .clamp(PREVIEW_MIN_HEIGHT, max_pane)
+            }
+        }
     }
 
     // Choosing one.
@@ -869,15 +1325,38 @@ impl ShelfState {
 
     /// Loads the next part of the way to the last clip, or selects it once it is there.
     fn seek_end(&mut self, tx: &mut Tx) {
-        self.readings.seeking_end = self.list.next_page().is_some();
+        self.readings.seeking_end =
+            self.list.next_page().is_some() || self.mem_next_offset.is_some();
         if self.readings.seeking_end {
-            self.load_more(SLICE);
+            // For `MemIndex`, yield across turns so copies and `Home` get their turn between slices.
+            if self.mem_index.is_none() {
+                self.load_more(SLICE);
+            }
         } else if self
             .list
             .select_index(self.list.len().saturating_sub(1))
             .is_some()
         {
             self.show_selected(tx);
+        }
+    }
+
+    fn advance_mem_seek_end(&mut self, tx: &mut Tx) {
+        if self.mem_next_offset.is_some() {
+            self.load_more(SLICE);
+        }
+        if self.mem_next_offset.is_none() {
+            self.readings.seeking_end = false;
+            if self
+                .list
+                .select_index(self.list.len().saturating_sub(1))
+                .is_some()
+            {
+                self.show_selected(tx);
+            }
+            self.settle_window();
+            self.do_what_waited(tx);
+            self.load_what_waits();
         }
     }
 
@@ -901,11 +1380,38 @@ impl ShelfState {
         self.chose = self.list.selected().is_some();
         self.reset_preview_payload();
         if let Some(id) = self.list.selected() {
-            tx.scroll_into_view_in("strip", id.to_string());
+            let target = if self.view_mode == ViewMode::Stack {
+                "stack-list"
+            } else {
+                "strip"
+            };
+            tx.scroll_into_view_in(target, id.to_string());
+            self.maybe_prefetch_selected();
             if self.preview_open {
                 self.send(WorkerCommand::LoadFullPreview { id });
             }
         }
+    }
+
+    fn maybe_prefetch_selected(&mut self) {
+        if !self.is_open() {
+            return;
+        }
+        let Some(id) = self.list.selected() else {
+            return;
+        };
+        if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
+            return;
+        }
+        if !matches!(self.whereabouts(id), Whereabouts::Here) {
+            return;
+        }
+        if let Some(card) = self.list.card(id)
+            && card.estimated_bytes > MAX_PREFETCH_BYTES
+        {
+            return;
+        }
+        self.send(WorkerCommand::PrefetchContent { id });
     }
 
     /// A click selects a card, and a click on the selected one pastes it.
@@ -1065,8 +1571,16 @@ impl ShelfState {
         }
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         self.dismiss_notice(tx);
-        self.paste = loading;
         self.timings.start(Wait::Paste);
+        // Zero-hop fast path: paste straight from the single-slot speculative RAM prefetch cache.
+        if !plain_only
+            && self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id)
+            && let Some((_, items)) = self.prefetched.take()
+        {
+            self.apply_paste_content(id, Ok(items), tx);
+            return;
+        }
+        self.paste = loading;
         self.send(WorkerCommand::LoadContent {
             id,
             plain_only,
@@ -1093,25 +1607,39 @@ impl ShelfState {
             return;
         }
         self.paste = None;
-        let put = self
-            .unpack(content)
-            .and_then(|items| match self.desktop.write_items(&items) {
-                true => Ok(()),
-                false => Err(WhyNot::Refused),
-            });
+        let put = self.unpack(content);
+        self.apply_paste_content(id, put, tx);
+    }
+
+    fn apply_paste_content(
+        &mut self,
+        id: ItemId,
+        put: Result<Vec<Vec<ClipboardRepresentation>>, WhyNot>,
+        tx: &mut Tx,
+    ) {
+        let put = put.and_then(|items| match self.desktop.write_items(&items) {
+            true => Ok(()),
+            false => Err(WhyNot::Refused),
+        });
         if let Err(why) = put {
             return self.say(Notice::NotDone(Purpose::Paste, why));
         }
         let target = self.previous_app_pid;
-        self.hide_shelf(tx);
+        // Defer rewind/search/trim until after `press_paste()` runs to avoid SQLite contention.
+        self.hide_panel(tx, true);
         if let Some(pid) = target
             && self.desktop.front_pid() != Some(pid)
         {
             self.desktop.activate(pid);
         }
         self.paste = Some(Paste::Leaving {
+            id,
             target,
             checks_left: PASTE_CHECKS,
+            deadline_ms: self
+                .clock
+                .now_unix_ms()
+                .saturating_add(u64::from(PASTE_CHECKS) * PASTE_CHECK_MS),
             may_press_keys: self.desktop.may_press_keys(),
         });
         self.finish_paste(false, tx);
@@ -1123,8 +1651,10 @@ impl ShelfState {
     /// screen yet then, so keys would land in Shelf unless it has already lost focus.
     fn finish_paste(&mut self, waited: bool, tx: &mut Tx) {
         let Some(Paste::Leaving {
+            id,
             target,
             checks_left,
+            deadline_ms,
             may_press_keys,
         }) = self.paste
         else {
@@ -1145,8 +1675,12 @@ impl ShelfState {
                 None
             };
             match outcome {
-                Some(PasteOutcome::Pasted) => self.timings.end(Wait::Paste),
+                Some(PasteOutcome::Pasted) => {
+                    self.timings.end(Wait::Paste);
+                    self.record_paste(id, target);
+                }
                 Some(PasteOutcome::PastedDuringSecureInput) => {
+                    self.record_paste(id, target);
                     self.tell(Notice::SecureInput, tx);
                 }
                 // The Linux backend has already said this with a desktop notification.
@@ -1155,17 +1689,34 @@ impl ShelfState {
                     self.tell(Notice::MayNotPressKeys, tx);
                 }
             }
-        } else if checks_left == 0 {
+            self.run_post_paste_cleanup(tx);
+        } else if checks_left == 0 || self.clock.now_unix_ms() >= deadline_ms {
             self.paste = None;
             self.tell(Notice::PasteYourself, tx);
+            self.run_post_paste_cleanup(tx);
         } else {
             self.paste = Some(Paste::Leaving {
+                id,
                 target,
                 checks_left: checks_left - 1,
+                deadline_ms,
                 may_press_keys,
             });
             self.start_timer(Timer::PasteCheck, PASTE_CHECK_MS);
         }
+    }
+
+    fn record_paste(&self, id: ItemId, target: Option<i32>) {
+        let (app_bundle_id, app_name) =
+            match target.and_then(|pid| self.desktop.app_identity_for_pid(pid)) {
+                Some((bundle, name)) => (bundle, Some(name)),
+                None => (None, self.invoked_app_name.clone()),
+            };
+        self.send(WorkerCommand::RecordPaste {
+            id,
+            app_bundle_id,
+            app_name,
+        });
     }
 
     fn is_off_screen(&self) -> bool {
@@ -1229,6 +1780,7 @@ impl ShelfState {
             });
         match put {
             Ok(()) => {
+                self.order_changed = true;
                 self.send(WorkerCommand::Copied { id });
                 self.tell(Notice::Copied, tx);
             }
@@ -1446,6 +1998,7 @@ impl ShelfState {
     // Keeping and deleting.
 
     fn set_saved(&mut self, id: ItemId, saved: bool) {
+        self.card_cache.remove(id);
         self.list.edit_card(id, |card| card.is_saved = saved);
         self.list.hold(id);
         self.change(WorkerCommand::ToggleSaved { id, saved });
@@ -1453,6 +2006,10 @@ impl ShelfState {
 
     /// Takes a clip away, with ten seconds to change your mind.
     pub(crate) fn delete(&mut self, id: ItemId, tx: &mut Tx) {
+        self.card_cache.remove(id);
+        if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
+            self.prefetched = None;
+        }
         // Pressed just before, when this clip had the ring.
         let ringed = Some(id);
         let sooner = |w: &mut (Act, Aim)| w.1 == Aim::Newest { ringed };
@@ -1726,8 +2283,17 @@ impl ShelfState {
             "show_shelf (has_token={})",
             activation_token.as_deref().is_some_and(|t| !t.is_empty())
         ));
+        if self.post_paste_cleanup {
+            self.run_post_paste_cleanup(tx);
+        }
         self.timings.start(Wait::Open);
         self.previous_app_pid = self.desktop.front_pid();
+        self.invoked_app_name = self
+            .previous_app_pid
+            .and_then(|pid| self.desktop.app_identity_for_pid(pid).map(|(_, name)| name));
+        self.last_caret_bounds = self
+            .previous_app_pid
+            .and_then(|pid| self.desktop.focused_caret_bounds(pid));
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
         self.panel = Panel::Waiting;
@@ -1757,13 +2323,29 @@ impl ShelfState {
         let sees_keys = self.desktop.watch_keys(true);
         self.commands.watch(sees_keys);
         tx.focus("search-input", false);
-        self.start_search();
-        self.send(WorkerCommand::RefreshStatus);
+        // Zero-work open: skip redundant search when the list is already warm and clean.
+        if self.shown.is_none() || self.dirty_while_hidden {
+            self.start_search();
+        } else {
+            self.look_again();
+            self.maybe_prefetch_selected();
+        }
+        let should_refresh_status = self
+            .last_status_refresh_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= STATUS_REFRESH_INTERVAL_MS);
+        if should_refresh_status {
+            self.last_status_refresh_ms = Some(now_ms);
+            self.send(WorkerCommand::RefreshStatus);
+        }
     }
 
     /// Hides the panel (never calling `[NSApp hide:]` so `.accessory()` + `nonactivating_panel` can
     /// always reveal cleanly) and gets the next open ready.
     pub(crate) fn hide_shelf(&mut self, tx: &mut Tx) {
+        self.hide_panel(tx, false);
+    }
+
+    fn hide_panel(&mut self, tx: &mut Tx, defer_cleanup: bool) {
         trace_lifecycle("hide_shelf");
         self.panel = match self.panel {
             Panel::Open => Panel::Closing,
@@ -1779,6 +2361,7 @@ impl ShelfState {
         }
         self.paste = None;
         self.paste_on_arrival = None;
+        self.prefetched = None;
         // What was so then may not be when it is next asked for.
         self.fetches.retain(|_, state| !has_failed(state));
         self.close_preview();
@@ -1787,12 +2370,33 @@ impl ShelfState {
         if let Some(ref handle) = self.app_handle {
             handle.hide();
         }
+        if defer_cleanup {
+            self.post_paste_cleanup = true;
+            return;
+        }
+        self.reset_and_cleanup(tx);
+    }
+
+    fn run_post_paste_cleanup(&mut self, tx: &mut Tx) {
+        if !self.post_paste_cleanup {
+            return;
+        }
+        self.post_paste_cleanup = false;
+        self.reset_and_cleanup(tx);
+    }
+
+    fn reset_and_cleanup(&mut self, tx: &mut Tx) {
+        let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
+        let needs_reset = had_query || self.dirty_while_hidden || self.order_changed;
+        self.order_changed = false;
+        self.filters.apply(FilterEvent::ResetAll);
         self.search_edit = TextEdit::new("");
-        self.active_filter = FilterTab::All;
         self.list.rewind();
         self.on_screen = 0..self.on_screen.len();
         tx.scroll_to_instant("strip", 0.0, 0.0);
-        self.start_search();
+        if needs_reset {
+            self.start_search();
+        }
         self.trim_memory(false);
     }
 
@@ -1879,12 +2483,15 @@ impl ShelfState {
         self.preview_full_text = None;
         self.preview_spans = None;
         self.preview_image = None;
+        self.preview_trail = None;
+        self.preview_staleness = None;
     }
 
     pub(crate) fn toggle_settings(&mut self, tx: &mut Tx) {
         self.settings_open = !self.settings_open;
         self.close_preview();
         if self.settings_open {
+            self.last_status_refresh_ms = Some(self.clock.now_unix_ms());
             self.send(WorkerCommand::RefreshStatus);
             tx.focus("open-at-login", false);
         } else {
@@ -1930,6 +2537,10 @@ impl ShelfState {
             self.toggle_settings(tx);
             return true;
         }
+        if ev.is_command('\\') {
+            self.cycle_view_mode(tx);
+            return true;
+        }
         // Settings and the buttons in the bar use the ordinary keys: Tab, Space and Return.
         let answers_wanted = self.notice.as_ref().is_some_and(|n| n.action().is_some())
             || (self.notice.is_none() && !self.pairing.is_empty());
@@ -1965,12 +2576,13 @@ impl ShelfState {
             Key::PageUp => self.move_selection(-page.max(1), tx),
             Key::PageDown => self.move_selection(page.max(1), tx),
             Key::Tab => {
-                let next = if ev.mods.shift {
-                    self.active_filter.prev()
-                } else {
-                    self.active_filter.next()
-                };
-                self.set_filter(next, tx);
+                self.dispatch_filter(
+                    FilterEvent::StepKind {
+                        forward: !ev.mods.shift,
+                        saved_count: self.saved_count,
+                    },
+                    tx,
+                );
             }
             Key::Backspace if ev.mods.cmd => {
                 // As in any text field, ⌘⌫ clears an active search. ⌘⇧⌫, or ⌘⌫ on an empty
@@ -2005,18 +2617,14 @@ impl ShelfState {
         true
     }
 
-    /// Escape undoes one thing at a time: preview, settings, search, filter, then the panel.
+    /// Escape undoes one thing at a time: preview, settings, search, scopes, kind, then the panel.
     fn step_back(&mut self, tx: &mut Tx) {
         self.waiting.retain(|(act, _)| !act.is_for_now());
         if self.preview_open {
             self.close_preview();
         } else if self.settings_open {
             self.toggle_settings(tx);
-        } else if !self.search_edit.text.is_empty() {
-            self.clear_search(tx);
-        } else if self.active_filter != FilterTab::All {
-            self.set_filter(FilterTab::All, tx);
-        } else {
+        } else if self.dispatch_filter(FilterEvent::StepBackEsc, tx) == EscStep::ClosePanel {
             self.hide_shelf(tx);
         }
     }
@@ -2073,39 +2681,81 @@ impl ShelfState {
     }
 
     /// Docks the window at the bottom of the active display. The shelf takes the whole width and
-    /// grows upwards for a preview. A notice is a short bar in the middle.
+    /// grows upwards for a preview. Stack mode floats near the focused caret when known. A notice
+    /// is a short bar in the middle.
     fn place_panel(&self) {
         let Some(ref handle) = self.app_handle else {
             return;
         };
-        let height = match self.panel {
-            Panel::Closed | Panel::Closing => return,
-            Panel::NoticeBar => NOTICE_HEIGHT,
-            Panel::Waiting | Panel::Open if self.preview_open => PREVIEW_HEIGHT,
-            Panel::Waiting | Panel::Open => SHELF_HEIGHT,
+        if matches!(self.panel, Panel::Closed | Panel::Closing) {
+            return;
+        }
+        if self.panel == Panel::NoticeBar {
+            let Some(bounds) = active_bounds(NOTICE_HEIGHT) else {
+                return;
+            };
+            let width = NOTICE_WIDTH.min(bounds.width);
+            let x = bounds.x + (bounds.width - width) * 0.5;
+            #[cfg(target_os = "linux")]
+            shelf_platform::linux::dock(shelf_platform::ShelfBounds { x, width, ..bounds });
+            handle.place(
+                DisplayTarget::Primary,
+                OverlayPlacement::Rect {
+                    x,
+                    y: bounds.y,
+                    width,
+                    height: NOTICE_HEIGHT,
+                },
+            );
+            return;
+        }
+        if self.view_mode == ViewMode::Stack {
+            let Some(bounds) = active_bounds(STACK_HEIGHT) else {
+                return;
+            };
+            let width = STACK_WIDTH.min(bounds.width);
+            let height = STACK_HEIGHT.min(bounds.height.max(STACK_HEIGHT));
+            let (x, y) = if let Some(caret) = self.last_caret_bounds {
+                let max_x = bounds.x + (bounds.width - width).max(0.0);
+                let cx = caret.x.clamp(bounds.x, max_x);
+                let cy = (caret.y + caret.height).clamp(bounds.y, bounds.y);
+                (cx, cy)
+            } else {
+                (bounds.x + (bounds.width - width) * 0.5, bounds.y)
+            };
+            handle.place(
+                DisplayTarget::Primary,
+                OverlayPlacement::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            );
+            return;
+        }
+        let height = if self.preview_open {
+            let pane = self
+                .list
+                .selected_card()
+                .map_or(PREVIEW_HEIGHT - SHELF_HEIGHT, |card| {
+                    self.desired_preview_pane_height(card, 1.0)
+                });
+            SHELF_HEIGHT + pane
+        } else {
+            SHELF_HEIGHT
         };
         let Some(bounds) = active_bounds(height) else {
             return;
         };
-        let width = if height < SHELF_HEIGHT {
-            NOTICE_WIDTH.min(bounds.width)
-        } else {
-            bounds.width
-        };
-        let inset = if height < SHELF_HEIGHT {
-            (bounds.width - width) * 0.5
-        } else {
-            0.0
-        };
-        let x = bounds.x + inset;
         #[cfg(target_os = "linux")]
-        shelf_platform::linux::dock(shelf_platform::ShelfBounds { x, width, ..bounds });
+        shelf_platform::linux::dock(bounds);
         handle.place(
             DisplayTarget::Primary,
             OverlayPlacement::Rect {
-                x,
+                x: bounds.x,
                 y: bounds.y,
-                width,
+                width: bounds.width,
                 height,
             },
         );

@@ -132,7 +132,7 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
         ] {
             write(dir.join("exports").join(name), CANARY);
         }
-        assert!(files_containing(dir, &traces).len() >= 8);
+        assert!(files_containing(dir, &traces).len() >= 6);
     }
 
     for id in [words.id, image.id] {
@@ -162,7 +162,7 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
         assert!(icon_exists(store, &page.items[0]));
         for item in &page.items {
             let hash = item.representations[0].blob_hash;
-            assert!(store.blobs().has_blob(hash));
+            assert!(store.has_stored_blob(hash).unwrap());
         }
     }
 }
@@ -214,9 +214,9 @@ fn a_file_two_clips_share_goes_with_the_last_of_them() {
     assert_eq!(rich.representations[0].blob_hash, shared);
 
     erase(&mut store, plain.id, &clock);
-    assert!(store.blobs().has_blob(shared));
+    assert!(store.has_stored_blob(shared).unwrap());
     erase(&mut store, rich.id, &clock);
-    assert!(!store.blobs().has_blob(shared));
+    assert!(!store.has_stored_blob(shared).unwrap());
     assert_clean(dir.path(), &[CANARY.into()]);
 }
 
@@ -280,11 +280,12 @@ fn an_erase_says_when_a_file_stays_and_removes_the_rest_at_once() {
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::new(1_766_586_000_000);
     let mut store = open(dir.path(), "mac");
+    let body = format!("{CANARY} {}", "padding words ".repeat(350));
     let blob = store
         .blobs()
-        .blob_path(shelf_core::hash_bytes(CANARY.as_bytes()));
+        .blob_path(shelf_core::hash_bytes(body.as_bytes()));
     let outside = tempfile::tempdir().unwrap();
-    let item = capture(&mut store, &[vec![text(CANARY)]], None, &clock);
+    let item = capture(&mut store, &[vec![text(&body)]], None, &clock);
     rename(&blob, outside.path().join("aside"));
     fs::create_dir(&blob).unwrap();
 
@@ -669,6 +670,10 @@ fn no_page_keeps_an_old_copy_of_an_erased_clip() {
         }
     }
     assert_eq!(store.count_items(None).unwrap() as usize, kept.len());
-    let blobs = files_under(&dir.path().join("blobs")).len();
-    assert_eq!(blobs, kept.len());
+    let disk_blobs = files_under(&dir.path().join("blobs")).len();
+    let inline_blobs: i64 = store
+        .conn
+        .query_row("SELECT count(*) FROM inline_blobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(disk_blobs + inline_blobs as usize, kept.len());
 }

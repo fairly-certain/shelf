@@ -6,39 +6,43 @@
 
 use std::collections::VecDeque;
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use rune::Waker;
 use rune_highlights::Highlighter;
 use shelf_cli::content::{NotReady, for_clipboard, plain_text_of};
 use shelf_cli::files::sweep_exports;
-use shelf_cli::ipc::{IpcListener, IpcThread, ShelfNotifyEvent};
-use shelf_cli::ops::UNDO_TIME_MS;
-use shelf_core::{AgentPolicy, Clock, Page, ParsedQuery};
+use shelf_cli::ipc::{IpcListener, IpcThread, ShelfNotifyEvent, SocketQuery, SocketReply};
+use shelf_cli::ops::{ItemSummary, ListResult, RepSummary, UNDO_TIME_MS};
+use shelf_core::{AgentAction, AgentPolicy, Clock, LocalTime, Page, ParsedQuery};
 use shelf_platform::{
-    ClipboardRepresentation, ClipboardSnapshot, MissingReason, PasteInjectorBackend,
+    ClipboardRepresentation, ClipboardSnapshot, MissingReason, PasteInjectorBackend, WindowContext,
+    resolve_git_context,
 };
 use shelf_protocol::{
-    ClipItem, ContentHash, ContentKind, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence,
+    ClipEvent, ClipEventKind, ClipItem, ClipTrailSummary, ContentHash, ContentKind, DeviceId,
+    FetchState, FileMeta, ImageMeta, ItemDetails, ItemId, ItemPresence, SourceContext,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor, ShelfStore,
-    SiteIcon, StoreConfig, StoreError, Unfinished, Wait, WallTime, copied_from, dots_of,
-    ingest_clipboard_items,
+    IngestOptions, IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation, SOURCE_URL_UTI,
+    SearchCursor, ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord, Unfinished, Wait,
+    WallTime, copied_from, dots_of, ingest_clipboard_items,
 };
 
 use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
 
 use crate::away::Away;
-use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code};
+use crate::filters::FilterState;
+use crate::model::{CardItem, CodeSpans, Row, card_width, highlight_code};
 use crate::notice::UNDO_WINDOW_MS;
 use crate::site_icons::{Answer, Ask, Net, SiteIcons};
 use crate::sync_bridge::SyncBridge;
 use crate::theme::{Faint, format_when, in_a_sentence};
+use crate::time::{offset_secs_from_wall, parse_query_with_offset, wall_time_with_offset};
 
 /// How often the database is checked for outside changes when `shelf watch` owns the socket.
 const WATCH_STORE_MS: u64 = 1_000;
@@ -65,23 +69,46 @@ const READ_CHUNK: usize = 500;
 const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
 /// Maximum raw image bytes read for quick preview. Larger ones show their thumbnail.
 const MAX_PREVIEW_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum total payload size eligible for speculative paste prefetch (4 MiB).
+pub(crate) const MAX_PREFETCH_BYTES: u64 = 4 * 1024 * 1024;
+/// Lean SQLite cache ceiling (1 MiB) since hot search runs in `MemIndex`.
+const DESKTOP_SQLITE_CACHE_KIB: u32 = 1_024;
+/// Lean SQLite mmap window (4 MiB) since hot search runs in `MemIndex`.
+const DESKTOP_MMAP_BYTES: u64 = 4 * 1024 * 1024;
+/// How long the `shelf-ipc-queries` thread waits for the worker to answer a socket read query.
+const SOCKET_QUERY_WAIT: Duration = Duration::from_millis(200);
+/// Digits shown for `short_id` in `shelf.sock` query replies (matches `shelf_cli::ops`).
+const SHORT_ID_DIGITS: usize = 12;
+/// Slack allowed between file mtime and `updated_at_ms` when reporting staleness.
+const STALE_MTIME_SLACK_MS: u64 = 1_000;
 
 /// What the person is looking for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Search {
-    pub(crate) text: String,
-    pub(crate) filter: FilterTab,
-}
+pub(crate) struct Search(pub(crate) FilterState);
 
 impl Search {
-    fn parse(&self, store: &ShelfStore, clock: &dyn Clock) -> Result<ParsedQuery, StoreError> {
-        let mut parsed = store.parse_query(&self.text, clock)?;
-        if self.filter == FilterTab::Saved {
-            parsed.saved_only = true;
-        } else if parsed.kind.is_none() {
-            parsed.kind = self.filter.content_kind();
-        }
-        Ok(parsed)
+    fn parse(
+        &self,
+        store: &ShelfStore,
+        clock: &dyn Clock,
+        fallback_offset_secs: i64,
+    ) -> ParsedQuery {
+        let offset = |unix_s: i64| -> i64 {
+            let unix_ms = u64::try_from(unix_s.max(0))
+                .unwrap_or(0)
+                .saturating_mul(1_000);
+            store
+                .local_time(unix_ms)
+                .ok()
+                .map_or(fallback_offset_secs, |wall| {
+                    offset_secs_from_wall(unix_ms, wall)
+                })
+        };
+        let local = LocalTime {
+            now_ms: clock.now_unix_ms(),
+            utc_offset_at: &offset,
+        };
+        self.0.compile(&local)
     }
 }
 
@@ -159,8 +186,18 @@ pub(crate) enum WorkerCommand {
         plain_only: bool,
         purpose: Purpose,
     },
+    /// Speculatively load full paste payload for the selected clip if `<= 4 MiB`.
+    PrefetchContent { id: ItemId },
+    /// Deferred stage-2 WebP thumbnailing for a newly ingested image clip.
+    MakeThumbnail { id: ItemId, raw_image: Vec<u8> },
     /// `id` was copied from the shelf, which makes it the most recent.
     Copied { id: ItemId },
+    /// Record a local `ClipEventKind::Pasted` event with destination app metadata.
+    RecordPaste {
+        id: ItemId,
+        app_bundle_id: Option<String>,
+        app_name: Option<String>,
+    },
     /// Send [`WorkerEvent::Due`] once `after_ms` have passed since `now_ms`.
     StartTimer {
         timer: Timer,
@@ -191,6 +228,15 @@ pub(crate) enum WorkerCommand {
     SaveTimings(String),
     /// Another program wrote to `shelf.sock`.
     FromSocket(ShelfNotifyEvent),
+    /// Read-only query received over `shelf.sock`.
+    HandleSocketQuery {
+        query: SocketQuery,
+        reply: Sender<SocketReply>,
+    },
+    /// Remote sync mutated the store; rebuild `MemIndex` and notify the UI.
+    RemoteMutated,
+    /// Retry rebuilding `MemIndex` after a transient store error.
+    RebuildIndex,
     /// GNOME's overview keeps the keyboard from every window.
     #[cfg(target_os = "linux")]
     LeaveOverview,
@@ -242,6 +288,10 @@ pub(crate) type Icon = (Arc<[u8]>, Faint);
 /// Responses pushed from [`ShelfWorker`] back to the UI thread.
 #[derive(Debug)]
 pub(crate) enum WorkerEvent {
+    /// Shared SIMD in-memory search index built on startup.
+    IndexReady(Arc<RwLock<MemIndex>>),
+    /// Cached local UTC offset in seconds east of UTC for zero-SQLite date formatting & parsing.
+    UtcOffset(i64),
     Results {
         generation: u64,
         reading: Reading,
@@ -255,6 +305,17 @@ pub(crate) enum WorkerEvent {
         cards: Vec<CardItem>,
         /// Asked for and no longer in the history.
         gone: Vec<ItemId>,
+    },
+    /// Speculatively prefetched full paste payload ready in RAM.
+    PrefetchedContent {
+        id: ItemId,
+        items: Vec<Vec<ClipboardRepresentation>>,
+    },
+    /// Local trail summary and staleness diagnostic loaded alongside quick preview.
+    PreviewContextLoaded {
+        id: ItemId,
+        trail: ClipTrailSummary,
+        staleness: Option<String>,
     },
     /// Encoded pictures. `None` means the store does not have it.
     Pictures {
@@ -490,6 +551,7 @@ enum Write {
 struct Copied {
     items: Vec<Vec<RawRepresentation>>,
     source_app: Option<IngestSourceApp>,
+    window_context: Option<WindowContext>,
     /// What is missing from it.
     lost: Option<NotKept>,
 }
@@ -497,10 +559,14 @@ struct Copied {
 /// Everything the worker thread owns.
 struct Worker {
     store: ShelfStore,
+    mem_index: Arc<RwLock<MemIndex>>,
+    local_utc_offset_secs: i64,
+    sync_peers: Vec<SyncPeerRecord>,
     data_dir: PathBuf,
     device_id: DeviceId,
     clock: Arc<dyn Clock>,
     out: Outbox,
+    inbox: Sender<WorkerCommand>,
     /// Hands socket events to the inbox. `None` when `shelf watch` owns the socket.
     socket: Option<IpcThread>,
     sync: Option<SyncBridge>,
@@ -533,7 +599,10 @@ impl Worker {
         inbox: Sender<WorkerCommand>,
         net: Net,
     ) -> Option<Self> {
-        let store = match ShelfStore::open(&StoreConfig::new(data_dir.clone()), device_id.clone()) {
+        let mut config = StoreConfig::new(data_dir.clone());
+        config.sqlite_cache_kib = DESKTOP_SQLITE_CACHE_KIB;
+        config.mmap_bytes = DESKTOP_MMAP_BYTES;
+        let store = match ShelfStore::open(&config, device_id.clone()) {
             Ok(store) => store,
             Err(err) => {
                 out.send(WorkerEvent::FatalError(format!(
@@ -542,12 +611,51 @@ impl Worker {
                 return None;
             }
         };
+        let now_ms = clock.now_unix_ms();
+        let local_utc_offset_secs = store
+            .local_time(now_ms)
+            .ok()
+            .map_or(0, |wall| offset_secs_from_wall(now_ms, wall));
+        let mem_index = Arc::new(RwLock::new(match store.build_mem_index() {
+            Ok(idx) => idx,
+            Err(err) => {
+                eprintln!("shelf-desktop: could not build MemIndex on startup ({err})");
+                MemIndex::new()
+            }
+        }));
+        let sync_peers = store.list_sync_peers(false).unwrap_or_default();
+
         let answers = inbox.clone();
         let site_icons = SiteIcons::new(net, move |site, answer| {
             drop(answers.send(WorkerCommand::SiteAnswered { site, answer }));
         });
-        let to_inbox = move |event| drop(inbox.send(WorkerCommand::FromSocket(event)));
-        let socket = match IpcListener::bind(&data_dir).and_then(|l| l.spawn(to_inbox)) {
+        let event_inbox = inbox.clone();
+        let to_inbox = move |event| drop(event_inbox.send(WorkerCommand::FromSocket(event)));
+        let query_inbox = inbox.clone();
+        let on_query = move |query: SocketQuery| {
+            let (reply_tx, reply_rx) = mpsc::channel();
+            if query_inbox
+                .send(WorkerCommand::HandleSocketQuery {
+                    query,
+                    reply: reply_tx,
+                })
+                .is_err()
+            {
+                return SocketReply::Err {
+                    message: "worker unavailable".to_owned(),
+                    code: 1,
+                };
+            }
+            reply_rx
+                .recv_timeout(SOCKET_QUERY_WAIT)
+                .unwrap_or_else(|_| SocketReply::Err {
+                    message: "query timed out".to_owned(),
+                    code: 1,
+                })
+        };
+        let socket = match IpcListener::bind(&data_dir)
+            .and_then(|l| l.spawn_with_queries(to_inbox, on_query))
+        {
             Ok(thread) => Some(thread),
             Err(err) => {
                 eprintln!(
@@ -568,10 +676,14 @@ impl Worker {
             },
             site_icons,
             store,
+            mem_index,
+            local_utc_offset_secs,
+            sync_peers,
             data_dir,
             device_id,
             clock,
             out,
+            inbox,
             socket,
             sync: None,
             highlighter: Highlighter::new(),
@@ -586,6 +698,12 @@ impl Worker {
         };
         // What was deleted before the app last quit, once that is long enough ago.
         worker.erase_hidden();
+        worker
+            .out
+            .send(WorkerEvent::UtcOffset(worker.local_utc_offset_secs));
+        worker
+            .out
+            .send(WorkerEvent::IndexReady(Arc::clone(&worker.mem_index)));
         worker.reconcile_sync();
         worker.emit_status();
         worker.read_key_repeat();
@@ -703,6 +821,9 @@ impl Worker {
             let seen = counts(&self.store);
             if seen.is_some() && seen != self.last_counts {
                 self.last_counts = seen;
+                if self.rebuild_mem_index().is_err() {
+                    self.read_later(WorkerCommand::RebuildIndex);
+                }
                 self.out.send(WorkerEvent::StoreMutated);
             }
         }
@@ -726,7 +847,31 @@ impl Worker {
             }
             _ => {}
         }
+        if self.rebuild_mem_index().is_err() {
+            self.read_later(WorkerCommand::RebuildIndex);
+        }
         self.out.send(WorkerEvent::StoreMutated);
+    }
+
+    fn rebuild_mem_index(&self) -> Result<(), StoreError> {
+        let fresh = self.store.build_mem_index()?;
+        let mut guard = self
+            .mem_index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = fresh;
+        Ok(())
+    }
+
+    fn upsert_mem_index(&self, item: &ClipItem, ctx: Option<&SourceContext>) {
+        let is_away = self.store.item_presence(item) != ItemPresence::Here;
+        let is_received = self.store.is_received(item.id).unwrap_or(false);
+        let recency = i64::try_from(item.updated_at_ms).unwrap_or(i64::MAX);
+        let mut guard = self
+            .mem_index
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.upsert_with_origin(item, recency, ctx, is_away, is_received);
     }
 
     fn handle(&mut self, cmd: WorkerCommand) {
@@ -755,8 +900,10 @@ impl Worker {
                         });
                     }
                 };
-                // Only an empty search box shows the number.
-                let total = (search.text.is_empty() && reading != Reading::More)
+                // Only an unfiltered query updates the total count.
+                let total = (search.0.text.is_empty()
+                    && !search.0.is_narrowed()
+                    && reading != Reading::More)
                     .then(|| self.store.count_items(None).ok())
                     .flatten();
                 self.out.send(WorkerEvent::Results {
@@ -768,17 +915,18 @@ impl Worker {
                 });
             }
             WorkerCommand::LoadCards { ids } => {
-                let mut cards = Vec::with_capacity(ids.len());
+                let mut items = Vec::with_capacity(ids.len());
                 let (mut gone, mut unread) = (Vec::new(), Vec::new());
                 for id in ids {
                     match self.store.get_item(id) {
                         Ok(Some(item)) if item.deleted_at_ms.is_none() => {
-                            cards.push(self.card(&item));
+                            items.push(item);
                         }
                         Ok(_) => gone.push(id),
                         Err(_) => unread.push(id),
                     }
                 }
+                let cards = self.build_cards(&items);
                 if !unread.is_empty() {
                     self.read_later(WorkerCommand::LoadCards { ids: unread });
                 }
@@ -845,7 +993,31 @@ impl Worker {
                     content,
                 });
             }
+            WorkerCommand::PrefetchContent { id } => {
+                if let Some(items) = self.load_prefetch_content(id) {
+                    self.out.send(WorkerEvent::PrefetchedContent { id, items });
+                }
+            }
+            WorkerCommand::MakeThumbnail { id, raw_image } => {
+                if let Ok(Some(_hash)) = self.store.attach_thumbnail(id, &raw_image) {
+                    self.out.send(WorkerEvent::StoreMutated);
+                }
+            }
             WorkerCommand::Copied { id } => self.write(Write::Used(id)),
+            WorkerCommand::RecordPaste {
+                id,
+                app_bundle_id,
+                app_name,
+            } => {
+                drop(self.store.record_event(&ClipEvent {
+                    at_ms: self.clock.now_unix_ms(),
+                    item_id: Some(id),
+                    kind: ClipEventKind::Pasted,
+                    app_bundle_id,
+                    app_name,
+                    detail: None,
+                }));
+            }
             WorkerCommand::StartTimer {
                 timer,
                 now_ms,
@@ -892,6 +1064,23 @@ impl Worker {
                 drop(shelf_store::durable::write_atomic(&file, text.as_bytes()));
             }
             WorkerCommand::FromSocket(event) => self.on_socket_event(event),
+            WorkerCommand::HandleSocketQuery { query, reply } => {
+                let answer = self.handle_socket_query(query);
+                drop(reply.send(answer));
+            }
+            WorkerCommand::RemoteMutated => {
+                if self.rebuild_mem_index().is_err() {
+                    self.read_later(WorkerCommand::RebuildIndex);
+                }
+                self.out.send(WorkerEvent::StoreMutated);
+            }
+            WorkerCommand::RebuildIndex => {
+                if self.rebuild_mem_index().is_ok() {
+                    self.out.send(WorkerEvent::StoreMutated);
+                } else {
+                    self.read_later(WorkerCommand::RebuildIndex);
+                }
+            }
             #[cfg(target_os = "linux")]
             WorkerCommand::LeaveOverview => shelf_platform::linux::app::leave_overview(),
             WorkerCommand::Shutdown => {}
@@ -912,7 +1101,8 @@ impl Worker {
         count: usize,
         detail: &Range<usize>,
     ) -> Result<(Vec<Row>, Option<SearchCursor>), StoreError> {
-        let parsed = search.parse(&self.store, self.clock.as_ref())?;
+        let parsed = search.parse(&self.store, self.clock.as_ref(), self.local_utc_offset_secs);
+        let now_wall = wall_time_with_offset(self.clock.now_unix_ms(), self.local_utc_offset_secs);
         let mut rows = Vec::new();
         let mut next = from;
         loop {
@@ -921,13 +1111,28 @@ impl Worker {
                 Some(cursor) => self.store.search_after(&parsed, want, cursor),
                 None => self.store.search(&parsed, want, 0),
             }?;
+            let detail_ids: Vec<ItemId> = page
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(offset, _)| detail.contains(&(rows.len() + offset)))
+                .map(|(_, item)| item.id)
+                .collect();
+            let mut contexts = if detail_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                self.store
+                    .get_item_contexts(&detail_ids)
+                    .unwrap_or_default()
+            };
             for item in &page.items {
                 let wanted = detail.contains(&rows.len());
+                let ctx = wanted.then(|| contexts.remove(&item.id)).flatten();
                 rows.push(Row {
                     id: item.id,
                     recency_ms: item.updated_at_ms,
                     width: card_width(item),
-                    card: wanted.then(|| Box::new(self.card(item))),
+                    card: wanted.then(|| Box::new(self.card_with_context(item, ctx, now_wall))),
                 });
             }
             next = page.next;
@@ -978,11 +1183,27 @@ impl Worker {
             Write::Keep(copied) => self.keep(copied)?,
             Write::Used(id) => {
                 if self.store.mark_used(*id, clock.as_ref())? {
+                    drop(self.store.record_event(&ClipEvent {
+                        at_ms: clock.now_unix_ms(),
+                        item_id: Some(*id),
+                        kind: ClipEventKind::CopiedOut,
+                        app_bundle_id: None,
+                        app_name: None,
+                        detail: None,
+                    }));
+                    if let Ok(Some(item)) = self.store.get_item(*id) {
+                        let ctx = self.store.get_item_context(*id).ok().flatten();
+                        self.upsert_mem_index(&item, ctx.as_ref());
+                    }
                     self.sync_soon();
                 }
             }
             Write::Star { id, saved } => {
                 if self.store.set_saved(*id, *saved, clock.as_ref())? {
+                    self.mem_index
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .set_saved(*id, *saved);
                     self.sync_soon();
                 } else {
                     self.out.send(WorkerEvent::Gone(*id));
@@ -991,6 +1212,10 @@ impl Worker {
             // A clip that is gone already is what the person wanted.
             Write::Hide(id) => {
                 if self.store.hide_item(*id, clock.as_ref())? {
+                    self.mem_index
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove(*id);
                     let now = clock.now_unix_ms();
                     self.hidden_here.push((now, *id));
                     self.erase_at.push(now + UNDO_WINDOW_MS + ERASE_GRACE_MS);
@@ -998,7 +1223,13 @@ impl Worker {
             }
             Write::Restore(id) => {
                 // Nothing to do is fine for a clip that never went, but not for one that is gone.
-                if !self.store.restore_item(*id)? && self.store.get_item(*id)?.is_none() {
+                let restored = self.store.restore_item(*id)?;
+                if restored {
+                    if let Ok(Some(item)) = self.store.get_item(*id) {
+                        let ctx = self.store.get_item_context(*id).ok().flatten();
+                        self.upsert_mem_index(&item, ctx.as_ref());
+                    }
+                } else if self.store.get_item(*id)?.is_none() {
                     self.out.send(WorkerEvent::Gone(*id));
                 }
             }
@@ -1042,6 +1273,9 @@ impl Worker {
             }
         }
         if erased > 0 {
+            if self.rebuild_mem_index().is_err() {
+                self.read_later(WorkerCommand::RebuildIndex);
+            }
             self.sync_soon();
         }
         if let Some(unfinished) = unfinished {
@@ -1060,7 +1294,28 @@ impl Worker {
         }
     }
 
-    fn card(&mut self, item: &ClipItem) -> CardItem {
+    fn build_cards(&mut self, items: &[ClipItem]) -> Vec<CardItem> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let ids: Vec<ItemId> = items.iter().map(|i| i.id).collect();
+        let mut contexts = self.store.get_item_contexts(&ids).unwrap_or_default();
+        let now_wall = wall_time_with_offset(self.clock.now_unix_ms(), self.local_utc_offset_secs);
+        items
+            .iter()
+            .map(|item| {
+                let ctx = contexts.remove(&item.id);
+                self.card_with_context(item, ctx, now_wall)
+            })
+            .collect()
+    }
+
+    fn card_with_context(
+        &mut self,
+        item: &ClipItem,
+        context: Option<SourceContext>,
+        now_wall: WallTime,
+    ) -> CardItem {
         let away = match self.store.item_presence(item) {
             ItemPresence::Here => None,
             ItemPresence::Remote { missing_bytes } => Some(Away {
@@ -1069,19 +1324,15 @@ impl Worker {
             }),
         };
         let mut card = CardItem::from_clip(item, away, &mut self.highlighter);
+        card.context = context;
         if let Some(page) = &mut card.page
             && let Ok(SiteIcon::Here(icon)) = self.store.site_icon(&page.site)
         {
             page.icon = Some(icon);
         }
-        let read = |unix_ms| self.store.local_time(unix_ms).ok();
-        if let (Some(first), Some(last), Some(now)) = (
-            read(item.created_at_ms),
-            read(item.updated_at_ms),
-            read(self.clock.now_unix_ms()),
-        ) {
-            card.copied = copied(first, last, now);
-        }
+        let first = wall_time_with_offset(item.created_at_ms, self.local_utc_offset_secs);
+        let last = wall_time_with_offset(item.updated_at_ms, self.local_utc_offset_secs);
+        card.copied = copied(first, last, now_wall);
         card.machine = self.machine(item);
         card
     }
@@ -1152,15 +1403,14 @@ impl Worker {
         Some(page.link(words.as_deref()))
     }
 
-    /// What the person called the device `id` was derived from. With one paired device there is
-    /// nowhere else a clip could be.
+    /// What the person called the device `id` was derived from. Uses cached `sync_peers` so
+    /// building cards never hits SQLite per card.
     fn device_name(&self, id: &DeviceId) -> Option<String> {
-        let peers = self.store.list_sync_peers(false).ok()?;
         let key = id.as_str().rsplit(':').next().unwrap_or_default();
-        peers
+        self.sync_peers
             .iter()
             .find(|p| !key.is_empty() && p.endpoint_id.starts_with(key))
-            .or_else(|| peers.first())
+            .or_else(|| self.sync_peers.first())
             .map(|p| p.name.clone())
     }
 
@@ -1210,6 +1460,20 @@ impl Worker {
                 });
             }
         }
+        // Preserve browser document_url from Accessibility context when pasteboard lacks source-url.
+        if copied_from(&items).is_none()
+            && let Some(url) = snap
+                .window_context
+                .as_ref()
+                .and_then(|ctx| ctx.document_url.as_deref())
+            && Page::parse(url).is_some()
+            && let Some(first) = items.first_mut()
+        {
+            first.push(RawRepresentation {
+                uti: SOURCE_URL_UTI.to_owned(),
+                bytes: url.as_bytes().to_vec(),
+            });
+        }
         let source_app = snap.source_app.map(|a| IngestSourceApp {
             bundle_id: a.bundle_id,
             name: a.name,
@@ -1219,6 +1483,7 @@ impl Worker {
         let copied = Copied {
             items,
             source_app,
+            window_context: snap.window_context,
             lost,
         };
         let is_copy = |write: &&Write| matches!(write, Write::Keep(_));
@@ -1239,10 +1504,49 @@ impl Worker {
             &privacy,
             &self.device_id,
             self.clock.as_ref(),
-            &IngestOptions::default(),
+            &IngestOptions {
+                defer_thumbnail: true,
+                ..Default::default()
+            },
         )?;
         let trouble = match outcome {
-            IngestOutcome::Stored { .. } => {
+            IngestOutcome::Stored {
+                item, deduplicated, ..
+            } => {
+                let ctx = copied
+                    .window_context
+                    .as_ref()
+                    .map(source_context_from_window)
+                    .filter(|c| !c.is_empty());
+                if let Some(ref ctx) = ctx {
+                    drop(self.store.set_item_context(item.id, ctx));
+                }
+                drop(self.store.record_event(&ClipEvent {
+                    at_ms: self.clock.now_unix_ms(),
+                    item_id: Some(item.id),
+                    kind: if deduplicated {
+                        ClipEventKind::CopiedAgain
+                    } else {
+                        ClipEventKind::Copied
+                    },
+                    app_bundle_id: copied.source_app.as_ref().map(|a| a.bundle_id.clone()),
+                    app_name: copied.source_app.as_ref().map(|a| a.name.clone()),
+                    detail: None,
+                }));
+                self.upsert_mem_index(&item, ctx.as_ref());
+                if matches!(
+                    &item.details,
+                    ItemDetails::Image(ImageMeta {
+                        thumb_hash: None,
+                        ..
+                    })
+                ) && let Some(raw_image) = extract_raw_image(&copied.items)
+                {
+                    drop(self.inbox.send(WorkerCommand::MakeThumbnail {
+                        id: item.id,
+                        raw_image,
+                    }));
+                }
                 // By this copy alone. The clip may have come from elsewhere before.
                 if let Some(page) = copied_from(&copied.items).as_deref().and_then(Page::parse) {
                     self.want_site_icon(page, true);
@@ -1264,6 +1568,18 @@ impl Worker {
         Ok(())
     }
 
+    fn load_prefetch_content(&self, id: ItemId) -> Option<Vec<Vec<ClipboardRepresentation>>> {
+        let item = self.store.get_item(id).ok()??;
+        if item.deleted_at_ms.is_some() {
+            return None;
+        }
+        let total_bytes: u64 = item.representations.iter().map(|r| r.byte_size).sum();
+        if total_bytes > MAX_PREFETCH_BYTES {
+            return None;
+        }
+        for_clipboard(&self.store, &item, false).ok()
+    }
+
     /// Everything needed to put `id` on the clipboard, or why that cannot be done.
     fn load_content(&self, id: ItemId, plain_only: bool) -> Content {
         let Ok(Some(item)) = self.store.get_item(id) else {
@@ -1281,8 +1597,18 @@ impl Worker {
 
     fn load_preview(&mut self, id: ItemId) {
         let Ok(Some(item)) = self.store.get_item(id) else {
+            self.highlighter.shrink_idle();
             return;
         };
+        let ctx = self.store.get_item_context(id).ok().flatten();
+        let trail = self.store.item_trail(id).unwrap_or_default();
+        let staleness = compute_staleness(&item, ctx.as_ref());
+        self.out.send(WorkerEvent::PreviewContextLoaded {
+            id,
+            trail,
+            staleness,
+        });
+
         if item.kind == ContentKind::Image {
             let full = item
                 .representations
@@ -1306,16 +1632,19 @@ impl Worker {
                     bytes: Arc::from(bytes),
                 });
             }
+            self.highlighter.shrink_idle();
             return;
         }
 
         let Some(rep) = plain_text_of(&item.representations) else {
+            self.highlighter.shrink_idle();
             return;
         };
         let Ok(Some((bytes, truncated))) =
             self.store
                 .content_prefix(id, rep.blob_hash, MAX_PREVIEW_TEXT_BYTES)
         else {
+            self.highlighter.shrink_idle();
             return;
         };
         let mut text = shelf_store::ingest::decode_text(&rep.uti, &bytes);
@@ -1329,6 +1658,199 @@ impl Worker {
         };
         self.out
             .send(WorkerEvent::FullTextPreviewLoaded { id, text, code });
+        self.highlighter.shrink_idle();
+    }
+
+    fn handle_socket_query(&self, query: SocketQuery) -> SocketReply {
+        let policy = match self.store.load_agent_policy() {
+            Ok(p) if p.allow_read => p,
+            Ok(_) => {
+                return SocketReply::Err {
+                    message: "agents may not read clips (Shelf settings)".to_owned(),
+                    code: 4,
+                };
+            }
+            Err(err) => {
+                return SocketReply::Err {
+                    message: err.to_string(),
+                    code: 1,
+                };
+            }
+        };
+        let err_reply = |message: String, code: i32| SocketReply::Err { message, code };
+        let ok_json = |serialized: Result<String, serde_json::Error>| match serialized {
+            Ok(payload_json) => SocketReply::Ok { payload_json },
+            Err(err) => SocketReply::Err {
+                message: err.to_string(),
+                code: 1,
+            },
+        };
+        let record = |agent: Option<String>,
+                      action: AgentAction,
+                      id: Option<ItemId>,
+                      detail: Option<&str>| {
+            let name = agent.unwrap_or_else(|| "cli".to_owned());
+            drop(
+                self.store
+                    .record_agent_audit(&name, action, id, detail, self.clock.as_ref()),
+            );
+        };
+        match query {
+            SocketQuery::Latest { kind, agent } => {
+                let parsed = ParsedQuery {
+                    kind,
+                    ..Default::default()
+                };
+                let hit = self
+                    .mem_index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .search(&parsed, Some(&policy), 1, 0);
+                let Some(&id) = hit.ids.first() else {
+                    return err_reply("no matching clips".to_owned(), 3);
+                };
+                let Ok(Some(item)) = self.store.get_item(id) else {
+                    return err_reply("no matching clips".to_owned(), 3);
+                };
+                record(
+                    agent,
+                    AgentAction::ReadLatest,
+                    Some(id),
+                    kind.map(ContentKind::as_str),
+                );
+                match self.item_summary(&item, false) {
+                    Ok(summary) => ok_json(serde_json::to_string(&summary)),
+                    Err(msg) => err_reply(msg, 1),
+                }
+            }
+            SocketQuery::List {
+                limit,
+                offset,
+                kind,
+                agent,
+            } => {
+                let parsed = ParsedQuery {
+                    kind,
+                    ..Default::default()
+                };
+                let hit = self
+                    .mem_index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .search(&parsed, Some(&policy), limit, offset);
+                let items = self.summaries_for_ids(&hit.ids);
+                let found = format!("{} results", items.len());
+                record(agent, AgentAction::List, None, Some(&found));
+                ok_json(serde_json::to_string(&ListResult {
+                    count: items.len(),
+                    items,
+                }))
+            }
+            SocketQuery::Search {
+                text,
+                limit,
+                offset,
+                agent,
+            } => {
+                let parsed = parse_query_with_offset(
+                    &text,
+                    self.clock.now_unix_ms(),
+                    self.local_utc_offset_secs,
+                );
+                let hit = self
+                    .mem_index
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .search(&parsed, Some(&policy), limit, offset);
+                let items = self.summaries_for_ids(&hit.ids);
+                let found = format!("{} results", items.len());
+                record(agent, AgentAction::Search, None, Some(&found));
+                ok_json(serde_json::to_string(&ListResult {
+                    count: items.len(),
+                    items,
+                }))
+            }
+            SocketQuery::Get { id, agent } => {
+                let Ok(Some(item)) = self.store.get_item(id) else {
+                    return err_reply(format!("no clip {id}"), 3);
+                };
+                if item.deleted_at_ms.is_some() || !policy_allows_item(&policy, &item) {
+                    return err_reply(format!("no clip {id}"), 3);
+                }
+                record(agent, AgentAction::Get, Some(id), Some("meta"));
+                match self.item_summary(&item, true) {
+                    Ok(summary) => ok_json(serde_json::to_string(&summary)),
+                    Err(msg) => err_reply(msg, 1),
+                }
+            }
+        }
+    }
+
+    fn summaries_for_ids(&self, ids: &[ItemId]) -> Vec<ItemSummary> {
+        ids.iter()
+            .filter_map(|&id| {
+                let item = self.store.get_item(id).ok()??;
+                if item.deleted_at_ms.is_some() {
+                    return None;
+                }
+                self.item_summary(&item, false).ok()
+            })
+            .collect()
+    }
+
+    fn item_summary(&self, item: &ClipItem, include_url: bool) -> Result<ItemSummary, String> {
+        let mut details = serde_json::to_value(&item.details).map_err(|e| e.to_string())?;
+        if let ItemDetails::Image(ImageMeta {
+            thumb_hash: Some(hash),
+            ..
+        })
+        | ItemDetails::File(FileMeta {
+            thumb_hash: Some(hash),
+            ..
+        }) = &item.details
+        {
+            details["thumb_hash"] = hash.to_hex().into();
+        }
+        let full = item.id.to_string();
+        let mut short = full.replace('-', "");
+        short.truncate(SHORT_ID_DIGITS);
+        let short_id = if self
+            .store
+            .ids_ever_starting_with(&short, 2)
+            .is_ok_and(|matches| matches.len() > 1)
+        {
+            full.clone()
+        } else {
+            short
+        };
+        Ok(ItemSummary {
+            id: full,
+            short_id,
+            kind: item.kind,
+            created_at_ms: item.created_at_ms,
+            updated_at_ms: item.updated_at_ms,
+            title: item.title.clone(),
+            preview_text: item.preview_text.clone(),
+            source_app: item.source_app.as_ref().map(|a| a.name.clone()),
+            source_bundle_id: item.source_app.as_ref().map(|a| a.bundle_id.clone()),
+            site: item
+                .source_url
+                .as_deref()
+                .and_then(Page::parse)
+                .map(|page| page.site().to_owned()),
+            source_url: include_url.then(|| item.source_url.clone()).flatten(),
+            is_saved: item.is_saved,
+            details,
+            representations: item
+                .representations
+                .iter()
+                .map(|r| RepSummary {
+                    uti: r.uti.clone(),
+                    mime: r.mime.clone(),
+                    byte_size: r.byte_size,
+                })
+                .collect(),
+        })
     }
 
     fn sync_soon(&self) {
@@ -1338,10 +1860,11 @@ impl Worker {
     }
 
     fn reconcile_sync(&mut self) {
-        let peers = self.store.list_sync_peers(false).map_or(0, |l| l.len());
+        self.sync_peers = self.store.list_sync_peers(false).unwrap_or_default();
+        let peers = self.sync_peers.len();
         if peers > 0 && self.sync.is_none() {
-            let changed = self.out.clone();
-            let on_mutation = Arc::new(move || changed.send(WorkerEvent::StoreMutated));
+            let inbox = self.inbox.clone();
+            let on_mutation = Arc::new(move || drop(inbox.send(WorkerCommand::RemoteMutated)));
             let fetched = self.out.clone();
             let on_fetch =
                 Arc::new(move |id, state| fetched.send(WorkerEvent::FetchUpdate { id, state }));
@@ -1375,16 +1898,16 @@ impl Worker {
     }
 
     fn emit_status(&self) {
-        let peers = self.store.list_sync_peers(false).unwrap_or_default();
         self.out.send(WorkerEvent::StatusUpdated {
             agent_policy: self.store.load_agent_policy().unwrap_or_default(),
             accessibility_granted: check_accessibility(),
             login_item_enabled: starts_at_login(),
-            peers: peers
-                .into_iter()
+            peers: self
+                .sync_peers
+                .iter()
                 .map(|p| Peer {
-                    name: p.name,
-                    trouble: p.last_error,
+                    name: p.name.clone(),
+                    trouble: p.last_error.clone(),
                 })
                 .collect(),
             sync_active: self.sync.is_some(),
@@ -1392,6 +1915,103 @@ impl Worker {
             pairing: pending_pairings(&self.store, &self.data_dir).unwrap_or_default(),
         });
     }
+}
+
+fn source_context_from_window(win: &WindowContext) -> SourceContext {
+    let (mut git_repo, mut git_branch) = (win.git_repo.clone(), win.git_branch.clone());
+    if (git_repo.is_none() || git_branch.is_none())
+        && let Some(ref path) = win.document_path
+    {
+        let (resolved_repo, resolved_branch) = resolve_git_context(Path::new(path));
+        if git_repo.is_none() {
+            git_repo = resolved_repo;
+        }
+        if git_branch.is_none() {
+            git_branch = resolved_branch;
+        }
+    }
+    SourceContext {
+        window_title: win.window_title.clone(),
+        document_path: win.document_path.clone(),
+        git_repo,
+        git_branch,
+        page_title: None,
+    }
+}
+
+fn extract_raw_image(items: &[Vec<RawRepresentation>]) -> Option<Vec<u8>> {
+    let mut best: Option<(u8, &RawRepresentation)> = None;
+    for pb_item in items {
+        for rep in pb_item {
+            if rep.bytes.is_empty() {
+                continue;
+            }
+            let prio = match rep.uti.as_str() {
+                "public.png" => 7,
+                "public.jpeg" => 6,
+                "org.webmproject.webp" | "public.webp" => 5,
+                "com.compuserve.gif" => 4,
+                "public.tiff" => 3,
+                "public.heic" | "public.heif" => 2,
+                "com.apple.uikit.image" => 1,
+                _ => 0,
+            };
+            if prio > 0 && best.is_none_or(|(p, _)| prio > p) {
+                best = Some((prio, rep));
+            }
+        }
+    }
+    best.map(|(_, rep)| rep.bytes.clone())
+}
+
+fn policy_allows_item(policy: &AgentPolicy, item: &ClipItem) -> bool {
+    if !policy.allow_read || item.is_local_only {
+        return false;
+    }
+    if let Some(app) = &item.source_app {
+        let lower = app.bundle_id.to_ascii_lowercase();
+        if policy
+            .blocked_bundles
+            .iter()
+            .any(|b| b.to_ascii_lowercase() == lower)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn compute_staleness(item: &ClipItem, ctx: Option<&SourceContext>) -> Option<String> {
+    let path_str = match &item.details {
+        ItemDetails::File(meta) => meta.entries.first().map(|e| e.path.as_str()),
+        _ => ctx.and_then(|c| c.document_path.as_deref()),
+    };
+    if let Some(path_str) = path_str {
+        let path = Path::new(path_str);
+        match std::fs::metadata(path) {
+            Err(_) => return Some("File moved".to_owned()),
+            Ok(meta) => {
+                if let Some(modified_ms) = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .and_then(|d| u64::try_from(d.as_millis()).ok())
+                    && modified_ms > item.updated_at_ms.saturating_add(STALE_MTIME_SLACK_MS)
+                {
+                    return Some("Edited since copied".to_owned());
+                }
+            }
+        }
+        if let Some(orig_branch) = ctx.and_then(|c| c.git_branch.as_deref()) {
+            let (_, current_branch) = resolve_git_context(path);
+            if let Some(cur) = current_branch
+                && cur != orig_branch
+            {
+                return Some(format!("Branch changed ({orig_branch} -> {cur})"));
+            }
+        }
+    }
+    None
 }
 
 /// When a clip was copied. One that was used again since says so, because its card shows how long ago

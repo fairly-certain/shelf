@@ -3,7 +3,7 @@
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{StatementStatus, params, params_from_iter};
 use shelf_core::{AgentPolicy, Clock, LocalTime, ParsedQuery};
-use shelf_protocol::{ClipItem, ContentKind};
+use shelf_protocol::{ClipItem, ContentKind, ItemPresence};
 
 use crate::StoreError;
 use crate::db::{ITEM_COLUMNS, ShelfStore, row_to_clip_item, to_i64};
@@ -193,21 +193,69 @@ impl ShelfStore {
                 next: None,
             });
         }
-        let page = page_query(query, policy, limit, start);
-        let mut stmt = self.conn.prepare_cached(&page.sql)?;
-        let mut rows = stmt
-            .query_map(params_from_iter(page.values), |r| {
-                Ok((row_to_clip_item(r)?, r.get("recency")?))
-            })?
-            .collect::<Result<Vec<(ClipItem, i64)>, _>>()?;
+        if !query.away_only {
+            let page = page_query(query, policy, limit, start);
+            let mut stmt = self.conn.prepare_cached(&page.sql)?;
+            let mut rows = stmt
+                .query_map(params_from_iter(page.values), |r| {
+                    Ok((row_to_clip_item(r)?, r.get("recency")?))
+                })?
+                .collect::<Result<Vec<(ClipItem, i64)>, _>>()?;
 
-        let more = rows.len() > limit;
-        rows.truncate(limit);
-        let next = rows.last().filter(|_| more).map(|(_, r)| SearchCursor(*r));
-        Ok(SearchPage {
-            items: rows.into_iter().map(|(item, _)| item).collect(),
-            next,
-        })
+            let more = rows.len() > limit;
+            rows.truncate(limit);
+            let next = rows.last().filter(|_| more).map(|(_, r)| SearchCursor(*r));
+            return Ok(SearchPage {
+                items: rows.into_iter().map(|(item, _)| item).collect(),
+                next,
+            });
+        }
+        // `away_only` checks true blob/file presence so lost local blobs and unfetched remote
+        // parts are both surfaced accurately while preserving cursor pagination.
+        let (mut to_skip, mut cursor) = match start {
+            Start::Offset(n) => (*n, None),
+            Start::After(c) => (0, Some(*c)),
+        };
+        let mut items = Vec::with_capacity(limit);
+        let mut last_recency: Option<i64> = None;
+        let mut has_more = false;
+        let chunk = limit.saturating_mul(2).clamp(64, 512);
+        'outer: loop {
+            let batch_start = cursor.map_or(Start::Offset(0), Start::After);
+            let page = page_query(query, policy, chunk, &batch_start);
+            let mut stmt = self.conn.prepare_cached(&page.sql)?;
+            let mut rows = stmt
+                .query_map(params_from_iter(page.values), |r| {
+                    Ok((row_to_clip_item(r)?, r.get::<_, i64>("recency")?))
+                })?
+                .collect::<Result<Vec<(ClipItem, i64)>, _>>()?;
+            let batch_more = rows.len() > chunk;
+            rows.truncate(chunk);
+            let Some(&(_, tail_recency)) = rows.last() else {
+                break;
+            };
+            for (item, recency) in rows {
+                if !matches!(self.item_presence(&item), ItemPresence::Remote { .. }) {
+                    continue;
+                }
+                if to_skip > 0 {
+                    to_skip -= 1;
+                    continue;
+                }
+                if items.len() == limit {
+                    has_more = true;
+                    break 'outer;
+                }
+                items.push(item);
+                last_recency = Some(recency);
+            }
+            if !batch_more {
+                break;
+            }
+            cursor = Some(SearchCursor(tail_recency));
+        }
+        let next = last_recency.filter(|_| has_more).map(SearchCursor);
+        Ok(SearchPage { items, next })
     }
 }
 
@@ -249,8 +297,47 @@ fn page_query(
     if let Some(kind) = query.kind {
         filter.add(" AND i.kind = ?", SqlValue::Text(kind.as_str().to_owned()));
     }
+    if let Some(lang) = query.lang {
+        filter.add(" AND i.lang = ?", SqlValue::Text(lang.as_str().to_owned()));
+    }
     if query.saved_only {
         filter.sql.push_str(" AND i.is_saved = 1");
+    }
+    if query.agent_only {
+        filter
+            .sql
+            .push_str(" AND i.source_bundle_id LIKE 'agent.%'");
+    }
+    if query.has_page {
+        filter.sql.push_str(" AND i.site IS NOT NULL");
+    }
+    if query.away_only {
+        filter
+            .sql
+            .push_str(" AND (i.received = 1 OR i.representations_json != '[]')");
+    }
+    if !query.sources.is_empty() {
+        let mut clauses = Vec::with_capacity(3);
+        if query.sources.web {
+            clauses.push("i.site IS NOT NULL");
+        }
+        if query.sources.agent {
+            clauses.push("i.source_bundle_id LIKE 'agent.%'");
+        }
+        if query.sources.other_device {
+            clauses.push("i.received != 0");
+        }
+        filter
+            .sql
+            .push_str(&format!(" AND ({})", clauses.join(" OR ")));
+    }
+    if let Some(device) = &query.device {
+        filter.sql.push_str(
+            " AND (instr(lower(i.origin_device), ?) > 0 \
+                   OR i.origin_device IN (SELECT endpoint_id FROM sync_peers WHERE instr(lower(name), ?) > 0))",
+        );
+        filter.values.push(SqlValue::Text(device.clone()));
+        filter.values.push(SqlValue::Text(device.clone()));
     }
     if let Some(app) = &query.app {
         filter.add(
