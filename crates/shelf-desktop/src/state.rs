@@ -83,6 +83,8 @@ const PREFETCH_CACHE_CAP: usize = 8;
 const PREFETCH_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// Delay after hiding before idle caches, GPU budget and SQLite scratch pages are evicted.
 const IDLE_EVICT_AFTER_MS: u64 = 9_000;
+/// Delay after hiding before reopening resets scroll position and selection to the newest clip.
+pub(crate) const REOPEN_RESET_AFTER_MS: u64 = 60_000;
 /// Rune wake key for post-hide idle eviction.
 const IDLE_EVICT_WAKE_KEY: WakeKey = WakeKey::new(0x5348_454C_4600_0001);
 /// How long cards stay in view before anyone can be said to be looking at them.
@@ -865,8 +867,14 @@ pub(crate) struct ShelfState {
     prefetched: PrefetchCache,
     /// In-flight `WorkerCommand::PrefetchContent` requests to avoid duplicates.
     prefetch_in_flight: HashSet<ItemId>,
-    /// Deferred list-rewind/scroll reset consumed on the next open or idle eviction.
-    pending_reset: bool,
+    /// Unix ms timestamp when the panel was last hidden (used for the 60 s reopen reset window).
+    hidden_at_ms: Option<u64>,
+    /// Set when a query clear, reorder, new copy while hidden, or >= 60 s hide must reset the
+    /// active scroll viewport back to the newest clip on next open.
+    scroll_reset_pending: bool,
+    /// Set when `evict_idle_caches` cleared facet/histogram caches while within the 60 s window so
+    /// reopening restores facets without losing the user's scrolled list position.
+    facets_evicted_while_hidden: bool,
     /// Unix ms timestamp when idle caches should be evicted while hidden.
     idle_evict_at_ms: Option<u64>,
     /// Next offset when paginating directly from `MemIndex`.
@@ -987,7 +995,9 @@ impl ShelfState {
             last_status_refresh_ms: None,
             prefetched: PrefetchCache::default(),
             prefetch_in_flight: HashSet::new(),
-            pending_reset: false,
+            hidden_at_ms: None,
+            scroll_reset_pending: false,
+            facets_evicted_while_hidden: false,
             idle_evict_at_ms: None,
             mem_next_offset: None,
         }
@@ -1767,9 +1777,10 @@ impl ShelfState {
     }
 
     /// Reads the same search again after a change. While hidden there is nothing to hold still, so
-    /// the list simply starts over.
+    /// the list simply starts over and snaps scroll back to the newest clip on next open.
     fn refresh(&mut self) {
         if !self.is_open() {
+            self.scroll_reset_pending = true;
             if self.mem_index.is_some() {
                 self.start_search();
             } else {
@@ -3024,8 +3035,13 @@ impl ShelfState {
             activation_token.as_deref().is_some_and(|t| !t.is_empty())
         ));
         self.previous_app_pid = self.desktop.front_pid();
-        if self.pending_reset {
-            self.run_lightweight_reset(tx);
+        let hidden_for_ms = self
+            .hidden_at_ms
+            .take()
+            .map_or(0, |at| now_ms.saturating_sub(at));
+        let should_reset = self.scroll_reset_pending || hidden_for_ms >= REOPEN_RESET_AFTER_MS;
+        if should_reset {
+            self.run_reopen_reset(tx);
         }
         // Only query focused caret bounds in Stack mode where it positions the panel.
         self.last_caret_bounds = match self.view_mode {
@@ -3066,8 +3082,16 @@ impl ShelfState {
         // Zero-work open: skip redundant search when the list is already warm and clean.
         if self.shown.is_none() || self.dirty_while_hidden {
             self.start_search();
+            self.facets_evicted_while_hidden = false;
+            if should_reset {
+                self.reset_active_scroll(tx);
+            }
         } else {
-            self.look_again();
+            if self.facets_evicted_while_hidden {
+                self.facets_evicted_while_hidden = false;
+                self.refresh_facets_from_mem_index();
+            }
+            self.settle_window();
             self.maybe_prefetch_selected();
         }
         let should_refresh_status = self
@@ -3132,38 +3156,96 @@ impl ShelfState {
         self.take_notice_down();
 
         // Cheap query/filter clear now so hidden-store mutations match against the clean view.
-        // Heavy rewind, texture eviction, GPU budget release and TrimMemory are deferred.
+        // Rewinding scroll/selection is deferred until the panel stays hidden >= 60 s (or when a
+        // query clear, reorder, or new copy while hidden explicitly demands returning to the top).
+        let now_ms = self.clock.now_unix_ms();
+        self.hidden_at_ms = Some(now_ms);
         let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
         if had_query || self.order_changed {
             self.order_changed = false;
             self.dirty_while_hidden = true;
+            self.scroll_reset_pending = true;
         }
         self.filters.apply(FilterEvent::ResetAll);
         self.search_edit = TextEdit::new("");
-        self.pending_reset = true;
 
-        self.idle_evict_at_ms = Some(self.clock.now_unix_ms().saturating_add(IDLE_EVICT_AFTER_MS));
+        self.idle_evict_at_ms = Some(now_ms.saturating_add(IDLE_EVICT_AFTER_MS));
         tx.wake_after_key(
             IDLE_EVICT_WAKE_KEY,
             Duration::from_millis(IDLE_EVICT_AFTER_MS),
         );
     }
 
-    /// Lightweight reset run on open when `pending_reset` is still set (never trims memory).
-    fn run_lightweight_reset(&mut self, tx: &mut Tx) {
-        if !self.pending_reset {
-            return;
-        }
-        self.pending_reset = false;
+    fn reset_active_scroll(&self, tx: &mut Tx) {
+        let scroll_key = if self.view_mode == ViewMode::Stack {
+            "stack-list"
+        } else {
+            "strip"
+        };
+        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+    }
+
+    /// Rewinds selection, loaded pages, and scroll offset back to the newest clip on open.
+    fn run_reopen_reset(&mut self, tx: &mut Tx) {
+        self.scroll_reset_pending = false;
         let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
         self.filters.apply(FilterEvent::ResetAll);
         self.search_edit = TextEdit::new("");
+        self.chose = false;
         self.list.rewind();
         self.on_screen = 0..self.on_screen.len();
-        tx.scroll_to_instant("strip", 0.0, 0.0);
+        self.reset_active_scroll(tx);
         if had_query || self.order_changed {
             self.order_changed = false;
             self.dirty_while_hidden = true;
+        }
+    }
+
+    /// Restores facet/histogram metadata from `MemIndex` after idle cache eviction without
+    /// replacing `self.list` or disturbing the user's preserved scroll position.
+    fn refresh_facets_from_mem_index(&mut self) {
+        let Some(idx) = self.mem_index.clone() else {
+            self.dirty_while_hidden = true;
+            return;
+        };
+        let guard = match idx.try_read() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.dirty_while_hidden = true;
+                return;
+            }
+        };
+        let search = self.current_search();
+        let parsed = self.parse_local_search(&search);
+        self.has_other_device_clips = guard.has_other_device_clips();
+        let res = guard.search_with_options(
+            &parsed,
+            None,
+            0,
+            0,
+            SearchOptions {
+                include_facets: true,
+                include_day_histogram: self.view_mode == ViewMode::River,
+            },
+        );
+        drop(guard);
+        self.match_count = Some(res.total_matches);
+        self.match_oldest_ms = res.oldest_ms;
+        self.match_newest_ms = res.newest_ms;
+        self.saved_count = res.saved_count;
+        self.top_apps = res.top_apps;
+        self.top_sites = res.top_sites;
+        self.top_langs = res.top_langs;
+        self.top_devices = res.top_devices;
+        self.day_histogram = res.day_histogram;
+        let next_terms = parsed.highlight_terms();
+        if next_terms != self.highlight_terms {
+            self.highlight_terms = next_terms;
+            self.terms_rev = self.terms_rev.wrapping_add(1);
+        }
+        if search.0.text.is_empty() && !search.0.is_narrowed() {
+            self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
         }
     }
 
@@ -3174,22 +3256,30 @@ impl ShelfState {
             return;
         }
         self.idle_evict_at_ms = None;
-        if self.pending_reset {
-            self.pending_reset = false;
+        let past_reopen_grace = self
+            .hidden_at_ms
+            .is_some_and(|at| self.clock.now_unix_ms().saturating_sub(at) >= REOPEN_RESET_AFTER_MS);
+        if past_reopen_grace || self.scroll_reset_pending {
             let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
             self.filters.apply(FilterEvent::ResetAll);
             self.search_edit = TextEdit::new("");
+            self.chose = false;
             self.list.rewind();
             self.on_screen = 0..self.on_screen.len();
+            self.scroll_reset_pending = true;
             if had_query {
                 self.dirty_while_hidden = true;
             }
         }
-        // Keep FIRST_SCREEN pictures warm so reopening after idle does not stall on cold disk
-        // WebP reads + decode (`launcher = false` already shrinks the swapchain IOSurface to 1x1
-        // and demotes budgeted GPU image heads via Rune's `rest_unseen()`).
-        let first = FIRST_SCREEN.max(self.on_screen.len());
-        let (thumbs, icons) = self.pictures_in(0..first);
+        // Keep pictures around the visible range warm (`0..FIRST_SCREEN` after a reset, or the
+        // preserved scroll window while inside the 60 s reopen grace) so reopening does not stall.
+        let keep_start = self.on_screen.start.min(self.list.len());
+        let keep_end = self
+            .on_screen
+            .end
+            .max(keep_start.saturating_add(FIRST_SCREEN))
+            .min(self.list.len());
+        let (thumbs, icons) = self.pictures_in(keep_start..keep_end);
         self.thumbs.keep_only(&thumbs);
         self.icons.keep_only(&icons);
         self.preview_image = None;
@@ -3211,7 +3301,7 @@ impl ShelfState {
         self.highlight_terms.clear();
         self.highlight_terms.shrink_to_fit();
         if self.shown.is_some() {
-            self.dirty_while_hidden = true;
+            self.facets_evicted_while_hidden = true;
         }
         if let Some(idx) = &self.mem_index
             && let Ok(guard) = idx.try_read()

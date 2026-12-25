@@ -2995,8 +2995,10 @@ fn prefetch_cache_and_adaptive_paste_handoff_respects_deadline() {
     assert!(!rig.rt.state.is_open());
 
     // Adaptive paste handoff times out cleanly at 160 ms without sending keys to the wrong app.
+    // Reopening immediately (< 60 s) preserves the previous selection (`bravo`), so Enter copies `bravo`.
     rig.toggle();
     rig.settle();
+    assert_eq!(rig.selected(), Some(bravo));
     rig.desk.set_frontmost_app(Some(ActiveAppInfo {
         bundle_id: "com.example.other".to_owned(),
         name: "Other".to_owned(),
@@ -3004,7 +3006,7 @@ fn prefetch_cache_and_adaptive_paste_handoff_respects_deadline() {
         icon_png: None,
     }));
     rig.press(Key::Enter);
-    rig.until("clip copied", |r| r.clipboard_text() == "charlie");
+    rig.until("clip copied", |r| r.clipboard_text() == "bravo");
     rig.lose_focus();
     assert_eq!(rig.desk.last_activated_pid(), Some(EDITOR));
 
@@ -3523,4 +3525,107 @@ fn view_mode_persists_across_relaunch() {
     let mut relaunched = rig.other.open_shelf();
     relaunched.settle();
     assert_eq!(relaunched.rt.state.view_mode, ViewMode::River);
+}
+
+#[test]
+fn reopen_preserves_scroll_within_60s_and_resets_to_newest_after_60s() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let mut other = Elsewhere::new();
+    for i in 0..30usize {
+        other.copy_text(&format!(
+            "clip number {i:02} with enough text to overflow strip"
+        ));
+    }
+    let mut rig = other.open_shelf();
+    rig.rt.frame(1.0 / 60.0);
+
+    let read_strip_x = |rig: &mut Rig| -> f32 {
+        let out = Rc::new(Cell::new(None));
+        let sink = Rc::clone(&out);
+        rig.rt.update(move |_, tx| {
+            tx.read_scroll_offset("strip", move |_: &mut ShelfState, pos, _| {
+                sink.set(pos.map(|p| p.offset[0]));
+            });
+        });
+        rig.rt.frame(1.0 / 60.0);
+        out.get().expect("strip scroll offset should be readable")
+    };
+
+    // Scroll right and move selection away from the newest clip.
+    for _ in 0..8 {
+        rig.press(Key::Right);
+    }
+    rig.rt
+        .update(|_, tx| tx.scroll_to_instant("strip", 900.0, 0.0));
+    rig.rt.frame(1.0 / 60.0);
+    let scrolled_x = read_strip_x(&mut rig);
+    assert!(
+        scrolled_x > 100.0,
+        "expected scrolled strip, got {scrolled_x}"
+    );
+    assert_eq!(rig.rt.state.list.selected_index(), Some(8));
+
+    // Close and wait 15 s (past the 9 s idle cache eviction, still within the 60 s grace window).
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+    rig.other.clock.advance(15_000);
+    rig.turn();
+    assert!(rig.rt.state.top_apps.is_empty(), "idle eviction ran at 9 s");
+
+    // Reopen within 60 s -> scroll position and selected clip are preserved, facets restored.
+    rig.toggle();
+    rig.settle();
+    rig.rt.frame(1.0 / 60.0);
+    assert_eq!(rig.rt.state.list.selected_index(), Some(8));
+    assert!(
+        read_strip_x(&mut rig) > 100.0,
+        "reopening within 60 s must keep scroll position"
+    );
+    assert!(!rig.rt.state.top_apps.is_empty());
+
+    // Close and wait 60 s -> reopening resets scroll to 0 and selects the newest clip.
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+    rig.other.clock.advance(crate::state::REOPEN_RESET_AFTER_MS);
+    rig.turn();
+    rig.toggle();
+    rig.settle();
+    rig.rt.frame(1.0 / 60.0);
+    assert_eq!(rig.rt.state.list.selected_index(), Some(0));
+    assert_eq!(
+        read_strip_x(&mut rig),
+        0.0,
+        "reopening after 60 s must reset strip scroll back to 0"
+    );
+
+    // Trackpad-only scroll (selection still on 0, scroll_x > 0) also stays put within 60 s and
+    // resets back to 0 after 60 s.
+    rig.rt
+        .update(|_, tx| tx.scroll_to_instant("strip", 900.0, 0.0));
+    rig.rt.frame(1.0 / 60.0);
+    assert!(read_strip_x(&mut rig) > 100.0);
+    rig.press(Key::Escape);
+    rig.other.clock.advance(30_000);
+    rig.turn();
+    rig.toggle();
+    rig.settle();
+    rig.rt.frame(1.0 / 60.0);
+    assert!(
+        read_strip_x(&mut rig) > 100.0,
+        "trackpad scroll must stay preserved within 60 s"
+    );
+
+    rig.press(Key::Escape);
+    rig.other.clock.advance(crate::state::REOPEN_RESET_AFTER_MS);
+    rig.turn();
+    rig.toggle();
+    rig.settle();
+    rig.rt.frame(1.0 / 60.0);
+    assert_eq!(
+        read_strip_x(&mut rig),
+        0.0,
+        "trackpad scroll must reset to 0 after 60 s"
+    );
 }
