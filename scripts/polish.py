@@ -487,11 +487,12 @@ def sheet(states: list[dict], path: pathlib.Path) -> None:
         pen.text((x0 + gap, y0), scene, "white", font)
         for s in (s for s in states if s["scene"] == scene):
             line = THEMES.index(s["theme"]) * len(SCALES) + SCALES.index(s["scale"])
-            x, y = x0 + lefts[WIDTHS.index(s["width"])], y0 + head + row * line
+            col = WIDTHS.index(s["width"]) if s["width"] in WIDTHS else 0
+            x, y = x0 + lefts[col], y0 + head + row * line
             failed = sorted({rule for rule, _ in s["found"] if rule in FAILING})
             label = f"{s['width']} {s['theme']} {int(s['scale'] * 100)}%  {', '.join(failed)}"
             picture = small_pictures[id(s)]
-            while small.getlength(label) > picture.width:
+            while len(label) > 2 and small.getlength(label) > picture.width:
                 label = label[:-2].rstrip(", …") + "…"
             pen.text((x, y - 1), label, "#ffd0d0" if failed else "#d0ffd0", small)
             if failed:
