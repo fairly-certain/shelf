@@ -24,6 +24,7 @@ use crate::menu::{Action, CardMenu};
 use crate::model::{CardItem, CodeSpans, FilterTab, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
+use crate::press::Commands;
 use crate::theme::{Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
 #[cfg(debug_assertions)]
 use crate::turns::Turns;
@@ -46,28 +47,38 @@ const PASTE_CHECK_MS: u64 = 20;
 const PASTE_CHECKS: u8 = 10;
 /// How long cards stay in view before anyone can be said to be looking at them.
 const LOOK_MS: u64 = 400;
-/// How long the keyboard may take to come back from a system menu.
-const MENU_CLOSE_GRACE_MS: u64 = 200;
-/// Grace period after showing before `on_focus(false)` may auto-hide the shelf.
-/// On Wayland/GNOME, global shortcut release and initial `xdg_toplevel` map can briefly bounce
-/// focus right after mapping; ignoring focus-loss within this window prevents instant flash-hide.
-#[cfg(target_os = "linux")]
-const FOCUS_HIDE_GRACE_MS: u64 = 400;
-#[cfg(not(target_os = "linux"))]
-const FOCUS_HIDE_GRACE_MS: u64 = 150;
-/// Debounce window suppressing accidental duplicate toggle bursts (e.g. shortcut key-repeat).
-const TOGGLE_DEBOUNCE_MS: u64 = 200;
-/// The narrowest the shelf is ever placed.
-pub(crate) const MIN_WIDTH: f32 = 900.0;
+/// How long the keyboard may be away before another window has it for good. A system menu gives it
+/// back within this, and so do `wl-copy` and `wl-paste`, which take it for a moment to be allowed
+/// to use the clipboard.
+const KEYBOARD_BACK_WITHIN_MS: u64 = 200;
+/// How long to wait for the keyboard after asking for it, and how many times to ask again.
+const KEYBOARD_COMES_WITHIN_MS: u64 = 250;
+const KEYBOARD_ASKS: u8 = 6;
+/// How often, and how many times, to look whether the shortcut that closes the shelf has come up.
+const KEYS_HELD_MS: u64 = 20;
+const KEYS_HELD_CHECKS: u8 = 50;
 
 /// A fetch that lands this soon after Return pastes by itself. After that the person has moved on.
 const PASTE_ON_ARRIVAL_MS: u64 = 500;
 
-/// What the window is being used for.
+/// What the window is doing.
+///
+/// The shelf opens when the person asks for it: the shortcut, `shelf toggle`, or another launch.
+/// It closes when they ask again, press Escape with nothing left to undo, or paste, and when
+/// another window takes the keyboard from it. That is all.
+///
+/// On Linux nothing says whether a window that takes the keyboard means to keep it. So there the
+/// shelf waits a moment for it to come back. It never stays on screen without the keyboard, where
+/// neither Escape nor a click elsewhere would remove it: it asks again a few times, then closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Panel {
-    Hidden,
+    Closed,
+    /// On screen without the keyboard: just shown, lending it to a menu, or just robbed of it.
+    Waiting,
+    /// On screen with the keyboard.
     Open,
+    /// Taken off the screen. The keyboard has not gone to another window yet.
+    Closing,
     /// A small bar with one line, shown without taking the keyboard from the app in front.
     NoticeBar,
 }
@@ -196,12 +207,19 @@ pub(crate) struct ShelfState {
     pub(crate) menu: Option<CardMenu>,
     pub(crate) pairing: Vec<PairingRequest>,
     shown_at_ms: u64,
-    last_toggle_ms: u64,
     /// The clips that ⌘1 to ⌘9 paste, for as long as ⌘ is held and shows it. A clip that arrives
     /// meanwhile does not change them.
     numbered: Option<Vec<ItemId>>,
-    has_focus: bool,
-    received_focus_since_show: bool,
+    /// Where key presses go now. A window taken off the screen can keep the keyboard for a moment.
+    has_keyboard: bool,
+    commands: Commands,
+    /// The shortcut was pressed to close the shelf and has not come up yet. How many more times to
+    /// look before closing all the same.
+    closing: Option<u8>,
+    /// Counts the times the shelf began to wait for the keyboard. Timers of older ones are ignored.
+    keyboard_waits: u64,
+    /// How many more times to ask for it.
+    keyboard_asks: u8,
 }
 
 impl std::fmt::Debug for ShelfState {
@@ -274,10 +292,12 @@ impl ShelfState {
             menu: None,
             pairing: Vec::new(),
             shown_at_ms: 0,
-            last_toggle_ms: 0,
             numbered: None,
-            has_focus: false,
-            received_focus_since_show: false,
+            has_keyboard: false,
+            commands: Commands::default(),
+            closing: None,
+            keyboard_waits: 0,
+            keyboard_asks: 0,
         }
     }
 
@@ -290,9 +310,9 @@ impl ShelfState {
     ) -> Self {
         let mut s = Self::headless_base();
         s.panel = if start_visible {
-            Panel::Open
+            Panel::Waiting
         } else {
-            Panel::Hidden
+            Panel::Closed
         };
         let (desktop, clipboard) = Desktop::native();
         s.desktop = desktop;
@@ -329,11 +349,18 @@ impl ShelfState {
         }
         if self.is_open() {
             self.place_panel();
+            self.expect_keyboard();
         }
     }
 
+    /// A monitor was added, removed, moved or scaled.
+    pub(crate) fn on_displays_changed(&self) {
+        self.place_panel();
+    }
+
+    /// Whether the shelf is, or is about to be, on screen.
     pub(crate) fn is_open(&self) -> bool {
-        self.panel == Panel::Open
+        matches!(self.panel, Panel::Waiting | Panel::Open)
     }
 
     /// Something was copied. Reading it can take seconds, so another thread does that.
@@ -433,9 +460,14 @@ impl ShelfState {
                 }
                 true
             }
-            WorkerEvent::ToggleRequested { activation_token } => {
-                self.toggle_shelf_with_token(activation_token, tx);
-                true
+            WorkerEvent::ToggleRequested {
+                activation_token,
+                pressed_at_ms,
+            } => self.on_command(activation_token, pressed_at_ms, tx),
+            #[cfg(target_os = "linux")]
+            WorkerEvent::KeyRepeat(repeat_ms) => {
+                self.commands.repeat_ms = repeat_ms;
+                false
             }
             WorkerEvent::Content {
                 id,
@@ -449,9 +481,9 @@ impl ShelfState {
                 }
                 true
             }
-            WorkerEvent::Due(Timer::MenuClosed) => {
-                if self.is_open() && !self.has_focus && self.menu.is_none() {
-                    self.hide_shelf(tx);
+            WorkerEvent::Due(Timer::Keyboard(number)) => {
+                if number == self.keyboard_waits {
+                    self.on_no_keyboard(tx);
                 }
                 true
             }
@@ -461,6 +493,7 @@ impl ShelfState {
                 }
                 false
             }
+            WorkerEvent::Due(Timer::KeysHeld) => self.close_once_let_go(tx),
             WorkerEvent::Due(Timer::PasteCheck) => {
                 self.finish_paste(true, tx);
                 true
@@ -1089,7 +1122,7 @@ impl ShelfState {
             None => !self.desktop.knows_front_app,
         };
         // A window that is hidden may never say that it lost the keyboard. Time passing says nothing.
-        let left = !self.has_focus || (waited && self.is_off_screen());
+        let left = !self.has_keyboard || (waited && self.is_off_screen());
         if left && (target_in_front || !may_press_keys) {
             self.paste = None;
             // Without permission nothing is pressed. On Linux asking anyway is what tells the person.
@@ -1270,8 +1303,8 @@ impl ShelfState {
         }
         // A system menu can take the keyboard while it is up. If it has not come back shortly, the
         // person went to another app, which closes the shelf as it would have without a menu.
-        if self.is_open() && !self.has_focus {
-            self.start_timer(Timer::MenuClosed, MENU_CLOSE_GRACE_MS);
+        if self.panel == Panel::Waiting {
+            self.wait_for_keyboard(KEYBOARD_BACK_WITHIN_MS);
         }
     }
 
@@ -1524,7 +1557,7 @@ impl ShelfState {
         }
         self.notice = None;
         if self.panel == Panel::NoticeBar {
-            self.panel = Panel::Hidden;
+            self.panel = Panel::Closed;
             if let Some(ref handle) = self.app_handle {
                 handle.hide();
             }
@@ -1560,95 +1593,122 @@ impl ShelfState {
 
     // Opening and closing.
 
-    pub(crate) fn toggle_shelf(&mut self, tx: &mut Tx) {
+    /// Opens or closes the shelf, with the desktop's token for taking the keyboard if it gave one.
+    pub(crate) fn toggle_shelf(&mut self, activation_token: Option<String>, tx: &mut Tx) {
         self.now_doing("opening or closing");
-        self.toggle_shelf_with_token(None, tx);
-    }
-
-    /// Toggles visibility with an optional Wayland/X11 compositor activation token forwarded by
-    /// `shelf toggle`, debouncing rapid duplicate bursts (< 200 ms).
-    pub(crate) fn toggle_shelf_with_token(
-        &mut self,
-        activation_token: Option<String>,
-        tx: &mut Tx,
-    ) {
-        let now_ms = self.clock.now_unix_ms();
-        self.toggle_shelf_at(activation_token, now_ms, tx);
-    }
-
-    pub(crate) fn toggle_shelf_at(
-        &mut self,
-        activation_token: Option<String>,
-        now_ms: u64,
-        tx: &mut Tx,
-    ) {
-        if self.last_toggle_ms != 0
-            && now_ms.saturating_sub(self.last_toggle_ms) < TOGGLE_DEBOUNCE_MS
-        {
-            trace_lifecycle("toggle ignored (debounced)");
-            return;
-        }
-        self.last_toggle_ms = now_ms;
         if self.is_open() {
             self.hide_shelf(tx);
         } else {
-            self.show_shelf_at(activation_token, now_ms, tx);
+            self.show_shelf(activation_token, tx);
         }
     }
 
-    /// Handles native window focus changes safely across macOS and Linux/Wayland.
+    /// Something ran `shelf toggle`: a person or a script, each time meaning it, or a key at
+    /// `pressed_at_ms`, which may be the last one still held.
     ///
-    /// Ignores focus loss until the window has actually received focus after showing and the
-    /// post-show grace window has elapsed, preventing GNOME/Wayland shortcut release or initial
-    /// map configures from immediately dismissing the shelf.
+    /// Closing for a key waits until it comes up, if Shelf can see that it is down. The keyboard
+    /// would otherwise change hands with the key still down, and the app behind would hear it.
+    fn on_command(
+        &mut self,
+        token: Option<String>,
+        pressed_at_ms: Option<u64>,
+        tx: &mut Tx,
+    ) -> bool {
+        self.commands.see(self.desktop.key_moves());
+        trace_lifecycle(&format!(
+            "command of {pressed_at_ms:?}, {:?}",
+            self.commands
+        ));
+        if pressed_at_ms.is_some_and(|at| !self.commands.is_new_press(at)) {
+            trace_lifecycle("command ignored, the key is still held");
+            self.closing = self.closing.map(|_| KEYS_HELD_CHECKS);
+            return false;
+        }
+        if self.closing.take().is_some() {
+            return false;
+        }
+        if self.panel == Panel::Open && pressed_at_ms.is_some() && self.commands.is_letter_down() {
+            self.closing = Some(KEYS_HELD_CHECKS);
+            self.start_timer(Timer::KeysHeld, KEYS_HELD_MS);
+            return false;
+        }
+        self.toggle_shelf(token, tx);
+        true
+    }
+
+    fn close_once_let_go(&mut self, tx: &mut Tx) -> bool {
+        let Some(checks_left) = self.closing else {
+            return false;
+        };
+        self.commands.see(self.desktop.key_moves());
+        if checks_left == 0 || !self.commands.is_letter_down() {
+            self.hide_shelf(tx);
+            return true;
+        }
+        self.closing = Some(checks_left - 1);
+        self.start_timer(Timer::KeysHeld, KEYS_HELD_MS);
+        false
+    }
+
+    /// The keyboard came to the window or left it. See [`Panel`] for what that does.
     pub(crate) fn handle_focus_change(&mut self, focused: bool, tx: &mut Tx) {
         self.now_doing("a change of focus");
-        let now_ms = self.clock.now_unix_ms();
-        self.handle_focus_change_at(focused, now_ms, tx);
+        trace_lifecycle(&format!("{:?}, keyboard {focused}", self.panel));
+        self.has_keyboard = focused;
+        match (self.panel, focused) {
+            (Panel::Waiting, true) => self.panel = Panel::Open,
+            (Panel::Open, false) if self.menu.is_some() => self.panel = Panel::Waiting,
+            (Panel::Open, false) if self.desktop.is_linux() && self.closing.is_none() => {
+                self.panel = Panel::Waiting;
+                self.keyboard_asks = 0;
+                self.wait_for_keyboard(KEYBOARD_BACK_WITHIN_MS);
+            }
+            (Panel::Open, false) => {
+                self.hide_shelf(tx);
+                self.panel = Panel::Closed;
+            }
+            (Panel::Closing, false) => {
+                self.panel = Panel::Closed;
+                self.finish_paste(false, tx);
+            }
+            (Panel::Closed | Panel::NoticeBar, false) => self.finish_paste(false, tx),
+            _ => {}
+        }
     }
 
-    pub(crate) fn handle_focus_change_at(&mut self, focused: bool, now_ms: u64, tx: &mut Tx) {
-        self.has_focus = focused;
-        if focused {
-            let first_focus_after_show = self.is_open() && !self.received_focus_since_show;
-            if self.is_open() {
-                self.received_focus_since_show = true;
-            }
-            // On Linux/XWayland, GNOME Mutter re-centers newly mapped windows; re-applying bottom
-            // docking on the first focus event after map snaps Shelf flush to the bottom edge.
-            #[cfg(target_os = "linux")]
-            if first_focus_after_show {
-                self.place_panel();
-            }
-            let _ = first_focus_after_show;
-            trace_lifecycle("focus gained");
+    /// The shelf has just been shown and has asked for the keyboard.
+    fn expect_keyboard(&mut self) {
+        if self.desktop.is_linux() {
+            self.keyboard_asks = KEYBOARD_ASKS;
+            self.wait_for_keyboard(KEYBOARD_COMES_WITHIN_MS);
+        }
+    }
+
+    fn wait_for_keyboard(&mut self, within_ms: u64) {
+        self.keyboard_waits += 1;
+        self.start_timer(Timer::Keyboard(self.keyboard_waits), within_ms);
+    }
+
+    fn on_no_keyboard(&mut self, tx: &mut Tx) {
+        if self.panel != Panel::Waiting || self.menu.is_some() {
             return;
         }
-        if !self.is_open() {
-            self.finish_paste(false, tx);
+        if self.keyboard_asks == 0 {
+            self.hide_shelf(tx);
             return;
         }
-        if self.menu.is_some() {
-            trace_lifecycle("focus loss ignored (menu open)");
-            return;
-        }
-        let elapsed_ms = now_ms.saturating_sub(self.shown_at_ms);
-        if !self.received_focus_since_show || elapsed_ms < FOCUS_HIDE_GRACE_MS {
-            trace_lifecycle(&format!(
-                "focus loss ignored (received_focus={}, elapsed_ms={elapsed_ms})",
-                self.received_focus_since_show
-            ));
-            return;
-        }
-        trace_lifecycle(&format!(
-            "focus loss hiding shelf (elapsed_ms={elapsed_ms})"
-        ));
-        self.hide_shelf(tx);
+        trace_lifecycle("asking for the keyboard again");
+        self.keyboard_asks -= 1;
+        #[cfg(target_os = "linux")]
+        self.send(WorkerCommand::LeaveOverview);
+        self.desktop.ask_for_keyboard();
+        self.wait_for_keyboard(KEYBOARD_COMES_WITHIN_MS);
     }
 
     /// Shows the shelf on the active display. Search, filter and selection were reset when it was
     /// last hidden, so the first frame is already the right one.
-    fn show_shelf_at(&mut self, activation_token: Option<String>, now_ms: u64, tx: &mut Tx) {
+    fn show_shelf(&mut self, activation_token: Option<String>, tx: &mut Tx) {
+        let now_ms = self.clock.now_unix_ms();
         trace_lifecycle(&format!(
             "show_shelf (has_token={})",
             activation_token.as_deref().is_some_and(|t| !t.is_empty())
@@ -1656,10 +1716,9 @@ impl ShelfState {
         self.previous_app_pid = self.desktop.front_pid();
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
-        self.panel = Panel::Open;
+        self.panel = Panel::Waiting;
         self.shown_at_ms = now_ms;
         self.now_ms = now_ms;
-        self.received_focus_since_show = false;
         self.deleted.retain(|d| d.until_ms > now_ms);
         self.take_notice_down();
         if let Some(last) = self.deleted.last() {
@@ -1671,21 +1730,18 @@ impl ShelfState {
 
         self.place_panel();
         if let Some(ref handle) = self.app_handle {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = activation_token;
-                handle.show();
-                handle.focus();
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
-                    handle.activate(token);
-                } else {
-                    handle.open();
+            match activation_token.filter(|token| !token.is_empty()) {
+                Some(token) => handle.activate(token),
+                None if cfg!(target_os = "macos") => {
+                    handle.show();
+                    handle.focus();
                 }
+                None => handle.open(),
             }
         }
+        self.expect_keyboard();
+        let sees_keys = self.desktop.watch_keys(true);
+        self.commands.watch(sees_keys);
         tx.focus("search-input", false);
         self.start_search();
         self.send(WorkerCommand::RefreshStatus);
@@ -1695,8 +1751,14 @@ impl ShelfState {
     /// always reveal cleanly) and gets the next open ready.
     pub(crate) fn hide_shelf(&mut self, tx: &mut Tx) {
         trace_lifecycle("hide_shelf");
-        self.panel = Panel::Hidden;
-        self.received_focus_since_show = false;
+        self.panel = match self.panel {
+            Panel::Open => Panel::Closing,
+            _ => Panel::Closed,
+        };
+        self.closing = None;
+        self.commands.see(self.desktop.key_moves());
+        self.commands.watch(false);
+        self.desktop.watch_keys(false);
         self.numbered = None;
         if self.menu.is_some() {
             self.close_menu(tx);
@@ -1795,7 +1857,11 @@ impl ShelfState {
 
     pub(crate) fn toggle_login_item(&mut self, _tx: &mut Tx) {
         let next = !self.login_item_enabled;
-        if rune::login_item::set_enabled(next).is_ok() {
+        #[cfg(target_os = "linux")]
+        let done = shelf_platform::linux::app::start_at_login(next);
+        #[cfg(not(target_os = "linux"))]
+        let done = rune::login_item::set_enabled(next).is_ok();
+        if done {
             self.login_item_enabled = next;
         }
     }
@@ -1805,6 +1871,17 @@ impl ShelfState {
     /// Handles window-level keyboard shortcuts before they hit the search text field.
     pub(crate) fn handle_key_capture(&mut self, ev: &KeyEvent, tx: &mut Tx) -> bool {
         self.now_doing("a key");
+        // Super belongs to the desktop.
+        if cfg!(target_os = "linux") && ev.mods.logo {
+            return true;
+        }
+        // On X11 the letter of the shortcut that opened the shelf repeats here while it is held.
+        if self.commands.is_letter_from_before() {
+            self.commands.see(self.desktop.key_moves());
+            if self.commands.is_letter_from_before() {
+                return true;
+            }
+        }
         if self.on_menu_key(ev, tx) {
             return true;
         }
@@ -1940,7 +2017,11 @@ impl ShelfState {
     }
 
     fn start_timer(&self, timer: Timer, after_ms: u64) {
-        self.send(WorkerCommand::StartTimer { timer, after_ms });
+        self.send(WorkerCommand::StartTimer {
+            timer,
+            now_ms: self.clock.now_unix_ms(),
+            after_ms,
+        });
     }
 
     pub(crate) fn update_agent_policy(&mut self, edit: impl FnOnce(&mut AgentPolicy)) {
@@ -1961,10 +2042,10 @@ impl ShelfState {
             return;
         };
         let height = match self.panel {
-            Panel::Hidden => return,
+            Panel::Closed | Panel::Closing => return,
             Panel::NoticeBar => NOTICE_HEIGHT,
-            Panel::Open if self.preview_open => PREVIEW_HEIGHT,
-            Panel::Open => SHELF_HEIGHT,
+            Panel::Waiting | Panel::Open if self.preview_open => PREVIEW_HEIGHT,
+            Panel::Waiting | Panel::Open => SHELF_HEIGHT,
         };
         let Some(bounds) = active_bounds(height) else {
             return;
@@ -1972,17 +2053,20 @@ impl ShelfState {
         let width = if height < SHELF_HEIGHT {
             NOTICE_WIDTH.min(bounds.width)
         } else {
-            bounds.width.max(MIN_WIDTH)
+            bounds.width
         };
         let inset = if height < SHELF_HEIGHT {
             (bounds.width - width) * 0.5
         } else {
             0.0
         };
+        let x = bounds.x + inset;
+        #[cfg(target_os = "linux")]
+        shelf_platform::linux::dock(shelf_platform::ShelfBounds { x, width, ..bounds });
         handle.place(
             DisplayTarget::Primary,
             OverlayPlacement::Rect {
-                x: bounds.x + inset,
+                x,
                 y: bounds.y,
                 width,
                 height,
@@ -2001,7 +2085,8 @@ pub(crate) fn active_bounds(height: f32) -> Option<shelf_platform::ShelfBounds> 
     #[cfg(target_os = "linux")]
     {
         use shelf_platform::DisplayGeometryBackend;
-        Some(shelf_platform::LinuxDisplayGeometry.active_shelf_bounds(height))
+        let scale = rune::primary_display_scale().unwrap_or(1.0);
+        Some(shelf_platform::LinuxDisplayGeometry { scale }.active_shelf_bounds(height))
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {

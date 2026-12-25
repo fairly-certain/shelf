@@ -110,10 +110,12 @@ pub(crate) enum Timer {
     PasteCheck,
     /// The notice with this number has been up long enough.
     NoticeDone(u64),
-    /// The menu on a card closed a moment ago.
-    MenuClosed,
     /// The cards on screen have been still since this many changes.
     LookedAt(u64),
+    /// The shelf has been without the keyboard for a while. Each time it goes missing is counted.
+    Keyboard(u64),
+    /// Look again whether the shortcut has come up.
+    KeysHeld,
 }
 
 /// Requests sent from the UI thread to the background [`ShelfWorker`].
@@ -159,8 +161,12 @@ pub(crate) enum WorkerCommand {
     },
     /// `id` was copied from the shelf, which makes it the most recent.
     Copied { id: ItemId },
-    /// Send [`WorkerEvent::Due`] after `after_ms`.
-    StartTimer { timer: Timer, after_ms: u64 },
+    /// Send [`WorkerEvent::Due`] once `after_ms` have passed since `now_ms`.
+    StartTimer {
+        timer: Timer,
+        now_ms: u64,
+        after_ms: u64,
+    },
     /// Toggle `is_saved` on `id`.
     ToggleSaved { id: ItemId, saved: bool },
     /// Hide `id` now and erase it once it can no longer be undone.
@@ -183,6 +189,9 @@ pub(crate) enum WorkerCommand {
     TrimMemory,
     /// Another program wrote to `shelf.sock`.
     FromSocket(ShelfNotifyEvent),
+    /// GNOME's overview keeps the keyboard from every window.
+    #[cfg(target_os = "linux")]
+    LeaveOverview,
     /// Gracefully exit the worker loop.
     Shutdown,
 }
@@ -274,7 +283,12 @@ pub(crate) enum WorkerEvent {
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
     ToggleRequested {
         activation_token: Option<String>,
+        /// When a key ran the command, in milliseconds since the machine started.
+        pressed_at_ms: Option<u64>,
     },
+    /// How long a held key waits before it repeats, and how often it does then.
+    #[cfg(target_os = "linux")]
+    KeyRepeat((u64, u64)),
     Content {
         id: ItemId,
         plain_only: bool,
@@ -434,6 +448,18 @@ impl Outbox {
     }
 }
 
+/// Whether Shelf is started at login. On Linux a systemd unit does that, so that there is only ever
+/// one Shelf.
+fn starts_at_login() -> bool {
+    #[cfg(target_os = "linux")]
+    return shelf_platform::linux::app::starts_at_login();
+    #[cfg(not(target_os = "linux"))]
+    matches!(
+        rune::login_item::status(),
+        rune::login_item::LoginItemStatus::Enabled
+    )
+}
+
 #[cfg(target_os = "macos")]
 fn check_accessibility() -> bool {
     shelf_platform::MacPasteInjector.has_accessibility_permission()
@@ -479,7 +505,8 @@ struct Worker {
     site_icons: SiteIcons,
     show_site_icons: bool,
     highlighter: Highlighter,
-    timers: Vec<(u64, Timer)>,
+    /// When each is due and how long that was from when it was set.
+    timers: Vec<(u64, u64, Timer)>,
     /// What waits for another program to let go of the history, in the order it was done.
     unwritten: VecDeque<Write>,
     /// When to try those again.
@@ -559,6 +586,7 @@ impl Worker {
         worker.erase_hidden();
         worker.reconcile_sync();
         worker.emit_status();
+        worker.read_key_repeat();
         Some(worker)
     }
 
@@ -620,7 +648,7 @@ impl Worker {
         let watch = self.socket.is_none().then_some(self.next_store_check);
         self.timers
             .iter()
-            .map(|(at, _)| *at)
+            .map(|(at, ..)| *at)
             .chain(self.erase_at.iter().copied())
             .chain(self.housekeep_at)
             .chain(self.write_at)
@@ -631,8 +659,9 @@ impl Worker {
 
     fn do_what_is_due(&mut self, now: u64) {
         let mut due = Vec::new();
-        self.timers.retain(|(at, timer)| {
-            let is_due = *at <= now;
+        self.timers.retain(|(at, after_ms, timer)| {
+            // The clock can be set back, which must not leave the shelf waiting for an hour.
+            let is_due = *at <= now || *at - now > *after_ms;
             if is_due {
                 due.push(*timer);
             }
@@ -679,9 +708,14 @@ impl Worker {
 
     fn on_socket_event(&mut self, ev: ShelfNotifyEvent) {
         match ev {
-            ShelfNotifyEvent::ToggleShelf { activation_token } => {
-                self.out
-                    .send(WorkerEvent::ToggleRequested { activation_token });
+            ShelfNotifyEvent::ToggleShelf {
+                activation_token,
+                pressed_at_ms,
+            } => {
+                self.out.send(WorkerEvent::ToggleRequested {
+                    activation_token,
+                    pressed_at_ms,
+                });
                 return;
             }
             ShelfNotifyEvent::SyncUpdated => {
@@ -810,9 +844,13 @@ impl Worker {
                 });
             }
             WorkerCommand::Copied { id } => self.write(Write::Used(id)),
-            WorkerCommand::StartTimer { timer, after_ms } => {
-                let at = self.clock.now_unix_ms().saturating_add(after_ms);
-                self.timers.push((at, timer));
+            WorkerCommand::StartTimer {
+                timer,
+                now_ms,
+                after_ms,
+            } => {
+                let at = now_ms.saturating_add(after_ms);
+                self.timers.push((at, after_ms, timer));
             }
             WorkerCommand::ToggleSaved { id, saved } => self.write(Write::Star { id, saved }),
             WorkerCommand::DeleteItem { id } => self.write(Write::Hide(id)),
@@ -844,9 +882,12 @@ impl Worker {
             WorkerCommand::RefreshStatus => {
                 self.reconcile_sync();
                 self.emit_status();
+                self.read_key_repeat();
             }
             WorkerCommand::TrimMemory => drop(self.store.trim_memory()),
             WorkerCommand::FromSocket(event) => self.on_socket_event(event),
+            #[cfg(target_os = "linux")]
+            WorkerCommand::LeaveOverview => shelf_platform::linux::app::leave_overview(),
             WorkerCommand::Shutdown => {}
         }
     }
@@ -1309,15 +1350,28 @@ impl Worker {
         }
     }
 
+    /// How the desktop repeats a held key, which tells one from a second press (`press.rs`).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(
+            clippy::unused_self,
+            clippy::missing_const_for_fn,
+            reason = "Linux only"
+        )
+    )]
+    fn read_key_repeat(&self) {
+        #[cfg(target_os = "linux")]
+        if let Some(repeat_ms) = shelf_platform::linux::app::key_repeat() {
+            self.out.send(WorkerEvent::KeyRepeat(repeat_ms));
+        }
+    }
+
     fn emit_status(&self) {
         let peers = self.store.list_sync_peers(false).unwrap_or_default();
         self.out.send(WorkerEvent::StatusUpdated {
             agent_policy: self.store.load_agent_policy().unwrap_or_default(),
             accessibility_granted: check_accessibility(),
-            login_item_enabled: matches!(
-                rune::login_item::status(),
-                rune::login_item::LoginItemStatus::Enabled
-            ),
+            login_item_enabled: starts_at_login(),
             peers: peers
                 .into_iter()
                 .map(|p| Peer {
@@ -1388,16 +1442,27 @@ mod tests {
 
         worker.handle(WorkerCommand::StartTimer {
             timer: Timer::PasteCheck,
+            now_ms: clock.now_unix_ms(),
             after_ms: 20,
         });
         assert_eq!(worker.next_deadline(), Some(1_000_020));
         clock.advance(20);
         worker.do_what_is_due(clock.now_unix_ms());
         assert_eq!(worker.next_deadline(), None);
+        // Setting the clock back does not put off what was due in 20 ms.
+        worker.handle(WorkerCommand::StartTimer {
+            timer: Timer::PasteCheck,
+            now_ms: clock.now_unix_ms(),
+            after_ms: 20,
+        });
+        clock.set(5);
+        worker.do_what_is_due(clock.now_unix_ms());
+        assert_eq!(worker.next_deadline(), None);
 
         // The socket wakes it without being polled.
         let event = ShelfNotifyEvent::ToggleShelf {
             activation_token: None,
+            pressed_at_ms: None,
         };
         assert!(shelf_cli::ipc::notify_listener(dir.path(), &event));
         let woken = commands.recv_timeout(Duration::from_secs(5)).unwrap();

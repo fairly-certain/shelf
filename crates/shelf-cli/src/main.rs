@@ -1,8 +1,10 @@
 //! `shelf` CLI binary: fast scriptable pasteboard control, headless clipboard watcher (`watch`),
 //! and stdio MCP server (`mcp serve`).
 
+use std::fs::{DirBuilder, File, TryLockError};
 use std::io::{ErrorKind, IsTerminal, Read, Write};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, FileExt, OpenOptionsExt};
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -20,6 +22,8 @@ use shelf_platform::{
     ClipboardBackend, FakePlatform, MAX_REPRESENTATION_BYTES, PasteInjectorBackend,
 };
 use shelf_protocol::DeviceId;
+#[cfg(target_os = "linux")]
+use shelf_store::default_data_dir;
 use shelf_store::{ShelfStore, StoreConfig};
 
 fn main() -> ExitCode {
@@ -280,25 +284,109 @@ fn read_stdin() -> Result<Vec<u8>, CmdError> {
 
 /// Shows or hides the running app, forwarding any compositor activation token
 /// (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`) so Wayland and X11 let it take focus.
-fn toggle(data_dir: &Path, spawn_if_stopped: bool) -> Result<u8, CmdError> {
+///
+/// `for_a_key` is what a desktop shortcut asks for. An app that is not running is started first, and
+/// the app is told when the key ran this, so that it can tell a held key from a second press.
+fn toggle(data_dir: &Path, for_a_key: bool) -> Result<u8, CmdError> {
     let activation_token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
         .into_iter()
         .filter_map(|name| std::env::var(name).ok())
         .find(|token| !token.trim().is_empty());
-    if notify_listener(
-        data_dir,
-        &ShelfNotifyEvent::ToggleShelf { activation_token },
-    ) {
-        return print_json(&json!({ "toggled": true }));
+    let ask = |pressed_at_ms| {
+        let event = ShelfNotifyEvent::ToggleShelf {
+            activation_token: activation_token.clone(),
+            pressed_at_ms,
+        };
+        notify_listener(data_dir, &event)
+    };
+    if !for_a_key {
+        return if ask(None) {
+            print_json(&json!({ "toggled": true }))
+        } else {
+            Err(CmdError::new(
+                WireErrorCode::Internal,
+                "the Shelf app is not running; add --spawn to start it",
+            ))
+        };
     }
-    if spawn_if_stopped {
-        spawn_desktop_app()?;
-        return print_json(&json!({ "toggled": false, "spawned": true }));
+    let pressed_at_ms = pressed_at_ms();
+    if ask(pressed_at_ms) {
+        return print_json(&json!({ "asked": true }));
+    }
+    let Some(turn) = StartTurn::take(data_dir, pressed_at_ms) else {
+        return print_json(&json!({
+            "asked": false,
+            "reason": "Shelf is already starting and will open",
+        }));
+    };
+    for asked in 0..ASKS_FOR_START {
+        // Again now and then: a copy that is just quitting still counts as running at first.
+        if asked % ASKS_PER_START == 0 {
+            start_app(data_dir)?;
+        }
+        if ask(turn.last_pressed_at_ms()) {
+            return print_json(&json!({ "asked": true, "spawned": true }));
+        }
+        std::thread::park_timeout(ASK_EVERY);
     }
     Err(CmdError::new(
         WireErrorCode::Internal,
-        "the Shelf app is not running; add --spawn to start it",
+        "the Shelf app was started but does not answer",
     ))
+}
+
+/// The one command that waits for the app to start.
+///
+/// A held key runs dozens while the app starts. If all of them waited, the app would get them at
+/// once and in any order, with nothing to tell which came first. So the others only leave word of
+/// when they ran, which is all the app needs to know of them, and end.
+struct StartTurn {
+    /// Locked for as long as this command waits. Holds the time the last one ran, in digits.
+    file: Option<File>,
+    pressed_at_ms: Option<u64>,
+}
+
+impl StartTurn {
+    /// `None` when another command is waiting. Where no file can be made, everyone waits.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(fs): a lock and a number for as long as the app starts, nothing to keep"
+    )]
+    fn take(data_dir: &Path, pressed_at_ms: Option<u64>) -> Option<Self> {
+        let file = DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(data_dir)
+            .and_then(|()| {
+                let mut options = File::options();
+                options.read(true).write(true).create(true).truncate(false);
+                options.mode(0o600).open(data_dir.join("starting"))
+            })
+            .ok();
+        if let Some(file) = &file {
+            if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
+                // Always as long, so that a reader never sees half of it.
+                let digits = format!("{:020}", pressed_at_ms.unwrap_or_default());
+                drop(file.write_all_at(digits.as_bytes(), 0));
+                return None;
+            }
+            // A time from before the machine was last started could be later than any to come.
+            drop(file.set_len(0));
+        }
+        Some(Self {
+            file,
+            pressed_at_ms,
+        })
+    }
+
+    fn last_pressed_at_ms(&self) -> Option<u64> {
+        let mut digits = [0; 20];
+        let others = self.file.as_ref().and_then(|file| {
+            file.read_exact_at(&mut digits, 0).ok()?;
+            str::from_utf8(&digits).ok()?.parse().ok()
+        });
+        self.pressed_at_ms.max(others)
+    }
 }
 
 fn usage(message: &str) -> CmdError {
@@ -320,16 +408,48 @@ fn print(bytes: &[u8]) -> Result<u8, CmdError> {
     }
 }
 
+/// The app may take half a minute to listen once it has been started: a new version may first have
+/// to rewrite a large store.
+const ASKS_FOR_START: u32 = 1_500;
+const ASK_EVERY: Duration = Duration::from_millis(20);
+const ASKS_PER_START: u32 = if cfg!(target_os = "linux") {
+    50
+} else {
+    ASKS_FOR_START
+};
+
+/// When the desktop ran this command, which is when its key went down. Only Linux desktops give
+/// keys to commands, and repeat them.
+fn pressed_at_ms() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    return Some(shelf_platform::linux::app::started_at_ms());
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// On Linux only the desktop's service manager starts the app, so there is never a second one.
+#[cfg(target_os = "linux")]
+fn start_app(data_dir: &Path) -> Result<(), CmdError> {
+    if data_dir != default_data_dir() {
+        return Err(usage(
+            "--spawn starts the installed app, which has another store",
+        ));
+    }
+    shelf_platform::linux::app::start()
+        .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))
+}
+
+#[cfg(not(target_os = "linux"))]
 #[expect(
     clippy::disallowed_methods,
     reason = "home(process): detached shelf-desktop launch requested explicitly via `shelf toggle --spawn`"
 )]
-fn spawn_desktop_app() -> Result<(), CmdError> {
+fn start_app(_data_dir: &Path) -> Result<(), CmdError> {
     let sibling = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join("shelf-desktop")))
         .filter(|p| p.is_file());
-    let bin = sibling.unwrap_or_else(|| PathBuf::from("shelf-desktop"));
+    let bin = sibling.unwrap_or_else(|| "shelf-desktop".into());
     std::process::Command::new(bin)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -342,4 +462,24 @@ fn spawn_desktop_app() -> Result<(), CmdError> {
             )
         })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_command_of_a_held_key_waits_for_the_app_and_it_knows_of_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("not there yet");
+        let first = StartTurn::take(&store, Some(1_000)).unwrap();
+        assert_eq!(first.last_pressed_at_ms(), Some(1_000));
+        assert!(StartTurn::take(&store, Some(1_530)).is_none());
+        assert!(StartTurn::take(&store, Some(1_560)).is_none());
+        assert_eq!(first.last_pressed_at_ms(), Some(1_560));
+        drop(first);
+        // The machine was started again since, and counts from nought.
+        let next = StartTurn::take(&store, Some(20)).unwrap();
+        assert_eq!(next.last_pressed_at_ms(), Some(20));
+    }
 }

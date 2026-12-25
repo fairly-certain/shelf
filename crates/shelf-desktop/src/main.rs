@@ -17,6 +17,7 @@ mod menu;
 mod model;
 mod notice;
 mod pictures;
+mod press;
 mod site_icons;
 mod state;
 mod sync_bridge;
@@ -44,11 +45,9 @@ use shelf_protocol::DeviceId;
 use shelf_store::default_data_dir;
 
 use crate::site_icons::Net;
-use crate::state::{MIN_WIDTH, ShelfState};
+use crate::state::ShelfState;
 use crate::theme::{DEFAULT_WIDTH, PANEL_RADIUS, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
-
-const APP_ID: &str = "dev.fairlycertain.shelf";
 
 fn spec() -> AppSpec<ShelfState> {
     let mut spec = AppSpec::new(
@@ -68,22 +67,11 @@ fn spec() -> AppSpec<ShelfState> {
 /// The app with everything that decides how it behaves. Headless runs use exactly this, so a
 /// script can press keys and be believed.
 fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
-    let shortcut = if cfg!(target_os = "macos") {
-        "cmd+shift+b"
-    } else {
-        "ctrl+shift+b"
-    };
     App::new(spec)
-        .global_shortcut_named(
-            shortcut,
-            "toggle-shelf",
-            "Toggle Shelf clipboard history",
-            ShelfState::toggle_shelf,
-        )
         .on_open_args(|s: &mut ShelfState, launch, tx| {
             // A second launch lands here instead of running: show the shelf, as the first would.
             if !s.is_open() && !launch.args.iter().any(|arg| arg == "--hidden") {
-                s.toggle_shelf(tx);
+                s.toggle_shelf(None, tx);
             }
         })
         .on_clipboard_change(|s: &mut ShelfState, _tx| s.on_clipboard_change())
@@ -122,7 +110,7 @@ fn main() {
     shelf_platform::run_helper_if_requested();
     #[cfg(target_os = "linux")]
     shelf_platform::linux::begin();
-    rune::set_app_id(APP_ID);
+    rune::set_app_id("dev.fairlycertain.shelf");
 
     let mut spec = spec();
     if rune::is_headless() {
@@ -131,7 +119,7 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
-    if !rune::single_instance(APP_ID) {
+    if !shelf_platform::linux::app::become_the_app(rune::single_instance) {
         return;
     }
 
@@ -143,8 +131,7 @@ fn main() {
     };
 
     let start_hidden = std::env::args().any(|a| a == "--hidden");
-    let width =
-        state::active_bounds(SHELF_HEIGHT).map_or(DEFAULT_WIDTH, |b| b.width.max(MIN_WIDTH));
+    let width = state::active_bounds(SHELF_HEIGHT).map_or(DEFAULT_WIDTH, |b| b.width);
     spec.size = (width, SHELF_HEIGHT);
 
     let opts = WindowOptions::launcher_panel()
@@ -176,12 +163,44 @@ fn main() {
         }))
         .rest_after(Duration::from_secs(5));
 
+    // On GNOME the installer gives the keys to `shelf toggle` instead. GNOME's shortcut portal
+    // does not say that a key came up when its modifiers came up first, and when it does say so it
+    // keeps that from the window, where the shortcut's own letter then types itself without end.
+    #[cfg(target_os = "linux")]
+    let registers_shortcut = !shelf_platform::linux::is_gnome();
+    #[cfg(not(target_os = "linux"))]
+    let registers_shortcut = true;
+    let app = if registers_shortcut {
+        // Rune passes on one press however long the key is held.
+        app.global_shortcut_hold_named(
+            if cfg!(target_os = "macos") {
+                "cmd+shift+b"
+            } else {
+                "ctrl+shift+b"
+            },
+            "toggle-shelf",
+            "Toggle Shelf clipboard history",
+            |s: &mut ShelfState, event, tx| {
+                if event.phase == rune::ShortcutPhase::Pressed {
+                    let token = tx.activation_token().map(str::to_owned);
+                    s.toggle_shelf(token, tx);
+                }
+            },
+        )
+    } else {
+        app
+    };
+
     #[cfg(not(debug_assertions))]
     let app = app.args([]);
     #[cfg(debug_assertions)]
     let app = turns::report_slow_ones(app);
 
     let handle = app.handle();
+    let displays = handle.clone();
+    let app = app.on_displays(move |_, _| {
+        displays.update(|s: &mut ShelfState, _tx| s.on_displays_changed());
+    });
     let data_dir = default_data_dir();
     let device_id = shelf_sync::device_id_for_data_dir(&data_dir).unwrap_or_else(|_| {
         DeviceId::new(if cfg!(target_os = "macos") {

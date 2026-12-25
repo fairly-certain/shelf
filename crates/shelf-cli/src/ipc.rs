@@ -63,6 +63,10 @@ pub enum ShelfNotifyEvent {
     ToggleShelf {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         activation_token: Option<String>,
+        /// Set when a key ran the command, which it does again and again while it is held: when it
+        /// ran, in milliseconds since the machine started.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pressed_at_ms: Option<u64>,
     },
 }
 
@@ -281,6 +285,7 @@ mod tests {
         assert!(notify_listener(dir.path(), &ev));
         let toggle = ShelfNotifyEvent::ToggleShelf {
             activation_token: Some("tok-123".to_owned()),
+            pressed_at_ms: Some(12),
         };
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), ev);
         assert!(notify_listener(dir.path(), &toggle));
@@ -289,7 +294,8 @@ mod tests {
         assert_eq!(
             legacy,
             ShelfNotifyEvent::ToggleShelf {
-                activation_token: None
+                activation_token: None,
+                pressed_at_ms: None,
             }
         );
     }

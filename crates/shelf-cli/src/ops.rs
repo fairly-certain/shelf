@@ -193,6 +193,62 @@ pub struct StatusResult {
     pub accessibility_granted: bool,
     pub clipboard_change_count: Option<i64>,
     pub agent_policy: AgentPolicy,
+    /// Linux only: macOS itself keeps one app and one shortcut.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub app: Option<AppStatus>,
+}
+
+/// The running app and what opens it, as far as this desktop session can tell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AppStatus {
+    /// `None` when it is not running.
+    pub pid: Option<i32>,
+    pub program: Option<String>,
+    /// The program file has been replaced since the app started, so it is an older version.
+    pub outdated: bool,
+    /// The keys that open and close Shelf.
+    pub shortcuts: Vec<String>,
+    /// Who acts on them, or why there are none.
+    pub shortcut_note: String,
+    /// Copies that should not be there. Starting the service again stops them.
+    pub other_copies: Vec<i32>,
+}
+
+#[cfg(target_os = "linux")]
+fn app_status() -> Option<AppStatus> {
+    use shelf_platform::linux::app;
+    let copies = app::copies();
+    let served_by = app::service_pid();
+    let running = copies
+        .iter()
+        .find(|copy| Some(copy.pid) == served_by)
+        .or_else(|| copies.first());
+    let (shortcuts, shortcut_note) = if !app::session_is_gnome() {
+        let note = "Ctrl+Shift+B, if this desktop let the app register it";
+        (Vec::new(), note.to_owned())
+    } else {
+        match app::command_shortcuts() {
+            Ok(keys) => (keys, "GNOME runs shelf toggle for these".to_owned()),
+            Err(why) => (Vec::new(), why),
+        }
+    };
+    Some(AppStatus {
+        pid: running.map(|copy| copy.pid),
+        program: running.map(|copy| copy.program.to_string_lossy().into_owned()),
+        outdated: running.is_some_and(|copy| copy.outdated),
+        shortcuts,
+        shortcut_note,
+        other_copies: copies
+            .iter()
+            .map(|copy| copy.pid)
+            .filter(|pid| running.is_some_and(|copy| copy.pid != *pid))
+            .collect(),
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn app_status() -> Option<AppStatus> {
+    None
 }
 
 /// One `audit` row.
@@ -633,6 +689,7 @@ impl ShelfOps<'_> {
             accessibility_granted: self.injector.has_accessibility_permission(),
             clipboard_change_count: self.clipboard.change_count().ok(),
             agent_policy: self.store.load_agent_policy()?,
+            app: app_status(),
         })
     }
 

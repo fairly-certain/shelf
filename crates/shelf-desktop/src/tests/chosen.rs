@@ -25,7 +25,7 @@ impl Rig {
         self.other.clock.advance(1_000);
         let keys: Vec<_> = keys.into_iter().collect();
         self.at_once(move |s, tx| {
-            s.toggle_shelf(tx);
+            s.toggle_shelf(None, tx);
             s.handle_focus_change(true, tx);
             for (key, mods) in keys {
                 s.handle_key_capture(&KeyEvent { key, mods }, tx);
@@ -161,7 +161,7 @@ fn return_pastes_the_card_with_the_ring_once_there_was_time_to_see_it() {
     // The worker is slow to answer, and charlie has had the ring for a second.
     let clock = rig.other.clock.clone();
     rig.at_once(move |s, tx| {
-        s.toggle_shelf(tx);
+        s.toggle_shelf(None, tx);
         clock.advance(1_000);
         let (key, mods) = (Key::Enter, Mods::default());
         s.handle_key_capture(&KeyEvent { key, mods }, tx);
@@ -306,7 +306,7 @@ fn keys_are_pressed_once_the_window_is_off_the_screen_even_if_nobody_says_so() {
         s.app_handle = Some(crate::app(crate::spec()).handle());
     });
     rig.press(Key::Enter);
-    rig.until("the panel has gone", |r| r.rt.state.panel == Panel::Hidden);
+    rig.until("the panel has gone", |r| !r.rt.state.is_open());
     assert_eq!(rig.desk.paste_count(), 0, "it may still be going");
     rig.settle();
     rig.pass(20);

@@ -3878,10 +3878,12 @@ name = "shelf-platform"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "rune-dbus",
  "rune-notify",
  "rune-objc",
  "rune-transfer",
  "rune-x11",
+ "rustix",
  "shelf-core",
  "thiserror 2.0.24",
 ]

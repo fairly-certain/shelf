@@ -24,9 +24,11 @@ rune-objc.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 blake3.workspace = true
+rune-dbus.workspace = true
 rune-notify.workspace = true
 rune-transfer.workspace = true
 rune-x11.workspace = true
+rustix = { workspace = true, features = ["process", "time"] }
 
 # `shelf-platform` is the single workspace crate permitted to isolate OS FFI under `macos/`
 # and `linux/`. Every `unsafe` block must carry a `// SAFETY:` justification.

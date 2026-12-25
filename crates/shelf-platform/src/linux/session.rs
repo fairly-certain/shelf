@@ -18,7 +18,8 @@ pub fn begin() {
     }
 }
 
-pub(crate) fn is_gnome() -> bool {
+#[must_use]
+pub fn is_gnome() -> bool {
     std::env::var("XDG_CURRENT_DESKTOP")
         .is_ok_and(|desktop| desktop.to_ascii_lowercase().contains("gnome"))
 }
