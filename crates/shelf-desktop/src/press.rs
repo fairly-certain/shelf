@@ -2,8 +2,8 @@
 //!
 //! A desktop shortcut that runs `shelf toggle` says neither when its key goes down nor when it
 //! comes up. Holding it runs the command again and again. Two things tell a held key from a second
-//! press: when each command ran, and whether the shortcut's modifier keys came up in between, which
-//! Shelf sees while it has the keyboard.
+//! press: when each command ran, and whether a key of the shortcut came up in between, which Shelf
+//! sees while it has the keyboard.
 //!
 //! Where Shelf registers a shortcut itself, Rune passes on one press for both.
 
@@ -23,8 +23,8 @@ pub(crate) struct Commands {
     last_ms: u64,
     /// A modifier key is down.
     held: bool,
-    /// Every modifier key has been seen to come up since the last command.
-    let_go: bool,
+    /// When a key was first seen to come up since the last command. That ends the repeating.
+    let_go_ms: Option<u64>,
 }
 
 impl Default for Commands {
@@ -34,7 +34,7 @@ impl Default for Commands {
             repeat_ms: (500, 30),
             last_ms: 0,
             held: false,
-            let_go: false,
+            let_go_ms: None,
         }
     }
 }
@@ -45,10 +45,12 @@ impl Commands {
         let gap = at_ms.saturating_sub(self.last_ms);
         let (delay, interval) = self.repeat_ms;
         let repeats_on = gap < SOONEST_SECOND_PRESS_MS.max(interval + LATE_MS);
+        // A key that came up only now may have repeated just before.
+        let let_go = self.let_go_ms.is_some_and(|up| up + LATE_MS <= at_ms);
         let first_repeat =
-            !self.let_go && (delay.saturating_sub(EARLY_MS)..=delay + LATE_MS).contains(&gap);
+            !let_go && (delay.saturating_sub(EARLY_MS)..=delay + LATE_MS).contains(&gap);
         self.last_ms = at_ms;
-        self.let_go = false;
+        self.let_go_ms = None;
         !(repeats_on || first_repeat)
     }
 
@@ -58,9 +60,16 @@ impl Commands {
     }
 
     /// Whether any modifier key is down now, seen while Shelf has the keyboard.
-    pub(crate) const fn see(&mut self, held: bool) {
-        self.let_go |= self.held && !held;
+    pub(crate) fn see_modifiers(&mut self, held: bool, now_ms: u64) {
+        if self.held && !held {
+            self.see_key_up(now_ms);
+        }
         self.held = held;
+    }
+
+    /// A key came up, seen while Shelf has the keyboard.
+    pub(crate) fn see_key_up(&mut self, now_ms: u64) {
+        self.let_go_ms.get_or_insert(now_ms);
     }
 
     /// Shelf is about to give the keyboard up, so it no longer sees the keys.
@@ -70,7 +79,7 @@ impl Commands {
 
     /// Another window took the keyboard. Rune reports every key up just before that, held or not.
     pub(crate) const fn keyboard_taken(&mut self) {
-        self.let_go = false;
+        self.let_go_ms = None;
     }
 }
 
@@ -78,18 +87,20 @@ impl Commands {
 mod tests {
     use super::*;
 
-    /// Which of the commands at these times count, with the modifiers seen up after some.
-    fn count(times: &[u64], let_go_after: &[u64]) -> Vec<u64> {
+    /// Which of the commands at these times count, with a key of the shortcut seen to come up at
+    /// others.
+    fn count(times: &[u64], ups: &[u64]) -> Vec<u64> {
         let mut commands = Commands::default();
         let mut counted = Vec::new();
-        for at in times {
+        let mut last = 0;
+        for &at in times {
+            for up in ups.iter().filter(|&&up| up >= last && up < at + 50) {
+                commands.see_key_up(100_000 + up);
+            }
             if commands.is_new_press(100_000 + at) {
-                counted.push(*at);
+                counted.push(at);
             }
-            if let_go_after.contains(at) {
-                commands.see(true);
-                commands.see(false);
-            }
+            last = at + 50;
         }
         counted
     }
@@ -102,17 +113,22 @@ mod tests {
         assert_eq!(count(&[0, 545, 560, 610], &[]), [0]);
         assert_eq!(count(&[0, 500], &[]), [0], "let go after a single repeat");
         assert_eq!(count(&[0, 500, 900], &[]), [0, 900]);
+        assert_eq!(
+            count(&[0, 500], &[505]),
+            [0],
+            "let go before the repeat was heard of"
+        );
         // Toshy taps its shortcut, presses it for good at 250 ms, and GNOME repeats that.
         let toshy: Vec<u64> = [0, 250]
             .into_iter()
             .chain((750..3_000).step_by(30))
             .collect();
-        assert_eq!(count(&toshy, &[0]), [0]);
+        assert_eq!(count(&toshy, &[60]), [0]);
 
         assert_eq!(count(&[0, 400, 800], &[]), [0, 400, 800]);
         assert_eq!(count(&[0, 800, 1_600], &[]), [0, 800, 1_600]);
-        // Just as a held key would repeat, but the modifiers came up in between.
-        assert_eq!(count(&[0, 500, 1_000], &[0, 500]), [0, 500, 1_000]);
+        // Just as a held key would repeat, but a key came up in between.
+        assert_eq!(count(&[0, 500, 1_000], &[80, 580]), [0, 500, 1_000]);
     }
 
     #[test]

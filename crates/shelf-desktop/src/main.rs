@@ -69,6 +69,7 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
         .on_clipboard_change(|s: &mut ShelfState, _tx| s.on_clipboard_change())
         .on_key_capture(ShelfState::handle_key_capture)
         .on_modifiers(ShelfState::handle_modifiers)
+        .on_key_up_capture(ShelfState::handle_key_up)
         .on_popup_menu(ShelfState::draw_menu)
         .on_focus(ShelfState::handle_focus_change)
         .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))

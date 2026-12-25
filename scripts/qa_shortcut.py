@@ -1,8 +1,9 @@
 """Opens and closes Shelf the way a person does, and records what every frame showed.
 
 The keys go in through Mutter's own input interface, so they take the same way as real ones:
-through a GNOME custom shortcut to `shelf toggle --spawn`. A small GNOME Shell extension writes down every map, move, change of keyboard focus and
-painted frame of the private session (`private_gnome` in `qa-linux-smoke.py`).
+through a GNOME custom shortcut to `shelf toggle --spawn`. A small GNOME Shell extension writes down
+every map, move, change of keyboard focus and painted frame of the private session (`private_gnome`
+in `qa-linux-smoke.py`).
 
 A case that fails prints its timeline. `SHELF_QA_ONLY=hold` runs the cases with "hold" in the name.
 """
@@ -427,6 +428,20 @@ def two_taps_are_two_toggles(desk: Desk, chord: tuple[int, ...]) -> None:
         desk.check(opens=1, closes=1, is_open=False)
 
 
+def two_taps_with_the_modifiers_down(desk: Desk, chord: tuple[int, ...]) -> None:
+    for apart in (0.4, 0.7):
+        desk.mark()
+        for code in chord[:-1]:
+            desk.key(code, True)
+        for wait in (apart - 0.08, 0):
+            desk.press(chord[-1:])
+            time.sleep(wait)
+        for code in chord[:-1]:
+            desk.key(code, False)
+        time.sleep(SETTLE)
+        desk.check(opens=1, closes=1, is_open=False)
+
+
 def two_taps_reopen(desk: Desk, chord: tuple[int, ...]) -> None:
     for apart in (0.4, 0.8):
         desk.press(chord)
@@ -682,6 +697,7 @@ CASES: tuple[tuple[str, Callable[[Desk], None]], ...] = (
             ("hold", hold_is_one_toggle),
             ("short_hold", hold_let_go_as_it_starts_to_repeat),
             ("two_taps", two_taps_are_two_toggles),
+            ("two_taps_modifiers_down", two_taps_with_the_modifiers_down),
             ("two_taps_reopen", two_taps_reopen),
             ("five_in_a_row", five_times_in_a_row),
             ("types_nothing", the_shortcut_types_nothing),

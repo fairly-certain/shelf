@@ -54,7 +54,8 @@ const PASTE_ON_ARRIVAL_MS: u64 = 500;
 /// It closes when they ask again, press Escape with nothing left to undo, or paste, and when
 /// another window takes the keyboard from it. That is all. A keyboard that has not arrived yet was
 /// not taken, so nothing closes the shelf while it opens except the person. A menu on a card only
-/// borrows the keyboard. No rule here depends on how long anything took.
+/// borrows the keyboard, so if it is not back shortly after the menu has gone, another window has
+/// it. No other rule here depends on how long anything took.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Panel {
     Closed,
@@ -1234,6 +1235,7 @@ impl ShelfState {
     /// Closing waits until the shortcut comes up, if Shelf can see that it is down. The keyboard
     /// would otherwise change hands with the key still down, and the app behind would hear it.
     fn on_command(&mut self, token: Option<String>, asked_at_ms: u64, tx: &mut Tx) -> bool {
+        trace_lifecycle(&format!("command of {asked_at_ms}, {:?}", self.commands));
         let is_press = self.commands.is_new_press(asked_at_ms);
         if !is_press {
             trace_lifecycle("command ignored, the key is still held");
@@ -1270,11 +1272,20 @@ impl ShelfState {
         self.shows_numbers = mods.cmd && !mods.shift && !mods.alt;
         // As the keyboard leaves, Rune reports every key up. That says nothing about the keys.
         if self.panel == Panel::Open {
-            self.commands.see(mods != Mods::default());
+            let now_ms = self.clock.now_unix_ms();
+            self.commands.see_modifiers(mods != Mods::default(), now_ms);
             if self.closes_when_let_go && !self.commands.is_held() {
                 self.hide_shelf(tx);
             }
         }
+    }
+
+    /// A key came up. Which one does not matter: see [`Commands`].
+    pub(crate) fn handle_key_up(&mut self, _: &KeyEvent, _tx: &mut Tx) -> bool {
+        if self.panel == Panel::Open {
+            self.commands.see_key_up(self.clock.now_unix_ms());
+        }
+        false
     }
 
     /// Shows the shelf on the active display. Search, filter and selection were reset when it was
