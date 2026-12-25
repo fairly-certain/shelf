@@ -42,6 +42,12 @@ const PASTE_CHECK_MS: u64 = 20;
 const PASTE_CHECKS: u8 = 10;
 /// How long the keyboard may take to come back from a system menu.
 const MENU_CLOSE_GRACE_MS: u64 = 200;
+/// How often to look whether the shortcut has come up while it is down.
+///
+/// Rune shares its X11 connection with the graphics driver. When the driver reads a key event while
+/// Rune sleeps, Rune hears of it only at its next wake. For the last key to come up that was the
+/// next press. Any wake will do, so this timer is one.
+const KEYS_HELD_MS: u64 = 20;
 /// The narrowest the shelf is ever placed.
 pub(crate) const MIN_WIDTH: f32 = 900.0;
 
@@ -397,6 +403,10 @@ impl ShelfState {
                     self.hide_shelf(tx);
                 }
                 true
+            }
+            WorkerEvent::Due(Timer::KeysHeld) => {
+                self.watch_held_keys();
+                false
             }
             WorkerEvent::Due(Timer::PasteCheck) => {
                 self.finish_paste(true, tx);
@@ -1272,11 +1282,21 @@ impl ShelfState {
         self.shows_numbers = mods.cmd && !mods.shift && !mods.alt;
         // As the keyboard leaves, Rune reports every key up. That says nothing about the keys.
         if self.panel == Panel::Open {
+            let was_held = self.commands.is_held();
             let now_ms = self.clock.now_unix_ms();
             self.commands.see_modifiers(mods != Mods::default(), now_ms);
+            if !was_held {
+                self.watch_held_keys();
+            }
             if self.closes_when_let_go && !self.commands.is_held() {
                 self.hide_shelf(tx);
             }
+        }
+    }
+
+    fn watch_held_keys(&self) {
+        if cfg!(target_os = "linux") && self.commands.is_held() {
+            self.start_timer(Timer::KeysHeld, KEYS_HELD_MS);
         }
     }
 

@@ -101,6 +101,8 @@ pub(crate) enum Timer {
     NoticeDone(u64),
     /// The menu on a card closed a moment ago.
     MenuClosed,
+    /// Look again whether the shortcut has come up.
+    KeysHeld,
 }
 
 /// Requests sent from the UI thread to the background [`ShelfWorker`].

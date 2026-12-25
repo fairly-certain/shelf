@@ -464,6 +464,21 @@ def five_times_in_a_row(desk: Desk, chord: tuple[int, ...]) -> None:
     desk.check(opens=5, closes=5, is_open=False)
 
 
+def a_press_closes_when_its_keys_come_up(desk: Desk) -> None:
+    """Whichever key comes up first, and not only when the next one goes down."""
+    for turn in range(16):
+        desk.press(PLAIN)
+        time.sleep(1)
+        desk.mark()
+        desk.press(PLAIN, letter_last=turn % 2 == 0)
+        let_go = time.monotonic() * 1000
+        time.sleep(SETTLE)
+        desk.check(closes=1, is_open=False)
+        closed = next(e["ms"] for e in desk.events()[desk.since :] if e["what"] == "unmapped")
+        if closed - let_go > 250:
+            raise Failed(f"close {turn} came {closed - let_go:.0f} ms after the keys came up")
+
+
 def the_shortcut_types_nothing(desk: Desk, chord: tuple[int, ...]) -> None:
     """Its own letter must not run on in the search box, or in the app behind once Shelf closes."""
     for backend in ("wayland", "x11"):
@@ -704,6 +719,7 @@ CASES: tuple[tuple[str, Callable[[Desk], None]], ...] = (
         )
     ),
     ("hold_through_toshy", toshy_held),
+    ("a_press_closes_when_its_keys_come_up", a_press_closes_when_its_keys_come_up),
     ("open_while_a_copy_lands", stays_open_while_a_copy_lands),
     ("open_while_another_window_opens", another_window_opens_at_the_same_time),
     ("typing_searches", typing_searches),
