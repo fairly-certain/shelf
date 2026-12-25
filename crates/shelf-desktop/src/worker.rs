@@ -29,7 +29,7 @@ use shelf_store::{
     StoreConfig, StoreError, Unfinished, ingest_clipboard_items,
 };
 
-use shelf_sync::{PairingRequest, pending_pairings};
+use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
 
 use crate::away::Away;
 use crate::model::{
@@ -1103,12 +1103,9 @@ impl Worker {
             let fetched = self.out.clone();
             let on_fetch =
                 Arc::new(move |id, state| fetched.send(WorkerEvent::FetchUpdate { id, state }));
-            match SyncBridge::start(
-                self.data_dir.clone(),
-                self.device_id.clone(),
-                on_mutation,
-                on_fetch,
-            ) {
+            let mut cfg = SyncNodeConfig::desktop(self.data_dir.clone(), self.device_id.clone());
+            cfg.on_remote_mutation = Some(on_mutation);
+            match SyncBridge::start(cfg, on_fetch) {
                 Ok(bridge) => self.sync = Some(bridge),
                 Err(err) => eprintln!("shelf-desktop: could not start sync node ({err})"),
             }
