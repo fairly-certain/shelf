@@ -79,7 +79,8 @@ AREA ?= search
 SET ?= tuning
 NEW ?= target/release
 climb-build:
-	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-climb -p shelf-cli
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-climb
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-cli
 
 ifneq ($(TIMINGS)$(PID),)
 climb:

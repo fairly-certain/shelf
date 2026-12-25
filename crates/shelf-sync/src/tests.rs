@@ -764,7 +764,7 @@ async fn what_this_device_lost_comes_back_from_another_or_is_gone() {
     // The folder itself is still here. Only the note of where it is was lost.
     let folder = mac.copy_file(mac.dir.path());
     let hash = mac.item(folder).representations[0].blob_hash;
-    fs::remove_file(mac.store().blobs().blob_path(hash)).unwrap();
+    mac.store().drop_stored_blob_for_test(hash).unwrap();
     assert_eq!(mac.fetch(folder).await, FetchState::Gone);
 }
 

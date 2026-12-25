@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use shelf_core::{
     AgentAction, AgentPolicy, Clock, Page, ParsedQuery, PrivacyPolicy, WireErrorCode,
     agent_source_app, classify::truncate_utf8,
@@ -84,7 +84,7 @@ impl From<shelf_platform::PlatformError> for CmdError {
 }
 
 /// Everything `--json` says about a clip.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemSummary {
     pub id: String,
     /// Shortest start of `id` worth typing. Accepted wherever an ID is.
@@ -112,7 +112,7 @@ pub struct ItemSummary {
 }
 
 /// One stored format of a clip.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepSummary {
     pub uti: String,
     pub mime: String,
@@ -120,7 +120,7 @@ pub struct RepSummary {
 }
 
 /// Result of `list` and `search`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListResult {
     pub count: usize,
     pub items: Vec<ItemSummary>,
@@ -516,6 +516,7 @@ impl ShelfOps<'_> {
                 mark_saved: offer.save,
                 force_local_only: false,
                 bypass_privacy_policy: true,
+                defer_thumbnail: false,
             },
         )?;
         let IngestOutcome::Stored {
@@ -1310,7 +1311,7 @@ pub(crate) mod tests {
         assert_eq!(ops.copy(&id, true).unwrap_err().exit_code(), 3);
 
         let hash = shelf_core::hash_bytes(&png());
-        std::fs::remove_file(ops.store.blobs().blob_path(hash)).unwrap();
+        ops.store.drop_stored_blob_for_test(hash).unwrap();
         for err in [
             ops.get(&id, None).unwrap_err(),
             ops.copy(&id, false).unwrap_err(),

@@ -53,7 +53,7 @@ pub struct WatchStats {
 
 /// What the looking thread asks of the one that owns the store.
 enum Job {
-    Store(ClipboardSnapshot),
+    Store(Box<ClipboardSnapshot>),
     Tidy,
     TrimMemory,
 }
@@ -132,7 +132,7 @@ fn look(
                 Ok(snap) => {
                     if snap.is_internal {
                         stats.skipped_internal += 1;
-                    } else if !snap.items.is_empty() && !ask(Job::Store(snap))? {
+                    } else if !snap.items.is_empty() && !ask(Job::Store(Box::new(snap)))? {
                         continue;
                     }
                     last_change_count = Some(current);
@@ -164,7 +164,7 @@ fn keep(
     let mut stats = WatchStats::default();
     for job in jobs {
         let snap = match job {
-            Job::Store(snap) => snap,
+            Job::Store(snap) => *snap,
             Job::Tidy => {
                 tidy(store, &config.data_dir, clock);
                 continue;

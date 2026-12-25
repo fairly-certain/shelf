@@ -12,7 +12,10 @@ use shelf_protocol::{CodeMeta, ContentKind};
 use crate::args::{Args, Command, Surface};
 use crate::content::{representations, resolve_type, type_name};
 use crate::files;
-use crate::ops::{AppStatus, AuditRow, CmdError, ItemSummary, Offer, ShelfOps, StatusResult};
+use crate::ipc::{SocketQuery, SocketReply, query_listener};
+use crate::ops::{
+    AppStatus, AuditRow, CmdError, ItemSummary, ListResult, Offer, ShelfOps, StatusResult,
+};
 
 const DEFAULT_LIMIT: u64 = 20;
 const PREVIEW_CHARS: usize = 80;
@@ -50,6 +53,99 @@ impl Reply {
         let mut reply = Self::new(result, String::new())?;
         reply.body = Some(lines);
         Ok(reply)
+    }
+}
+
+/// Attempts a read-only fast path over `shelf.sock` so `shelf latest`, `shelf list`, and
+/// `shelf search` skip opening SQLite when `Shelf.app` is warm. Returns `None` whenever the
+/// socket is unavailable, the listener predates query RPC, or flags require local SQL parsing.
+#[must_use]
+pub fn try_socket_query(
+    data_dir: &Path,
+    command: &Command,
+    args: &Args,
+    agent: Option<&str>,
+    now: u64,
+) -> Option<Result<Reply, CmdError>> {
+    let agent = agent.map(ToOwned::to_owned);
+    let count =
+        |name, default| usize::try_from(args.count(name).unwrap_or(default)).unwrap_or(usize::MAX);
+    let (query, is_latest) = match command.name {
+        "latest" if !args.switch("live") => (
+            SocketQuery::Latest {
+                kind: args.kind(),
+                agent,
+            },
+            true,
+        ),
+        "list"
+            if args.text("app").is_none()
+                && args.text("site").is_none()
+                && !args.switch("saved") =>
+        {
+            (
+                SocketQuery::List {
+                    limit: count("limit", DEFAULT_LIMIT),
+                    offset: count("offset", 0),
+                    kind: args.kind(),
+                    agent,
+                },
+                false,
+            )
+        }
+        "search"
+            if args.text("app").is_none()
+                && args.text("site").is_none()
+                && !args.switch("saved")
+                && args.kind().is_none() =>
+        {
+            let words = args.text("query")?;
+            if words.trim().is_empty() || mistyped_filter(words).is_some() {
+                return None;
+            }
+            (
+                SocketQuery::Search {
+                    text: words.to_owned(),
+                    limit: count("limit", DEFAULT_LIMIT),
+                    offset: count("offset", 0),
+                    agent,
+                },
+                false,
+            )
+        }
+        _ => return None,
+    };
+
+    match query_listener(data_dir, &query)? {
+        SocketReply::Ok { payload_json } if is_latest => {
+            let item: ItemSummary = serde_json::from_str(&payload_json).ok()?;
+            Some(Reply::about_clips(&item, line(&item, now)))
+        }
+        SocketReply::Ok { payload_json } => {
+            let found: ListResult = serde_json::from_str(&payload_json).ok()?;
+            let mut reply = match Reply::about_clips(
+                &found,
+                found.items.iter().map(|item| line(item, now)).collect(),
+            ) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
+            };
+            if found.items.is_empty() {
+                reply.notes.push("nothing found".to_owned());
+                reply.exit_code = 3;
+            }
+            Some(Ok(reply))
+        }
+        SocketReply::Err { message, code } => {
+            let wire_code = match code {
+                2 => WireErrorCode::InvalidArgument,
+                3 => WireErrorCode::NotFound,
+                4 => WireErrorCode::PolicyDenied,
+                5 => WireErrorCode::ClipboardUnavailable,
+                _ => return None,
+            };
+            Some(Err(CmdError::new(wire_code, message)))
+        }
     }
 }
 

@@ -179,3 +179,72 @@ fn timings_say_how_long_the_app_made_a_person_wait() {
     let json = sh.json(&["status", "--timings", "--json"]);
     assert_eq!(json["open"].as_array().unwrap().len(), 100);
 }
+
+#[test]
+fn read_commands_use_socket_fast_path_without_opening_sqlite() {
+    use shelf_cli::ipc::{IpcListener, SocketQuery, SocketReply};
+    use shelf_cli::ops::{ItemSummary, ListResult};
+    use shelf_protocol::ContentKind;
+
+    let sh = Shell::new();
+    let store_dir = sh.0.path().join("store");
+    let sample = ItemSummary {
+        id: "01950000-0000-7000-8000-000000000001".to_owned(),
+        short_id: "019500000000".to_owned(),
+        kind: ContentKind::Code,
+        created_at_ms: 1_766_586_000_000,
+        updated_at_ms: 1_766_586_000_000,
+        title: None,
+        preview_text: "fn fast_path() {}".to_owned(),
+        source_app: Some("Terminal".to_owned()),
+        source_bundle_id: None,
+        site: None,
+        source_url: None,
+        is_saved: false,
+        details: serde_json::json!({}),
+        representations: Vec::new(),
+    };
+    let sample_for_server = sample.clone();
+    let _ipc = IpcListener::bind(&store_dir)
+        .unwrap()
+        .spawn_with_queries(
+            |_| {},
+            move |query| match query {
+                SocketQuery::Latest { .. } => SocketReply::Ok {
+                    payload_json: serde_json::to_string(&sample_for_server).unwrap(),
+                },
+                SocketQuery::List { .. } => SocketReply::Ok {
+                    payload_json: serde_json::to_string(&ListResult {
+                        count: 1,
+                        items: vec![sample_for_server.clone()],
+                    })
+                    .unwrap(),
+                },
+                SocketQuery::Search { text, .. } if text == "empty" => SocketReply::Ok {
+                    payload_json: serde_json::to_string(&ListResult {
+                        count: 0,
+                        items: Vec::new(),
+                    })
+                    .unwrap(),
+                },
+                SocketQuery::Search { .. } => SocketReply::Ok {
+                    payload_json: serde_json::to_string(&ListResult {
+                        count: 1,
+                        items: vec![sample_for_server.clone()],
+                    })
+                    .unwrap(),
+                },
+                SocketQuery::Get { .. } => SocketReply::Err {
+                    message: "not found".to_owned(),
+                    code: 3,
+                },
+            },
+        )
+        .unwrap();
+
+    assert_eq!(sh.json(&["latest", "--json"])["id"], sample.id);
+    assert_eq!(sh.json(&["list", "--json"])["count"], 1);
+    assert_eq!(sh.json(&["search", "fast", "--json"])["count"], 1);
+    assert_eq!(sh.run(&["search", "empty"]).status.code(), Some(3));
+    assert!(!store_dir.join("history.sqlite").exists());
+}

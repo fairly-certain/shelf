@@ -29,6 +29,9 @@ use crate::ticket::PairingTicket;
 
 /// Hard ceiling on simultaneous inbound peer connections.
 const MAX_CONCURRENT_INBOUND_CONNECTIONS: usize = 16;
+/// Lean SQLite page cache cap for the sync worker's second connection (512 KiB, no mmap) so it
+/// does not duplicate the main worker's 4 MiB cache + 32 MiB mmap window.
+const SYNC_SQLITE_CACHE_KIB: u32 = 512;
 /// An unfinished transfer nobody continued for this long is deleted at the next start.
 const PARTIAL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
@@ -126,14 +129,15 @@ impl SyncNode {
         limits: Limits,
     ) -> Result<Self, SyncError> {
         let secret_key = load_or_create_secret_key(&config.data_dir)?;
-        let store = ShelfStore::open(
-            &StoreConfig::new(config.data_dir.clone()),
-            config.device_id.clone(),
-        )?;
+        let mut store_config = StoreConfig::new(config.data_dir.clone());
+        store_config.sqlite_cache_kib = SYNC_SQLITE_CACHE_KIB;
+        store_config.mmap_bytes = 0;
+        let store = ShelfStore::open(&store_config, config.device_id.clone())?;
         store.sweep_partials(
             UNIX_EPOCH + Duration::from_millis(SystemClock.now_unix_ms()),
             PARTIAL_MAX_AGE,
         )?;
+        drop(store.trim_memory());
         let relay_url = match &config.relay_policy {
             RelayPolicy::Custom(urls) => urls.first().cloned(),
             RelayPolicy::Disabled => None,
@@ -191,7 +195,15 @@ impl SyncNode {
                             // Never call `into_0rtt()` — enforce full 1-RTT PQ TLS 1.3 handshake.
                             // One that is never finished must not keep a place either.
                             if let Ok(Ok(conn)) = timeout(CONNECT_TIMEOUT, inc).await {
-                                drop(handle_incoming_connection(conn, ctx_conn).await);
+                                drop(handle_incoming_connection(conn, ctx_conn.clone()).await);
+                                drop(
+                                    ctx_conn
+                                        .with_store(|store| {
+                                            drop(store.trim_memory());
+                                            Ok(())
+                                        })
+                                        .await,
+                                );
                             }
                         });
                     }
@@ -222,6 +234,16 @@ impl SyncNode {
                                     break;
                                 }
                                 drop(sync_and_note(&ep_rec, &peer, &ctx_rec).await);
+                            }
+                            if !*rx_rec.borrow() {
+                                drop(
+                                    ctx_rec
+                                        .with_store(|store| {
+                                            drop(store.trim_memory());
+                                            Ok(())
+                                        })
+                                        .await,
+                                );
                             }
                         }
                     }
@@ -342,8 +364,24 @@ impl SyncNode {
         if reports.is_empty()
             && let Some(err) = first_err
         {
+            drop(
+                self.ctx
+                    .with_store(|store| {
+                        drop(store.trim_memory());
+                        Ok(())
+                    })
+                    .await,
+            );
             return Err(err);
         }
+        drop(
+            self.ctx
+                .with_store(|store| {
+                    drop(store.trim_memory());
+                    Ok(())
+                })
+                .await,
+        );
         Ok(reports)
     }
 
