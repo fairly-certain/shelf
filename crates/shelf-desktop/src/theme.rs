@@ -310,7 +310,7 @@ impl Palette {
                 secondary: Color::srgb(0x4C_4E_51),
                 tertiary: Color::srgb(0x5B_5E_62),
                 accent: Color::srgb(0x15_4B_AC),
-                star: Color::srgb(0xA6_66_00),
+                star: Color::srgb(0x8F_56_00),
                 switch_on: Color::srgb(0x1F_66_D6),
                 switch_off: Color::srgb(0x7C_7E_82),
                 knob: Color::srgb(0xFF_FF_FF),
@@ -645,7 +645,7 @@ mod tests {
                         ] {
                             check(what, ink, card, 4.5);
                         }
-                        check("star", p.star, card, 3.0);
+                        check("star", p.star, card, 4.5);
                         check("ring", p.ring, card, 3.0);
                     }
                     check("match", p.match_text, p.match_bg, 4.5);

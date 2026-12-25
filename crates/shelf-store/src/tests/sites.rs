@@ -121,7 +121,7 @@ fn the_same_thing_copied_on_another_page_is_one_clip_from_the_page_copied_last()
     };
     let first = copy(&mut store, Some("https://zebrafinch.example/one"), "chrome");
     let utis: Vec<_> = first.representations.iter().map(|r| &r.uti).collect();
-    assert_eq!(utis, ["public.utf8-plain-text", "public.html"]);
+    assert_eq!(utis, ["public.html", "public.utf8-plain-text"]);
     let wait = Wait {
         until_ms: 77,
         is_private: false,

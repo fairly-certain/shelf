@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 use shelf_core::WireErrorCode;
 use shelf_platform::{ClipboardRepresentation, SHELF_INTERNAL_UTI};
+use shelf_protocol::formats::{
+    CANONICAL_FORMATS, extension_for_uti, known_format_name, mime_to_uti,
+};
 use shelf_protocol::{ClipItem, ItemDetails, ItemPresence, RepresentationMeta};
 use shelf_store::{RawRepresentation, SOURCE_URL_UTI, ShelfStore, StoreError, ingest::decode_text};
 
@@ -15,29 +18,6 @@ pub(crate) const PLAIN_TEXT: &str = "public.utf8-plain-text";
 pub(crate) const FILE_URL: &str = "public.file-url";
 const UTF16_TEXT: &str = "public.utf16-plain-text";
 const BINARY: &str = "public.data";
-
-/// `(UTI, MIME, extension)`. The first row for a MIME type is the one Shelf stores.
-const TYPES: &[(&str, &str, &str)] = &[
-    (PLAIN_TEXT, "text/plain", "txt"),
-    ("public.html", "text/html", "html"),
-    ("public.rtf", "text/rtf", "rtf"),
-    ("public.json", "application/json", "json"),
-    ("public.xml", "application/xml", "xml"),
-    ("public.svg-image", "image/svg+xml", "svg"),
-    ("public.png", "image/png", "png"),
-    ("public.jpeg", "image/jpeg", "jpg"),
-    ("public.webp", "image/webp", "webp"),
-    ("org.webmproject.webp", "image/webp", "webp"),
-    ("com.compuserve.gif", "image/gif", "gif"),
-    ("public.tiff", "image/tiff", "tiff"),
-    ("public.heic", "image/heic", "heic"),
-    ("com.adobe.pdf", "application/pdf", "pdf"),
-    ("public.zip-archive", "application/zip", "zip"),
-    (UTF16_TEXT, "text/plain;charset=utf-16", "txt"),
-    ("public.url", "text/uri-list", "txt"),
-    ("public.file-url", "text/uri-list", "txt"),
-    (BINARY, "application/octet-stream", "bin"),
-];
 
 const PLAIN_TEXTS: [&str; 5] = [
     PLAIN_TEXT,
@@ -60,10 +40,7 @@ const TEXT_BY_NAME: &[(&str, &str)] = &[
 /// File extension for a UTI.
 #[must_use]
 pub fn extension(uti: &str) -> &'static str {
-    TYPES
-        .iter()
-        .find(|(known, ..)| *known == uti)
-        .map_or("bin", |(_, _, ext)| ext)
+    extension_for_uti(uti)
 }
 
 /// A clip's format (UTI or MIME type) as Shelf may repeat it in its own words. The app that copied
@@ -71,11 +48,7 @@ pub fn extension(uti: &str) -> &'static str {
 /// knows are repeated. `shelf get --meta` shows the others, as part of the clip.
 #[must_use]
 pub fn type_name(given: &str) -> &'static str {
-    TYPES
-        .iter()
-        .flat_map(|(uti, mime, _)| [*uti, *mime])
-        .find(|known| *known == given)
-        .unwrap_or("another format")
+    known_format_name(given).unwrap_or("another format")
 }
 
 /// Accepts a MIME type (`image/png`) or a UTI (`public.png`) and returns the UTI.
@@ -84,19 +57,14 @@ pub fn resolve_type(given: &str) -> Result<&str, CmdError> {
     if !given.contains('/') && given.contains('.') {
         return Ok(given);
     }
-    let mime = given.split(';').next().unwrap_or_default().trim();
-    TYPES
-        .iter()
-        .find(|(_, known, _)| known.eq_ignore_ascii_case(mime))
-        .map(|(uti, ..)| *uti)
-        .ok_or_else(|| {
-            let mut known: Vec<&str> = TYPES.iter().map(|(_, mime, _)| *mime).collect();
-            known.dedup();
-            CmdError::new(
-                WireErrorCode::InvalidArgument,
-                format!("unknown type {given}; use one of {}", known.join(", ")),
-            )
-        })
+    mime_to_uti(given).ok_or_else(|| {
+        let mut known: Vec<&str> = CANONICAL_FORMATS.iter().map(|f| f.mime).collect();
+        known.dedup();
+        CmdError::new(
+            WireErrorCode::InvalidArgument,
+            format!("unknown type {given}; use one of {}", known.join(", ")),
+        )
+    })
 }
 
 /// Names a payload from its first bytes.
@@ -149,9 +117,7 @@ pub fn representations(
     let is_text = found.is_none() && std::str::from_utf8(&bytes).is_ok();
     let uti = match (declared, found) {
         (Some(declared), Some(found)) if extension(declared) != extension(found) => {
-            let known = TYPES
-                .iter()
-                .any(|(uti, ..)| *uti == declared && *uti != BINARY);
+            let known = declared != BINARY && known_format_name(declared).is_some();
             if known {
                 return Err(CmdError::new(
                     WireErrorCode::InvalidArgument,

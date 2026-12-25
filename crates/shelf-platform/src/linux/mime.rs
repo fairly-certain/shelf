@@ -1,10 +1,16 @@
 //! MIME types on Linux clipboards, the Apple UTIs Shelf stores them under, and `text/uri-list`.
 
+use shelf_protocol::formats::{
+    PASTEBOARD_SOURCE_MIME, PASTEBOARD_SOURCE_UTI, SHELF_INTERNAL_MIME as CANONICAL_INTERNAL_MIME,
+    SOURCE_URL_MIME, WEB_CUSTOM_DATA_MIME, WEB_CUSTOM_DATA_UTI, is_internal_format, mime_to_uti,
+    sort_canonical_reps, uti_to_mime_opt,
+};
+
 use crate::SHELF_INTERNAL_UTI;
 use crate::traits::is_concealed_uti;
 
 /// Offered beside every clip Shelf writes, so no Shelf process records it again.
-pub(crate) const SHELF_INTERNAL_MIME: &str = "application/x-shelf-internal";
+pub(crate) const SHELF_INTERNAL_MIME: &str = CANONICAL_INTERNAL_MIME;
 
 /// Canonical concealed UTI used by `shelf-core` privacy filtering.
 pub(crate) const CONCEALED_UTI: &str = "org.nspasteboard.ConcealedType";
@@ -19,7 +25,7 @@ pub(crate) const UTI_FILE: &str = "public.file-url";
 pub(crate) const UTI_URL: &str = "public.url";
 /// What browsers call [`SOURCE_URL_UTI`](crate::SOURCE_URL_UTI) on Linux. From Chromium (`ui/base/clipboard/clipboard_constants.h`), and from Firefox
 /// (`kURLPrivateMime`), which names the site and leaves the page out.
-const SOURCE_URLS: [&str; 2] = ["chromium/x-source-url", "text/x-moz-url-priv"];
+const SOURCE_URLS: [&str; 2] = [SOURCE_URL_MIME, "text/x-moz-url-priv"];
 
 /// Encodings of one picture, best first. Apps offer the same picture in many of them, so only the
 /// first one offered is read.
@@ -27,7 +33,7 @@ const PICTURES: &[(&str, &str)] = &[
     ("image/png", "public.png"),
     ("image/jpeg", "public.jpeg"),
     ("image/jpg", "public.jpeg"),
-    ("image/webp", "org.webmproject.webp"),
+    ("image/webp", "public.webp"),
     ("image/gif", "com.compuserve.gif"),
     ("image/tiff", "public.tiff"),
     ("image/bmp", "com.microsoft.bmp"),
@@ -39,6 +45,16 @@ const DOCUMENTS: &[(&str, &str)] = &[
     ("text/rtf", "public.rtf"),
     ("application/rtf", "public.rtf"),
     ("image/svg+xml", "public.svg-image"),
+    ("application/json", "public.json"),
+    ("application/xml", "public.xml"),
+    ("text/markdown", "net.daringfireball.markdown"),
+    ("text/csv", "public.comma-separated-values-text"),
+    (
+        "text/tab-separated-values",
+        "public.tab-separated-values-text",
+    ),
+    (WEB_CUSTOM_DATA_MIME, WEB_CUSTOM_DATA_UTI),
+    (PASTEBOARD_SOURCE_MIME, PASTEBOARD_SOURCE_UTI),
 ];
 
 /// Whether `mime` marks a password or throwaway copy: KDE's hint, which Linux password managers
@@ -58,7 +74,7 @@ pub(crate) fn is_concealed(mime: &str) -> bool {
 
 /// Whether `mime` marks a clip that Shelf itself wrote.
 pub(crate) fn is_internal(mime: &str) -> bool {
-    mime.eq_ignore_ascii_case(SHELF_INTERNAL_MIME) || mime == SHELF_INTERNAL_UTI
+    is_internal_format(mime) || mime == SHELF_INTERNAL_UTI
 }
 
 pub(crate) fn is_plain_text(mime: &str) -> bool {
@@ -77,7 +93,8 @@ pub(crate) fn is_plain_text(mime: &str) -> bool {
         })
 }
 
-/// Chooses which of the `offered` types to read, as `(type to ask for, UTI to store)`.
+/// Chooses which of the `offered` types to read, as `(type to ask for, UTI to store)`, in
+/// canonical deterministic order (HTML/RTF -> plain text -> images -> other -> metadata).
 pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)> {
     // Rune will not ask for a type with a space in its name (`text/html; charset=utf-8`), so
     // another spelling goes first.
@@ -108,6 +125,29 @@ pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)>
             wanted.push((mime.clone(), uti));
         }
     }
+    // Also preserve exact canonical names for any known custom/metadata format offered by MIME.
+    for offer in offered {
+        if is_concealed(offer)
+            || is_internal(offer)
+            || source_url_type(std::slice::from_ref(offer)).is_some()
+            || (offer
+                .split(';')
+                .next()
+                .is_some_and(|base| base.trim().eq_ignore_ascii_case("text/plain"))
+                && !is_plain_text(offer))
+        {
+            continue;
+        }
+        if let Some(uti) = mime_to_uti(offer)
+            && uti != UTI_FILE
+            && uti != UTI_TEXT
+            && !PICTURES.iter().any(|&(_, p)| p == uti)
+            && !wanted.iter().any(|&(_, seen)| seen == uti)
+        {
+            wanted.push((offer.clone(), uti));
+        }
+    }
+    sort_canonical_reps(&mut wanted, |&(_, uti)| uti);
     wanted
 }
 
@@ -152,18 +192,12 @@ pub(crate) fn kept_type(offered: &[String]) -> Option<&String> {
 /// The type Linux apps know a stored UTI by. `None` for formats that only mean something on
 /// macOS, and for files, links and plain text, which are assembled separately.
 pub(crate) fn mime_for_uti(uti: &str) -> Option<&str> {
-    let known = PICTURES
-        .iter()
-        .chain(DOCUMENTS)
-        .find(|&&(_, known)| known == uti)
-        .map(|&(mime, _)| mime);
-    known.or_else(|| match uti {
-        "public.webp" => Some("image/webp"),
-        "public.heic" | "public.heif" => Some("image/heic"),
-        "public.json" => Some("application/json"),
+    if is_concealed(uti) || is_internal(uti) {
+        return None;
+    }
+    uti_to_mime_opt(uti).or_else(|| {
         // A clip first copied on Linux may be stored under its MIME type.
-        _ if uti.contains('/') && !is_concealed(uti) && !is_internal(uti) => Some(uti),
-        _ => None,
+        uti.contains('/').then_some(uti)
     })
 }
 
@@ -204,7 +238,7 @@ mod tests {
     }
 
     #[test]
-    fn reads_one_picture_encoding_and_every_text_form() {
+    fn reads_one_picture_encoding_and_every_text_form_in_canonical_order() {
         let picked = formats_to_read(&offered(&[
             "image/bmp",
             "image/png",
@@ -213,10 +247,22 @@ mod tests {
             "text/rtf",
             "UTF8_STRING",
             "text/plain",
+            "chromium/x-web-custom-data",
+            "application/x-nspasteboard-source",
             "application/x-private",
         ]));
         let utis: Vec<_> = picked.iter().map(|&(_, uti)| uti).collect();
-        assert_eq!(utis, ["public.png", UTI_TEXT, "public.html", "public.rtf"]);
+        assert_eq!(
+            utis,
+            [
+                "public.html",
+                "public.rtf",
+                UTI_TEXT,
+                "public.png",
+                WEB_CUSTOM_DATA_UTI,
+                PASTEBOARD_SOURCE_UTI,
+            ]
+        );
     }
 
     #[test]
@@ -252,6 +298,14 @@ mod tests {
         assert_eq!(mime_for_uti("org.chromium.source-url"), None);
         assert_eq!(mime_for_uti("com.apple.webarchive"), None);
         assert_eq!(mime_for_uti("public.html"), Some("text/html"));
+        assert_eq!(
+            mime_for_uti(WEB_CUSTOM_DATA_UTI),
+            Some(WEB_CUSTOM_DATA_MIME)
+        );
+        assert_eq!(
+            mime_for_uti(PASTEBOARD_SOURCE_UTI),
+            Some(PASTEBOARD_SOURCE_MIME)
+        );
     }
 
     #[test]

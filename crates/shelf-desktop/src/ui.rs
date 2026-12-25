@@ -14,7 +14,7 @@ use rune::{
     row, text, text_input,
 };
 
-use crate::filters::{FilterEvent, SourceBit, TimeScope, format_day_label};
+use crate::filters::{ActorScope, FilterEvent, SourceBit, TimeScope, format_day_label};
 use crate::menu::CardMenu;
 use crate::model::FilterTab;
 use crate::notice::Notice;
@@ -434,28 +434,36 @@ fn scope_bar(s: &ShelfState, look: &Look) -> El {
 
     scopes = scopes.child(scope_divider(look));
 
-    // Source union group.
+    // Mutually exclusive actor scope (AND predicate).
     scopes = scopes
         .child(
-            scope_button("scope-web", "Web", f.sources.contains(SourceBit::Web), look).on_press(
+            scope_button("scope-me", "Me", f.actor == ActorScope::Me, look).on_press(
                 |st: &mut ShelfState, tx: &mut Tx| {
-                    st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::Web), tx);
+                    st.dispatch_filter(FilterEvent::ToggleActor(ActorScope::Me), tx);
                     tx.focus("search-input", false);
                 },
             ),
         )
         .child(
-            scope_button(
-                "scope-agents",
-                "Agents",
-                f.sources.contains(SourceBit::Agents),
-                look,
-            )
-            .on_press(|st: &mut ShelfState, tx: &mut Tx| {
-                st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::Agents), tx);
-                tx.focus("search-input", false);
-            }),
+            scope_button("scope-agents", "Agents", f.actor == ActorScope::Agent, look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleActor(ActorScope::Agent), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
         );
+
+    scopes = scopes.child(scope_divider(look));
+
+    // Source union group (OR predicate, strictly Web and Other device).
+    scopes = scopes.child(
+        scope_button("scope-web", "Web", f.sources.contains(SourceBit::Web), look).on_press(
+            |st: &mut ShelfState, tx: &mut Tx| {
+                st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::Web), tx);
+                tx.focus("search-input", false);
+            },
+        ),
+    );
     let show_other_device = !s.peers.is_empty()
         || s.has_other_device_clips
         || f.sources.contains(SourceBit::OtherDevice);

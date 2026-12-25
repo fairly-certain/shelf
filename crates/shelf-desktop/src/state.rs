@@ -736,6 +736,11 @@ pub(crate) struct ShelfState {
     pub(crate) preview_staleness: Option<String>,
     /// Precomputed wrapped visual line count for `preview_full_text`.
     pub(crate) preview_visual_lines: Option<usize>,
+    /// True while the inline `Reveal characters` display toggle is active in Preview.
+    pub(crate) reveal_hidden_chars: bool,
+    /// Item ID most recently written to the live OS clipboard by Shelf (for object shadow cue).
+    pub(crate) on_clipboard_id: Option<ItemId>,
+    on_clipboard_mark: Option<ClipboardMark>,
     /// Shared SIMD in-memory search index populated by `ShelfWorker` on startup.
     pub(crate) mem_index: Option<Arc<RwLock<MemIndex>>>,
     /// Exact total hits from the most recent `MemIndex` search.
@@ -887,6 +892,9 @@ impl ShelfState {
             preview_trail: None,
             preview_staleness: None,
             preview_visual_lines: None,
+            reveal_hidden_chars: false,
+            on_clipboard_id: None,
+            on_clipboard_mark: None,
             mem_index: None,
             match_count: None,
             match_oldest_ms: None,
@@ -1033,6 +1041,13 @@ impl ShelfState {
     /// Something was copied. Reading it can take seconds, so another thread does that.
     pub(crate) fn on_clipboard_change(&mut self) {
         self.copies_heard += 1;
+        if matches!(
+            self.on_clipboard_mark,
+            Some(ClipboardMark::Counted(v)) if self.desktop.clipboard_version() != Some(v)
+        ) {
+            self.on_clipboard_id = None;
+            self.on_clipboard_mark = None;
+        }
         if let Some(ref capture) = self.capture {
             capture.look();
         }
@@ -1104,8 +1119,12 @@ impl ShelfState {
             }
             WorkerEvent::Cards { cards, gone } => {
                 let shared: Vec<Rc<CardItem>> = cards.into_iter().map(Rc::new).collect();
-                for card in &shared {
-                    self.card_cache.insert(Rc::clone(card));
+                {
+                    let mut render_cache = self.card_render_cache.borrow_mut();
+                    for card in &shared {
+                        render_cache.remove_id(card.id);
+                        self.card_cache.insert(Rc::clone(card));
+                    }
                 }
                 for id in &gone {
                     self.invalidate_item_caches(*id);
@@ -1874,14 +1893,30 @@ impl ShelfState {
         self.copy_clip(id, true);
     }
 
+    /// Toggles the read-only `Reveal characters` view in Preview (never mutates captured bytes).
+    pub(crate) fn toggle_reveal_hidden_chars(&mut self) {
+        self.reveal_hidden_chars = !self.reveal_hidden_chars;
+    }
+
     /// Tight content-fitted preview pane height (above `SHELF_HEIGHT`).
     #[must_use]
     pub(crate) fn desired_preview_pane_height(&self, item: &CardItem, scale: f32) -> f32 {
         let max_pane = (PREVIEW_HEIGHT - SHELF_HEIGHT).max(PREVIEW_MIN_HEIGHT);
+        let shown_text = self
+            .preview_full_text
+            .as_deref()
+            .unwrap_or(item.excerpt.as_str());
+        let has_hidden = matches!(
+            &item.details,
+            shelf_protocol::ItemDetails::Text(_) | shelf_protocol::ItemDetails::Code(_)
+        ) && crate::model::has_hidden_or_control_chars(shown_text);
         let extra_passport = usize::from(item.page.is_some())
             + usize::from(self.preview_trail.is_some())
             + usize::from(self.preview_staleness.is_some())
-            + usize::from(item.context.is_some());
+            + usize::from(item.context.is_some())
+            + usize::from(item.reply_to_short.is_some())
+            + usize::from(item.offers_summary().is_some() || self.on_clipboard_id == Some(item.id))
+            + usize::from(has_hidden);
         let passport_pad = (extra_passport as f32) * (PREVIEW_LINE_HEIGHT * scale);
         match &item.details {
             shelf_protocol::ItemDetails::Image(_) => max_pane,
@@ -2268,6 +2303,8 @@ impl ShelfState {
             self.timings.cancel(Wait::Paste);
             return self.say(Notice::NotDone(Purpose::Paste, why));
         }
+        self.on_clipboard_id = Some(id);
+        self.on_clipboard_mark = Some(self.clipboard_mark());
         let target = self.previous_app_pid;
         self.hide_panel(tx, CloseReason::Paste);
         if let Some(pid) = target
@@ -2432,6 +2469,8 @@ impl ShelfState {
             });
         match put {
             Ok(()) => {
+                self.on_clipboard_id = Some(id);
+                self.on_clipboard_mark = Some(self.clipboard_mark());
                 self.order_changed = true;
                 self.send(WorkerCommand::Copied { id });
                 self.tell(Notice::Copied, tx);
@@ -3232,6 +3271,7 @@ impl ShelfState {
         self.preview_trail = None;
         self.preview_staleness = None;
         self.preview_visual_lines = None;
+        self.reveal_hidden_chars = false;
     }
 
     fn invalidate_item_render_and_preview(&mut self, id: ItemId) {

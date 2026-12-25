@@ -7,9 +7,12 @@ use rusqlite::{OptionalExtension, params};
 use shelf_core::{
     CaptureDecision, ClassificationInput, Clock, PrivacyPolicy, classify, hash_bytes,
 };
+use shelf_protocol::formats::{
+    PASTEBOARD_SOURCE_UTI, canonical_rep_rank, is_internal_format, uti_to_mime,
+};
 use shelf_protocol::{
-    ClipItem, ContentHash, ContentKind, DeviceId, FileEntry, ItemDetails, ItemId,
-    RepresentationMeta, SourceAppMeta,
+    ActorMeta, ClipItem, ClipProvenance, ContentHash, ContentKind, DeviceId, FileEntry,
+    ItemDetails, ItemId, RepresentationMeta, SourceAppMeta,
 };
 
 use crate::address::{SOURCE_URL_UTI, copied_from};
@@ -45,6 +48,15 @@ pub struct IngestOptions {
     pub defer_thumbnail: bool,
 }
 
+/// Optional honest actor and sync-safe provenance bundled with [`IngestOptions`] so existing
+/// `IngestOptions` struct literals keep compiling untouched.
+#[derive(Debug, Clone)]
+pub struct IngestMeta<'a> {
+    pub options: &'a IngestOptions,
+    pub actor: Option<&'a ActorMeta>,
+    pub provenance: Option<&'a ClipProvenance>,
+}
+
 /// What became of a capture. Anything that went wrong instead is a [`StoreError`], and then nothing
 /// was stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +88,33 @@ pub fn ingest_clipboard_items(
     clock: &dyn Clock,
     options: &IngestOptions,
 ) -> Result<IngestOutcome, StoreError> {
+    ingest_clipboard_items_with_provenance(
+        store,
+        pasteboard_items,
+        source_app,
+        privacy,
+        device_id,
+        clock,
+        &IngestMeta {
+            options,
+            actor: None,
+            provenance: None,
+        },
+    )
+}
+
+/// Like [`ingest_clipboard_items`], plus optional honest actor and sync-safe provenance persisted
+/// on new rows and append-only `item_occurrences` (never overwriting the first actor on dedup).
+pub fn ingest_clipboard_items_with_provenance(
+    store: &mut ShelfStore,
+    pasteboard_items: &[Vec<RawRepresentation>],
+    source_app: Option<&IngestSourceApp>,
+    privacy: &PrivacyPolicy,
+    device_id: &DeviceId,
+    clock: &dyn Clock,
+    meta: &IngestMeta<'_>,
+) -> Result<IngestOutcome, StoreError> {
+    let options = meta.options;
     let total_reps: usize = pasteboard_items.iter().map(Vec::len).sum();
     if total_reps == 0 {
         return Ok(IngestOutcome::Empty);
@@ -180,6 +219,14 @@ pub fn ingest_clipboard_items(
             IngestOutcome::Unreadable { utis: unreadable }
         });
     }
+    if representations.len() > 1 {
+        representations.sort_by(|a, b| {
+            a.item_index
+                .cmp(&b.item_index)
+                .then_with(|| canonical_rep_rank(&a.uti).cmp(&canonical_rep_rank(&b.uti)))
+                .then_with(|| a.uti.cmp(&b.uti))
+        });
+    }
     if plain_text.as_deref().is_none_or(|t| t.trim().is_empty())
         && let Some(bytes) = html_bytes
     {
@@ -265,8 +312,29 @@ pub fn ingest_clipboard_items(
         }
     });
 
+    let source_url = copied_from(pasteboard_items);
+    let search_text = cls.search_text;
+
     let now_ms = clock.now_unix_ms();
-    let content_hash = hash_bytes(&hash_inputs);
+    let content_hash = if representations.len() == 1 || matches!(&cls.details, ItemDetails::File(_))
+    {
+        hash_bytes(&hash_inputs)
+    } else {
+        let mut h = blake3::Hasher::new();
+        for rep in &representations {
+            if rep.uti != PASTEBOARD_SOURCE_UTI && !is_internal_format(&rep.uti) {
+                h.update(&rep.blob_hash.0);
+            }
+        }
+        ContentHash(*h.finalize().as_bytes())
+    };
+    let primary_digest = compute_primary_digest(
+        plain_text.as_deref(),
+        image_bytes,
+        &cls.details,
+        &representations,
+    );
+    let rep_set_hash = compute_rep_set_hash(&representations);
 
     let mut candidate = ClipItem {
         id: capture_id(content_hash, now_ms),
@@ -277,10 +345,10 @@ pub fn ingest_clipboard_items(
         details: cls.details,
         title: options.title_override.clone().or(cls.title),
         preview_text: cls.preview_text,
-        search_text: cls.search_text,
+        search_text,
         content_hash,
         source_app: app_meta,
-        source_url: copied_from(pasteboard_items),
+        source_url,
         representations,
         is_saved: options.mark_saved,
         is_local_only,
@@ -290,7 +358,17 @@ pub fn ingest_clipboard_items(
     // Keep the hot capture + search statements resident instead of thrashing rusqlite's 16-slot
     // default LRU statement cache across back-to-back captures.
     store.conn.set_prepared_statement_cache_capacity(32);
-    let (stored_id, deduplicated) = store.insert_capture(&candidate, &files, clock)?;
+    let (stored_id, deduplicated) = store.insert_capture(
+        &candidate,
+        &files,
+        clock,
+        &crate::db::CaptureMeta {
+            actor: meta.actor,
+            provenance: meta.provenance,
+            primary_digest: Some(&primary_digest),
+            rep_set_hash: Some(&rep_set_hash),
+        },
+    )?;
     let stored = if !deduplicated && stored_id == candidate.id {
         let id_str = candidate.id.to_string();
         if let Some(app) = &mut candidate.source_app {
@@ -424,14 +502,13 @@ fn html_to_text(html: &str) -> String {
 }
 
 fn should_skip_live_uti(uti: &str) -> bool {
-    matches!(
-        uti,
-        "dev.fairlycertain.shelf.internal"
-            | "com.wiheads.paste"
-            | "com.raycast.RestoredType"
-            | "org.chromium.internal.source-rfh-token"
-            | "org.nspasteboard.source"
-    )
+    is_internal_format(uti)
+        || matches!(
+            uti,
+            "com.wiheads.paste"
+                | "com.raycast.RestoredType"
+                | "org.chromium.internal.source-rfh-token"
+        )
 }
 
 fn image_uti_priority(uti: &str) -> u8 {
@@ -447,29 +524,58 @@ fn image_uti_priority(uti: &str) -> u8 {
     }
 }
 
-fn uti_to_mime(uti: &str) -> &'static str {
-    match uti {
-        "public.utf8-plain-text" | "public.plain-text" | "public.text" | "public.source-code" => {
-            "text/plain"
+fn compute_primary_digest(
+    plain_text: Option<&str>,
+    image_bytes: Option<&[u8]>,
+    details: &ItemDetails,
+    representations: &[RepresentationMeta],
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"shelf:primary:v2\0");
+    if let Some(text) = plain_text {
+        hasher.update(b"text\0");
+        hasher.update(text.as_bytes());
+    } else if let ItemDetails::File(meta) = details {
+        hasher.update(b"file\0");
+        for entry in &meta.entries {
+            hasher.update(entry.path.as_bytes());
+            hasher.update(b"\0");
+            if let Some(sz) = entry.byte_size {
+                hasher.update(&sz.to_be_bytes());
+            }
+            if let Some(m) = entry.modified_at_ms {
+                hasher.update(&m.to_be_bytes());
+            }
         }
-        "public.utf16-plain-text" | "public.utf16-external-plain-text" => {
-            "text/plain;charset=utf-16"
-        }
-        "public.json" => "application/json",
-        "public.xml" => "application/xml",
-        "public.html" => "text/html",
-        "public.rtf" => "text/rtf",
-        "public.png" => "image/png",
-        "public.jpeg" => "image/jpeg",
-        "public.tiff" => "image/tiff",
-        "public.heic" | "public.heif" => "image/heic",
-        "org.webmproject.webp" | "public.webp" => "image/webp",
-        "com.compuserve.gif" => "image/gif",
-        "public.svg-image" => "image/svg+xml",
-        "public.file-url" => "text/uri-list",
-        "public.url" | "org.chromium.source-url" => "text/x-uri",
-        _ => "application/octet-stream",
+    } else if let Some(img) = image_bytes {
+        hasher.update(b"image\0");
+        hasher.update(img);
+    } else if let Some(first) = representations
+        .iter()
+        .find(|r| r.uti != PASTEBOARD_SOURCE_UTI && !is_internal_format(&r.uti))
+    {
+        hasher.update(first.uti.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&first.blob_hash.0);
     }
+    let hex = ContentHash(*hasher.finalize().as_bytes()).to_hex();
+    format!("v2:{hex}")
+}
+
+fn compute_rep_set_hash(representations: &[RepresentationMeta]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"shelf:repset:v2\0");
+    for rep in representations {
+        if rep.uti == PASTEBOARD_SOURCE_UTI || is_internal_format(&rep.uti) {
+            continue;
+        }
+        hasher.update(&rep.item_index.to_be_bytes());
+        hasher.update(rep.uti.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&rep.blob_hash.0);
+    }
+    let hex = ContentHash(*hasher.finalize().as_bytes()).to_hex();
+    format!("v2:{hex}")
 }
 
 fn decode_text_cow<'a>(uti: &str, bytes: &'a [u8]) -> Cow<'a, str> {

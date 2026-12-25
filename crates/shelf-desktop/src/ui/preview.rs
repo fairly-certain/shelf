@@ -8,7 +8,10 @@ use shelf_protocol::{ColourMeta, ItemDetails, ItemId, LinkMeta};
 use super::card::{address_highlighted, picture, site_icon, sized, swatch};
 use super::{word_button, words};
 use crate::menu::Action;
-use crate::model::{CardItem, CardPage, facts};
+use crate::model::{
+    CardItem, CardPage, facts, has_hidden_or_control_chars, isolate_ltr, reveal_hidden_chars,
+    sanitize_label,
+};
 use crate::state::{ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
     APART, CARD_RADIUS, CONTROL_RADIUS, EDGE, HAIRLINE, INSET, Look, NEAR, PAGE_ICON,
@@ -69,60 +72,71 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
         ),
         ItemDetails::Text(_) | ItemDetails::Code(_) => {
             let full = s.preview_full_text.as_ref();
-            let shown: &str = full.map_or(item.excerpt.as_str(), Rc::as_ref);
+            let raw_shown: &str = full.map_or(item.excerpt.as_str(), Rc::as_ref);
+            let revealed = (s.reveal_hidden_chars && has_hidden_or_control_chars(raw_shown))
+                .then(|| reveal_hidden_chars(raw_shown));
             let is_code = matches!(item.details, ItemDetails::Code(_));
             let style = if is_code {
                 look.code()
             } else {
-                sized(shown, look)
+                sized(raw_shown, look)
             };
-            let mut body = match full {
-                Some(rc) => words(rc, style, p.text),
-                None => words(item.excerpt.as_str(), style, p.text),
+            let is_revealed = revealed.is_some();
+            let mut body = if let Some(display) = revealed {
+                words(display, look.code(), p.text)
+            } else {
+                match full {
+                    Some(rc) => words(rc, style, p.text),
+                    None => words(item.excerpt.as_str(), style, p.text),
+                }
             }
             .wrap_anywhere()
-            .selectable(true);
-            let selected_slot = s.list.selected_index().map(|at| &s.list.slots()[at]);
-            let recency_ms = selected_slot.map_or(item.recency_ms, |slot| slot.recency_ms);
-            let span_slot = if full.is_some() {
-                SpanSlot::PreviewFull
-            } else {
-                SpanSlot::PreviewExcerpt
-            };
-            if is_code {
-                let excerpted = selected_slot.and_then(|slot| slot.spans.as_ref());
-                let spans = if full.is_some() {
-                    s.preview_spans.as_ref()
+            .selectable(!is_revealed);
+
+            // Apply syntax/search spans only on the raw text so character offsets match exactly.
+            if !s.reveal_hidden_chars || !has_hidden_or_control_chars(raw_shown) {
+                let selected_slot = s.list.selected_index().map(|at| &s.list.slots()[at]);
+                let recency_ms = selected_slot.map_or(item.recency_ms, |slot| slot.recency_ms);
+                let span_slot = if full.is_some() {
+                    SpanSlot::PreviewFull
                 } else {
-                    excerpted
+                    SpanSlot::PreviewExcerpt
                 };
-                if let Some(merged) = s.merged_spans_cached(
-                    SpanTarget {
-                        id: item.id,
-                        recency_ms,
-                        slot: span_slot,
-                    },
-                    shown,
-                    spans,
-                    true,
-                    look,
-                ) {
-                    body = body.spans_shared(merged);
-                }
-            } else {
-                body = body.dir_by_paragraph();
-                if let Some(merged) = s.merged_spans_cached(
-                    SpanTarget {
-                        id: item.id,
-                        recency_ms,
-                        slot: span_slot,
-                    },
-                    shown,
-                    None,
-                    false,
-                    look,
-                ) {
-                    body = body.spans_shared(merged);
+                if is_code {
+                    let excerpted = selected_slot.and_then(|slot| slot.spans.as_ref());
+                    let spans = if full.is_some() {
+                        s.preview_spans.as_ref()
+                    } else {
+                        excerpted
+                    };
+                    if let Some(merged) = s.merged_spans_cached(
+                        SpanTarget {
+                            id: item.id,
+                            recency_ms,
+                            slot: span_slot,
+                        },
+                        raw_shown,
+                        spans,
+                        true,
+                        look,
+                    ) {
+                        body = body.spans_shared(merged);
+                    }
+                } else {
+                    body = body.dir_by_paragraph();
+                    if let Some(merged) = s.merged_spans_cached(
+                        SpanTarget {
+                            id: item.id,
+                            recency_ms,
+                            slot: span_slot,
+                        },
+                        raw_shown,
+                        None,
+                        false,
+                        look,
+                    ) {
+                        body = body.spans_shared(merged);
+                    }
                 }
             }
             reading(vec![body], look)
@@ -156,15 +170,22 @@ fn reading(lines: Vec<El>, look: &Look) -> El {
         )
 }
 
-/// Everything known about where the clip came from, said once: the page and the way back to it, then
-/// the app, the machine, what it is, and when it was copied.
+/// Everything known about where the clip came from, said once: the page and the way back to it,
+/// local context / reply link, object shadow (live clipboard status, offered formats, plain copy),
+/// inline hidden-character caution, plain-text attestation, facts, and when it was copied.
 fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     let p = look.p;
     let quiet = |said: String| words(said, look.detail(), p.secondary);
     let away = s.whereabouts_of(item).line();
-    let app = match &item.machine {
-        // Where the content is names the machine already.
-        Some(machine) if away.is_none() => format!("{} on {machine}", item.source),
+    let attestation = item.attestation_text(away.as_deref());
+    // "Say it once": when attestation or `away` already names the remote machine, do not repeat it.
+    let attestation_names_machine = attestation
+        .as_deref()
+        .is_some_and(|a| a.starts_with("reported by "));
+    let app = match item.machine.as_deref().map(sanitize_label) {
+        Some(machine) if away.is_none() && !attestation_names_machine && !machine.is_empty() => {
+            format!("{} on {}", item.source, isolate_ltr(&machine))
+        }
         _ => item.source.clone(),
     };
     let mut line = row()
@@ -175,6 +196,9 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
         .gaps(SNUG, APART)
         .a11y_hidden()
         .child(quiet(app).max_w_full().truncate());
+    if item.is_agent {
+        line = line.child(words("Agent", look.detail_strong(), p.secondary).max_w_full());
+    }
     if !matches!(item.details, ItemDetails::Colour(_)) {
         for fact in facts(&item.details) {
             line = line.child(quiet(fact).max_w_full());
@@ -202,6 +226,10 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
         away.as_ref()
             .map(|away| words(away.clone(), look.detail(), p.text).max_w_full()),
     );
+    if let Some(att) = attestation {
+        // Plain-text attestation: zero trust shields, colours, or "verified".
+        line = line.child(words(att, look.detail(), p.tertiary).max_w_full());
+    }
     line = line.child(words(item.copied.as_str(), look.detail(), p.tertiary).max_w_full());
 
     let mut known = col()
@@ -220,10 +248,15 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     if let Some(ctx_line) = context_passport(item, s, look) {
         known = known.child(ctx_line);
     }
+    if matches!(item.details, ItemDetails::Text(_) | ItemDetails::Code(_))
+        && has_hidden_or_control_chars(full_text)
+    {
+        known = known.child(hidden_chars_caution(s.reveal_hidden_chars, look));
+    }
     if let ItemDetails::Colour(colour) = &item.details {
         known = known.child(colour_formats(colour, look));
-    } else if item.plain_differs {
-        known = known.child(plain_copy_row(item.id, look));
+    } else if let Some(shadow) = object_shadow_row(s, item, look) {
+        known = known.child(shadow);
     }
     known.child(line)
 }
@@ -231,26 +264,47 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
 fn context_passport(item: &CardItem, s: &ShelfState, look: &Look) -> Option<El> {
     let p = look.p;
     let mut parts: Vec<El> = Vec::new();
+    let (repo, branch) = item.repo_branch();
+    if let Some(repo) = repo {
+        let label = match branch {
+            Some(branch) => format!("{}@{}", isolate_ltr(&repo), isolate_ltr(&branch)),
+            None => isolate_ltr(&repo),
+        };
+        parts.push(words(label, look.detail_strong(), p.text).max_w_full());
+    }
+    if let Some(reply) = item
+        .reply_to_short
+        .as_deref()
+        .map(sanitize_label)
+        .filter(|r| !r.is_empty())
+    {
+        parts.push(
+            row().key("preview-reply-link").child(
+                words(
+                    format!("↳ {}", isolate_ltr(&reply)),
+                    look.detail(),
+                    p.secondary,
+                )
+                .max_w_full(),
+            ),
+        );
+    }
     if let Some(ctx) = &item.context {
-        if let Some(repo) = ctx.git_repo.as_deref().filter(|r| !r.is_empty()) {
-            let label = match ctx.git_branch.as_deref().filter(|b| !b.is_empty()) {
-                Some(branch) => format!("{repo} ({branch})"),
-                None => repo.to_owned(),
-            };
-            parts.push(words(label, look.detail_strong(), p.text).max_w_full());
-        }
         if let Some(doc) = ctx.document_path.as_deref().filter(|d| !d.is_empty()) {
-            let base = doc.rsplit('/').next().unwrap_or(doc);
-            parts.push(words(base.to_owned(), look.detail(), p.secondary).max_w_full());
+            let base = sanitize_label(doc.rsplit('/').next().unwrap_or(doc));
+            if !base.is_empty() {
+                parts.push(words(isolate_ltr(&base), look.detail(), p.secondary).max_w_full());
+            }
         } else if item.page.is_none()
             && let Some(title) = ctx
                 .window_title
                 .as_deref()
                 .or(ctx.page_title.as_deref())
+                .map(sanitize_label)
                 .filter(|t| !t.is_empty())
         {
             parts.push(
-                words(title.to_owned(), look.detail(), p.secondary)
+                words(isolate_ltr(&title), look.detail(), p.secondary)
                     .max_w_full()
                     .truncate(),
             );
@@ -280,6 +334,89 @@ fn context_passport(item: &CardItem, s: &ShelfState, look: &Look) -> Option<El> 
             .gaps(SNUG, APART)
             .children(parts),
     )
+}
+
+/// Quiet Reduce-Motion object shadow cue: live `⌘V` status, offered formats (never claiming a
+/// global winner), and explicit one-click `Copy as plain` action.
+fn object_shadow_row(s: &ShelfState, item: &CardItem, look: &Look) -> Option<El> {
+    let p = look.p;
+    let on_clipboard = s.on_clipboard_id == Some(item.id);
+    let offers = item.offers_summary();
+    if !on_clipboard && offers.is_none() && !item.plain_differs {
+        return None;
+    }
+    let mut bar = row()
+        .key("preview-object-shadow")
+        .w_full()
+        .px(INSET)
+        .flex_wrap()
+        .gaps(SNUG, APART)
+        .center_y();
+    if on_clipboard {
+        bar = bar.child(words("On clipboard", look.detail_strong(), p.text).max_w_full());
+    }
+    if let Some(summary) = offers {
+        bar = bar.child(words(summary, look.detail(), p.tertiary).max_w_full());
+    }
+    if item.plain_differs {
+        let id = item.id;
+        bar = bar.child(
+            row()
+                .key("copy-plain")
+                .label("Copy as plain text")
+                .h(look.with_text(PREVIEW_FORMAT_HEIGHT))
+                .px(TIGHT)
+                .radius(CONTROL_RADIUS)
+                .center()
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .press_fill(p.control)
+                .on_press(move |st: &mut ShelfState| st.copy_plain_clip(id))
+                .child(words("Copy as plain", look.detail_strong(), p.accent).a11y_hidden()),
+        );
+    }
+    Some(bar)
+}
+
+/// Inline caution when text contains invisible Unicode, bidi overrides, or control sequences.
+fn hidden_chars_caution(revealed: bool, look: &Look) -> El {
+    let p = look.p;
+    let action_label = if revealed {
+        "Hide characters"
+    } else {
+        "Reveal characters"
+    };
+    row()
+        .key("preview-hidden-chars")
+        .w_full()
+        .px(INSET)
+        .gap(NEAR)
+        .flex_wrap()
+        .center_y()
+        .child(
+            words(
+                "Contains invisible or control characters",
+                look.detail(),
+                p.secondary,
+            )
+            .max_w_full(),
+        )
+        .child(
+            row()
+                .key("toggle-reveal-chars")
+                .label(action_label)
+                .h(look.with_text(PREVIEW_FORMAT_HEIGHT))
+                .px(TIGHT)
+                .radius(CONTROL_RADIUS)
+                .center()
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .press_fill(p.control)
+                .on_press(|st: &mut ShelfState| st.toggle_reveal_hidden_chars())
+                .child(words(action_label, look.detail_strong(), p.accent).a11y_hidden()),
+        )
 }
 
 fn colour_formats(colour: &ColourMeta, look: &Look) -> El {
@@ -318,31 +455,6 @@ fn colour_formats(colour: &ColourMeta, look: &Look) -> El {
         );
     }
     bar
-}
-
-fn plain_copy_row(id: ItemId, look: &Look) -> El {
-    let p = look.p;
-    row()
-        .key("preview-plain-copy")
-        .w_full()
-        .pl(INSET)
-        .pr(INSET - NEAR)
-        .center_y()
-        .child(
-            row()
-                .key("copy-plain")
-                .label("Copy plain text")
-                .h(look.with_text(PREVIEW_FORMAT_HEIGHT))
-                .px(TIGHT)
-                .radius(CONTROL_RADIUS)
-                .center()
-                .focusable(true)
-                .press_on_return()
-                .hover_fill(p.control_hover)
-                .press_fill(p.control)
-                .on_press(move |st: &mut ShelfState| st.copy_plain_clip(id))
-                .child(words("Copy plain", look.detail_strong(), p.accent).a11y_hidden()),
-        )
 }
 
 /// A path to draw. Its parts follow one another from left to right, whatever each is written in, which

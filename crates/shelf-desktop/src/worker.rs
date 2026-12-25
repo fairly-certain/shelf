@@ -32,13 +32,15 @@ use shelf_platform::{
     resolve_git_context,
 };
 use shelf_protocol::{
-    ClipEvent, ClipEventKind, ClipItem, ClipTrailSummary, ContentHash, ContentKind, DeviceId,
-    FetchState, FileMeta, ImageMeta, ItemDetails, ItemId, ItemPresence, SourceContext,
+    ActorAttestation, ActorKind, ActorMeta, ClipEvent, ClipEventKind, ClipItem, ClipProvenance,
+    ClipTrailSummary, ContentHash, ContentKind, DeviceId, FetchState, FileMeta, ImageMeta,
+    ItemDetails, ItemId, ItemPresence, SourceContext,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation, SOURCE_URL_UTI,
-    SearchCursor, ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord, Unfinished, Wait,
-    WallTime, copied_from, dots_of, ingest_clipboard_items,
+    IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation,
+    SOURCE_URL_UTI, SearchCursor, ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord,
+    Unfinished, Wait, WallTime, copied_from, dots_of, ingest_clipboard_items,
+    ingest_clipboard_items_with_provenance,
 };
 
 use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
@@ -1170,21 +1172,31 @@ impl Worker {
                 .filter(|(offset, _)| detail.contains(&(rows.len() + offset)))
                 .map(|(_, item)| item.id)
                 .collect();
-            let mut contexts = if detail_ids.is_empty() {
-                std::collections::HashMap::new()
+            let (mut contexts, mut provenances) = if detail_ids.is_empty() {
+                (
+                    std::collections::HashMap::new(),
+                    std::collections::HashMap::new(),
+                )
             } else {
-                self.store
-                    .get_item_contexts(&detail_ids)
-                    .unwrap_or_default()
+                (
+                    self.store
+                        .get_item_contexts(&detail_ids)
+                        .unwrap_or_default(),
+                    self.store
+                        .get_item_provenances(&detail_ids)
+                        .unwrap_or_default(),
+                )
             };
             for item in &page.items {
                 let wanted = detail.contains(&rows.len());
                 let ctx = wanted.then(|| contexts.remove(&item.id)).flatten();
+                let prov = wanted.then(|| provenances.remove(&item.id)).flatten();
                 rows.push(Row {
                     id: item.id,
                     recency_ms: item.updated_at_ms,
                     width: card_width(item),
-                    card: wanted.then(|| Box::new(self.card_with_context(item, ctx, now_wall))),
+                    card: wanted
+                        .then(|| Box::new(self.card_with_context(item, ctx, prov, now_wall))),
                 });
             }
             next = page.next;
@@ -1352,12 +1364,14 @@ impl Worker {
         }
         let ids: Vec<ItemId> = items.iter().map(|i| i.id).collect();
         let mut contexts = self.store.get_item_contexts(&ids).unwrap_or_default();
+        let mut provenances = self.store.get_item_provenances(&ids).unwrap_or_default();
         let now_wall = wall_time_with_offset(self.clock.now_unix_ms(), self.local_utc_offset_secs);
         items
             .iter()
             .map(|item| {
                 let ctx = contexts.remove(&item.id);
-                self.card_with_context(item, ctx, now_wall)
+                let prov = provenances.remove(&item.id);
+                self.card_with_context(item, ctx, prov, now_wall)
             })
             .collect()
     }
@@ -1366,6 +1380,7 @@ impl Worker {
         &mut self,
         item: &ClipItem,
         context: Option<SourceContext>,
+        prov_row: Option<(Option<ActorMeta>, Option<ClipProvenance>, bool)>,
         now_wall: WallTime,
     ) -> CardItem {
         let away = match self.store.item_presence(item) {
@@ -1385,19 +1400,71 @@ impl Worker {
         let first = wall_time_with_offset(item.created_at_ms, self.local_utc_offset_secs);
         let last = wall_time_with_offset(item.updated_at_ms, self.local_utc_offset_secs);
         card.copied = copied(first, last, now_wall);
-        card.machine = self.machine(item);
+        let (actor, provenance, received) = match prov_row {
+            Some(row) => row,
+            None => (None, None, self.store.is_received(item.id).unwrap_or(false)),
+        };
+        let is_remote = card.away.is_some() || received;
+        card.is_remote = is_remote;
+        card.machine = self.machine(item, is_remote);
+        if let Some(actor) = actor {
+            if actor.kind == ActorKind::Agent {
+                card.is_agent = true;
+                if (card.source.is_empty() || card.source == "Unknown app")
+                    && let Some(name) = actor.name.as_deref().filter(|n| !n.is_empty())
+                {
+                    card.source = crate::model::sanitize_label(name);
+                }
+            }
+            card.attestation_label = Some(match actor.attestation {
+                ActorAttestation::Observed => "observed on this machine".to_owned(),
+                ActorAttestation::HarnessClaimed => "claimed by harness".to_owned(),
+                ActorAttestation::SelfDeclared => "self-declared".to_owned(),
+                ActorAttestation::PeerAsserted => {
+                    if card.away.is_some() {
+                        "peer-reported".to_owned()
+                    } else {
+                        let m = crate::model::sanitize_label(
+                            card.machine.as_deref().unwrap_or("another device"),
+                        );
+                        format!("reported by {}", crate::model::isolate_ltr(&m))
+                    }
+                }
+            });
+        }
+        if let Some(prov) = provenance {
+            if let Some(parent) = prov.in_reply_to {
+                let b = &parent.0;
+                card.reply_to_short = Some(format!(
+                    "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                    b[0], b[1], b[2], b[3], b[4], b[5]
+                ));
+            }
+            if prov.repo.is_some() || prov.branch.is_some() || prov.file_name.is_some() {
+                let ctx = card.context.get_or_insert_with(SourceContext::default);
+                if ctx.git_repo.is_none() {
+                    ctx.git_repo = prov.repo;
+                }
+                if ctx.git_branch.is_none() {
+                    ctx.git_branch = prov.branch;
+                }
+                if ctx.document_path.is_none() {
+                    ctx.document_path = prov.file_name;
+                }
+            }
+        }
         card
     }
 
     /// The device a clip was copied on, once there is more than one it could be.
-    fn machine(&self, item: &ClipItem) -> Option<String> {
+    fn machine(&self, item: &ClipItem, is_remote: bool) -> Option<String> {
         const HERE: &str = if cfg!(target_os = "macos") {
             "this Mac"
         } else {
             "this computer"
         };
         let there = self.device_name(&item.origin_device);
-        if self.store.is_received(item.id).unwrap_or(false) {
+        if is_remote {
             return Some(there.unwrap_or_else(|| "another computer".to_owned()));
         }
         there.map(|_| HERE.to_owned())
@@ -1715,6 +1782,17 @@ impl Worker {
 
     fn handle_socket_query(&mut self, query: SocketQuery) -> SocketReply {
         let err_reply = |message: String, code: i32| SocketReply::Err { message, code };
+        let caller_agent = match &query {
+            SocketQuery::Latest { agent, .. }
+            | SocketQuery::List { agent, .. }
+            | SocketQuery::Search { agent, .. }
+            | SocketQuery::Get { agent, .. }
+            | SocketQuery::Put { agent, .. }
+            | SocketQuery::Copy { agent, .. } => agent.as_deref().unwrap_or("cli"),
+        };
+        if let Err(msg) = self.store.check_agent_client_allowed(caller_agent) {
+            return err_reply(msg, 4);
+        }
         let policy = match self.store.load_agent_policy() {
             Ok(p) => p,
             Err(err) => return err_reply(err.to_string(), 1),
@@ -1828,6 +1906,8 @@ impl Worker {
                 save,
                 copy,
                 agent,
+                actor,
+                provenance: clip_provenance,
             } => {
                 if !policy.allow_put {
                     return err_reply("agents may not add clips (Shelf settings)".to_owned(), 4);
@@ -1854,19 +1934,24 @@ impl Worker {
                     icon_png: None,
                 };
                 let pasteboard_items = [raw_reps];
-                let outcome = match ingest_clipboard_items(
+                let ingest_options = IngestOptions {
+                    title_override: title.clone(),
+                    mark_saved: save,
+                    force_local_only: false,
+                    bypass_privacy_policy: true,
+                    defer_thumbnail: true,
+                };
+                let outcome = match ingest_clipboard_items_with_provenance(
                     &mut self.store,
                     &pasteboard_items,
                     Some(&source),
                     &PrivacyPolicy::default(),
                     &self.device_id,
                     self.clock.as_ref(),
-                    &IngestOptions {
-                        title_override: title.clone(),
-                        mark_saved: save,
-                        force_local_only: false,
-                        bypass_privacy_policy: true,
-                        defer_thumbnail: true,
+                    &IngestMeta {
+                        options: &ingest_options,
+                        actor: actor.as_deref(),
+                        provenance: clip_provenance.as_deref(),
                     },
                 ) {
                     Ok(outcome) => outcome,
@@ -2457,6 +2542,8 @@ mod tests {
             save: false,
             copy: false,
             agent: Some("codex".to_owned()),
+            actor: None,
+            provenance: None,
         });
         let SocketReply::Ok { payload_json } = put_reply else {
             panic!("expected Ok, got {put_reply:?}");
@@ -2506,6 +2593,8 @@ mod tests {
             save: true,
             copy: false,
             agent: Some("claude-code".to_owned()),
+            actor: None,
+            provenance: None,
         });
         let SocketReply::Ok { payload_json } = dedup_reply else {
             panic!("expected dedup Ok, got {dedup_reply:?}");
@@ -2530,6 +2619,8 @@ mod tests {
             save: false,
             copy: false,
             agent: Some("codex".to_owned()),
+            actor: None,
+            provenance: None,
         });
         assert!(matches!(concealed, SocketReply::Err { code: 2, .. }));
 
@@ -2550,6 +2641,8 @@ mod tests {
             save: false,
             copy: false,
             agent: Some("codex".to_owned()),
+            actor: None,
+            provenance: None,
         });
         assert!(matches!(denied_put, SocketReply::Err { code: 4, .. }));
 
@@ -2572,6 +2665,8 @@ mod tests {
             save: false,
             copy: false,
             agent: Some("writer".to_owned()),
+            actor: None,
+            provenance: None,
         });
         assert!(matches!(write_only, SocketReply::Ok { .. }));
         let copy_denied = worker.handle_socket_query(SocketQuery::Put {
@@ -2583,6 +2678,8 @@ mod tests {
             save: false,
             copy: true,
             agent: Some("writer".to_owned()),
+            actor: None,
+            provenance: None,
         });
         assert!(matches!(copy_denied, SocketReply::Err { code: 4, .. }));
         let read_denied = worker.handle_socket_query(SocketQuery::Latest {
@@ -2590,6 +2687,21 @@ mod tests {
             agent: Some("writer".to_owned()),
         });
         assert!(matches!(read_denied, SocketReply::Err { code: 4, .. }));
+
+        // Revoked client is rejected with code 4 even when allow_put/allow_read are true.
+        worker
+            .store
+            .save_agent_policy(&AgentPolicy::default())
+            .unwrap();
+        worker
+            .store
+            .revoke_agent_client("revoked-bot", clock.as_ref())
+            .unwrap();
+        let revoked_reply = worker.handle_socket_query(SocketQuery::Latest {
+            kind: None,
+            agent: Some("revoked-bot".to_owned()),
+        });
+        assert!(matches!(revoked_reply, SocketReply::Err { code: 4, .. }));
 
         let audits = worker.store.recent_agent_audit(20).unwrap();
         assert!(
@@ -2864,6 +2976,8 @@ mod tests {
                     save: false,
                     copy: false,
                     agent: Some("bench".to_owned()),
+                    actor: None,
+                    provenance: None,
                 },
                 shelf_cli::ipc::MUTATE_WAIT,
             );

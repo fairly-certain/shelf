@@ -179,8 +179,8 @@ impl ShelfStore {
         let tx = self.begin_erase()?;
         let mut stuck = self
             .blobs
-            .clear_unfinished()
-            .map_err(|err| StoreError::from(err).into())
+            .clear_unfinished(&tx)
+            .map_err(Unfinished::from)
             .err();
         for (kind, target) in &queue {
             let removed = match kind.as_str() {
@@ -445,6 +445,8 @@ pub(crate) fn erase_in_tx(
         .execute(params![seq])?;
     tx.prepare_cached("DELETE FROM item_context WHERE item_seq = ?1")?
         .execute(params![seq])?;
+    tx.prepare_cached("DELETE FROM item_occurrences WHERE item_id = ?1")?
+        .execute(params![id_str])?;
     tx.prepare_cached("DELETE FROM clip_events WHERE item_id = ?1")?
         .execute(params![id_str])?;
     tx.prepare_cached("DELETE FROM items WHERE seq = ?1")?
