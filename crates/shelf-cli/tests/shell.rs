@@ -238,10 +238,12 @@ fn read_commands_use_socket_fast_path_without_opening_sqlite() {
                     message: "not found".to_owned(),
                     code: 3,
                 },
-                SocketQuery::Put { .. } | SocketQuery::Copy { .. } => SocketReply::Err {
-                    message: "unexpected".to_owned(),
-                    code: 1,
-                },
+                SocketQuery::Find { .. } | SocketQuery::Put { .. } | SocketQuery::Copy { .. } => {
+                    SocketReply::Err {
+                        message: "unexpected".to_owned(),
+                        code: 1,
+                    }
+                }
             },
         )
         .unwrap();

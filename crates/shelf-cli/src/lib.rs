@@ -4,6 +4,7 @@
 pub mod args;
 pub mod commands;
 pub mod content;
+pub mod events_cmd;
 pub mod files;
 pub mod ipc;
 pub mod mcp;
