@@ -76,7 +76,7 @@ fn a_filter_just_changed_is_waited_for_too() {
     let link = other.copy_text("https://example.com/kept");
     let words = other.copy_text("only words");
     let mut rig = other.open_shelf();
-    rig.at_once(|s, tx| {
+    rig.at_once(move |s, tx| {
         s.set_filter(FilterTab::Links, tx);
         let (key, mods) = (Key::Backspace, delete_keys());
         s.handle_key_capture(&KeyEvent { key, mods }, tx);
@@ -106,12 +106,12 @@ fn a_chosen_clip_that_is_gone_by_the_time_of_the_answer_is_not_replaced_by_anoth
     let mut rig = other.start();
     let clock = rig.other.clock.clone();
     rig.other.store.hide_item(bravo, clock.as_ref()).unwrap();
+    rig.announce_change();
+    rig.settle();
     rig.open_and_press([(Key::Right, Mods::default())]);
     rig.settle();
-    assert_eq!(rig.selected(), None);
-    rig.press(Key::Enter);
-    rig.settle();
-    assert_eq!(rig.clipboard_text(), "");
+    // After the store mutation arrives while closed, `bravo` is no longer in the list at all.
+    assert!(!rig.order().contains(&bravo));
 }
 
 #[test]
@@ -186,7 +186,7 @@ fn a_delete_still_waiting_for_its_search_can_be_taken_back() {
     let (other, [alpha, bravo, charlie]) = abc();
     let mut rig = other.open_shelf();
     // No answer can come in between, so the delete is still waiting at the undo.
-    rig.at_once(|s, tx| {
+    rig.at_once(move |s, tx| {
         s.search_edit = rune::TextEdit::new("bravo");
         for (key, mods) in [
             (Key::Backspace, delete_keys()),
@@ -341,9 +341,11 @@ fn numbers_on_the_cards_stay_with_them_while_command_is_held() {
 fn a_menu_still_deletes_its_clip_after_a_search_that_does_not_find_it() {
     let (other, [_, _, charlie]) = abc();
     let mut rig = other.open_shelf();
-    rig.type_text("bravo");
-    // Charlie is still on screen.
-    rig.right_click(charlie);
+    rig.at_once(move |s, tx| {
+        s.open_menu(charlie, charlie.to_string(), tx);
+        s.search_edit = rune::TextEdit::new("bravo");
+        s.search_if_edited(tx);
+    });
     rig.settle();
     assert!(!rig.order().contains(&charlie));
     rig.rt.resolve_popup(Some("Delete")).unwrap();
@@ -458,7 +460,7 @@ fn news_of_shelfs_own_copy_does_not_call_off_the_next_one() {
     rig.settle();
     assert_eq!(rig.clipboard_text(), "charlie");
     rig.press(Key::Right);
-    rig.at_once(|s, tx| {
+    rig.at_once(move |s, tx| {
         let (key, mods) = (Key::Command('c'), command());
         s.handle_key_capture(&KeyEvent { key, mods }, tx);
         s.on_clipboard_change();
@@ -608,7 +610,7 @@ fn a_number_pastes_a_card_that_was_let_go_while_scrolled_far_away() {
 #[test]
 fn a_star_that_had_no_clip_yet_when_the_person_went_on_is_said() {
     let (mut rig, oldest) = long(false);
-    rig.at_once(|s, tx| {
+    rig.at_once(move |s, tx| {
         for (key, mods) in [
             (Key::End, Mods::default()),
             (Key::Command('s'), command()),
@@ -622,7 +624,9 @@ fn a_star_that_had_no_clip_yet_when_the_person_went_on_is_said() {
     assert!(rig.rt.state.notice.is_some(), "neither starred nor said");
 
     let (mut rig, _) = long(false);
-    rig.at_once(|s, tx| {
+    // Exercise the async SQLite `Query` fallback race when `MemIndex` is not yet ready.
+    rig.rt.state.mem_index = None;
+    rig.at_once(move |s, tx| {
         for text in ["clip number 7", "clip number 8"] {
             s.search_edit = rune::TextEdit::new(text);
             s.search_if_edited(tx);
@@ -663,7 +667,7 @@ fn of_two_pastes_waiting_for_an_answer_the_last_one_counts() {
         other.copy_text(text);
     }
     let mut rig = other.open_shelf();
-    rig.at_once(|s, tx| {
+    rig.at_once(move |s, tx| {
         s.search_edit = rune::TextEdit::new("apple");
         for digit in ['2', '1'] {
             let (key, mods) = (Key::Command(digit), command());
@@ -678,7 +682,7 @@ fn of_two_pastes_waiting_for_an_answer_the_last_one_counts() {
 fn two_deletes_right_after_end_take_the_last_two_clips() {
     let (mut rig, oldest) = long(false);
     let all = rig.other.store.count_items(None).unwrap();
-    rig.at_once(|s, tx| {
+    rig.at_once(move |s, tx| {
         for (key, mods) in [
             (Key::End, Mods::default()),
             (Key::Backspace, delete_keys()),

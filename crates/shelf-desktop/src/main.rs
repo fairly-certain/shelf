@@ -24,6 +24,7 @@ mod sync_bridge;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod time;
 mod timings;
 #[cfg(debug_assertions)]
 mod turns;

@@ -7,7 +7,7 @@ use rune_highlights::{Highlighter, Lang};
 use shelf_cli::content::{is_plain_text, plain_text_of};
 use shelf_core::Page;
 use shelf_protocol::{
-    ClipItem, CodeLanguage, ContentHash, ContentKind, FileMeta, ItemDetails, ItemId,
+    ClipItem, CodeLanguage, ContentHash, ContentKind, FileMeta, ItemDetails, ItemId, SourceContext,
 };
 
 use crate::away::Away;
@@ -194,6 +194,12 @@ pub(crate) struct CardItem {
     pub(crate) width: CardWidth,
     /// Set when some of its content is on another device.
     pub(crate) away: Option<Away>,
+    /// Local-only window/document/git/page context captured alongside this clip.
+    pub(crate) context: Option<SourceContext>,
+    /// Approximate total payload size in bytes (used to skip speculative prefetch on huge clips).
+    pub(crate) estimated_bytes: u64,
+    /// Last-updated timestamp in Unix milliseconds (`ClipItem::updated_at_ms`).
+    pub(crate) recency_ms: u64,
 }
 
 impl CardItem {
@@ -254,6 +260,9 @@ impl CardItem {
             }),
             width: card_width(item),
             away,
+            context: None,
+            estimated_bytes: item.representations.iter().map(|r| r.byte_size).sum(),
+            recency_ms: item.updated_at_ms,
         }
     }
 

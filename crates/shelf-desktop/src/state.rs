@@ -1,18 +1,23 @@
 //! What Shelf is showing and what each key, click, clip and answer does to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
-use std::sync::Arc;
+use std::rc::Rc;
+use std::sync::{Arc, RwLock};
 
 use rune::{
     AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
     OverlayPlacement, PopupAnchor, PopupMenuRequest, TextEdit, Tx, Waker,
 };
-use shelf_core::{AgentPolicy, Clock, SystemClock};
-use shelf_platform::{ClipboardBackend, ClipboardRepresentation, FakePlatform, PasteOutcome};
-use shelf_protocol::{ContentHash, ContentKind, FetchState, ItemId};
+use shelf_core::{AgentPolicy, Clock, QueryChip, SystemClock};
+use shelf_platform::{
+    CaretBounds, ClipboardBackend, ClipboardRepresentation, FakePlatform, PasteOutcome,
+};
+use shelf_protocol::{
+    ClipTrailSummary, CodeLanguage, ContentHash, ContentKind, FetchState, ItemId,
+};
 
-use shelf_store::SearchCursor;
+use shelf_store::{MemIndex, SearchCursor};
 use shelf_sync::PairingRequest;
 
 use crate::aim::{Act, Aim, Pointer, SEEN_MS, Seen};
@@ -21,22 +26,30 @@ use crate::capture::Capture;
 use crate::desktop::Desktop;
 use crate::list::{PAGE, ResultList, Slot};
 use crate::menu::{Action, CardMenu};
-use crate::model::{CardItem, CodeSpans, FilterTab, SharedSpans};
+use crate::model::{CardItem, CodeSpans, FilterTab, Row, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::press::Commands;
-use crate::theme::{Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
+use crate::theme::{
+    CARD_READING_WIDTH, CardWidth, Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT,
+};
+use crate::time::parse_query_with_offset;
 use crate::timings::{Timings, Wait};
 #[cfg(debug_assertions)]
 use crate::turns::Turns;
 use crate::worker::{
-    Content, Peer, Purpose, Reading, Search, ShelfWorker, Timer, WorkerCommand, WorkerEvent,
+    Content, MAX_PREFETCH_BYTES, Peer, Purpose, Reading, Search, ShelfWorker, Timer, WorkerCommand,
+    WorkerEvent,
 };
 
 /// Decoded thumbnails held at once, unless more than this are on screen.
 const MAX_THUMBS: usize = 32;
 /// Decoded app icons held at once, unless more than this are on screen.
 const MAX_ICONS: usize = 48;
+/// Bounded in-memory cache of rendered `CardItem`s for zero-hop UI-thread `MemIndex` search.
+const CARD_CACHE_CAP: usize = 256;
+/// Minimum interval between automatic background status refreshes on hotkey open (30 s).
+const STATUS_REFRESH_INTERVAL_MS: u64 = 30_000;
 /// Cards whose pictures stay ready while hidden, so the next open is complete on its first frame.
 const FIRST_SCREEN: usize = 14;
 /// Clips loaded at a time on the way to the last one. Other work gets its turn in between.
@@ -44,8 +57,8 @@ pub(crate) const SLICE: usize = 1_000;
 /// Cards that ⌘1 to ⌘9 paste.
 const NUMBERED: usize = 9;
 /// How often, and how many times, to look again for the app being pasted into.
-const PASTE_CHECK_MS: u64 = 20;
-const PASTE_CHECKS: u8 = 10;
+const PASTE_CHECK_MS: u64 = 4;
+const PASTE_CHECKS: u8 = 40;
 /// How long cards stay in view before anyone can be said to be looking at them.
 const LOOK_MS: u64 = 400;
 /// How long the keyboard may be away before another window has it for good. A system menu gives it
@@ -91,10 +104,57 @@ enum Paste {
     Loading { id: ItemId, plain_only: bool },
     /// On the clipboard, panel gone, waiting for the target app to have the keyboard.
     Leaving {
+        id: ItemId,
         target: Option<i32>,
         checks_left: u8,
+        deadline_ms: u64,
         may_press_keys: bool,
     },
+}
+
+/// Bounded LRU-ish cache of `Rc<CardItem>` reused across synchronous UI-thread `MemIndex` searches.
+#[derive(Debug, Default)]
+struct CardCache {
+    map: HashMap<ItemId, Rc<CardItem>>,
+    order: VecDeque<ItemId>,
+}
+
+impl CardCache {
+    fn get(&mut self, id: ItemId) -> Option<Rc<CardItem>> {
+        let card = self.map.get(&id).cloned()?;
+        if let Some(pos) = self.order.iter().position(|&k| k == id) {
+            self.order.remove(pos);
+            self.order.push_back(id);
+        }
+        Some(card)
+    }
+
+    fn insert(&mut self, card: Rc<CardItem>) {
+        let id = card.id;
+        if self.map.insert(id, card).is_some() {
+            if let Some(pos) = self.order.iter().position(|&k| k == id) {
+                self.order.remove(pos);
+            }
+        } else if self.map.len() > CARD_CACHE_CAP
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.map.remove(&oldest);
+        }
+        self.order.push_back(id);
+    }
+
+    fn remove(&mut self, id: ItemId) {
+        if self.map.remove(&id).is_some()
+            && let Some(pos) = self.order.iter().position(|&k| k == id)
+        {
+            self.order.remove(pos);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
 }
 
 /// The clipboard as it was when a copy was asked for.
@@ -167,6 +227,26 @@ pub(crate) struct ShelfState {
     pub(crate) preview_full_text: Option<String>,
     pub(crate) preview_spans: Option<SharedSpans>,
     pub(crate) preview_image: Option<Image>,
+    pub(crate) preview_trail: Option<ClipTrailSummary>,
+    pub(crate) preview_staleness: Option<String>,
+    /// Shared SIMD in-memory search index populated by `ShelfWorker` on startup.
+    pub(crate) mem_index: Option<Arc<RwLock<MemIndex>>>,
+    /// Exact total hits from the most recent `MemIndex` search.
+    pub(crate) match_count: Option<usize>,
+    pub(crate) match_oldest_ms: Option<u64>,
+    pub(crate) match_newest_ms: Option<u64>,
+    pub(crate) saved_count: usize,
+    pub(crate) top_apps: Vec<(String, usize)>,
+    pub(crate) top_sites: Vec<(String, usize)>,
+    pub(crate) top_langs: Vec<(CodeLanguage, usize)>,
+    pub(crate) top_devices: Vec<(String, usize)>,
+    pub(crate) day_histogram: Vec<(u32, u16)>,
+    pub(crate) highlight_terms: Vec<String>,
+    pub(crate) active_chips: Vec<QueryChip>,
+    /// Frontmost app name when Shelf opened (for the opt-in "In <App>" filter chip in Wave 3B).
+    pub(crate) invoked_app_name: Option<String>,
+    /// Focused text caret bounds captured on open (for Wave 3B's Caret Stack).
+    pub(crate) last_caret_bounds: Option<CaretBounds>,
     pub(crate) settings_open: bool,
     pub(crate) agent_policy: AgentPolicy,
     pub(crate) accessibility_granted: bool,
@@ -222,6 +302,23 @@ pub(crate) struct ShelfState {
     keyboard_waits: u64,
     /// How many more times to ask for it.
     keyboard_asks: u8,
+    /// Cached local UTC offset in seconds east of UTC (zero SQLite calls on UI thread).
+    local_utc_offset_secs: i64,
+    /// Bounded cache of `Rc<CardItem>` reused across synchronous UI-thread searches.
+    card_cache: CardCache,
+    /// Set when `StoreMutated` arrives while hidden so next `show_shelf()` refreshes.
+    dirty_while_hidden: bool,
+    /// Set when a mutation bumped recency or changed order while open, so `hide_shelf()` rebuilds
+    /// the clean newest-first order for the next open (without disturbing cards while visible).
+    order_changed: bool,
+    /// Timestamp of the last `WorkerCommand::RefreshStatus` request (throttled to 30 s on open).
+    last_status_refresh_ms: Option<u64>,
+    /// Single-slot speculative paste payload cache for the selected clip (`<= 4 MiB`).
+    prefetched: Option<(ItemId, Vec<Vec<ClipboardRepresentation>>)>,
+    /// Post-paste rewind/search/trim deferred until `press_paste()` finishes.
+    post_paste_cleanup: bool,
+    /// Next offset when paginating directly from `MemIndex`.
+    mem_next_offset: Option<usize>,
 }
 
 impl std::fmt::Debug for ShelfState {
@@ -261,6 +358,22 @@ impl ShelfState {
             preview_full_text: None,
             preview_spans: None,
             preview_image: None,
+            preview_trail: None,
+            preview_staleness: None,
+            mem_index: None,
+            match_count: None,
+            match_oldest_ms: None,
+            match_newest_ms: None,
+            saved_count: 0,
+            top_apps: Vec::new(),
+            top_sites: Vec::new(),
+            top_langs: Vec::new(),
+            top_devices: Vec::new(),
+            day_histogram: Vec::new(),
+            highlight_terms: Vec::new(),
+            active_chips: Vec::new(),
+            invoked_app_name: None,
+            last_caret_bounds: None,
             settings_open: false,
             agent_policy: AgentPolicy::default(),
             accessibility_granted: true,
@@ -301,6 +414,14 @@ impl ShelfState {
             closing: None,
             keyboard_waits: 0,
             keyboard_asks: 0,
+            local_utc_offset_secs: 0,
+            card_cache: CardCache::default(),
+            dirty_while_hidden: false,
+            order_changed: false,
+            last_status_refresh_ms: None,
+            prefetched: None,
+            post_paste_cleanup: false,
+            mem_next_offset: None,
         }
     }
 
@@ -387,18 +508,33 @@ impl ShelfState {
         if self.is_open() {
             self.search_if_edited(tx);
         }
-        let Some(events) = self.worker.as_ref().map(ShelfWorker::drain_events) else {
-            return false;
-        };
         let mut changed = false;
-        for ev in events {
-            changed |= self.on_event(ev, tx);
+        if let Some(events) = self.worker.as_ref().map(ShelfWorker::drain_events) {
+            for ev in events {
+                changed |= self.on_event(ev, tx);
+            }
+        }
+        if self.readings.seeking_end && self.mem_index.is_some() {
+            self.advance_mem_seek_end(tx);
+            changed = true;
         }
         changed
     }
 
     pub(crate) fn on_event(&mut self, ev: WorkerEvent, tx: &mut Tx) -> bool {
         match ev {
+            WorkerEvent::IndexReady(idx) => {
+                self.mem_index = Some(idx);
+                if self.shown.is_none() || self.dirty_while_hidden {
+                    self.start_search();
+                    return true;
+                }
+                false
+            }
+            WorkerEvent::UtcOffset(offset) => {
+                self.local_utc_offset_secs = offset;
+                false
+            }
             WorkerEvent::Results {
                 generation,
                 reading,
@@ -416,10 +552,39 @@ impl ShelfState {
                 true
             }
             WorkerEvent::Cards { cards, gone } => {
-                self.list.adopt_cards(cards);
+                let shared: Vec<Rc<CardItem>> = cards.into_iter().map(Rc::new).collect();
+                for card in &shared {
+                    self.card_cache.insert(Rc::clone(card));
+                }
+                for id in &gone {
+                    self.card_cache.remove(*id);
+                    if self.prefetched.as_ref().is_some_and(|(pid, _)| pid == id) {
+                        self.prefetched = None;
+                    }
+                }
+                self.list.adopt_shared_cards(shared);
                 self.list.drop_gone(&gone);
                 self.load_pictures();
+                self.maybe_prefetch_selected();
                 self.do_what_waited(tx);
+                true
+            }
+            WorkerEvent::PrefetchedContent { id, items } => {
+                if self.is_open() && self.list.selected() == Some(id) {
+                    self.prefetched = Some((id, items));
+                }
+                false
+            }
+            WorkerEvent::PreviewContextLoaded {
+                id,
+                trail,
+                staleness,
+            } => {
+                if self.list.selected() != Some(id) || !self.preview_open {
+                    return false;
+                }
+                self.preview_trail = Some(trail);
+                self.preview_staleness = staleness;
                 true
             }
             WorkerEvent::Pictures { thumbs, icons } => {
@@ -447,6 +612,17 @@ impl ShelfState {
                 true
             }
             WorkerEvent::StoreMutated => {
+                self.card_cache.clear();
+                self.prefetched = None;
+                if !self.is_open() {
+                    if self.mem_index.is_some() {
+                        self.start_search();
+                        return false;
+                    }
+                    self.dirty_while_hidden = true;
+                    return false;
+                }
+                self.order_changed = true;
                 self.refresh();
                 false
             }
@@ -460,6 +636,10 @@ impl ShelfState {
                 true
             }
             WorkerEvent::Gone(id) => {
+                self.card_cache.remove(id);
+                if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
+                    self.prefetched = None;
+                }
                 self.list.drop_gone(&[id]);
                 self.tell(Notice::Gone, tx);
                 true
@@ -581,6 +761,11 @@ impl ShelfState {
         let ringed = self.list.selected();
         match reading {
             Reading::New => {
+                for row in &rows {
+                    if let Some(card) = &row.card {
+                        self.card_cache.insert(Rc::new((**card).clone()));
+                    }
+                }
                 self.list.replace(rows, next);
                 self.readings.awaiting = false;
                 if self.shown != self.readings.searched {
@@ -625,6 +810,7 @@ impl ShelfState {
             self.seek_end(tx);
         }
         self.settle_window();
+        self.maybe_prefetch_selected();
         self.do_what_waited(tx);
         self.load_what_waits();
     }
@@ -701,6 +887,31 @@ impl ShelfState {
     }
 
     fn load_more(&mut self, how_many: usize) {
+        if let Some(offset) = self.mem_next_offset
+            && let Some(idx) = self.mem_index.clone()
+            && let Some(search) = self.readings.searched.clone()
+        {
+            if self.readings.loading_more || self.readings.refreshing || self.readings.awaiting {
+                return;
+            }
+            let parsed = self.parse_local_search(&search);
+            let res = idx
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .search(&parsed, None, how_many, offset);
+            let (rows, cached, missing) = self.build_mem_rows(&res.ids, how_many == PAGE);
+            self.list.append(rows, None);
+            if !cached.is_empty() {
+                self.list.adopt_shared_cards(cached);
+            }
+            let next_off = offset + res.ids.len();
+            self.mem_next_offset =
+                (!res.ids.is_empty() && next_off < res.total_matches).then_some(next_off);
+            if !missing.is_empty() {
+                self.send(WorkerCommand::LoadCards { ids: missing });
+            }
+            return;
+        }
         let r = &mut self.readings;
         let from = self.list.next_page();
         if from.is_none() || r.loading_more || r.refreshing || r.awaiting {
@@ -729,6 +940,56 @@ impl ShelfState {
         }
     }
 
+    fn parse_local_search(&self, search: &Search) -> shelf_core::ParsedQuery {
+        let mut parsed = parse_query_with_offset(
+            &search.text,
+            self.clock.now_unix_ms(),
+            self.local_utc_offset_secs,
+        );
+        if search.filter == FilterTab::Saved {
+            parsed.saved_only = true;
+        } else if parsed.kind.is_none() {
+            parsed.kind = search.filter.content_kind();
+        }
+        parsed
+    }
+
+    fn build_mem_rows(
+        &mut self,
+        ids: &[ItemId],
+        load_cards: bool,
+    ) -> (Vec<Row>, Vec<Rc<CardItem>>, Vec<ItemId>) {
+        let default_width = CardWidth {
+            points: CARD_READING_WIDTH,
+            grows: true,
+        };
+        let mut rows = Vec::with_capacity(ids.len());
+        let mut cached = Vec::new();
+        let mut missing = Vec::new();
+        for &id in ids {
+            if let Some(card) = self.card_cache.get(id) {
+                rows.push(Row {
+                    id,
+                    recency_ms: card.recency_ms,
+                    width: card.width,
+                    card: None,
+                });
+                cached.push(card);
+            } else {
+                rows.push(Row {
+                    id,
+                    recency_ms: id.timestamp_ms(),
+                    width: default_width,
+                    card: None,
+                });
+                if load_cards {
+                    missing.push(id);
+                }
+            }
+        }
+        (rows, cached, missing)
+    }
+
     /// Starts a search from the top. What waited for an earlier one is dropped.
     pub(crate) fn start_search(&mut self) {
         self.chose = false;
@@ -738,12 +999,69 @@ impl ShelfState {
 
     fn search(&mut self) {
         let search = self.current_search();
+        if let Some(idx) = self.mem_index.clone() {
+            let parsed = self.parse_local_search(&search);
+            let res = idx
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .search(&parsed, None, PAGE, 0);
+            self.match_count = Some(res.total_matches);
+            self.match_oldest_ms = res.oldest_ms;
+            self.match_newest_ms = res.newest_ms;
+            self.saved_count = res.saved_count;
+            self.top_apps = res.top_apps;
+            self.top_sites = res.top_sites;
+            self.top_langs = res.top_langs;
+            self.top_devices = res.top_devices;
+            self.day_histogram = res.day_histogram;
+            self.highlight_terms = parsed.highlight_terms();
+            self.active_chips = parsed.chips;
+            if search.text.is_empty() && search.filter == FilterTab::All {
+                self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
+            }
+            let (rows, cached, missing) = self.build_mem_rows(&res.ids, true);
+            let ringed = self.list.selected();
+            self.now_ms = self.clock.now_unix_ms();
+            self.list.replace(rows, None);
+            if !cached.is_empty() {
+                self.list.adopt_shared_cards(cached);
+            }
+            self.mem_next_offset = (res.total_matches > res.ids.len()).then_some(res.ids.len());
+            self.readings = Readings {
+                generation: self.readings.generation + 1,
+                awaiting: false,
+                searched: Some(search.clone()),
+                ..Readings::default()
+            };
+            self.shown = Some(search);
+            self.dirty_while_hidden = false;
+            self.show_numbers(self.numbers_shown());
+            if !self.chose {
+                self.list.select_first();
+                self.on_screen = 0..self.on_screen.len();
+            }
+            if self.list.selected() != ringed {
+                self.reset_preview_payload();
+            }
+            if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
+                self.send(WorkerCommand::LoadFullPreview { id });
+            }
+            if !missing.is_empty() {
+                self.send(WorkerCommand::LoadCards { ids: missing });
+            }
+            self.settle_window();
+            self.maybe_prefetch_selected();
+            self.load_what_waits();
+            return;
+        }
+        self.mem_next_offset = None;
         self.readings = Readings {
             generation: self.readings.generation + 1,
             awaiting: self.worker.is_some(),
             searched: Some(search.clone()),
             ..Readings::default()
         };
+        self.dirty_while_hidden = false;
         self.send(WorkerCommand::Query {
             generation: self.readings.generation,
             search,
@@ -758,7 +1076,11 @@ impl ShelfState {
     /// the list simply starts over.
     fn refresh(&mut self) {
         if !self.is_open() {
-            self.start_search();
+            if self.mem_index.is_some() {
+                self.start_search();
+            } else {
+                self.dirty_while_hidden = true;
+            }
             return;
         }
         if self.readings.awaiting || self.readings.refreshing || self.readings.loading_more {
@@ -769,6 +1091,7 @@ impl ShelfState {
     }
 
     fn change(&mut self, cmd: WorkerCommand) {
+        self.order_changed = true;
         self.send(cmd);
         self.read_afresh();
     }
@@ -869,15 +1192,38 @@ impl ShelfState {
 
     /// Loads the next part of the way to the last clip, or selects it once it is there.
     fn seek_end(&mut self, tx: &mut Tx) {
-        self.readings.seeking_end = self.list.next_page().is_some();
+        self.readings.seeking_end =
+            self.list.next_page().is_some() || self.mem_next_offset.is_some();
         if self.readings.seeking_end {
-            self.load_more(SLICE);
+            // For `MemIndex`, yield across turns so copies and `Home` get their turn between slices.
+            if self.mem_index.is_none() {
+                self.load_more(SLICE);
+            }
         } else if self
             .list
             .select_index(self.list.len().saturating_sub(1))
             .is_some()
         {
             self.show_selected(tx);
+        }
+    }
+
+    fn advance_mem_seek_end(&mut self, tx: &mut Tx) {
+        if self.mem_next_offset.is_some() {
+            self.load_more(SLICE);
+        }
+        if self.mem_next_offset.is_none() {
+            self.readings.seeking_end = false;
+            if self
+                .list
+                .select_index(self.list.len().saturating_sub(1))
+                .is_some()
+            {
+                self.show_selected(tx);
+            }
+            self.settle_window();
+            self.do_what_waited(tx);
+            self.load_what_waits();
         }
     }
 
@@ -902,10 +1248,32 @@ impl ShelfState {
         self.reset_preview_payload();
         if let Some(id) = self.list.selected() {
             tx.scroll_into_view_in("strip", id.to_string());
+            self.maybe_prefetch_selected();
             if self.preview_open {
                 self.send(WorkerCommand::LoadFullPreview { id });
             }
         }
+    }
+
+    fn maybe_prefetch_selected(&mut self) {
+        if !self.is_open() {
+            return;
+        }
+        let Some(id) = self.list.selected() else {
+            return;
+        };
+        if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
+            return;
+        }
+        if !matches!(self.whereabouts(id), Whereabouts::Here) {
+            return;
+        }
+        if let Some(card) = self.list.card(id)
+            && card.estimated_bytes > MAX_PREFETCH_BYTES
+        {
+            return;
+        }
+        self.send(WorkerCommand::PrefetchContent { id });
     }
 
     /// A click selects a card, and a click on the selected one pastes it.
@@ -1065,8 +1433,16 @@ impl ShelfState {
         }
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         self.dismiss_notice(tx);
-        self.paste = loading;
         self.timings.start(Wait::Paste);
+        // Zero-hop fast path: paste straight from the single-slot speculative RAM prefetch cache.
+        if !plain_only
+            && self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id)
+            && let Some((_, items)) = self.prefetched.take()
+        {
+            self.apply_paste_content(id, Ok(items), tx);
+            return;
+        }
+        self.paste = loading;
         self.send(WorkerCommand::LoadContent {
             id,
             plain_only,
@@ -1093,25 +1469,39 @@ impl ShelfState {
             return;
         }
         self.paste = None;
-        let put = self
-            .unpack(content)
-            .and_then(|items| match self.desktop.write_items(&items) {
-                true => Ok(()),
-                false => Err(WhyNot::Refused),
-            });
+        let put = self.unpack(content);
+        self.apply_paste_content(id, put, tx);
+    }
+
+    fn apply_paste_content(
+        &mut self,
+        id: ItemId,
+        put: Result<Vec<Vec<ClipboardRepresentation>>, WhyNot>,
+        tx: &mut Tx,
+    ) {
+        let put = put.and_then(|items| match self.desktop.write_items(&items) {
+            true => Ok(()),
+            false => Err(WhyNot::Refused),
+        });
         if let Err(why) = put {
             return self.say(Notice::NotDone(Purpose::Paste, why));
         }
         let target = self.previous_app_pid;
-        self.hide_shelf(tx);
+        // Defer rewind/search/trim until after `press_paste()` runs to avoid SQLite contention.
+        self.hide_panel(tx, true);
         if let Some(pid) = target
             && self.desktop.front_pid() != Some(pid)
         {
             self.desktop.activate(pid);
         }
         self.paste = Some(Paste::Leaving {
+            id,
             target,
             checks_left: PASTE_CHECKS,
+            deadline_ms: self
+                .clock
+                .now_unix_ms()
+                .saturating_add(u64::from(PASTE_CHECKS) * PASTE_CHECK_MS),
             may_press_keys: self.desktop.may_press_keys(),
         });
         self.finish_paste(false, tx);
@@ -1123,8 +1513,10 @@ impl ShelfState {
     /// screen yet then, so keys would land in Shelf unless it has already lost focus.
     fn finish_paste(&mut self, waited: bool, tx: &mut Tx) {
         let Some(Paste::Leaving {
+            id,
             target,
             checks_left,
+            deadline_ms,
             may_press_keys,
         }) = self.paste
         else {
@@ -1145,8 +1537,12 @@ impl ShelfState {
                 None
             };
             match outcome {
-                Some(PasteOutcome::Pasted) => self.timings.end(Wait::Paste),
+                Some(PasteOutcome::Pasted) => {
+                    self.timings.end(Wait::Paste);
+                    self.record_paste(id, target);
+                }
                 Some(PasteOutcome::PastedDuringSecureInput) => {
+                    self.record_paste(id, target);
                     self.tell(Notice::SecureInput, tx);
                 }
                 // The Linux backend has already said this with a desktop notification.
@@ -1155,17 +1551,34 @@ impl ShelfState {
                     self.tell(Notice::MayNotPressKeys, tx);
                 }
             }
-        } else if checks_left == 0 {
+            self.run_post_paste_cleanup(tx);
+        } else if checks_left == 0 || self.clock.now_unix_ms() >= deadline_ms {
             self.paste = None;
             self.tell(Notice::PasteYourself, tx);
+            self.run_post_paste_cleanup(tx);
         } else {
             self.paste = Some(Paste::Leaving {
+                id,
                 target,
                 checks_left: checks_left - 1,
+                deadline_ms,
                 may_press_keys,
             });
             self.start_timer(Timer::PasteCheck, PASTE_CHECK_MS);
         }
+    }
+
+    fn record_paste(&self, id: ItemId, target: Option<i32>) {
+        let (app_bundle_id, app_name) =
+            match target.and_then(|pid| self.desktop.app_identity_for_pid(pid)) {
+                Some((bundle, name)) => (bundle, Some(name)),
+                None => (None, self.invoked_app_name.clone()),
+            };
+        self.send(WorkerCommand::RecordPaste {
+            id,
+            app_bundle_id,
+            app_name,
+        });
     }
 
     fn is_off_screen(&self) -> bool {
@@ -1229,6 +1642,7 @@ impl ShelfState {
             });
         match put {
             Ok(()) => {
+                self.order_changed = true;
                 self.send(WorkerCommand::Copied { id });
                 self.tell(Notice::Copied, tx);
             }
@@ -1446,6 +1860,7 @@ impl ShelfState {
     // Keeping and deleting.
 
     fn set_saved(&mut self, id: ItemId, saved: bool) {
+        self.card_cache.remove(id);
         self.list.edit_card(id, |card| card.is_saved = saved);
         self.list.hold(id);
         self.change(WorkerCommand::ToggleSaved { id, saved });
@@ -1453,6 +1868,10 @@ impl ShelfState {
 
     /// Takes a clip away, with ten seconds to change your mind.
     pub(crate) fn delete(&mut self, id: ItemId, tx: &mut Tx) {
+        self.card_cache.remove(id);
+        if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
+            self.prefetched = None;
+        }
         // Pressed just before, when this clip had the ring.
         let ringed = Some(id);
         let sooner = |w: &mut (Act, Aim)| w.1 == Aim::Newest { ringed };
@@ -1726,8 +2145,17 @@ impl ShelfState {
             "show_shelf (has_token={})",
             activation_token.as_deref().is_some_and(|t| !t.is_empty())
         ));
+        if self.post_paste_cleanup {
+            self.run_post_paste_cleanup(tx);
+        }
         self.timings.start(Wait::Open);
         self.previous_app_pid = self.desktop.front_pid();
+        self.invoked_app_name = self
+            .previous_app_pid
+            .and_then(|pid| self.desktop.app_identity_for_pid(pid).map(|(_, name)| name));
+        self.last_caret_bounds = self
+            .previous_app_pid
+            .and_then(|pid| self.desktop.focused_caret_bounds(pid));
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
         self.panel = Panel::Waiting;
@@ -1757,13 +2185,29 @@ impl ShelfState {
         let sees_keys = self.desktop.watch_keys(true);
         self.commands.watch(sees_keys);
         tx.focus("search-input", false);
-        self.start_search();
-        self.send(WorkerCommand::RefreshStatus);
+        // Zero-work open: skip redundant search when the list is already warm and clean.
+        if self.shown.is_none() || self.dirty_while_hidden {
+            self.start_search();
+        } else {
+            self.look_again();
+            self.maybe_prefetch_selected();
+        }
+        let should_refresh_status = self
+            .last_status_refresh_ms
+            .is_none_or(|at| now_ms.saturating_sub(at) >= STATUS_REFRESH_INTERVAL_MS);
+        if should_refresh_status {
+            self.last_status_refresh_ms = Some(now_ms);
+            self.send(WorkerCommand::RefreshStatus);
+        }
     }
 
     /// Hides the panel (never calling `[NSApp hide:]` so `.accessory()` + `nonactivating_panel` can
     /// always reveal cleanly) and gets the next open ready.
     pub(crate) fn hide_shelf(&mut self, tx: &mut Tx) {
+        self.hide_panel(tx, false);
+    }
+
+    fn hide_panel(&mut self, tx: &mut Tx, defer_cleanup: bool) {
         trace_lifecycle("hide_shelf");
         self.panel = match self.panel {
             Panel::Open => Panel::Closing,
@@ -1779,6 +2223,7 @@ impl ShelfState {
         }
         self.paste = None;
         self.paste_on_arrival = None;
+        self.prefetched = None;
         // What was so then may not be when it is next asked for.
         self.fetches.retain(|_, state| !has_failed(state));
         self.close_preview();
@@ -1787,12 +2232,33 @@ impl ShelfState {
         if let Some(ref handle) = self.app_handle {
             handle.hide();
         }
+        if defer_cleanup {
+            self.post_paste_cleanup = true;
+            return;
+        }
+        self.reset_and_cleanup(tx);
+    }
+
+    fn run_post_paste_cleanup(&mut self, tx: &mut Tx) {
+        if !self.post_paste_cleanup {
+            return;
+        }
+        self.post_paste_cleanup = false;
+        self.reset_and_cleanup(tx);
+    }
+
+    fn reset_and_cleanup(&mut self, tx: &mut Tx) {
+        let had_query = !self.search_edit.text.is_empty() || self.active_filter != FilterTab::All;
+        let needs_reset = had_query || self.dirty_while_hidden || self.order_changed;
+        self.order_changed = false;
         self.search_edit = TextEdit::new("");
         self.active_filter = FilterTab::All;
         self.list.rewind();
         self.on_screen = 0..self.on_screen.len();
         tx.scroll_to_instant("strip", 0.0, 0.0);
-        self.start_search();
+        if needs_reset {
+            self.start_search();
+        }
         self.trim_memory(false);
     }
 
@@ -1879,12 +2345,15 @@ impl ShelfState {
         self.preview_full_text = None;
         self.preview_spans = None;
         self.preview_image = None;
+        self.preview_trail = None;
+        self.preview_staleness = None;
     }
 
     pub(crate) fn toggle_settings(&mut self, tx: &mut Tx) {
         self.settings_open = !self.settings_open;
         self.close_preview();
         if self.settings_open {
+            self.last_status_refresh_ms = Some(self.clock.now_unix_ms());
             self.send(WorkerCommand::RefreshStatus);
             tx.focus("open-at-login", false);
         } else {

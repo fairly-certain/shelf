@@ -1,9 +1,11 @@
 //! The few things Shelf asks of the operating system from the main thread, behind one seam so
 //! headless runs and tests use [`FakePlatform`] and never touch the real clipboard or keyboard.
 
+use std::cell::RefCell;
+
 use shelf_platform::{
-    ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, FakePlatform, KeyMove,
-    KeyWatchBackend, PasteInjectorBackend, PasteOutcome,
+    ActiveAppBackend, CaretBounds, ClipboardBackend, ClipboardRepresentation, FakePlatform,
+    KeyMove, KeyWatchBackend, PasteInjectorBackend, PasteOutcome,
 };
 
 pub(crate) struct Desktop {
@@ -12,6 +14,8 @@ pub(crate) struct Desktop {
     keys: Box<dyn PasteInjectorBackend>,
     /// Only where a shortcut is a command that the desktop runs.
     key_watch: Option<Box<dyn KeyWatchBackend>>,
+    /// Cached `(pid, bundle_id, name)` so repeated opens from the same app skip icon loading.
+    last_app: RefCell<Option<(i32, Option<String>, String)>>,
     /// Whether no answer about the front app means Shelf itself is in front. On Linux it means
     /// nobody can tell: Wayland does not say.
     pub(crate) knows_front_app: bool,
@@ -32,6 +36,7 @@ impl Desktop {
             apps: Box::new(shelf_platform::MacWorkspace),
             keys: Box::new(shelf_platform::MacPasteInjector),
             key_watch: None,
+            last_app: RefCell::new(None),
             knows_front_app: true,
         };
         (desktop, Box::new(shelf_platform::MacClipboard::general()))
@@ -45,6 +50,7 @@ impl Desktop {
             apps: Box::new(shelf_platform::LinuxWorkspace),
             keys: Box::new(shelf_platform::LinuxPasteInjector),
             key_watch: Some(Box::new(shelf_platform::linux::LinuxKeyWatch)),
+            last_app: RefCell::new(None),
             knows_front_app: false,
         };
         (desktop, Box::new(clipboard))
@@ -62,6 +68,7 @@ impl Desktop {
             apps: Box::new(platform.clone()),
             keys: Box::new(platform.clone()),
             key_watch: None,
+            last_app: RefCell::new(None),
             knows_front_app: true,
         }
     }
@@ -113,6 +120,31 @@ impl Desktop {
         self.apps
             .frontmost_pid()
             .filter(|pid| *pid > 0 && *pid != me)
+    }
+
+    /// Cached `(bundle_id, name)` for `pid`, skipping repeated icon extraction on macOS.
+    pub(crate) fn app_identity_for_pid(&self, pid: i32) -> Option<(Option<String>, String)> {
+        if let Some((cached_pid, bundle_id, name)) = self.last_app.borrow().as_ref()
+            && *cached_pid == pid
+        {
+            return Some((bundle_id.clone(), name.clone()));
+        }
+        let app = self.apps.frontmost_app().filter(|a| a.pid == pid)?;
+        let bundle = (!app.bundle_id.is_empty()).then_some(app.bundle_id);
+        *self.last_app.borrow_mut() = Some((pid, bundle.clone(), app.name.clone()));
+        Some((bundle, app.name))
+    }
+
+    /// Name of the frontmost non-Shelf app, cached by PID so repeated opens avoid icon decoding.
+    #[allow(dead_code)]
+    pub(crate) fn front_app_name(&self) -> Option<String> {
+        let pid = self.front_pid()?;
+        self.app_identity_for_pid(pid).map(|(_, name)| name)
+    }
+
+    /// Screen-space bounds of the focused text caret (or fallback element/window) in `pid`.
+    pub(crate) fn focused_caret_bounds(&self, pid: i32) -> Option<CaretBounds> {
+        self.apps.focused_caret_bounds(pid)
     }
 
     pub(crate) fn activate(&self, pid: i32) {
