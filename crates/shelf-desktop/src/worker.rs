@@ -191,8 +191,8 @@ pub(crate) enum WorkerCommand {
     SiteAnswered { site: String, answer: Answer },
     /// Whether to show and ask for the icons of sites.
     ShowSiteIcons(bool),
-    /// Persist the active layout mode (`strip`, `stack`, or `river`).
-    SetViewMode(ViewMode),
+    /// Persist the active layout mode (`strip`, `stack`, or `river`) with a monotonic generation.
+    SetViewMode { mode: ViewMode, generation: u64 },
     /// Work out the address that leads back to the page `id` was copied from.
     LoadPage { id: ItemId },
     /// Ingest a raw clipboard snapshot.
@@ -411,6 +411,7 @@ pub(crate) enum WorkerEvent {
         sync_active: bool,
         show_site_icons: bool,
         view_mode: ViewMode,
+        view_mode_gen: u64,
         pairing: Vec<PairingRequest>,
         agent_reads_1h: u64,
         active_waiters: Vec<ActiveWaiter>,
@@ -615,6 +616,7 @@ struct Worker {
     site_icons: SiteIcons,
     show_site_icons: bool,
     view_mode: ViewMode,
+    view_mode_gen: u64,
     highlighter: Highlighter,
     /// When each is due and how long that was from when it was set.
     timers: Vec<(u64, u64, Timer)>,
@@ -769,6 +771,7 @@ impl Worker {
                     ViewMode::default()
                 }
             },
+            view_mode_gen: 0,
             site_icons,
             store,
             mem_index,
@@ -1093,7 +1096,11 @@ impl Worker {
                     }
                 }
             }
-            WorkerCommand::SetViewMode(mode) => {
+            WorkerCommand::SetViewMode { mode, generation } => {
+                if generation < self.view_mode_gen {
+                    return;
+                }
+                self.view_mode_gen = generation;
                 match self.store.set_setting(SETTING_VIEW_MODE, &mode.as_str()) {
                     Ok(()) => self.view_mode = mode,
                     Err(err) => {
@@ -2597,6 +2604,7 @@ impl Worker {
             sync_active: self.sync.is_some(),
             show_site_icons: self.show_site_icons,
             view_mode: self.view_mode,
+            view_mode_gen: self.view_mode_gen,
             pairing: pending_pairings(&self.store, &self.data_dir).unwrap_or_default(),
             agent_reads_1h,
             active_waiters,

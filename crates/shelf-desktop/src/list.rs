@@ -48,11 +48,13 @@ impl Slot {
 
     /// Takes `card` unless it is what the slot already shows. Returns whether anything changed.
     fn adopt(&mut self, card: CardItem) -> bool {
+        let mut recency_changed = false;
         if self.recency_ms == 0 || card.recency_ms > self.recency_ms {
             self.recency_ms = card.recency_ms;
+            recency_changed = true;
         }
         if self.card.as_deref() == Some(&card) {
-            return false;
+            return recency_changed;
         }
         self.width = card.width;
         self.spans = card.code.as_ref().map(CodeSpans::share);
@@ -62,15 +64,17 @@ impl Slot {
 
     /// Takes a shared `Rc<CardItem>` without cloning when reusing from an in-memory cache.
     fn adopt_rc(&mut self, card: Rc<CardItem>) -> bool {
+        let mut recency_changed = false;
         if self.recency_ms == 0 || card.recency_ms > self.recency_ms {
             self.recency_ms = card.recency_ms;
+            recency_changed = true;
         }
         if self
             .card
             .as_ref()
             .is_some_and(|cur| Rc::ptr_eq(cur, &card) || cur == &card)
         {
-            return false;
+            return recency_changed;
         }
         self.width = card.width;
         self.spans = card.code.as_ref().map(CodeSpans::share);

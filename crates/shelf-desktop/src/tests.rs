@@ -3449,6 +3449,42 @@ fn stack_placement_rect_handles_caret_edges_and_tiny_display() {
             STACK_HEIGHT
         )
     );
+
+    // Caret with NaN or off-monitor coordinates falls back to bottom-centre instead of slamming
+    // onto the wrong monitor edge or propagating NaN.
+    let nan_caret = CaretBounds {
+        x: f32::NAN,
+        y: 100.0,
+        width: 2.0,
+        height: 18.0,
+        source: CaretSource::SelectedRange,
+    };
+    assert_eq!(
+        stack_placement_rect(work, Some(nan_caret)),
+        stack_placement_rect(work, None)
+    );
+    let other_monitor = CaretBounds {
+        x: 2400.0,
+        y: 120.0,
+        width: 2.0,
+        height: 18.0,
+        source: CaretSource::SelectedRange,
+    };
+    assert_eq!(
+        stack_placement_rect(work, Some(other_monitor)),
+        stack_placement_rect(work, None)
+    );
+
+    // Degenerate zero/negative work area stays finite and >= 1 px.
+    let degenerate = ShelfBounds {
+        x: 0.0,
+        y: 0.0,
+        width: 0.0,
+        height: -10.0,
+        scale_factor: 1.0,
+    };
+    let (dx, dy, dw, dh) = stack_placement_rect(degenerate, None);
+    assert!(dx.is_finite() && dy.is_finite() && dw >= 1.0 && dh >= 1.0);
 }
 
 #[test]
@@ -3461,6 +3497,27 @@ fn view_mode_persists_across_relaunch() {
     rig.settle();
     let saved: Option<String> = rig.other.store.get_setting("ui.view_mode").unwrap();
     assert_eq!(saved.as_deref(), Some("river"));
+
+    // A stale StatusUpdated carrying generation 0 must not clobber a newer local view_mode toggle.
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::StatusUpdated {
+                agent_policy: s.agent_policy.clone(),
+                accessibility_granted: s.accessibility_granted,
+                login_item_enabled: s.login_item_enabled,
+                peers: Vec::new(),
+                sync_active: false,
+                show_site_icons: s.show_site_icons,
+                view_mode: ViewMode::Strip,
+                view_mode_gen: 0,
+                pairing: Vec::new(),
+                agent_reads_1h: 0,
+                active_waiters: Vec::new(),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.rt.state.view_mode, ViewMode::River);
 
     // Simulate relaunch against the same SQLite store.
     let mut relaunched = rig.other.open_shelf();

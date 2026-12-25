@@ -546,6 +546,24 @@ fn wait_tool_result(payload: &Value) -> Value {
     })
 }
 
+fn truncate_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
+    let mut used = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let escaped_len = match ch {
+            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0C' => 2,
+            c if (c as u32) < 0x20 => 6,
+            c => c.len_utf8(),
+        };
+        if used + escaped_len > max_json_bytes {
+            break;
+        }
+        used += escaped_len;
+        end = idx + ch.len_utf8();
+    }
+    &text[..end]
+}
+
 fn file_uri(path: &str) -> String {
     let mut uri = String::from("file://");
     for byte in path.as_bytes() {
@@ -563,7 +581,7 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
     match done {
         Ok(reply) if cmd_name == "wait" => wait_tool_result(&reply.json),
         Ok(reply) if cmd_name == "get" && reply.json["spilled"].as_bool() == Some(true) => {
-            const SPILLED_MCP_PREVIEW_BYTES: usize = 256;
+            const SPILLED_MCP_PREVIEW_JSON_BYTES: usize = 180;
             let path = reply.json["path"].as_str().unwrap_or_default();
             let mime = reply.json["mime"]
                 .as_str()
@@ -575,7 +593,12 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
                 .and_then(|n| n.to_str())
                 .unwrap_or("clip");
             let uri = file_uri(path);
-            let mut header = format!("spilled {short_id} {bytes} B {mime} (see resource_link)");
+            // `reply.text` already holds compact provenance (`id`, `kind`, `age`, `actor`,
+            // attestation, `freshness`, and short sha256 prefix) with no duplicated file path.
+            let mut header = reply.text.trim_end().to_owned();
+            if header.is_empty() {
+                header = format!("spilled {short_id} {bytes} B {mime}");
+            }
             if let Some(warnings) = reply.json["warnings"].as_array() {
                 for warning in warnings.iter().filter_map(Value::as_str) {
                     header.push('\n');
@@ -591,22 +614,21 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
                     "mimeType": mime
                 }),
             ];
-            // Keep any short head preview in its own separate block (untrusted-data separation).
+            // Keep any short head preview in its own separate block (untrusted-data separation),
+            // capped by JSON-escaped byte length so escape-heavy text cannot blow the budget.
             if let Some(preview) = reply.body.as_deref()
                 && !preview.is_empty()
             {
-                let mut end = preview.len().min(SPILLED_MCP_PREVIEW_BYTES);
-                while !preview.is_char_boundary(end) {
-                    end -= 1;
-                }
-                if end > 0 {
-                    content.push(block(&preview[..end]));
+                let clipped = truncate_for_json_budget(preview, SPILLED_MCP_PREVIEW_JSON_BYTES);
+                if !clipped.is_empty() {
+                    content.push(block(clipped));
                 }
             }
             let structured = json!({
                 "id": reply.json["item"]["id"],
                 "short_id": reply.json["item"]["short_id"],
                 "spilled": true,
+                "truncated": true,
                 "path": path,
                 "bytes": bytes,
                 "sha256": reply.json["sha256"],
@@ -841,7 +863,15 @@ mod tests {
         let got_bytes = serde_json::to_string(&got_big[0]).unwrap().len();
         assert_eq!(got_big[0]["result"]["isError"], false);
         assert_eq!(got_big[0]["result"]["structuredContent"]["spilled"], true);
+        assert_eq!(got_big[0]["result"]["structuredContent"]["truncated"], true);
         let blocks = got_big[0]["result"]["content"].as_array().unwrap();
+        assert!(
+            blocks[0]["text"]
+                .as_str()
+                .is_some_and(|h| h.contains("actor=codex") && h.contains("spilled=")),
+            "spilled header should keep provenance summary: {}",
+            blocks[0]
+        );
         assert!(
             blocks.iter().any(|b| b["type"] == "resource_link"),
             "missing resource_link block: {}",
@@ -854,6 +884,21 @@ mod tests {
         assert!(
             got_bytes <= 1_050,
             "spilled 41 KiB shelf_get leaked too much inline: {got_bytes} bytes"
+        );
+
+        // Escape-heavy 41 KiB clip must stay bounded too (JSON-escaped preview budget).
+        let escape_heavy = "\"\\\x1b\n".repeat(10_500);
+        let put_esc = talk(
+            &mut ops,
+            &[call("shelf_put", &json!({"text": escape_heavy}))],
+        );
+        let esc_id = text(&put_esc[0]).to_owned();
+        let got_esc = talk(&mut ops, &[call("shelf_get", &json!({"id": esc_id}))]);
+        let esc_bytes = serde_json::to_string(&got_esc[0]).unwrap().len();
+        assert_eq!(got_esc[0]["result"]["isError"], false);
+        assert!(
+            esc_bytes <= 1_050,
+            "escape-heavy spilled shelf_get blew inline budget: {esc_bytes} bytes"
         );
     }
 

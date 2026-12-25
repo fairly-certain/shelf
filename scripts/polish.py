@@ -421,9 +421,11 @@ def draw_scene(binary: pathlib.Path, scene: str, out: pathlib.Path) -> list[dict
     states = []
     drawn = Drawn(binary, scene, out)
     try:
-        height = drawn.tree()["viewport"][1]
+        viewport = drawn.tree()["viewport"]
+        initial_width, height = int(round(viewport[0])), viewport[1]
+        widths = (initial_width,) if initial_width < min(WIDTHS) else WIDTHS
         for theme in THEMES:
-            for width in WIDTHS:
+            for width in widths:
                 trees = {}
                 for scale, name in zip(SCALES, ("normal", "larger", "largest")):
                     drawn.ask("window.resize", width=width, height=height)

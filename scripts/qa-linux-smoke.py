@@ -149,9 +149,11 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
             tool_names = [t.get("name") for t in tools if isinstance(t, dict)]
         expected_tools = ["shelf_find", "shelf_get", "shelf_put", "shelf_wait", "shelf_copy"]
         tool_count = len(tool_names)
+        mcp_find_result = mcp_responses[2].get("result") or {} if len(mcp_responses) >= 3 else {}
         mcp_find_ok = (
             len(mcp_responses) >= 3
-            and (mcp_responses[2].get("result") or {}).get("isError") is False
+            and mcp_find_result.get("isError") is False
+            and (mcp_find_result.get("structuredContent") or {}).get("count") == 1
         )
 
         # 4. Run 1-tick headless watch smoke test.
@@ -178,7 +180,7 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
             marker = "shelf-linux-xvfb-roundtrip-ok"
             script = (
                 f"printf %s {marker!r} | {str(cli_bin)!r} --data-dir {str(live_dir)!r} "
-                f"--agent linux-xvfb put --copy >/dev/null && "
+                f"--agent linux-xvfb put --stdin --copy >/dev/null && "
                 f"OUT=$(xclip -selection clipboard -o -t text/plain) && "
                 f"test \"$OUT\" = {marker!r} && "
                 f"printf %s 'external-x11-clip' | xclip -selection clipboard -i -t text/plain && "

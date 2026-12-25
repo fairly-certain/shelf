@@ -72,6 +72,7 @@ pub(crate) const SCENES: &[Scene] = &[
     ("river", |s| *s = scene_river()),
     ("river-provenance", |s| *s = scene_river_provenance()),
     ("object-shadow", |s| *s = scene_object_shadow()),
+    ("active-waiter", |s| *s = scene_active_waiter()),
     ("hidden-chars", |s| *s = scene_hidden_chars()),
 ];
 
@@ -369,7 +370,7 @@ fn scene_river_provenance() -> ShelfState {
     state
 }
 
-/// Strip with active `object_shadow_row` in preview and `active_waiter_line` in the scope bar.
+/// Strip with preview open showing the `object_shadow_row` provenance cue.
 #[must_use]
 fn scene_object_shadow() -> ShelfState {
     let mut state = scene_default();
@@ -382,6 +383,13 @@ fn scene_object_shadow() -> ShelfState {
         card.attestation_label = Some("observed on this machine".to_owned());
     });
     state.preview_open = true;
+    state
+}
+
+/// Strip with `active_waiter_line` rendered in the scope bar (preview closed so the bar is visible).
+#[must_use]
+fn scene_active_waiter() -> ShelfState {
+    let mut state = scene_default();
     state.active_waiters.push(shelf_cli::ipc::ActiveWaiter {
         id: 1,
         agent: Some("Codex".to_owned()),

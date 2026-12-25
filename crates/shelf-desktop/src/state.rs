@@ -778,6 +778,9 @@ pub(crate) struct ShelfState {
     pub(crate) last_caret_bounds: Option<CaretBounds>,
     /// Active layout mode (`Strip`, `Stack`, or `River`), cycled with `⌘\`.
     pub(crate) view_mode: ViewMode,
+    /// Monotonic generation bumped on each local `set_view_mode` so stale `StatusUpdated` events
+    /// never clobber a newer user toggle.
+    view_mode_gen: u64,
     pub(crate) settings_open: bool,
     pub(crate) agent_policy: AgentPolicy,
     pub(crate) agent_reads_1h: u64,
@@ -928,6 +931,7 @@ impl ShelfState {
             invoked_app_name: None,
             last_caret_bounds: None,
             view_mode: ViewMode::default(),
+            view_mode_gen: 0,
             settings_open: false,
             agent_policy: AgentPolicy::default(),
             agent_reads_1h: 0,
@@ -1352,6 +1356,7 @@ impl ShelfState {
                 sync_active,
                 show_site_icons,
                 view_mode,
+                view_mode_gen,
                 pairing,
                 agent_reads_1h,
                 active_waiters,
@@ -1365,19 +1370,8 @@ impl ShelfState {
                 self.pairing = pairing;
                 self.agent_reads_1h = agent_reads_1h;
                 self.active_waiters = active_waiters;
-                if self.view_mode != view_mode {
-                    self.view_mode = view_mode;
-                    if view_mode == ViewMode::Stack {
-                        self.preview_open = false;
-                        self.settings_open = false;
-                    }
-                    if view_mode == ViewMode::River
-                        && self.day_histogram.is_empty()
-                        && !self.list.is_empty()
-                    {
-                        self.search();
-                    }
-                    self.place_panel();
+                if view_mode_gen == self.view_mode_gen && self.view_mode != view_mode {
+                    self.apply_view_mode(view_mode, Some(tx));
                 }
                 true
             }
@@ -1900,8 +1894,16 @@ impl ShelfState {
         if self.view_mode == mode {
             return;
         }
+        self.view_mode_gen = self.view_mode_gen.wrapping_add(1);
+        self.send(WorkerCommand::SetViewMode {
+            mode,
+            generation: self.view_mode_gen,
+        });
+        self.apply_view_mode(mode, Some(tx));
+    }
+
+    fn apply_view_mode(&mut self, mode: ViewMode, tx: Option<&mut Tx>) {
         self.view_mode = mode;
-        self.send(WorkerCommand::SetViewMode(mode));
         if mode == ViewMode::Stack {
             self.preview_open = false;
             self.settings_open = false;
@@ -1910,7 +1912,7 @@ impl ShelfState {
             self.search();
         }
         self.place_panel();
-        if let Some(id) = self.list.selected() {
+        if let (Some(tx), Some(id)) = (tx, self.list.selected()) {
             let scroll_key = if mode == ViewMode::Stack {
                 "stack-list"
             } else {
@@ -3816,23 +3818,46 @@ pub(crate) fn stack_placement_rect(
     work: shelf_platform::ShelfBounds,
     caret: Option<CaretBounds>,
 ) -> (f32, f32, f32, f32) {
-    let width = STACK_WIDTH.min(work.width);
-    let height = STACK_HEIGHT.min(work.height);
-    let max_x = work.x + (work.width - width).max(0.0);
-    let max_y = work.y + (work.height - height).max(0.0);
-    let (x, y) = if let Some(c) = caret {
-        let x = c.x.clamp(work.x, max_x);
-        let below = c.y + c.height + CARET_GAP;
-        let y = if below + height <= work.y + work.height {
+    let work_x = if work.x.is_finite() { work.x } else { 0.0 };
+    let work_y = if work.y.is_finite() { work.y } else { 0.0 };
+    let work_w = if work.width.is_finite() {
+        work.width.max(1.0)
+    } else {
+        STACK_WIDTH
+    };
+    let work_h = if work.height.is_finite() {
+        work.height.max(1.0)
+    } else {
+        STACK_HEIGHT
+    };
+    let width = STACK_WIDTH.min(work_w);
+    let height = STACK_HEIGHT.min(work_h);
+    let max_x = work_x + (work_w - width).max(0.0);
+    let max_y = work_y + (work_h - height).max(0.0);
+    let valid_caret = caret.filter(|c| {
+        c.x.is_finite()
+            && c.y.is_finite()
+            && c.width.is_finite()
+            && c.height.is_finite()
+            && c.x >= work_x
+            && c.x <= work_x + work_w
+            && c.y >= work_y
+            && c.y <= work_y + work_h
+    });
+    let (x, y) = if let Some(c) = valid_caret {
+        let caret_h = c.height.max(0.0);
+        let x = c.x.clamp(work_x, max_x);
+        let below = c.y + caret_h + CARET_GAP;
+        let y = if below + height <= work_y + work_h {
             below
-        } else if c.y - CARET_GAP - height >= work.y {
+        } else if c.y - CARET_GAP - height >= work_y {
             c.y - CARET_GAP - height
         } else {
-            below.clamp(work.y, max_y)
+            below.clamp(work_y, max_y)
         };
         (x, y)
     } else {
-        (work.x + (work.width - width).max(0.0) * 0.5, max_y)
+        (work_x + (work_w - width).max(0.0) * 0.5, max_y)
     };
     (x, y, width, height)
 }

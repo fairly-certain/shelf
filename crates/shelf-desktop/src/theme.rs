@@ -779,9 +779,6 @@ mod tests {
         assert_eq!(format_session_gap(base, base - 5 * 43_200 * MIN), "5mo");
         assert_eq!(format_session_gap(base, base - 2 * 525_600 * MIN), "2y");
         // Huge multi-century delta formats in years rather than absurd months (e.g. 41617mo).
-        assert_eq!(
-            format_session_gap(3_468 * 525_600 * MIN + 1, 1),
-            "3468y"
-        );
+        assert_eq!(format_session_gap(3_468 * 525_600 * MIN + 1, 1), "3468y");
     }
 }

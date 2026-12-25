@@ -58,10 +58,11 @@ impl ItemId {
     }
 
     /// Extracts the 48-bit Unix millisecond timestamp only if this identifier is an RFC 9562
-    /// UUIDv7 (version nibble `7`). Legacy Paste-migrated UUIDv4 or random IDs return `None`.
+    /// UUIDv7 (version nibble `7` and variant bits `0b10`). Legacy Paste-migrated UUIDv4 or
+    /// arbitrary random IDs return `None`.
     #[must_use]
     pub fn checked_timestamp_ms(&self) -> Option<u64> {
-        ((self.0[6] >> 4) == 7).then(|| self.timestamp_ms())
+        ((self.0[6] >> 4) == 7 && (self.0[8] >> 6) == 0b10).then(|| self.timestamp_ms())
     }
 
     /// Formats as a standard lowercase hyphenated UUID string.
@@ -1328,5 +1329,10 @@ mod tests {
         assert_eq!(ItemId(v4_bytes).checked_timestamp_ms(), None);
         v4_bytes[6] = 0xf0;
         assert_eq!(ItemId(v4_bytes).checked_timestamp_ms(), None);
+
+        // Version nibble 7 with a non-RFC-9562 variant must also return None.
+        let mut bad_variant = v7.0;
+        bad_variant[8] &= 0x3f;
+        assert_eq!(ItemId(bad_variant).checked_timestamp_ms(), None);
     }
 }
