@@ -31,7 +31,9 @@ use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::press::Commands;
 use crate::theme::{
-    CARD_READING_WIDTH, CardWidth, Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT,
+    CARD_READING_WIDTH, CardWidth, Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_CHROME_HEIGHT,
+    PREVIEW_HEIGHT, PREVIEW_LINE_HEIGHT, PREVIEW_LINK_HEIGHT, PREVIEW_MIN_HEIGHT,
+    PREVIEW_WRAP_CHARS, SHELF_HEIGHT, STACK_HEIGHT, STACK_WIDTH,
 };
 use crate::time::parse_query_with_offset;
 use crate::timings::{Timings, Wait};
@@ -95,6 +97,33 @@ pub(crate) enum Panel {
     Closing,
     /// A small bar with one line, shown without taking the keyboard from the app in front.
     NoticeBar,
+}
+
+/// How Shelf arranges clips on screen (`⌘\` cycles).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ViewMode {
+    #[default]
+    Strip,
+    Stack,
+    River,
+}
+
+impl ViewMode {
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::Strip => "Strip",
+            Self::Stack => "Stack",
+            Self::River => "River",
+        }
+    }
+
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::Strip => Self::Stack,
+            Self::Stack => Self::River,
+            Self::River => Self::Strip,
+        }
+    }
 }
 
 /// Where a paste has got to.
@@ -247,6 +276,8 @@ pub(crate) struct ShelfState {
     pub(crate) invoked_app_name: Option<String>,
     /// Focused text caret bounds captured on open (for Wave 3B's Caret Stack).
     pub(crate) last_caret_bounds: Option<CaretBounds>,
+    /// Active layout mode (`Strip`, `Stack`, or `River`), cycled with `⌘\`.
+    pub(crate) view_mode: ViewMode,
     pub(crate) settings_open: bool,
     pub(crate) agent_policy: AgentPolicy,
     pub(crate) accessibility_granted: bool,
@@ -374,6 +405,7 @@ impl ShelfState {
             active_chips: Vec::new(),
             invoked_app_name: None,
             last_caret_bounds: None,
+            view_mode: ViewMode::default(),
             settings_open: false,
             agent_policy: AgentPolicy::default(),
             accessibility_granted: true,
@@ -1164,6 +1196,152 @@ impl ShelfState {
         self.search_if_edited(tx);
     }
 
+    /// Removes a single inline query chip token and re-runs search immediately.
+    pub(crate) fn remove_query_chip(&mut self, raw_token: &str, tx: &mut Tx) {
+        let next = shelf_core::ParsedQuery::remove_chip(&self.search_edit.text, raw_token);
+        self.search_edit = TextEdit::new(&next);
+        self.search_if_edited(tx);
+        tx.focus("search-input", false);
+    }
+
+    /// Toggles an inline query filter token (e.g. `after:today`, `app:Zed`, `has:page`).
+    pub(crate) fn toggle_query_token(&mut self, token: &str, tx: &mut Tx) {
+        let active = self.has_query_token(token);
+        let next = if active {
+            shelf_core::ParsedQuery::remove_chip(&self.search_edit.text, token)
+        } else if self.search_edit.text.trim().is_empty() {
+            token.to_owned()
+        } else if self.search_edit.text.ends_with(char::is_whitespace) {
+            format!("{}{token}", self.search_edit.text)
+        } else {
+            format!("{} {token}", self.search_edit.text)
+        };
+        self.search_edit = TextEdit::new(&next);
+        self.search_if_edited(tx);
+        tx.focus("search-input", false);
+    }
+
+    /// Returns whether `token` is already present in the search box as an unquoted token.
+    #[must_use]
+    pub(crate) fn has_query_token(&self, token: &str) -> bool {
+        self.search_edit
+            .text
+            .split_whitespace()
+            .any(|part| part.eq_ignore_ascii_case(token))
+    }
+
+    /// Replaces the trailing query token with a promoted structured filter (`site:...` / `lang:...`).
+    pub(crate) fn replace_last_token(&mut self, replacement: &str, tx: &mut Tx) {
+        let trimmed = self.search_edit.text.trim_end();
+        let next = match trimmed.rsplit_once(char::is_whitespace) {
+            Some((prefix, _)) => format!("{prefix} {replacement}"),
+            None => replacement.to_owned(),
+        };
+        self.search_edit = TextEdit::new(&next);
+        self.search_if_edited(tx);
+        tx.focus("search-input", false);
+    }
+
+    /// Quiet Tab-to-promote suggestion when the current last token matches a top site or language.
+    #[must_use]
+    pub(crate) fn promote_suggestion(&self) -> Option<(String, String)> {
+        let last = self.search_edit.text.split_whitespace().last()?;
+        if last.len() < 2 || last.contains(':') || last.starts_with('-') || last.starts_with('"') {
+            return None;
+        }
+        let needle = last.to_ascii_lowercase();
+        for (site, _) in &self.top_sites {
+            if site.to_ascii_lowercase().contains(&needle) {
+                return Some((format!("site:{site}"), format!("site:{site}")));
+            }
+        }
+        for (lang, _) in &self.top_langs {
+            let key = lang.as_str();
+            if key.starts_with(&needle) && *lang != CodeLanguage::Generic {
+                return Some((format!("lang:{key}"), format!("lang:{key}")));
+            }
+        }
+        None
+    }
+
+    /// Cycles view layout mode (`Strip` -> `Stack` -> `River` -> `Strip`).
+    pub(crate) fn cycle_view_mode(&mut self, tx: &mut Tx) {
+        self.set_view_mode(self.view_mode.next(), tx);
+    }
+
+    pub(crate) fn set_view_mode(&mut self, mode: ViewMode, tx: &mut Tx) {
+        if self.view_mode == mode {
+            return;
+        }
+        self.view_mode = mode;
+        if mode == ViewMode::Stack {
+            self.preview_open = false;
+            self.settings_open = false;
+        }
+        self.place_panel();
+        if let Some(id) = self.list.selected() {
+            let scroll_key = if mode == ViewMode::Stack {
+                "stack-list"
+            } else {
+                "strip"
+            };
+            tx.scroll_into_view_in(scroll_key, id.to_string());
+        }
+    }
+
+    /// Copies a literal plain-text representation directly (e.g. a colour format button).
+    pub(crate) fn copy_raw_text(&mut self, value: String, tx: &mut Tx) {
+        let items = vec![vec![ClipboardRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: value.into_bytes(),
+        }]];
+        if self.desktop.write_items(&items) {
+            self.tell(Notice::Copied, tx);
+        } else {
+            self.tell(Notice::NotDone(Purpose::Copy, WhyNot::Refused), tx);
+        }
+    }
+
+    /// Copies a clip stripped down to plain text.
+    pub(crate) fn copy_plain_clip(&mut self, id: ItemId) {
+        self.copy_clip(id, true);
+    }
+
+    /// Tight content-fitted preview pane height (above `SHELF_HEIGHT`).
+    #[must_use]
+    pub(crate) fn desired_preview_pane_height(&self, item: &CardItem, scale: f32) -> f32 {
+        let max_pane = (PREVIEW_HEIGHT - SHELF_HEIGHT).max(PREVIEW_MIN_HEIGHT);
+        let extra_passport = usize::from(item.page.is_some())
+            + usize::from(self.preview_trail.is_some())
+            + usize::from(self.preview_staleness.is_some())
+            + usize::from(item.context.is_some());
+        let passport_pad = (extra_passport as f32) * (PREVIEW_LINE_HEIGHT * scale);
+        match &item.details {
+            shelf_protocol::ItemDetails::Image(_) => max_pane,
+            shelf_protocol::ItemDetails::Colour(_) => {
+                (PREVIEW_MIN_HEIGHT + passport_pad).min(max_pane)
+            }
+            shelf_protocol::ItemDetails::Link(_) => {
+                (PREVIEW_LINK_HEIGHT + passport_pad).min(max_pane)
+            }
+            shelf_protocol::ItemDetails::File(files) => {
+                let rows = files.entries.len().clamp(1, 10) as f32;
+                (PREVIEW_CHROME_HEIGHT + passport_pad + rows * PREVIEW_LINE_HEIGHT * scale)
+                    .clamp(PREVIEW_MIN_HEIGHT, max_pane)
+            }
+            shelf_protocol::ItemDetails::Text(_) | shelf_protocol::ItemDetails::Code(_) => {
+                let shown = self.preview_full_text.as_deref().unwrap_or(&item.excerpt);
+                let visual_lines: usize = shown
+                    .lines()
+                    .map(|l| l.chars().count().div_ceil(PREVIEW_WRAP_CHARS).max(1))
+                    .sum();
+                let lines = visual_lines.max(1) as f32;
+                (PREVIEW_CHROME_HEIGHT + passport_pad + lines * PREVIEW_LINE_HEIGHT * scale)
+                    .clamp(PREVIEW_MIN_HEIGHT, max_pane)
+            }
+        }
+    }
+
     // Choosing one.
 
     /// Moves the selection by `delta` cards and brings the new one into view.
@@ -1247,7 +1425,12 @@ impl ShelfState {
         self.chose = self.list.selected().is_some();
         self.reset_preview_payload();
         if let Some(id) = self.list.selected() {
-            tx.scroll_into_view_in("strip", id.to_string());
+            let target = if self.view_mode == ViewMode::Stack {
+                "stack-list"
+            } else {
+                "strip"
+            };
+            tx.scroll_into_view_in(target, id.to_string());
             self.maybe_prefetch_selected();
             if self.preview_open {
                 self.send(WorkerCommand::LoadFullPreview { id });
@@ -2399,6 +2582,10 @@ impl ShelfState {
             self.toggle_settings(tx);
             return true;
         }
+        if ev.is_command('\\') {
+            self.cycle_view_mode(tx);
+            return true;
+        }
         // Settings and the buttons in the bar use the ordinary keys: Tab, Space and Return.
         let answers_wanted = self.notice.as_ref().is_some_and(|n| n.action().is_some())
             || (self.notice.is_none() && !self.pairing.is_empty());
@@ -2435,9 +2622,9 @@ impl ShelfState {
             Key::PageDown => self.move_selection(page.max(1), tx),
             Key::Tab => {
                 let next = if ev.mods.shift {
-                    self.active_filter.prev()
+                    self.active_filter.prev_in(self.saved_count)
                 } else {
-                    self.active_filter.next()
+                    self.active_filter.next_in(self.saved_count)
                 };
                 self.set_filter(next, tx);
             }
@@ -2542,39 +2729,81 @@ impl ShelfState {
     }
 
     /// Docks the window at the bottom of the active display. The shelf takes the whole width and
-    /// grows upwards for a preview. A notice is a short bar in the middle.
+    /// grows upwards for a preview. Stack mode floats near the focused caret when known. A notice
+    /// is a short bar in the middle.
     fn place_panel(&self) {
         let Some(ref handle) = self.app_handle else {
             return;
         };
-        let height = match self.panel {
-            Panel::Closed | Panel::Closing => return,
-            Panel::NoticeBar => NOTICE_HEIGHT,
-            Panel::Waiting | Panel::Open if self.preview_open => PREVIEW_HEIGHT,
-            Panel::Waiting | Panel::Open => SHELF_HEIGHT,
+        if matches!(self.panel, Panel::Closed | Panel::Closing) {
+            return;
+        }
+        if self.panel == Panel::NoticeBar {
+            let Some(bounds) = active_bounds(NOTICE_HEIGHT) else {
+                return;
+            };
+            let width = NOTICE_WIDTH.min(bounds.width);
+            let x = bounds.x + (bounds.width - width) * 0.5;
+            #[cfg(target_os = "linux")]
+            shelf_platform::linux::dock(shelf_platform::ShelfBounds { x, width, ..bounds });
+            handle.place(
+                DisplayTarget::Primary,
+                OverlayPlacement::Rect {
+                    x,
+                    y: bounds.y,
+                    width,
+                    height: NOTICE_HEIGHT,
+                },
+            );
+            return;
+        }
+        if self.view_mode == ViewMode::Stack {
+            let Some(bounds) = active_bounds(STACK_HEIGHT) else {
+                return;
+            };
+            let width = STACK_WIDTH.min(bounds.width);
+            let height = STACK_HEIGHT.min(bounds.height.max(STACK_HEIGHT));
+            let (x, y) = if let Some(caret) = self.last_caret_bounds {
+                let max_x = bounds.x + (bounds.width - width).max(0.0);
+                let cx = caret.x.clamp(bounds.x, max_x);
+                let cy = (caret.y + caret.height).clamp(bounds.y, bounds.y);
+                (cx, cy)
+            } else {
+                (bounds.x + (bounds.width - width) * 0.5, bounds.y)
+            };
+            handle.place(
+                DisplayTarget::Primary,
+                OverlayPlacement::Rect {
+                    x,
+                    y,
+                    width,
+                    height,
+                },
+            );
+            return;
+        }
+        let height = if self.preview_open {
+            let pane = self
+                .list
+                .selected_card()
+                .map_or(PREVIEW_HEIGHT - SHELF_HEIGHT, |card| {
+                    self.desired_preview_pane_height(card, 1.0)
+                });
+            SHELF_HEIGHT + pane
+        } else {
+            SHELF_HEIGHT
         };
         let Some(bounds) = active_bounds(height) else {
             return;
         };
-        let width = if height < SHELF_HEIGHT {
-            NOTICE_WIDTH.min(bounds.width)
-        } else {
-            bounds.width
-        };
-        let inset = if height < SHELF_HEIGHT {
-            (bounds.width - width) * 0.5
-        } else {
-            0.0
-        };
-        let x = bounds.x + inset;
         #[cfg(target_os = "linux")]
-        shelf_platform::linux::dock(shelf_platform::ShelfBounds { x, width, ..bounds });
+        shelf_platform::linux::dock(bounds);
         handle.place(
             DisplayTarget::Primary,
             OverlayPlacement::Rect {
-                x,
+                x: bounds.x,
                 y: bounds.y,
-                width,
+                width: bounds.width,
                 height,
             },
         );

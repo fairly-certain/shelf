@@ -3,10 +3,10 @@
 use rune::{El, Tx, col, el, row};
 
 use super::{word_button, words};
-use crate::state::ShelfState;
+use crate::state::{ShelfState, ViewMode};
 use crate::theme::{
-    APART, BAR_HEIGHT, EDGE, Look, NEAR, RING, SETTING_HEIGHT, SETTINGS_WIDTH, SNUG, SWITCH_HEIGHT,
-    SWITCH_WIDTH, pill,
+    APART, BAR_HEIGHT, CONTROL_RADIUS, EDGE, Look, NEAR, RING, SETTING_HEIGHT, SETTINGS_WIDTH,
+    SNUG, SWITCH_HEIGHT, SWITCH_WIDTH, TIGHT, pill,
 };
 
 pub(super) fn bar(look: &Look) -> El {
@@ -85,6 +85,7 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                     None,
                 ))
                 .child(pasting(s, look))
+                .child(view_mode_row(s, look))
                 .child(line(
                     "other-computers",
                     "Shares clips with",
@@ -92,6 +93,42 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                     look,
                 )),
         )
+}
+
+fn view_mode_row(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let mut group = row().gap(SNUG).center_y();
+    for mode in [ViewMode::Strip, ViewMode::Stack, ViewMode::River] {
+        let active = s.view_mode == mode;
+        let key = format!("layout-{}", mode.label().to_lowercase());
+        let label = format!("{} layout", mode.label());
+        let mut btn = row()
+            .key(key)
+            .label(label)
+            .h(look.with_text(BAR_HEIGHT))
+            .px(TIGHT)
+            .radius(CONTROL_RADIUS)
+            .center()
+            .checked(active)
+            .focusable(true)
+            .press_on_return()
+            .hover_fill(p.control_hover)
+            .press_fill(p.control)
+            .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.set_view_mode(mode, tx))
+            .child(
+                words(
+                    mode.label(),
+                    look.body(),
+                    if active { p.text } else { p.secondary },
+                )
+                .a11y_hidden(),
+            );
+        if active {
+            btn = btn.fill(p.control);
+        }
+        group = group.child(btn);
+    }
+    line("view-layout", "Layout (⌘\\)", group, look)
 }
 
 fn peers(s: &ShelfState) -> String {

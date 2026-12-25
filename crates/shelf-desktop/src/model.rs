@@ -13,8 +13,8 @@ use shelf_protocol::{
 use crate::away::Away;
 use crate::theme::{
     BODY_CHAR, CARD_LINES, CARD_MAX_WIDTH, CARD_MIN_WIDTH, CARD_READING_WIDTH, CARD_TEXT_CHARS,
-    CARD_TEXT_LINES, CODE_CHAR, CardWidth, FEW_WORDS, FEW_WORDS_CHAR, INSET, PICTURE_HEIGHT,
-    format_bytes, format_count, in_a_sentence, syntax_color,
+    CARD_TEXT_LINES, CODE_CHAR, CardWidth, FEW_WORDS, FEW_WORDS_CHAR, INSET, Look, MATCH_BG_PAD,
+    PICTURE_HEIGHT, format_bytes, format_count, in_a_sentence, syntax_color,
 };
 
 /// Top-bar filter chips.
@@ -26,22 +26,37 @@ pub(crate) enum FilterTab {
     Links,
     Images,
     Files,
+    #[expect(dead_code, reason = "kept for type:colour queries")]
     Colours,
+    #[expect(dead_code, reason = "kept for type:text queries")]
     Text,
 }
 
 impl FilterTab {
-    /// Ordered tabs shown in the shelf control bar.
+    /// Core always-visible tabs shown in the shelf control bar.
     pub(crate) const ALL: &'static [Self] = &[
         Self::All,
-        Self::Saved,
         Self::Code,
         Self::Links,
         Self::Images,
         Self::Files,
-        Self::Colours,
-        Self::Text,
     ];
+
+    /// Dynamic visible tab list: includes `Saved` only when starred clips exist (or `Saved` is
+    /// active), and includes `Colours`/`Text` if currently selected via `type:`.
+    #[must_use]
+    pub(crate) fn visible_tabs(saved_count: usize, active: Self) -> Vec<Self> {
+        let mut tabs = Vec::with_capacity(Self::ALL.len() + 2);
+        tabs.push(Self::All);
+        if saved_count > 0 || active == Self::Saved {
+            tabs.push(Self::Saved);
+        }
+        tabs.extend_from_slice(&[Self::Code, Self::Links, Self::Images, Self::Files]);
+        if matches!(active, Self::Colours | Self::Text) {
+            tabs.push(active);
+        }
+        tabs
+    }
 
     /// Short display label.
     #[must_use]
@@ -72,33 +87,46 @@ impl FilterTab {
         }
     }
 
-    /// Returns the next tab cyclically (`Tab` key).
+    /// Returns the next tab cyclically across visible tabs (`Tab` key).
+    #[must_use]
+    pub(crate) fn next_in(self, saved_count: usize) -> Self {
+        let tabs = Self::visible_tabs(saved_count, self);
+        let at = tabs.iter().position(|&t| t == self).unwrap_or(0);
+        tabs[(at + 1) % tabs.len()]
+    }
+
+    /// Returns the previous tab cyclically across visible tabs (`Shift+Tab`).
+    #[must_use]
+    pub(crate) fn prev_in(self, saved_count: usize) -> Self {
+        let tabs = Self::visible_tabs(saved_count, self);
+        let at = tabs.iter().position(|&t| t == self).unwrap_or(0);
+        tabs[(at + tabs.len() - 1) % tabs.len()]
+    }
+
+    /// Returns the next core tab cyclically.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn next(self) -> Self {
         match self {
-            Self::All => Self::Saved,
+            Self::All => Self::Code,
             Self::Saved => Self::Code,
             Self::Code => Self::Links,
             Self::Links => Self::Images,
             Self::Images => Self::Files,
-            Self::Files => Self::Colours,
-            Self::Colours => Self::Text,
-            Self::Text => Self::All,
+            Self::Files | Self::Colours | Self::Text => Self::All,
         }
     }
 
-    /// Returns the previous tab cyclically (`Shift+Tab`).
+    /// Returns the previous core tab cyclically.
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn prev(self) -> Self {
         match self {
-            Self::All => Self::Text,
-            Self::Saved => Self::All,
-            Self::Code => Self::Saved,
+            Self::All | Self::Saved => Self::Files,
+            Self::Code => Self::All,
             Self::Links => Self::Code,
             Self::Images => Self::Links,
-            Self::Files => Self::Images,
-            Self::Colours => Self::Files,
-            Self::Text => Self::Colours,
+            Self::Files | Self::Colours | Self::Text => Self::Images,
         }
     }
 }
@@ -269,6 +297,37 @@ impl CardItem {
     /// The page that says best where this came from. `None` when the app does.
     pub(crate) fn named_page(&self) -> Option<&CardPage> {
         self.page.as_ref().filter(|_| !self.is_site_app)
+    }
+
+    /// Short repository name or document basename to show beside the app name when no browser
+    /// page is shown.
+    pub(crate) fn context_label(&self) -> Option<String> {
+        let ctx = self.context.as_ref()?;
+        if let Some(repo) = ctx.git_repo.as_deref().filter(|r| !r.is_empty()) {
+            return Some(repo.to_owned());
+        }
+        ctx.document_path
+            .as_deref()
+            .and_then(|p| p.rsplit('/').next())
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    /// Device name for clips synced from another machine while their bytes are already here.
+    pub(crate) fn remote_machine(&self) -> Option<&str> {
+        if self.away.is_some() {
+            return None;
+        }
+        self.machine
+            .as_deref()
+            .filter(|m| !m.is_empty() && *m != "this Mac" && *m != "this computer")
+    }
+
+    /// Micro-context fact (`JWT`, Unix timestamp, Diff stats, JSON shape) falling back to the
+    /// card's default static fact (language or pixel dimensions).
+    pub(crate) fn micro_fact(&self, now_ms: u64) -> Option<String> {
+        shelf_core::card_micro_fact(&self.details, &self.excerpt, now_ms)
+            .or_else(|| self.fact.clone())
     }
 
     /// Everything known about where the clip came from, in one go for a screen reader. `away` is where
@@ -505,6 +564,44 @@ pub(crate) fn highlight_code(
     spans
 }
 
+/// Builds search-match highlight spans merged onto optional syntax spans (returns `None` when no
+/// terms match so callers can stay on the zero-copy `spans_shared` fast path).
+#[must_use]
+pub(crate) fn merged_highlight_spans(
+    text: &str,
+    base: Option<&SharedSpans>,
+    terms: &[String],
+    mono: bool,
+    look: &Look,
+) -> Option<Vec<Span>> {
+    if terms.is_empty() {
+        return None;
+    }
+    let ranges = shelf_store::highlight_ranges(text, terms);
+    if ranges.is_empty() {
+        return None;
+    }
+    let base_slice: &[Span] = base.map_or(
+        &[],
+        |(on_dark, on_light)| {
+            if look.dark { on_dark } else { on_light }
+        },
+    );
+    let mut out = Vec::with_capacity(base_slice.len() + ranges.len());
+    out.extend_from_slice(base_slice);
+    for r in ranges {
+        let mut span = Span::new(r.start, r.end)
+            .bg(look.p.match_bg, MATCH_BG_PAD)
+            .color(look.p.match_text)
+            .bold();
+        if mono {
+            span = span.mono();
+        }
+        out.push(span);
+    }
+    Some(out)
+}
+
 fn code_lang_to_rune(lang: CodeLanguage) -> Option<Lang> {
     let name = match lang {
         CodeLanguage::Rust => "rust",
@@ -540,10 +637,17 @@ mod tests {
             assert_eq!(cur, *expected);
         }
         assert_eq!(cur.next(), FilterTab::All);
-        assert_eq!(FilterTab::All.prev(), FilterTab::Text);
-        assert_eq!(FilterTab::Code.prev(), FilterTab::Saved);
+        assert_eq!(FilterTab::All.prev(), FilterTab::Files);
+        assert_eq!(FilterTab::Code.prev(), FilterTab::All);
         assert_eq!(FilterTab::Code.content_kind(), Some(ContentKind::Code));
         assert_eq!(FilterTab::Saved.content_kind(), None);
+        assert!(!FilterTab::visible_tabs(0, FilterTab::All).contains(&FilterTab::Saved));
+        assert!(FilterTab::visible_tabs(3, FilterTab::All).contains(&FilterTab::Saved));
+        assert!(FilterTab::visible_tabs(0, FilterTab::Saved).contains(&FilterTab::Saved));
+        assert_eq!(FilterTab::All.next_in(0), FilterTab::Code);
+        assert_eq!(FilterTab::All.next_in(1), FilterTab::Saved);
+        assert_eq!(FilterTab::Saved.next_in(1), FilterTab::Code);
+        assert_eq!(FilterTab::Code.prev_in(1), FilterTab::Saved);
     }
 
     #[test]

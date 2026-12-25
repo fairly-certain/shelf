@@ -1,0 +1,180 @@
+//! River mode: compact sliver cards with session dividers and a clickable activity sparkline.
+
+use std::borrow::Cow;
+
+use rune::{El, Tx, col, el, row};
+
+use super::card::{build_card, session_divider};
+use super::{nothing_here, words};
+use crate::state::ShelfState;
+use crate::theme::{
+    CARD_GAP, EDGE, Look, MICRO_GAP, NEAR, RING, RING_GAP, RIVER_BAR_BUCKET_WIDTH,
+    RIVER_BAR_MAX_HEIGHT, RIVER_BAR_MIN_HEIGHT, RIVER_BAR_RADIUS, RIVER_BAR_WIDTH,
+    RIVER_CARD_MAX_WIDTH, RIVER_CARD_MIN_WIDTH, RIVER_SPARKLINE_HEIGHT, SESSION_DIVIDER_WIDTH,
+    SESSION_GAP_MS, SNUG, STRIP_FADE, format_count, format_session_gap,
+};
+use crate::time::civil_from_days;
+
+pub(super) fn body(s: &ShelfState, look: Look) -> El {
+    let content = if s.list.is_empty() {
+        col()
+            .key("empty")
+            .w_full()
+            .grow(1.0)
+            .px(EDGE)
+            .pt(EDGE)
+            .gap(SNUG)
+            .children(nothing_here(s, &look))
+    } else {
+        river_strip(s, look)
+    };
+    let mut wrap = col().key("river-root").w_full().grow(1.0).min_h(0.0);
+    wrap = wrap.child(content);
+    if !s.day_histogram.is_empty() {
+        wrap = wrap.child(sparkline(s, &look));
+    }
+    wrap
+}
+
+fn compact_width(look: &Look, raw: f32) -> f32 {
+    look.with_text(raw)
+        .clamp(RIVER_CARD_MIN_WIDTH, RIVER_CARD_MAX_WIDTH)
+}
+
+fn river_strip(s: &ShelfState, look: Look) -> El {
+    let around_ring = RING + RING_GAP;
+    row()
+        .key("strip")
+        .role("listbox")
+        .label("Clips")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .mt(NEAR)
+        .scroll_x()
+        .scroll_x_wheel(true)
+        .scroll_margin(EDGE + STRIP_FADE)
+        .scroll_edge_fade(STRIP_FADE)
+        .child(
+            row()
+                .key("cards")
+                .h_full()
+                .px(EDGE)
+                .py(around_ring)
+                .gap(CARD_GAP)
+                .virtual_cols(
+                    s.list.len(),
+                    RIVER_CARD_MIN_WIDTH,
+                    |st: &ShelfState, i| Cow::Owned(st.list.slots()[i].id.to_string()),
+                    move |st: &ShelfState, i| river_card(st, i, look),
+                )
+                .virtual_row_heights(move |st: &ShelfState, i| {
+                    let slots = st.list.slots();
+                    let gap = if i > 0
+                        && slots[i - 1].recency_ms.saturating_sub(slots[i].recency_ms)
+                            >= SESSION_GAP_MS
+                    {
+                        SESSION_DIVIDER_WIDTH + CARD_GAP
+                    } else {
+                        0.0
+                    };
+                    gap + compact_width(&look, slots[i].width.points)
+                })
+                .virtual_rows_version(s.list.order_version())
+                .virtual_rows_append_only()
+                .on_visible_rows(|st: &mut ShelfState, range| {
+                    st.on_visible(range);
+                    false
+                }),
+        )
+}
+
+fn river_card(s: &ShelfState, at: usize, look: Look) -> El {
+    let slots = s.list.slots();
+    let slot = &slots[at];
+    let width = compact_width(&look, slot.width.points);
+    let built = build_card(s, at, slot, width, look);
+    if at > 0 && slots[at - 1].recency_ms.saturating_sub(slot.recency_ms) >= SESSION_GAP_MS {
+        let gap_label = format_session_gap(slots[at - 1].recency_ms, slot.recency_ms);
+        return row()
+            .h_full()
+            .gap(CARD_GAP)
+            .center_y()
+            .child(session_divider(&gap_label, &look))
+            .child(built);
+    }
+    built
+}
+
+fn iso_day(day: u32) -> String {
+    let (year, month, dom) = civil_from_days(i64::from(day));
+    format!("{year:04}-{month:02}-{dom:02}")
+}
+
+fn sparkline(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let max_count = s
+        .day_histogram
+        .iter()
+        .map(|&(_, c)| u32::from(c))
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let mut bars = row().key("sparkline-bars").gap(MICRO_GAP).center_y();
+    for &(day, count) in s.day_histogram.iter().rev().take(28).rev() {
+        let date = iso_day(day);
+        let token = format!("after:{date}");
+        let active = s.has_query_token(&token);
+        let ratio = (u32::from(count) as f32) / (max_count as f32);
+        let bar_h = (RIVER_BAR_MIN_HEIGHT + ratio * (RIVER_BAR_MAX_HEIGHT - RIVER_BAR_MIN_HEIGHT))
+            .max(RIVER_BAR_MIN_HEIGHT);
+        let spoken = format!(
+            "Filter from {date} ({} {})",
+            format_count(u64::from(count)),
+            if count == 1 { "clip" } else { "clips" }
+        );
+        bars = bars.child(
+            col()
+                .key(format!("day-{day}"))
+                .label(spoken)
+                .w(RIVER_BAR_BUCKET_WIDTH)
+                .h(RIVER_SPARKLINE_HEIGHT)
+                .justify_end()
+                .items_center()
+                .pb(SNUG)
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                    st.toggle_query_token(&token, tx);
+                })
+                .child(
+                    el().w(RIVER_BAR_WIDTH)
+                        .h(bar_h)
+                        .radius(RIVER_BAR_RADIUS)
+                        .fill(if active {
+                            p.spark_bar_active
+                        } else {
+                            p.spark_bar
+                        })
+                        .a11y_hidden(),
+                ),
+        );
+    }
+    row()
+        .key("river-sparkline")
+        .w_full()
+        .h(RIVER_SPARKLINE_HEIGHT)
+        .px(EDGE)
+        .gap(NEAR)
+        .center_y()
+        .child(words("Activity", look.detail(), p.tertiary))
+        .child(
+            row()
+                .grow(1.0)
+                .shrink()
+                .scroll_x()
+                .scroll_edge_fade(STRIP_FADE)
+                .child(bars),
+        )
+}

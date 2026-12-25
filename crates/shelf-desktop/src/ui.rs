@@ -3,7 +3,9 @@
 mod card;
 mod menu;
 mod preview;
+mod river;
 mod settings;
+mod stack;
 
 use std::borrow::Cow;
 use std::rc::Rc;
@@ -16,11 +18,12 @@ use rune::{
 use crate::menu::CardMenu;
 use crate::model::{FilterTab, SharedSpans};
 use crate::notice::Notice;
-use crate::state::{Panel, ShelfState};
+use crate::state::{Panel, ShelfState, ViewMode};
 use crate::theme::{
-    APART, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CONTROL_RADIUS, EDGE, HAIRLINE, Look, NEAR,
-    PANEL_RADIUS, PREVIEW_ROOM, RING, RING_GAP, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH,
-    SHELF_HEIGHT, SNUG, STRIP_FADE, format_count,
+    APART, BADGE_DOT, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CHIP_HEIGHT, CHIP_PAD_X,
+    CONTROL_RADIUS, DIVIDER_HEIGHT, EDGE, HAIRLINE, Look, MICRO_GAP, NEAR, PANEL_RADIUS,
+    PREVIEW_ROOM, RING, RING_GAP, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH, SESSION_DIVIDER_WIDTH,
+    SESSION_GAP_MS, SHELF_HEIGHT, SNUG, STRIP_FADE, TIGHT, format_count, format_span, pill,
 };
 
 fn words(content: impl IntoTextStr, style: TextStyle, color: Color) -> El {
@@ -51,6 +54,33 @@ fn word_button(key: &str, label: &str, color: Color, look: &Look) -> El {
         .child(words(label, look.body(), color).a11y_hidden())
 }
 
+/// A compact pill-style quick-filter button inside the filter bar (always >= 24 pt tall).
+fn chip_button(key: &str, label: &str, active: bool, look: &Look) -> El {
+    let p = look.p;
+    let color = if active { p.accent } else { p.secondary };
+    let style = if active {
+        look.detail_strong()
+    } else {
+        look.detail()
+    };
+    let mut btn = row()
+        .key(key)
+        .label(label)
+        .h(look.with_text(CHIP_HEIGHT))
+        .px(CHIP_PAD_X)
+        .radius(CONTROL_RADIUS)
+        .center()
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(p.control_hover)
+        .press_fill(p.control)
+        .child(words(label, style, color).a11y_hidden());
+    if active {
+        btn = btn.fill(p.control);
+    }
+    btn
+}
+
 pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     // Clicking a button leaves the caret in the search box, so typing always searches.
     cx.keyboard_focus_only();
@@ -72,9 +102,13 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     if s.panel == Panel::NoticeBar {
         return panel.justify_center().child(notice_bar(s, &look));
     }
+    if s.view_mode == ViewMode::Stack && !s.settings_open {
+        return panel.justify_start().child(stack::view(s, &look));
+    }
 
     let previewed = s.preview_open.then(|| s.list.selected_card()).flatten();
-    let has_room = cx.window_height() - SHELF_HEIGHT >= PREVIEW_ROOM;
+    let room = cx.window_height() - SHELF_HEIGHT;
+    let has_room = room >= PREVIEW_ROOM;
     let mut shelf = col()
         .key("shelf")
         .w_full()
@@ -84,7 +118,10 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     if let Some(card) = previewed
         && has_room
     {
-        panel = panel.child(preview::pane(s, card, &look).pt(EDGE));
+        let pane_h = s
+            .desired_preview_pane_height(card, look.with_text(1.0))
+            .min(room);
+        panel = panel.child(preview::pane(s, card, &look).h(pane_h).pt(EDGE));
     }
     shelf = if s.settings_open {
         shelf
@@ -95,7 +132,9 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     {
         shelf
             .child(bar(s, &look))
-            .child(preview::pane(s, card, &look).pt(APART - RING))
+            .child(preview::pane(s, card, &look).grow(1.0).pt(APART - RING))
+    } else if s.view_mode == ViewMode::River {
+        shelf.child(bar(s, &look)).child(river::body(s, look))
     } else {
         shelf.child(bar(s, &look)).child(strip(s, look))
     };
@@ -170,6 +209,80 @@ fn pairing_line(peer: &shelf_sync::PairingRequest, look: &Look) -> El {
 
 fn bar(s: &ShelfState, look: &Look) -> El {
     let p = look.p;
+    let search = search_well(s, "strip", look);
+
+    // A message takes the filters' place for as long as it lasts, so nothing else has to move.
+    let middle = if let Some(notice) = &s.notice {
+        notice_line(notice, look)
+    } else if let Some(peer) = s.pairing.first() {
+        pairing_line(peer, look)
+    } else {
+        filters(s, look)
+    };
+    let mut right = row().shrink().gap(SNUG).center_y();
+    if let Some(summary) = result_summary(s) {
+        right = right.child(
+            words(summary, look.detail(), p.tertiary)
+                .shrink()
+                .truncate(),
+        );
+    }
+    let next_mode = s.view_mode.next();
+    let mode_label = format!("Switch to {} view", next_mode.label());
+    let mode_btn = row()
+        .key("view-mode")
+        .label(mode_label)
+        .h(look.with_text(BAR_HEIGHT))
+        .px(TIGHT)
+        .radius(CONTROL_RADIUS)
+        .center()
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(p.control_hover)
+        .press_fill(p.control)
+        .on_press(ShelfState::cycle_view_mode)
+        .child(words(s.view_mode.label(), look.body(), p.secondary).a11y_hidden());
+    let needs_attention = !s.accessibility_granted || !s.pairing.is_empty();
+    let mut settings_btn = row()
+        .key("settings")
+        .label("Settings")
+        .h(look.with_text(BAR_HEIGHT))
+        .px(NEAR)
+        .gap(SNUG)
+        .radius(CONTROL_RADIUS)
+        .center()
+        .focusable(true)
+        .press_on_return()
+        .hover_fill(p.control_hover)
+        .press_fill(p.control)
+        .on_press(ShelfState::toggle_settings)
+        .child(words("Settings", look.body(), p.secondary).a11y_hidden());
+    if needs_attention {
+        settings_btn = settings_btn.child(
+            rune::el()
+                .size(BADGE_DOT, BADGE_DOT)
+                .radius(pill(BADGE_DOT))
+                .fill(p.accent)
+                .a11y_hidden(),
+        );
+    }
+    right = right.child(mode_btn).child(settings_btn);
+    row()
+        .key("bar")
+        .w_full()
+        .h(look.with_text(BAR_HEIGHT))
+        // Words that can be pressed have room around them. Take it back at the right edge.
+        .pl(EDGE)
+        .pr(EDGE - NEAR)
+        .gap(NEAR)
+        .center_y()
+        .child(search)
+        .child(middle)
+        .child(right)
+}
+
+pub(super) fn search_well(s: &ShelfState, controls: &'static str, look: &Look) -> El {
+    let p = look.p;
     let placeholder = match s.total_active {
         0 => "Search".to_owned(),
         1 => "Search 1 clip".to_owned(),
@@ -179,7 +292,7 @@ fn bar(s: &ShelfState, look: &Look) -> El {
         .key("search-input")
         .py(look.with_text(SEARCH_PAD))
         .label("Search clips")
-        .controls("strip")
+        .controls(controls)
         .grow(1.0)
         .shrink()
         .color(p.text)
@@ -195,52 +308,103 @@ fn bar(s: &ShelfState, look: &Look) -> El {
     } else if let Some(id) = s.list.selected() {
         input = input.active_descendant(id.to_string());
     }
-    let mut search = row()
+    let mut well = row()
         .key("search")
         .w(look.with_text(SEARCH_WIDTH))
         .max_w_frac(SEARCH_SHARE)
+        .h(look.with_text(BAR_HEIGHT))
+        .pl(NEAR)
+        .pr(SNUG)
+        .gap(SNUG)
+        .radius(CONTROL_RADIUS)
+        .fill(p.search_well)
+        .border(HAIRLINE, p.card_edge)
         .center_y()
-        .child(input);
+        .child(words("⌕", look.body(), p.tertiary).a11y_hidden());
+    if !s.active_chips.is_empty() {
+        let mut chips = row().gap(MICRO_GAP).center_y().shrink();
+        for chip in s.active_chips.iter().take(2) {
+            let raw = chip.raw_token.clone();
+            let key = format!("chip-{}", chip.raw_token);
+            let label = format!("Remove filter {}", chip.label);
+            chips = chips.child(
+                row()
+                    .key(key)
+                    .label(label)
+                    .h(look.with_text(CHIP_HEIGHT))
+                    .px(CHIP_PAD_X)
+                    .gap(MICRO_GAP)
+                    .radius(CONTROL_RADIUS)
+                    .fill(p.control)
+                    .center_y()
+                    .focusable(true)
+                    .press_on_return()
+                    .hover_fill(p.control_hover)
+                    .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                        st.remove_query_chip(&raw, tx);
+                    })
+                    .child(words(chip.label.as_str(), look.detail_strong(), p.text).a11y_hidden())
+                    .child(words("×", look.detail(), p.secondary).a11y_hidden()),
+            );
+        }
+        well = well.child(chips);
+    }
+    well = well.child(input);
     if !s.search_edit.text.is_empty() {
-        search = search.child(
-            word_button("clear-search", "Clear", p.secondary, look).on_press(
-                |st: &mut ShelfState, tx: &mut Tx| {
+        well = well.child(
+            row()
+                .key("clear-search")
+                .label("Clear search")
+                .size(look.with_text(CHIP_HEIGHT), look.with_text(CHIP_HEIGHT))
+                .radius(CONTROL_RADIUS)
+                .center()
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .press_fill(p.control)
+                .on_press(|st: &mut ShelfState, tx: &mut Tx| {
                     st.clear_search(tx);
                     tx.focus("search-input", false);
-                },
-            ),
+                })
+                .child(words("×", look.body(), p.secondary).a11y_hidden()),
         );
     }
+    well
+}
 
-    // A message takes the filters' place for as long as it lasts, so nothing else has to move.
-    let middle = if let Some(notice) = &s.notice {
-        notice_line(notice, look)
-    } else if let Some(peer) = s.pairing.first() {
-        pairing_line(peer, look)
+fn result_summary(s: &ShelfState) -> Option<String> {
+    let filtered = !s.search_edit.text.trim().is_empty() || s.active_filter != FilterTab::All;
+    if filtered {
+        let matched = s.match_count.unwrap_or_else(|| s.list.len()) as u64;
+        let mut out = if s.total_active > 0 {
+            format!(
+                "{} of {}",
+                format_count(matched),
+                format_count(s.total_active)
+            )
+        } else {
+            format_count(matched)
+        };
+        if let (Some(oldest), Some(newest)) = (s.match_oldest_ms, s.match_newest_ms) {
+            out.push_str(" · ");
+            out.push_str(&format_span(oldest, newest));
+        }
+        Some(out)
+    } else if s.total_active > 0 {
+        Some(format_count(s.total_active))
     } else {
-        filters(s, look)
-    };
-    row()
-        .key("bar")
-        .w_full()
-        .h(look.with_text(BAR_HEIGHT))
-        // Words that can be pressed have room around them. Take it back at the right edge.
-        .pl(EDGE)
-        .pr(EDGE - NEAR)
-        .gap(APART)
-        .center_y()
-        .child(search)
-        .child(middle)
-        .child(
-            word_button("settings", "Settings", p.secondary, look)
-                .on_press(ShelfState::toggle_settings),
-        )
+        None
+    }
 }
 
 fn filters(s: &ShelfState, look: &Look) -> El {
     let p = look.p;
-    let mut tabs = row().key("filters").role("tablist").label("Show");
-    for &tab in FilterTab::ALL {
+    let mut tabs = row()
+        .key("filters")
+        .role("tablist")
+        .label("Show")
+        .center_y();
+    for tab in FilterTab::visible_tabs(s.saved_count, s.active_filter) {
         let chosen = s.active_filter == tab;
         let color = if chosen { p.text } else { p.secondary };
         let mut word = word_button(tab.label(), tab.label(), color, look)
@@ -254,13 +418,76 @@ fn filters(s: &ShelfState, look: &Look) -> El {
         }
         tabs = tabs.child(word);
     }
+    let mut quick = row().key("quick-filters").gap(SNUG).center_y();
+    quick = quick.child(
+        rune::el()
+            .w(HAIRLINE)
+            .h(look.with_text(DIVIDER_HEIGHT))
+            .mx(SNUG)
+            .fill(p.session_rule)
+            .a11y_hidden(),
+    );
+    let today_active = s.has_query_token("after:today");
+    quick = quick.child(
+        chip_button("quick-today", "Today", today_active, look).on_press(
+            |st: &mut ShelfState, tx: &mut Tx| {
+                st.toggle_query_token("after:today", tx);
+            },
+        ),
+    );
+    if let Some(app) = s.invoked_app_name.as_deref().filter(|a| !a.is_empty()) {
+        let token = format!("app:{app}");
+        let label = format!("In {app}");
+        let active = s.has_query_token(&token);
+        quick = quick.child(chip_button("quick-app", &label, active, look).on_press(
+            move |st: &mut ShelfState, tx: &mut Tx| {
+                st.toggle_query_token(&token, tx);
+            },
+        ));
+    }
+    let web_active = s.has_query_token("has:page");
+    quick = quick.child(chip_button("quick-web", "Web", web_active, look).on_press(
+        |st: &mut ShelfState, tx: &mut Tx| {
+            st.toggle_query_token("has:page", tx);
+        },
+    ));
+    let agent_active = s.has_query_token("from:agent");
+    quick = quick.child(
+        chip_button("quick-agents", "Agents", agent_active, look).on_press(
+            |st: &mut ShelfState, tx: &mut Tx| {
+                st.toggle_query_token("from:agent", tx);
+            },
+        ),
+    );
+    if !s.peers.is_empty() || s.top_devices.len() > 1 {
+        let away_active = s.has_query_token("is:away");
+        quick = quick.child(
+            chip_button("quick-away", "Other device", away_active, look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
+                    st.toggle_query_token("is:away", tx);
+                },
+            ),
+        );
+    }
+    if let Some((label, replacement)) = s.promote_suggestion() {
+        let hint_label = format!("Tab: {label}");
+        quick = quick.child(
+            chip_button("quick-promote", &hint_label, false, look).on_press(
+                move |st: &mut ShelfState, tx: &mut Tx| {
+                    st.replace_last_token(&replacement, tx);
+                },
+            ),
+        );
+    }
     row()
         .key("filter-scroll")
         .grow(1.0)
         .shrink()
         .scroll_x()
         .scroll_edge_fade(STRIP_FADE)
+        .center_y()
         .child(tabs)
+        .child(quick)
 }
 
 fn strip(s: &ShelfState, look: Look) -> El {
@@ -301,7 +528,16 @@ fn strip(s: &ShelfState, look: Look) -> El {
                     move |st: &ShelfState, i| card::card(st, i, look),
                 )
                 .virtual_row_heights(move |st: &ShelfState, i| {
-                    look.card_width(st.list.slots()[i].width)
+                    let slots = st.list.slots();
+                    let gap = if i > 0
+                        && slots[i - 1].recency_ms.saturating_sub(slots[i].recency_ms)
+                            >= SESSION_GAP_MS
+                    {
+                        SESSION_DIVIDER_WIDTH + CARD_GAP
+                    } else {
+                        0.0
+                    };
+                    gap + look.card_width(slots[i].width)
                 })
                 .virtual_rows_version(s.list.order_version())
                 .virtual_rows_append_only()
