@@ -13,6 +13,9 @@ use shelf_protocol::ContentHash;
 use crate::StoreError;
 use crate::schema::{ROLE_BLOB, ROLE_THUMB};
 
+#[path = "image_header.rs"]
+pub(crate) mod image_header;
+
 /// Maximum width or height in pixels for generated card thumbnails.
 pub const MAX_THUMB_EDGE_PX: u32 = 480;
 /// Maximum raw byte size stored directly inside SQLite's `inline_blobs` table instead of a file
@@ -181,6 +184,19 @@ impl BlobStore {
     /// `inline_blobs` table. Already-compressed media/archive payloads stay raw on disk. All other
     /// payloads are Zstd-compressed.
     pub fn stage_blob(&self, raw: &[u8]) -> Result<StagedFile, StoreError> {
+        self.stage_blob_inner(raw, false)
+    }
+
+    /// Like [`Self::stage_blob`], but skips building an unused filesystem path for inline blobs.
+    pub(crate) fn stage_blob_for_ingest(&self, raw: &[u8]) -> Result<StagedFile, StoreError> {
+        self.stage_blob_inner(raw, true)
+    }
+
+    fn stage_blob_inner(
+        &self,
+        raw: &[u8],
+        omit_inline_path: bool,
+    ) -> Result<StagedFile, StoreError> {
         let hash = hash_bytes(raw);
         let inline = raw.len() <= INLINE_BLOB_MAX_BYTES;
         let bytes = if inline || is_incompressible_media(raw) {
@@ -189,10 +205,15 @@ impl BlobStore {
             zstd::bulk::compress(raw, ZSTD_LEVEL)
                 .map_err(|e| StoreError::Compression(e.to_string()))?
         };
+        let path = if inline && omit_inline_path {
+            PathBuf::new()
+        } else {
+            self.blob_path(hash)
+        };
         Ok(StagedFile {
             hash,
             role: ROLE_BLOB,
-            path: self.blob_path(hash),
+            path,
             bytes,
             inline,
         })
@@ -318,15 +339,26 @@ impl BlobStore {
         raw_image: &[u8],
         edge: u32,
     ) -> Result<(StagedFile, u32, u32), StoreError> {
-        let decoded =
-            image::load_from_memory(raw_image).map_err(|e| StoreError::Image(e.to_string()))?;
-        let (width, height) = (decoded.width(), decoded.height());
-        let resized = if width > edge || height > edge {
-            shrink(&decoded, edge)
+        let (resized, width, height) =
+            if let Some(fast) = image_header::stream_downscale_png(raw_image, edge) {
+                fast
+            } else {
+                let decoded = image::load_from_memory(raw_image)
+                    .map_err(|e| StoreError::Image(e.to_string()))?;
+                let (width, height) = (decoded.width(), decoded.height());
+                let resized = if width > edge || height > edge {
+                    shrink(&decoded, edge)
+                } else {
+                    decoded
+                };
+                (resized, width, height)
+            };
+        let cap = if u64::from(resized.width()) * u64::from(resized.height()) > 64 * 64 {
+            256 * 1024
         } else {
-            decoded
+            32 * 1024
         };
-        let mut buf = Cursor::new(Vec::new());
+        let mut buf = Cursor::new(Vec::with_capacity(cap));
         resized
             .write_to(&mut buf, ImgCrateFormat::WebP)
             .map_err(|e| StoreError::Image(e.to_string()))?;

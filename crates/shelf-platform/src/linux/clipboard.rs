@@ -15,9 +15,9 @@ use rune_transfer::clipboard::{
 use crate::linux::holder;
 use crate::linux::marks::{self, Arrival, Marks, Verdict};
 use crate::linux::mime::{
-    CONCEALED_UTI, MIME_GNOME_FILES, MIME_TEXT, MIME_URI_LIST, SHELF_INTERNAL_MIME, UTI_FILE,
-    UTI_TEXT, UTI_URL, decode_source_url, formats_to_read, is_concealed, is_internal, mime_for_uti,
-    parse_uri_list, path_from_file_url, source_url_type,
+    CONCEALED_UTI, KEPT_TEXT_BYTES, MIME_GNOME_FILES, MIME_TEXT, MIME_URI_LIST,
+    SHELF_INTERNAL_MIME, UTI_FILE, UTI_TEXT, UTI_URL, decode_source_url, formats_to_read,
+    is_concealed, is_internal, mime_for_uti, parse_uri_list, path_from_file_url, source_url_type,
 };
 use crate::linux::workspace::LinuxWorkspace;
 use crate::{
@@ -115,6 +115,18 @@ impl LinuxClipboard {
         }
     }
 
+    fn write_formats(&self, formats: Vec<(String, Vec<u8>)>) -> Result<i64, PlatformError> {
+        if !has_display() {
+            return Err(no_display());
+        }
+        if self.outlives_process {
+            holder::spawn(&formats)?;
+        } else {
+            offer(formats, ClipboardOffer::new())?;
+        }
+        Ok(revision().map_or(0, as_count))
+    }
+
     fn start_watching(&self) {
         let mut watch = self.watch.lock().unwrap_or_else(PoisonError::into_inner);
         watch.get_or_insert_with(|| on_changed(|| {}));
@@ -162,7 +174,8 @@ impl ClipboardBackend for LinuxClipboard {
         reps: &[ClipboardRepresentation],
         mark_internal: bool,
     ) -> Result<i64, PlatformError> {
-        self.write_items(&[reps.to_vec()], mark_internal)
+        let formats = formats_to_write(&[reps], mark_internal)?;
+        self.write_formats(formats)
     }
 
     /// Offers every format at once. Linux clipboards have no items, so files go in one list and
@@ -173,15 +186,7 @@ impl ClipboardBackend for LinuxClipboard {
         mark_internal: bool,
     ) -> Result<i64, PlatformError> {
         let formats = formats_to_write(items, mark_internal)?;
-        if !has_display() {
-            return Err(no_display());
-        }
-        if self.outlives_process {
-            holder::spawn(&formats)?;
-        } else {
-            offer(formats, ClipboardOffer::new())?;
-        }
-        Ok(revision().map_or(0, as_count))
+        self.write_formats(formats)
     }
 }
 
@@ -265,6 +270,32 @@ impl Read {
     }
 }
 
+/// Hashes both the whole payload and its [`KEPT_TEXT_BYTES`] prefix in a single pass.
+fn hash_format(key: &[u8; 32], bytes: &[u8]) -> (Hash, Hash) {
+    if bytes.len() <= KEPT_TEXT_BYTES {
+        let whole = marks::hash_of_start(key, bytes);
+        (whole, whole)
+    } else {
+        let mut hasher = blake3::Hasher::new_keyed(key);
+        hasher.update(&bytes[..KEPT_TEXT_BYTES]);
+        let start = hasher.finalize();
+        hasher.update(&bytes[KEPT_TEXT_BYTES..]);
+        let whole = hasher.finalize();
+        (whole, start)
+    }
+}
+
+fn check_format_size(mime: &str, len: usize) -> Result<(), PlatformError> {
+    if len > MAX_FORMAT_BYTES {
+        return Err(PlatformError::InvalidData(format!(
+            "{mime} is {} MB and the Linux clipboard takes {} MB",
+            len.div_ceil(1024 * 1024),
+            MAX_FORMAT_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(())
+}
+
 /// What is on the clipboard, and its revision. `last` is what an earlier call saw.
 fn read_board(
     board: &dyn Board,
@@ -331,10 +362,9 @@ fn read_board(
         let key = board.marks().key;
         let formats: Vec<Format> = read
             .iter()
-            .map(|(uti, bytes)| Format {
-                uti,
-                whole: blake3::keyed_hash(&key, bytes),
-                start: marks::hash_of_start(&key, bytes),
+            .map(|(uti, bytes)| {
+                let (whole, start) = hash_format(&key, bytes);
+                Format { uti, whole, start }
             })
             .collect();
         let starts = formats.iter().map(|format| format.start);
@@ -407,15 +437,19 @@ fn into_items(read: Vec<(&'static str, Vec<u8>)>) -> Vec<Vec<ClipboardRepresenta
     }
 }
 
-fn formats_to_write(
-    items: &[Vec<ClipboardRepresentation>],
+fn formats_to_write<T: AsRef<[ClipboardRepresentation]>>(
+    items: &[T],
     mark_internal: bool,
 ) -> Result<Vec<(String, Vec<u8>)>, PlatformError> {
     let mut files: Vec<String> = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     let mut link: Option<String> = None;
     let mut formats: Vec<(String, Vec<u8>)> = Vec::new();
-    for rep in items.iter().flatten().filter(|rep| !rep.bytes.is_empty()) {
+    for rep in items
+        .iter()
+        .flat_map(AsRef::as_ref)
+        .filter(|rep| !rep.bytes.is_empty())
+    {
         match rep.uti.as_str() {
             UTI_FILE => files.extend(parse_uri_list(&rep.bytes)),
             UTI_TEXT | "public.plain-text" | "public.text" => {
@@ -431,6 +465,7 @@ fn formats_to_write(
                 if let Some(mime) = mime_for_uti(uti)
                     && !formats.iter().any(|(seen, _)| seen == mime)
                 {
+                    check_format_size(mime, rep.bytes.len())?;
                     formats.push((mime.to_owned(), rep.bytes.clone()));
                 }
             }
@@ -447,12 +482,15 @@ fn formats_to_write(
             .iter()
             .map(|url| format!("{url}\r\n"))
             .collect::<String>();
+        check_format_size(MIME_URI_LIST, list.len())?;
         let copied = format!("copy\n{}", files.join("\n"));
+        check_format_size(MIME_GNOME_FILES, copied.len())?;
         formats.insert(0, (MIME_URI_LIST.to_owned(), list.into_bytes()));
         formats.insert(1, (MIME_GNOME_FILES.to_owned(), copied.into_bytes()));
     }
     if !texts.is_empty() {
         let text = texts.join("\n").into_bytes();
+        check_format_size(MIME_TEXT, text.len())?;
         formats.push((MIME_TEXT.to_owned(), text.clone()));
         formats.push(("text/plain".to_owned(), text));
     }
@@ -460,13 +498,6 @@ fn formats_to_write(
         return Err(PlatformError::InvalidData(
             "this clip has no format that Linux apps can paste".into(),
         ));
-    }
-    if let Some((mime, bytes)) = formats.iter().find(|(_, b)| b.len() > MAX_FORMAT_BYTES) {
-        return Err(PlatformError::InvalidData(format!(
-            "{mime} is {} MB and the Linux clipboard takes {} MB",
-            bytes.len().div_ceil(1024 * 1024),
-            MAX_FORMAT_BYTES / (1024 * 1024)
-        )));
     }
     if mark_internal {
         formats.push((SHELF_INTERNAL_MIME.to_owned(), b"1".to_vec()));
@@ -1026,5 +1057,71 @@ mod tests {
         assert!(formats_to_write(&mac_only, true).is_err());
         let huge = [vec![rep("public.png", &vec![1; MAX_FORMAT_BYTES + 1])]];
         assert!(formats_to_write(&huge, true).is_err());
+    }
+
+    #[test]
+    fn hash_format_matches_whole_and_start_across_boundary() {
+        let key = [42u8; 32];
+        for len in [0, 128, KEPT_TEXT_BYTES, KEPT_TEXT_BYTES + 257] {
+            let bytes: Vec<u8> = (0..len).map(|i| u8::try_from(i % 251).unwrap()).collect();
+            let expected = (
+                blake3::keyed_hash(&key, &bytes),
+                marks::hash_of_start(&key, &bytes),
+            );
+            assert_eq!(hash_format(&key, &bytes), expected, "len={len}");
+        }
+    }
+
+    #[test]
+    fn formats_to_write_rejects_oversized_and_preserves_multi_item() {
+        let expected_mb = (MAX_FORMAT_BYTES + 1).div_ceil(1024 * 1024);
+        let max_mb = MAX_FORMAT_BYTES / (1024 * 1024);
+
+        let oversized_png = [vec![rep("public.png", &vec![1; MAX_FORMAT_BYTES + 1])]];
+        let Err(PlatformError::InvalidData(msg)) = formats_to_write(&oversized_png, false) else {
+            panic!("expected InvalidData for oversized PNG");
+        };
+        assert_eq!(
+            msg,
+            format!("image/png is {expected_mb} MB and the Linux clipboard takes {max_mb} MB")
+        );
+
+        let oversized_text = [vec![rep(UTI_TEXT, &vec![b'x'; MAX_FORMAT_BYTES + 1])]];
+        let Err(PlatformError::InvalidData(msg)) = formats_to_write(&oversized_text, false) else {
+            panic!("expected InvalidData for oversized text");
+        };
+        assert_eq!(
+            msg,
+            format!("{MIME_TEXT} is {expected_mb} MB and the Linux clipboard takes {max_mb} MB")
+        );
+
+        let single = [rep("public.html", b"<b>hi</b>"), rep(UTI_TEXT, b"hi")];
+        let formats = formats_to_write(&[single.as_slice()], true).unwrap();
+        let types: Vec<_> = formats.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(
+            types,
+            ["text/html", MIME_TEXT, "text/plain", SHELF_INTERNAL_MIME]
+        );
+
+        let multi = [
+            vec![rep(UTI_FILE, b"file:///tmp/a"), rep(UTI_TEXT, b"first")],
+            vec![rep(UTI_FILE, b"file:///tmp/b"), rep(UTI_TEXT, b"second")],
+        ];
+        let formats = formats_to_write(&multi, false).unwrap();
+        let find = |mime: &str| {
+            formats
+                .iter()
+                .find(|(m, _)| m == mime)
+                .map(|(_, b)| String::from_utf8(b.clone()).unwrap())
+        };
+        assert_eq!(
+            find(MIME_URI_LIST).as_deref(),
+            Some("file:///tmp/a\r\nfile:///tmp/b\r\n")
+        );
+        assert_eq!(
+            find(MIME_GNOME_FILES).as_deref(),
+            Some("copy\nfile:///tmp/a\nfile:///tmp/b")
+        );
+        assert_eq!(find(MIME_TEXT).as_deref(), Some("first\nsecond"));
     }
 }
