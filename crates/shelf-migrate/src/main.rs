@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use shelf_core::SystemClock;
-use shelf_migrate::{MigrateConfig, migrate_paste_backup, repair_missing_image_thumbs};
+use shelf_migrate::{
+    MigrateConfig, migrate_paste_backup, repair_imported_files, repair_missing_image_thumbs,
+};
 use shelf_protocol::DeviceId;
 
 fn main() -> ExitCode {
@@ -31,6 +33,7 @@ fn run() -> Result<(), String> {
     let mut device_id = String::from("local:mac");
     let mut dry_run = false;
     let mut repair_thumbs = false;
+    let mut repair_files = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -55,8 +58,9 @@ fn run() -> Result<(), String> {
             }
             "--dry-run" => dry_run = true,
             "--repair-thumbs" => repair_thumbs = true,
+            "--repair-files" => repair_files = true,
             "-h" | "--help" => {
-                let help = "Usage: shelf-migrate --source <paste-dir> --dest <shelf-dir> [--dry-run] [--report <json>] [--device-id <id>]\n       shelf-migrate --repair-thumbs --dest <shelf-dir>\n";
+                let help = "Usage: shelf-migrate --source <paste-dir> --dest <shelf-dir> [--dry-run] [--report <json>] [--device-id <id>]\n       shelf-migrate --repair-files --source <paste-dir> --dest <shelf-dir> [--dry-run] [--report <json>] [--device-id <id>]\n       shelf-migrate --repair-thumbs --dest <shelf-dir>\n";
                 std::io::stdout()
                     .lock()
                     .write_all(help.as_bytes())
@@ -69,6 +73,10 @@ fn run() -> Result<(), String> {
 
     let dest_dir = dest_dir.ok_or("missing required --dest <shelf-dir>")?;
 
+    if repair_thumbs && repair_files {
+        return Err("--repair-files and --repair-thumbs cannot be combined".into());
+    }
+
     if repair_thumbs {
         let (repaired, skipped) = repair_missing_image_thumbs(&dest_dir, DeviceId::new(device_id))
             .map_err(|e| e.to_string())?;
@@ -80,6 +88,21 @@ fn run() -> Result<(), String> {
     }
 
     let source_dir = source_dir.ok_or("missing required --source <paste-dir>")?;
+
+    if repair_files {
+        let report =
+            repair_imported_files(&source_dir, &dest_dir, DeviceId::new(device_id), dry_run)
+                .map_err(|e| e.to_string())?;
+        let json = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+        if let Some(path) = report_path {
+            shelf_store::durable::write_atomic(&path, format!("{json}\n").as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
+        let mut out = std::io::stdout().lock();
+        out.write_all(json.as_bytes()).map_err(|e| e.to_string())?;
+        out.write_all(b"\n").map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 
     let config = MigrateConfig {
         source_dir,

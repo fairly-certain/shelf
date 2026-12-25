@@ -4,11 +4,14 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use shelf_core::{ClassificationInput, Clock, classify, hash_bytes};
-use shelf_protocol::{ClipItem, DeviceId, ItemDetails, ItemId, RepresentationMeta, SourceAppMeta};
+use shelf_protocol::{
+    ClipItem, DeviceId, FileMeta, ItemDetails, ItemId, RepresentationMeta, SourceAppMeta,
+};
 use shelf_store::{BlobStore, DedupeMode, SOURCE_URL_UTI, ShelfStore, StagedFile, StoreConfig};
 
 use crate::MigrateError;
@@ -17,7 +20,8 @@ use crate::decode::{
     unwrap_core_data_blob,
 };
 use crate::uti::{
-    decode_file_url, decode_text_bytes, image_uti_priority, should_skip_uti, uti_to_mime,
+    decode_file_url, decode_filenames_plist, decode_text_bytes, image_uti_priority,
+    should_skip_uti, uti_to_mime,
 };
 
 /// Seconds between Unix epoch (`1970-01-01`) and Apple Core Data epoch (`2001-01-01`).
@@ -59,6 +63,19 @@ pub struct MigrationReport {
     pub dest_bytes: u64,
     pub dest_sqlite_bytes: u64,
     pub elapsed_ms: u64,
+}
+
+/// Summary emitted after repairing imported file items in place from a Paste backup.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRepairReport {
+    pub scanned_items: u64,
+    pub file_items_in_backup: u64,
+    pub matched_in_store: u64,
+    pub multi_file_repaired: u64,
+    pub metadata_repaired: u64,
+    pub unchanged: u64,
+    pub missing_in_store: u64,
+    pub dry_run: bool,
 }
 
 /// Runs a read-only migration (or dry-run audit) from a Paste backup directory into `ShelfStore`.
@@ -288,6 +305,184 @@ pub fn repair_missing_image_thumbs(
     Ok((repaired, skipped))
 }
 
+/// Repairs already-imported file items in place using a read-only Paste backup: restores full
+/// multi-file lists (`public.file-url`, `NSFilenamesPboardType`, and superset
+/// `ZRAWPREVIEW.filePaths`) and populates missing `byte_size`, `modified_at_ms`, and `is_dir`
+/// metadata without rewriting blobs or changing any `ItemId`.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(sqlite): read-only access to source Paste SQLite backup"
+)]
+pub fn repair_imported_files(
+    source_dir: &Path,
+    dest_dir: &Path,
+    device_id: DeviceId,
+    dry_run: bool,
+) -> Result<FileRepairReport, MigrateError> {
+    let src_db = source_dir.join("db.sqlite");
+    if !src_db.exists() {
+        return Err(MigrateError::MissingSource(src_db));
+    }
+    let ext_dir = source_dir.join(".db_SUPPORT").join("_EXTERNAL_DATA");
+    let src_conn = Connection::open_with_flags(
+        &src_db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+
+    let mut store = ShelfStore::open(&StoreConfig::new(dest_dir.to_path_buf()), device_id)?;
+    let mut report = FileRepairReport {
+        dry_run,
+        ..Default::default()
+    };
+
+    let mut stmt = src_conn.prepare(
+        "SELECT Z_PK, ZIDENTIFIER, ZCREATEDAT, ZTIMESTAMP, ZTITLE
+         FROM ZITEMENTITY
+         ORDER BY ZTIMESTAMP ASC, Z_PK ASC",
+    )?;
+    let mut blob_stmt = src_conn.prepare(
+        "SELECT i.ZRAWPREVIEW, d.ZRAWPASTEBOARDITEMS
+         FROM ZITEMENTITY i
+         LEFT JOIN ZITEMDATAENTITY d ON i.ZDATA = d.Z_PK
+         WHERE i.Z_PK = ?1",
+    )?;
+    let mut rows = stmt.query([])?;
+
+    while let Some(row) = rows.next()? {
+        report.scanned_items += 1;
+
+        let z_pk: i64 = row.get(0)?;
+        let z_ident: String = row.get(1)?;
+        let z_created: Option<f64> = row.get(2)?;
+        let z_timestamp: Option<f64> = row.get(3)?;
+        let z_title: Option<String> = row.get(4)?;
+
+        let created_at_ms = core_data_ts_to_unix_ms(z_created.or(z_timestamp).unwrap_or(0.0));
+        let item_id = deterministic_item_id(&z_ident, created_at_ms, z_pk);
+
+        let Some(existing) = store.get_item(item_id)? else {
+            report.missing_in_store += 1;
+            continue;
+        };
+        let ItemDetails::File(existing_meta) = existing.details else {
+            continue;
+        };
+
+        report.file_items_in_backup += 1;
+        report.matched_in_store += 1;
+
+        let (z_preview, z_data): (Option<Vec<u8>>, Option<Vec<u8>>) =
+            blob_stmt.query_row([z_pk], |r| Ok((r.get(0)?, r.get(1)?)))?;
+
+        let pb_items = z_data
+            .as_deref()
+            .and_then(|raw| unwrap_core_data_blob(raw, &ext_dir).ok())
+            .and_then(|unwrapped| decode_pasteboard_items(&unwrapped).ok())
+            .map(|(items, _)| items)
+            .unwrap_or_default();
+
+        let preview = z_preview
+            .as_deref()
+            .and_then(|raw| unwrap_core_data_blob(raw, &ext_dir).ok())
+            .and_then(|unwrapped| decode_preview(&unwrapped).ok().flatten());
+
+        let mut candidate_paths = extract_file_paths(&pb_items, preview.as_ref());
+        if candidate_paths.len() < existing_meta.entries.len() {
+            let mut merged = existing_meta
+                .entries
+                .iter()
+                .map(|e| e.path.clone())
+                .collect::<Vec<_>>();
+            for path in candidate_paths {
+                push_unique_path(&mut merged, path);
+            }
+            candidate_paths = merged;
+        }
+        if candidate_paths.is_empty() {
+            report.unchanged += 1;
+            continue;
+        }
+
+        let cls = classify(&ClassificationInput {
+            plain_text: None,
+            explicit_url: None,
+            url_title: None,
+            file_paths: &candidate_paths,
+            image_bytes: None,
+            image_hint: None,
+        });
+        let ItemDetails::File(mut new_meta) = cls.details else {
+            report.unchanged += 1;
+            continue;
+        };
+        new_meta.thumb_hash = existing_meta.thumb_hash;
+        populate_file_metadata(&mut new_meta, preview.as_ref());
+
+        // Never drop previously populated size/mtime metadata when a file is now missing on disk.
+        for entry in &mut new_meta.entries {
+            if let Some(old) = existing_meta.entries.iter().find(|e| e.path == entry.path) {
+                if entry.byte_size.is_none() {
+                    entry.byte_size = old.byte_size;
+                }
+                if entry.modified_at_ms.is_none() {
+                    entry.modified_at_ms = old.modified_at_ms;
+                }
+                if !entry.is_dir && old.is_dir && fs::metadata(&entry.path).is_err() {
+                    entry.is_dir = true;
+                }
+            }
+        }
+
+        let has_more_entries = new_meta.entries.len() > existing_meta.entries.len();
+        let filled_metadata = new_meta.entries.iter().any(|new_e| {
+            existing_meta
+                .entries
+                .iter()
+                .find(|old_e| old_e.path == new_e.path)
+                .is_some_and(|old_e| {
+                    (old_e.byte_size.is_none() && new_e.byte_size.is_some())
+                        || (old_e.modified_at_ms.is_none() && new_e.modified_at_ms.is_some())
+                        || (!old_e.is_dir && new_e.is_dir)
+                })
+        });
+
+        if !has_more_entries && !filled_metadata {
+            report.unchanged += 1;
+            continue;
+        }
+
+        if has_more_entries {
+            report.multi_file_repaired += 1;
+        } else {
+            report.metadata_repaired += 1;
+        }
+
+        if !dry_run {
+            let new_details = ItemDetails::File(new_meta);
+            let updated_title = if has_more_entries {
+                z_title.filter(|t| !t.trim().is_empty()).or(cls.title)
+            } else {
+                existing.title
+            };
+            let updated_preview = if has_more_entries {
+                cls.preview_text.as_str()
+            } else {
+                existing.preview_text.as_str()
+            };
+            store.update_item_metadata(
+                item_id,
+                &new_details,
+                updated_title.as_deref(),
+                updated_preview,
+                &[],
+            )?;
+        }
+    }
+
+    store.trim_memory()?;
+    Ok(report)
+}
+
 fn flush_batch(
     batch: &mut Vec<ClipItem>,
     files: &mut Vec<StagedFile>,
@@ -400,7 +595,6 @@ fn build_clip_item(
     let mut plain_text: Option<String> = None;
     let mut explicit_url: Option<String> = None;
     let mut source_url: Option<String> = None;
-    let mut file_paths: Vec<String> = Vec::new();
     let mut image_bytes: Option<Vec<u8>> = None;
     let mut image_hint: Option<String> = None;
     let mut image_priority: u8 = 0;
@@ -449,15 +643,6 @@ fn build_clip_item(
                 continue;
             }
 
-            if uti == "public.file-url"
-                && let Some(raw_url) = decode_text_bytes(uti, bytes)
-            {
-                let decoded = decode_file_url(&raw_url);
-                if !decoded.is_empty() && !file_paths.contains(&decoded) {
-                    file_paths.push(decoded);
-                }
-            }
-
             let prio = image_uti_priority(uti);
             if prio > image_priority {
                 image_bytes = Some(bytes.clone());
@@ -484,6 +669,8 @@ fn build_clip_item(
         }
     }
 
+    let file_paths = extract_file_paths(pb_items, preview);
+
     // Apply structured fallbacks from Paste's preview metadata when pasteboard representations
     // omit plain text, URLs, files, colour hex, or image bytes.
     let mut url_title: Option<String> = None;
@@ -492,9 +679,6 @@ fn build_clip_item(
             explicit_url.clone_from(&prev.url);
         }
         url_title.clone_from(&prev.url_name);
-        if file_paths.is_empty() && !prev.file_paths.is_empty() {
-            file_paths.clone_from(&prev.file_paths);
-        }
         if plain_text.is_none() {
             if let Some(code) = prev.colour_code
                 && z_raw_type == 2
@@ -538,7 +722,7 @@ fn build_clip_item(
         plain_text.as_deref()
     };
 
-    let cls = classify(&ClassificationInput {
+    let mut cls = classify(&ClassificationInput {
         plain_text: classify_text_input,
         explicit_url: explicit_url.as_deref(),
         url_title: url_title.as_deref(),
@@ -546,6 +730,10 @@ fn build_clip_item(
         image_bytes: image_bytes.as_deref(),
         image_hint: image_hint.as_deref(),
     });
+
+    if let ItemDetails::File(meta) = &mut cls.details {
+        populate_file_metadata(meta, preview);
+    }
 
     let content_hash = if !hash_inputs.is_empty() {
         hash_bytes(&hash_inputs)
@@ -579,6 +767,111 @@ fn build_clip_item(
     };
 
     Ok((item, thumb_payload))
+}
+
+fn extract_file_paths(
+    pb_items: &[DecodedPasteboardItem],
+    preview: Option<&DecodedPreview>,
+) -> Vec<String> {
+    let mut file_paths = Vec::new();
+    for pb in pb_items {
+        for uti in &pb.types {
+            let Some(bytes) = pb.data_by_type.get(uti) else {
+                continue;
+            };
+            if should_skip_uti(uti, bytes.len()) {
+                continue;
+            }
+            if uti == "public.file-url"
+                && let Some(raw_url) = decode_text_bytes(uti, bytes)
+            {
+                push_unique_path(&mut file_paths, decode_file_url(&raw_url));
+            } else if uti == "NSFilenamesPboardType" {
+                for path in decode_filenames_plist(bytes) {
+                    push_unique_path(&mut file_paths, path);
+                }
+            }
+        }
+    }
+    if let Some(prev) = preview {
+        merge_preview_file_paths(&mut file_paths, &prev.file_paths);
+    }
+    file_paths
+}
+
+fn push_unique_path(paths: &mut Vec<String>, path: String) {
+    let trimmed = path.trim_end_matches('\0');
+    if trimmed.is_empty() || paths.iter().any(|existing| existing == trimmed) {
+        return;
+    }
+    if trimmed.len() == path.len() {
+        paths.push(path);
+    } else {
+        paths.push(trimmed.to_owned());
+    }
+}
+
+fn normalize_preview_path(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('\0');
+    if trimmed.starts_with("file://") {
+        decode_file_url(trimmed)
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn merge_preview_file_paths(file_paths: &mut Vec<String>, preview_paths: &[String]) {
+    if preview_paths.is_empty() {
+        return;
+    }
+    let mut prev_unique = Vec::with_capacity(preview_paths.len());
+    for raw in preview_paths {
+        push_unique_path(&mut prev_unique, normalize_preview_path(raw));
+    }
+    if file_paths.is_empty() {
+        *file_paths = prev_unique;
+        return;
+    }
+    let prev_is_superset =
+        prev_unique.len() > file_paths.len() && file_paths.iter().all(|p| prev_unique.contains(p));
+    if prev_is_superset {
+        *file_paths = prev_unique;
+    } else {
+        for p in prev_unique {
+            push_unique_path(file_paths, p);
+        }
+    }
+}
+
+fn populate_file_metadata(meta: &mut FileMeta, preview: Option<&DecodedPreview>) {
+    for entry in &mut meta.entries {
+        if let Ok(sym_meta) = fs::symlink_metadata(&entry.path) {
+            let resolved = if sym_meta.file_type().is_symlink() {
+                fs::metadata(&entry.path).ok()
+            } else {
+                Some(sym_meta)
+            };
+            if let Some(m) = resolved {
+                entry.is_dir = m.is_dir();
+                if m.is_file() {
+                    entry.byte_size = Some(m.len());
+                    entry.modified_at_ms = m.modified().ok().and_then(system_time_to_unix_ms);
+                }
+            }
+        }
+    }
+    if meta.entries.len() == 1
+        && meta.entries[0].byte_size.is_none()
+        && let Some(total) = preview.and_then(|p| p.files_total_size)
+        && total > 0
+    {
+        meta.entries[0].byte_size = Some(total);
+    }
+}
+
+fn system_time_to_unix_ms(time: SystemTime) -> Option<u64> {
+    let dur = time.duration_since(UNIX_EPOCH).ok()?;
+    u64::try_from(dur.as_millis()).ok()
 }
 
 fn load_source_apps(
@@ -855,5 +1148,426 @@ mod tests {
         assert_eq!(report3.imported_items, 0);
         assert_eq!(store.get_item(id).unwrap(), None);
         assert_eq!((left("blobs"), left("thumbs")), kept);
+    }
+
+    #[test]
+    fn builds_multi_file_item_from_ns_filenames_pboard_type_xml_and_bplist() {
+        let dir = tempfile::tempdir().unwrap();
+        let f1 = dir.path().join("first.txt");
+        let f2 = dir.path().join("second.txt");
+        let f3 = dir.path().join("third.txt");
+        shelf_store::durable::write_atomic(&f1, b"hello").unwrap();
+        shelf_store::durable::write_atomic(&f2, b"world!").unwrap();
+        shelf_store::durable::write_atomic(&f3, b"1234567").unwrap();
+
+        let plist_val = plist::Value::Array(vec![
+            plist::Value::String(f1.to_string_lossy().into_owned()),
+            plist::Value::String(f2.to_string_lossy().into_owned()),
+            plist::Value::String(f1.to_string_lossy().into_owned()),
+            plist::Value::String(f3.to_string_lossy().into_owned()),
+        ]);
+
+        let mut bplist_bytes = Vec::new();
+        plist_val.to_writer_binary(&mut bplist_bytes).unwrap();
+        let mut xml_bytes = Vec::new();
+        plist_val.to_writer_xml(&mut xml_bytes).unwrap();
+
+        for payload in [bplist_bytes, xml_bytes] {
+            let mut data_by_type = BTreeMap::new();
+            data_by_type.insert("NSFilenamesPboardType".into(), payload);
+            let pb = DecodedPasteboardItem {
+                types: vec!["NSFilenamesPboardType".into()],
+                data_by_type,
+            };
+            let (item, _) = build_clip_item(
+                deterministic_item_id("ns-filenames-test", 1_766_586_000_000, 1),
+                1_766_586_000_000,
+                1_766_586_000_000,
+                &DeviceId::new("mac-test"),
+                3,
+                None,
+                None,
+                &[pb],
+                None,
+                None,
+            )
+            .unwrap();
+
+            assert_eq!(item.kind, ContentKind::File);
+            assert_eq!(item.title.as_deref(), Some("3 files"));
+            let ItemDetails::File(meta) = item.details else {
+                panic!("expected file details");
+            };
+            assert_eq!(meta.entries.len(), 3);
+            assert_eq!(meta.entries[0].path, f1.to_string_lossy().as_ref());
+            assert_eq!(meta.entries[0].byte_size, Some(5));
+            assert!(meta.entries[0].modified_at_ms.is_some());
+            assert_eq!(meta.entries[1].byte_size, Some(6));
+            assert_eq!(meta.entries[2].byte_size, Some(7));
+        }
+    }
+
+    #[test]
+    fn merges_superset_preview_file_paths_preserving_order() {
+        let mut data_by_type = BTreeMap::new();
+        data_by_type.insert("public.file-url".into(), b"file:///tmp/b.txt".to_vec());
+        let pb = DecodedPasteboardItem {
+            types: vec!["public.file-url".into()],
+            data_by_type,
+        };
+        let preview = DecodedPreview {
+            file_paths: vec![
+                "/tmp/a.txt".into(),
+                "/tmp/b.txt".into(),
+                "/tmp/c.txt".into(),
+            ],
+            ..Default::default()
+        };
+
+        let (item, _) = build_clip_item(
+            deterministic_item_id("superset-test", 1_766_586_000_000, 2),
+            1_766_586_000_000,
+            1_766_586_000_000,
+            &DeviceId::new("mac-test"),
+            3,
+            None,
+            None,
+            &[pb],
+            Some(&preview),
+            None,
+        )
+        .unwrap();
+
+        let ItemDetails::File(meta) = item.details else {
+            panic!("expected file details");
+        };
+        let got_paths: Vec<&str> = meta.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(got_paths, vec!["/tmp/a.txt", "/tmp/b.txt", "/tmp/c.txt"]);
+
+        // Disjoint preview paths append missing entries after decoded pb_items paths.
+        let mut merged = vec!["/tmp/x.txt".to_owned(), "/tmp/y.txt".to_owned()];
+        merge_preview_file_paths(&mut merged, &["/tmp/y.txt".into(), "/tmp/z.txt".into()]);
+        assert_eq!(merged, vec!["/tmp/x.txt", "/tmp/y.txt", "/tmp/z.txt"]);
+    }
+
+    #[test]
+    fn populates_file_metadata_from_disk_symlinks_and_preview_total_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("note.md");
+        let sub_dir = dir.path().join("folder");
+        fs::create_dir_all(&sub_dir).unwrap();
+        shelf_store::durable::write_atomic(&file_path, b"exact bytes").unwrap();
+
+        #[cfg(unix)]
+        let valid_link = {
+            let p = dir.path().join("link-ok.md");
+            std::os::unix::fs::symlink(&file_path, &p).unwrap();
+            p
+        };
+        #[cfg(unix)]
+        let broken_link = {
+            let p = dir.path().join("link-broken.md");
+            std::os::unix::fs::symlink(dir.path().join("nope.md"), &p).unwrap();
+            p
+        };
+
+        let missing_path = dir.path().join("deleted.bin");
+
+        // Single missing file falls back to preview.files_total_size when positive.
+        let single_preview = DecodedPreview {
+            file_paths: vec![missing_path.to_string_lossy().into_owned()],
+            files_total_size: Some(4096),
+            ..Default::default()
+        };
+        let (single_item, _) = build_clip_item(
+            deterministic_item_id("single-fallback", 1_766_586_000_000, 3),
+            1_766_586_000_000,
+            1_766_586_000_000,
+            &DeviceId::new("mac-test"),
+            3,
+            None,
+            None,
+            &[],
+            Some(&single_preview),
+            None,
+        )
+        .unwrap();
+        let ItemDetails::File(single_meta) = single_item.details else {
+            panic!("expected file details");
+        };
+        assert_eq!(single_meta.entries[0].byte_size, Some(4096));
+        assert_eq!(single_meta.entries[0].modified_at_ms, None);
+
+        // Zero files_total_size does not overwrite None.
+        let zero_preview = DecodedPreview {
+            file_paths: vec![missing_path.to_string_lossy().into_owned()],
+            files_total_size: Some(0),
+            ..Default::default()
+        };
+        let (zero_item, _) = build_clip_item(
+            deterministic_item_id("zero-fallback", 1_766_586_000_000, 4),
+            1_766_586_000_000,
+            1_766_586_000_000,
+            &DeviceId::new("mac-test"),
+            3,
+            None,
+            None,
+            &[],
+            Some(&zero_preview),
+            None,
+        )
+        .unwrap();
+        let ItemDetails::File(zero_meta) = zero_item.details else {
+            panic!("expected file details");
+        };
+        assert_eq!(zero_meta.entries[0].byte_size, None);
+
+        // Existing file, directory, valid symlink, and broken symlink.
+        let mut paths = vec![
+            file_path.to_string_lossy().into_owned(),
+            sub_dir.to_string_lossy().into_owned(),
+        ];
+        #[cfg(unix)]
+        {
+            paths.push(valid_link.to_string_lossy().into_owned());
+            paths.push(broken_link.to_string_lossy().into_owned());
+        }
+        let multi_preview = DecodedPreview {
+            file_paths: paths,
+            files_total_size: Some(99_999),
+            ..Default::default()
+        };
+        let (multi_item, _) = build_clip_item(
+            deterministic_item_id("disk-meta", 1_766_586_000_000, 5),
+            1_766_586_000_000,
+            1_766_586_000_000,
+            &DeviceId::new("mac-test"),
+            3,
+            None,
+            None,
+            &[],
+            Some(&multi_preview),
+            None,
+        )
+        .unwrap();
+        let ItemDetails::File(multi_meta) = multi_item.details else {
+            panic!("expected file details");
+        };
+        assert!(!multi_meta.entries[0].is_dir);
+        assert_eq!(multi_meta.entries[0].byte_size, Some(11));
+        assert!(multi_meta.entries[0].modified_at_ms.is_some());
+        assert!(multi_meta.entries[1].is_dir);
+        assert_eq!(multi_meta.entries[1].byte_size, None);
+        #[cfg(unix)]
+        {
+            assert!(!multi_meta.entries[2].is_dir);
+            assert_eq!(multi_meta.entries[2].byte_size, Some(11));
+            assert!(multi_meta.entries[2].modified_at_ms.is_some());
+            assert_eq!(multi_meta.entries[3].byte_size, None);
+            assert_eq!(multi_meta.entries[3].modified_at_ms, None);
+        }
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture constructs a synthetic Paste SQLite DB"
+    )]
+    #[test]
+    fn repair_imported_files_upgrades_truncated_multi_file_in_place_idempotently() {
+        let src = tempfile::tempdir().unwrap();
+        let dst = tempfile::tempdir().unwrap();
+        let files_dir = tempfile::tempdir().unwrap();
+
+        let f1 = files_dir.path().join("doc1.pdf");
+        let f2 = files_dir.path().join("doc2.pdf");
+        let f3 = files_dir.path().join("doc3.pdf");
+        shelf_store::durable::write_atomic(&f1, b"alpha").unwrap();
+        shelf_store::durable::write_atomic(&f2, b"bravo!!").unwrap();
+        shelf_store::durable::write_atomic(&f3, b"charlie!!!").unwrap();
+
+        let ext_dir = src.path().join(".db_SUPPORT").join("_EXTERNAL_DATA");
+        fs::create_dir_all(&ext_dir).unwrap();
+        let conn = Connection::open(src.path().join("db.sqlite")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ZAPPLICATIONENTITY (
+                 Z_PK INTEGER PRIMARY KEY, ZBUNDLEIDENTIFIER VARCHAR, ZNAME VARCHAR,
+                 ZRAWCOLOR INTEGER, ZRAWICON BLOB
+             );
+             CREATE TABLE ZITEMDATAENTITY (
+                 Z_PK INTEGER PRIMARY KEY, ZITEM INTEGER, ZRAWPASTEBOARDITEMS BLOB
+             );
+             CREATE TABLE ZITEMENTITY (
+                 Z_PK INTEGER PRIMARY KEY, ZRAWTYPE INTEGER, ZDATA INTEGER,
+                 ZSOURCEAPPLICATION INTEGER, ZCREATEDAT TIMESTAMP, ZTIMESTAMP TIMESTAMP,
+                 ZUPDATEDAT TIMESTAMP, ZIDENTIFIER VARCHAR, ZTITLE VARCHAR, ZRAWPREVIEW BLOB
+             );",
+        )
+        .unwrap();
+
+        // Item 1: Pasteboard has only 1 public.file-url, preview has all 3 filePaths.
+        let mut map = plist::Dictionary::new();
+        map.insert(
+            "public.file-url".into(),
+            plist::Value::Data(format!("file://{}", f1.to_string_lossy()).into_bytes()),
+        );
+        let mut item_dict = plist::Dictionary::new();
+        item_dict.insert(
+            "types".into(),
+            plist::Value::Array(vec![plist::Value::String("public.file-url".into())]),
+        );
+        item_dict.insert("dataByType".into(), plist::Value::Dictionary(map));
+        let mut pb_bplist = Vec::new();
+        plist::Value::Array(vec![plist::Value::Dictionary(item_dict)])
+            .to_writer_binary(&mut pb_bplist)
+            .unwrap();
+        let mut pb_blob = vec![0x01];
+        pb_blob.extend_from_slice(&pb_bplist);
+
+        let prev_json = serde_json::json!({
+            "type": "file",
+            "filePaths": [
+                f1.to_string_lossy(),
+                f2.to_string_lossy(),
+                f3.to_string_lossy(),
+            ]
+        });
+        let mut prev_blob = vec![0x01];
+        prev_blob.extend_from_slice(&serde_json::to_vec(&prev_json).unwrap());
+
+        let z_ident = "550e8400-e29b-41d4-a716-446655440099";
+        let z_created = 788_000_000.0_f64;
+        let created_ms = core_data_ts_to_unix_ms(z_created);
+        let expected_id = deterministic_item_id(z_ident, created_ms, 1);
+
+        conn.execute("INSERT INTO ZITEMDATAENTITY VALUES (10, 1, ?1)", [pb_blob])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO ZITEMENTITY VALUES (1, 3, 10, NULL, ?1, ?1, NULL, ?2, NULL, ?3)",
+            rusqlite::params![z_created, z_ident, prev_blob],
+        )
+        .unwrap();
+
+        // Item 2: non-file link (must be ignored by repair).
+        let link_json = br#"[{"types":["public.utf8-plain-text"],"dataByType":{"public.utf8-plain-text":"aHR0cHM6Ly9leGFtcGxlLmNvbQ=="}}]"#;
+        let mut link_blob = vec![0x01];
+        link_blob.extend_from_slice(link_json);
+        conn.execute(
+            "INSERT INTO ZITEMDATAENTITY VALUES (11, 2, ?1)",
+            [link_blob],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO ZITEMENTITY VALUES (2, 4, 11, NULL, ?1, ?1, NULL, '550e8400-e29b-41d4-a716-446655440098', NULL, NULL)",
+            [z_created + 10.0],
+        )
+        .unwrap();
+
+        // Seed the Shelf store with a truncated 1-file version lacking byte_size/modified_at_ms.
+        let clock = FakeClock::new(1_766_586_000_000);
+        let device = DeviceId::new("mac-test");
+        let mut store =
+            ShelfStore::open(&StoreConfig::new(dst.path().to_path_buf()), device.clone()).unwrap();
+        let truncated_paths = vec![f1.to_string_lossy().into_owned()];
+        let cls = classify(&ClassificationInput {
+            plain_text: None,
+            explicit_url: None,
+            url_title: None,
+            file_paths: &truncated_paths,
+            image_bytes: None,
+            image_hint: None,
+        });
+        let truncated_item = ClipItem {
+            id: expected_id,
+            created_at_ms: created_ms,
+            updated_at_ms: created_ms,
+            origin_device: device.clone(),
+            kind: cls.kind,
+            details: cls.details,
+            title: cls.title,
+            preview_text: cls.preview_text,
+            search_text: cls.search_text,
+            content_hash: hash_bytes(f1.to_string_lossy().as_bytes()),
+            source_app: None,
+            source_url: None,
+            representations: Vec::new(),
+            is_saved: false,
+            is_local_only: false,
+            deleted_at_ms: None,
+        };
+        store
+            .insert_batch(
+                &[truncated_item],
+                &[],
+                DedupeMode::PreserveHistory,
+                &clock,
+                false,
+            )
+            .unwrap();
+        drop(store);
+
+        // 1. Dry run reports 1 multi-file repair and mutates nothing.
+        let dry_report =
+            repair_imported_files(src.path(), dst.path(), device.clone(), true).unwrap();
+        assert!(dry_report.dry_run);
+        assert_eq!(dry_report.scanned_items, 2);
+        assert_eq!(dry_report.file_items_in_backup, 1);
+        assert_eq!(dry_report.matched_in_store, 1);
+        assert_eq!(dry_report.multi_file_repaired, 1);
+        assert_eq!(dry_report.metadata_repaired, 0);
+        assert_eq!(dry_report.unchanged, 0);
+        assert_eq!(dry_report.missing_in_store, 1);
+
+        {
+            let check =
+                ShelfStore::open(&StoreConfig::new(dst.path().to_path_buf()), device.clone())
+                    .unwrap();
+            let still_truncated = check.get_item(expected_id).unwrap().unwrap();
+            let ItemDetails::File(meta) = still_truncated.details else {
+                panic!("expected file details");
+            };
+            assert_eq!(meta.entries.len(), 1);
+            assert_eq!(meta.entries[0].byte_size, None);
+            assert_eq!(meta.entries[0].modified_at_ms, None);
+        }
+
+        // 2. Real run upgrades in place with identical ItemId and full metadata.
+        let report = repair_imported_files(src.path(), dst.path(), device.clone(), false).unwrap();
+        assert!(!report.dry_run);
+        assert_eq!(report.multi_file_repaired, 1);
+        assert_eq!(report.metadata_repaired, 0);
+        assert_eq!(report.unchanged, 0);
+
+        {
+            let check =
+                ShelfStore::open(&StoreConfig::new(dst.path().to_path_buf()), device.clone())
+                    .unwrap();
+            let all_files = check
+                .search(&ParsedQuery::parse("type:file"), 10, 0)
+                .unwrap();
+            assert_eq!(all_files.items.len(), 1);
+            let repaired = check.get_item(expected_id).unwrap().unwrap();
+            assert_eq!(repaired.id, expected_id);
+            assert_eq!(repaired.title.as_deref(), Some("3 files"));
+            let ItemDetails::File(meta) = repaired.details else {
+                panic!("expected file details");
+            };
+            assert_eq!(meta.entries.len(), 3);
+            assert_eq!(meta.entries[0].path, f1.to_string_lossy().as_ref());
+            assert_eq!(meta.entries[0].byte_size, Some(5));
+            assert!(meta.entries[0].modified_at_ms.is_some());
+            assert_eq!(meta.entries[1].path, f2.to_string_lossy().as_ref());
+            assert_eq!(meta.entries[1].byte_size, Some(7));
+            assert!(meta.entries[1].modified_at_ms.is_some());
+            assert_eq!(meta.entries[2].path, f3.to_string_lossy().as_ref());
+            assert_eq!(meta.entries[2].byte_size, Some(10));
+            assert!(meta.entries[2].modified_at_ms.is_some());
+        }
+
+        // 3. Second run is 100% idempotent.
+        let report2 = repair_imported_files(src.path(), dst.path(), device, false).unwrap();
+        assert_eq!(report2.matched_in_store, 1);
+        assert_eq!(report2.multi_file_repaired, 0);
+        assert_eq!(report2.metadata_repaired, 0);
+        assert_eq!(report2.unchanged, 1);
     }
 }

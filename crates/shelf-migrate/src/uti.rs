@@ -1,5 +1,8 @@
 //! Apple UTI to MIME mapping and ephemeral/internal UTI filtering.
 
+use std::collections::HashSet;
+use std::io::Cursor;
+
 /// Ephemeral or app-internal UTIs from Paste/Raycast/Chromium that carry no paste fidelity and
 /// only bloat storage.
 const IGNORED_UTIS: &[&str] = &[
@@ -127,6 +130,36 @@ pub fn decode_file_url(raw: &str) -> String {
     percent_decode(without_scheme)
 }
 
+/// Decodes a macOS `NSFilenamesPboardType` XML or binary plist payload (an array of POSIX path
+/// strings) into unique paths, preserving the original order.
+#[must_use]
+pub fn decode_filenames_plist(bytes: &[u8]) -> Vec<String> {
+    if bytes.is_empty() {
+        return Vec::new();
+    }
+    let Ok(root) = plist::Value::from_reader(Cursor::new(bytes)) else {
+        return Vec::new();
+    };
+    let Some(arr) = root.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(arr.len());
+    for elem in arr {
+        let Some(raw) = elem.as_string() else {
+            continue;
+        };
+        let cleaned = raw.trim_end_matches('\0');
+        if cleaned.is_empty() {
+            continue;
+        }
+        if seen.insert(cleaned) {
+            out.push(cleaned.to_owned());
+        }
+    }
+    out
+}
+
 fn percent_decode(s: &str) -> String {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -185,5 +218,34 @@ mod tests {
         assert!(image_uti_priority("public.jpeg") > image_uti_priority("public.heic"));
         assert!(image_uti_priority("public.heic") > image_uti_priority("com.apple.uikit.image"));
         assert_eq!(image_uti_priority("public.utf8-plain-text"), 0);
+    }
+
+    #[test]
+    fn decodes_ns_filenames_pboard_type_binary_and_xml_plists() {
+        let paths = plist::Value::Array(vec![
+            plist::Value::String("/tmp/alpha.pdf".into()),
+            plist::Value::String("/tmp/beta 100%.txt".into()),
+            plist::Value::String("/tmp/alpha.pdf".into()),
+            plist::Value::Boolean(true),
+            plist::Value::String(String::new()),
+            plist::Value::String("/tmp/gamma.png\0".into()),
+        ]);
+
+        let mut bplist_buf = Vec::new();
+        paths.to_writer_binary(&mut bplist_buf).unwrap();
+        assert_eq!(
+            decode_filenames_plist(&bplist_buf),
+            vec!["/tmp/alpha.pdf", "/tmp/beta 100%.txt", "/tmp/gamma.png"]
+        );
+
+        let mut xml_buf = Vec::new();
+        paths.to_writer_xml(&mut xml_buf).unwrap();
+        assert_eq!(
+            decode_filenames_plist(&xml_buf),
+            vec!["/tmp/alpha.pdf", "/tmp/beta 100%.txt", "/tmp/gamma.png"]
+        );
+
+        assert!(decode_filenames_plist(b"").is_empty());
+        assert!(decode_filenames_plist(b"not a plist").is_empty());
     }
 }

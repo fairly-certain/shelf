@@ -228,6 +228,14 @@ fn parse_bplist_items(bytes: &[u8]) -> Result<Vec<DecodedPasteboardItem>, Migrat
                 let bytes = match val {
                     plist::Value::Data(d) => d.clone(),
                     plist::Value::String(s) => s.as_bytes().to_vec(),
+                    plist::Value::Array(_) if uti == "NSFilenamesPboardType" => {
+                        let mut buf = Vec::new();
+                        if val.to_writer_binary(&mut buf).is_ok() {
+                            buf
+                        } else {
+                            Vec::new()
+                        }
+                    }
                     _ => Vec::new(),
                 };
                 data_by_type.insert(uti.clone(), bytes);
@@ -458,5 +466,35 @@ mod tests {
         let prev = decode_preview(&buf).unwrap().unwrap();
         assert_eq!(prev.url.as_deref(), Some("https://fairlycertain.dev"));
         assert_eq!(prev.url_name.as_deref(), Some("Fairly Certain"));
+    }
+
+    #[test]
+    fn preserves_inline_ns_filenames_array_in_bplist_item() {
+        let mut data_by_type = plist::Dictionary::new();
+        data_by_type.insert(
+            "NSFilenamesPboardType".into(),
+            plist::Value::Array(vec![
+                plist::Value::String("/tmp/one.txt".into()),
+                plist::Value::String("/tmp/two.txt".into()),
+            ]),
+        );
+        let mut elem = plist::Dictionary::new();
+        elem.insert(
+            "types".into(),
+            plist::Value::Array(vec![plist::Value::String("NSFilenamesPboardType".into())]),
+        );
+        elem.insert("dataByType".into(), plist::Value::Dictionary(data_by_type));
+        let root = plist::Value::Array(vec![plist::Value::Dictionary(elem)]);
+
+        let mut bplist_bytes = Vec::new();
+        root.to_writer_binary(&mut bplist_bytes).unwrap();
+
+        let (items, encoding) = decode_pasteboard_items(&bplist_bytes).unwrap();
+        assert_eq!(encoding, PayloadEncoding::Bplist);
+        let raw = items[0].data_by_type.get("NSFilenamesPboardType").unwrap();
+        assert_eq!(
+            crate::uti::decode_filenames_plist(raw),
+            vec!["/tmp/one.txt", "/tmp/two.txt"]
+        );
     }
 }

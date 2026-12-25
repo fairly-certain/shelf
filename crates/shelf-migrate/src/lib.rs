@@ -10,7 +10,8 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 pub use importer::{
-    MigrateConfig, MigrationReport, migrate_paste_backup, repair_missing_image_thumbs,
+    FileRepairReport, MigrateConfig, MigrationReport, migrate_paste_backup, repair_imported_files,
+    repair_missing_image_thumbs,
 };
 
 /// Errors produced while inspecting or migrating a Paste.app backup.
