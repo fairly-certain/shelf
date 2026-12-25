@@ -22,6 +22,39 @@ pub struct QueryChip {
     pub label: String,
 }
 
+/// Union (OR) source-origin filter. Empty means no source restriction.
+/// When one or more flags are set, a clip matches if ANY enabled source matches.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SourceFilter {
+    pub web: bool,
+    pub agent: bool,
+    pub other_device: bool,
+}
+
+impl SourceFilter {
+    /// Returns `true` when no source origin filter is active.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        !self.web && !self.agent && !self.other_device
+    }
+
+    /// Returns `true` when at least one source origin flag is set.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        !self.is_empty()
+    }
+
+    /// Returns the union (logical OR) of two source filters.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            web: self.web || other.web,
+            agent: self.agent || other.agent,
+            other_device: self.other_device || other.other_device,
+        }
+    }
+}
+
 /// Structured representation of a user's search bar input.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ParsedQuery {
@@ -45,6 +78,8 @@ pub struct ParsedQuery {
     pub has_page: bool,
     /// Restrict results to clips whose full content lives on another device (`is:away`, `is:remote`).
     pub away_only: bool,
+    /// Union (OR) source-origin filter. Empty means no source restriction.
+    pub sources: SourceFilter,
     /// Only clips last used at or after this Unix time in milliseconds (`after:monday` includes
     /// Monday; relative durations such as `after:1h` or `after:7d` subtract from `now_ms`).
     pub after_ms: Option<u64>,
@@ -254,8 +289,19 @@ impl ParsedQuery {
                 });
                 continue;
             }
-            if let Some(rest) =
-                strip_prefix_ci(tok, "app:").or_else(|| strip_prefix_ci(tok, "from:"))
+            if tok.eq_ignore_ascii_case("from:other") || tok.eq_ignore_ascii_case("is:other") {
+                out.sources.other_device = true;
+                out.push_flag_chip(QueryChip {
+                    prefix: "is",
+                    value: "other".to_owned(),
+                    raw_token: tok.to_owned(),
+                    label: "Other device".to_owned(),
+                });
+                continue;
+            }
+            if let Some(rest) = strip_prefix_ci(tok, "app:")
+                .or_else(|| strip_prefix_ci(tok, "from:"))
+                .map(strip_wrapping_quotes)
                 && !rest.is_empty()
             {
                 let value = rest.to_ascii_lowercase();
@@ -280,8 +326,9 @@ impl ParsedQuery {
                 });
                 continue;
             }
-            if let Some(rest) =
-                strip_prefix_ci(tok, "device:").or_else(|| strip_prefix_ci(tok, "on:"))
+            if let Some(rest) = strip_prefix_ci(tok, "device:")
+                .or_else(|| strip_prefix_ci(tok, "on:"))
+                .map(strip_wrapping_quotes)
                 && !rest.is_empty()
             {
                 let value = rest.to_ascii_lowercase();
@@ -479,7 +526,7 @@ impl ParsedQuery {
                 label: "Saved".to_owned(),
             });
         }
-        if self.agent_only {
+        if self.agent_only || self.sources.agent {
             out.push(QueryChip {
                 prefix: "from",
                 value: "agent".to_owned(),
@@ -487,12 +534,20 @@ impl ParsedQuery {
                 label: "Agent".to_owned(),
             });
         }
-        if self.has_page {
+        if self.has_page || self.sources.web {
             out.push(QueryChip {
                 prefix: "has",
                 value: "page".to_owned(),
                 raw_token: "has:page".to_owned(),
                 label: "From web".to_owned(),
+            });
+        }
+        if self.sources.other_device {
+            out.push(QueryChip {
+                prefix: "is",
+                value: "other".to_owned(),
+                raw_token: "is:other".to_owned(),
+                label: "Other device".to_owned(),
             });
         }
         if self.away_only {
@@ -543,7 +598,7 @@ impl ParsedQuery {
                 }
             }
             let slice = &input[start..i];
-            if !removed && !saw_quote && slice == raw_token {
+            if !removed && (!saw_quote || !slice.starts_with('"')) && slice == raw_token {
                 removed = true;
             } else {
                 kept.push(slice);
@@ -651,15 +706,26 @@ fn split_query_tokens(input: &str) -> Vec<RawToken> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut in_filter_quotes = false;
 
     for ch in input.chars() {
         if ch == '"' {
-            if in_quotes {
+            if in_filter_quotes {
+                current.push('"');
+                tokens.push(RawToken {
+                    text: std::mem::take(&mut current),
+                    quoted: false,
+                });
+                in_filter_quotes = false;
+            } else if in_quotes {
                 tokens.push(RawToken {
                     text: std::mem::take(&mut current),
                     quoted: true,
                 });
                 in_quotes = false;
+            } else if is_quoted_filter_prefix(&current) {
+                current.push('"');
+                in_filter_quotes = true;
             } else {
                 if !current.is_empty() {
                     tokens.push(RawToken {
@@ -669,7 +735,7 @@ fn split_query_tokens(input: &str) -> Vec<RawToken> {
                 }
                 in_quotes = true;
             }
-        } else if ch.is_whitespace() && !in_quotes {
+        } else if ch.is_whitespace() && !in_quotes && !in_filter_quotes {
             if !current.is_empty() {
                 tokens.push(RawToken {
                     text: std::mem::take(&mut current),
@@ -687,6 +753,21 @@ fn split_query_tokens(input: &str) -> Vec<RawToken> {
         });
     }
     tokens
+}
+
+fn is_quoted_filter_prefix(s: &str) -> bool {
+    s.eq_ignore_ascii_case("app:")
+        || s.eq_ignore_ascii_case("from:")
+        || s.eq_ignore_ascii_case("device:")
+        || s.eq_ignore_ascii_case("on:")
+}
+
+fn strip_wrapping_quotes(s: &str) -> &str {
+    if let Some(inner) = s.strip_prefix('"') {
+        inner.strip_suffix('"').unwrap_or(inner).trim()
+    } else {
+        s
+    }
 }
 
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
@@ -859,6 +940,82 @@ mod tests {
             ParsedQuery::parse("device:mac").device.as_deref(),
             Some("mac")
         );
+    }
+
+    #[test]
+    fn source_filter_helpers_and_inline_tokens() {
+        let empty = SourceFilter::default();
+        assert!(empty.is_empty());
+        assert!(!empty.any());
+
+        let web = SourceFilter {
+            web: true,
+            ..Default::default()
+        };
+        let agent = SourceFilter {
+            agent: true,
+            ..Default::default()
+        };
+        let other = SourceFilter {
+            other_device: true,
+            ..Default::default()
+        };
+        let combined = web.union(agent).union(other);
+        assert!(!combined.is_empty());
+        assert!(combined.any());
+        assert!(combined.web && combined.agent && combined.other_device);
+
+        let q1 = ParsedQuery::parse("from:other");
+        assert!(q1.sources.other_device);
+        assert_eq!(q1.app, None);
+        assert_eq!(q1.active_chips()[0].label, "Other device");
+
+        let q2 = ParsedQuery::parse("is:other");
+        assert!(q2.sources.other_device);
+        assert_eq!(q2.active_chips()[0].raw_token, "is:other");
+
+        let q3 = ParsedQuery {
+            sources: combined,
+            ..Default::default()
+        };
+        assert_eq!(q3.active_chips().len(), 3);
+    }
+
+    #[test]
+    fn parses_quoted_app_from_and_device_values_with_spaces() {
+        let q = ParsedQuery::parse(r#"app:"Brave Browser" "exact phrase" rust"#);
+        assert_eq!(q.app.as_deref(), Some("brave browser"));
+        assert_eq!(
+            q.terms,
+            vec![
+                QueryTerm::Phrase("exact phrase".into()),
+                QueryTerm::Token("rust".into()),
+            ]
+        );
+        assert_eq!(q.active_chips()[0].raw_token, r#"app:"Brave Browser""#);
+        assert_eq!(q.active_chips()[0].label, "app:brave browser");
+        assert_eq!(
+            ParsedQuery::remove_chip(
+                r#"app:"Brave Browser" "exact phrase" rust"#,
+                r#"app:"Brave Browser""#
+            ),
+            r#""exact phrase" rust"#
+        );
+
+        let q_from = ParsedQuery::parse(r#"from:"T3 Code" device:"MacBook Pro""#);
+        assert_eq!(q_from.app.as_deref(), Some("t3 code"));
+        assert_eq!(q_from.device.as_deref(), Some("macbook pro"));
+
+        let q_on = ParsedQuery::parse(r#"on:"Linux Box""#);
+        assert_eq!(q_on.device.as_deref(), Some("linux box"));
+
+        // Unclosed quote while typing still parses cleanly.
+        let q_partial = ParsedQuery::parse(r#"app:"Brave Browser"#);
+        assert_eq!(q_partial.app.as_deref(), Some("brave browser"));
+
+        // Empty quoted value does not set a filter.
+        let q_empty = ParsedQuery::parse(r#"app:"""#);
+        assert_eq!(q_empty.app, None);
     }
 
     #[test]

@@ -22,6 +22,7 @@ const FLAG_LOCAL_ONLY: u8 = 1 << 1;
 const FLAG_AGENT: u8 = 1 << 2;
 const FLAG_HAS_PAGE: u8 = 1 << 3;
 const FLAG_AWAY: u8 = 1 << 4;
+const FLAG_RECEIVED: u8 = 1 << 5;
 
 const NONE_U8: u8 = u8::MAX;
 const NONE_U16: u16 = u16::MAX;
@@ -99,6 +100,12 @@ impl MemIndex {
         self.ids.is_empty()
     }
 
+    /// Returns `true` when at least one indexed clip originated on another device.
+    #[must_use]
+    pub fn has_other_device_clips(&self) -> bool {
+        self.flags.iter().any(|&f| (f & FLAG_RECEIVED) != 0)
+    }
+
     /// Inserts or replaces a clip in recency-descending order.
     pub fn upsert(
         &mut self,
@@ -106,6 +113,19 @@ impl MemIndex {
         recency: i64,
         ctx: Option<&SourceContext>,
         is_away: bool,
+    ) {
+        self.upsert_with_origin(item, recency, ctx, is_away, false);
+    }
+
+    /// Inserts or replaces a clip in recency-descending order, including whether it originated
+    /// on another device.
+    pub fn upsert_with_origin(
+        &mut self,
+        item: &ClipItem,
+        recency: i64,
+        ctx: Option<&SourceContext>,
+        is_away: bool,
+        is_received: bool,
     ) {
         self.remove(item.id);
         let pos = self.recency.partition_point(|&r| r > recency);
@@ -139,6 +159,9 @@ impl MemIndex {
         }
         if is_away {
             flags |= FLAG_AWAY;
+        }
+        if is_received {
+            flags |= FLAG_RECEIVED;
         }
 
         let source_name = item.source_app.as_ref().map_or("", |a| a.name.as_str());
@@ -215,6 +238,19 @@ impl MemIndex {
         let want_lang = query.lang.map(encode_lang);
         let after_recency = query.after_ms.map(to_i64);
         let before_recency = query.before_ms.map(to_i64);
+        let source_mask = {
+            let mut mask = 0u8;
+            if query.sources.web {
+                mask |= FLAG_HAS_PAGE;
+            }
+            if query.sources.agent {
+                mask |= FLAG_AGENT;
+            }
+            if query.sources.other_device {
+                mask |= FLAG_RECEIVED;
+            }
+            mask
+        };
 
         let app_needle = query.app.as_deref().map(fold_for_search);
         let app_match: Option<Vec<bool>> = app_needle.as_deref().map(|needle| {
@@ -314,6 +350,9 @@ impl MemIndex {
                 continue;
             }
             if query.away_only && (flags & FLAG_AWAY) == 0 {
+                continue;
+            }
+            if source_mask != 0 && (flags & source_mask) == 0 {
                 continue;
             }
             if let Some(k) = want_kind
@@ -643,6 +682,9 @@ impl ShelfStore {
             }
             if is_away {
                 flags |= FLAG_AWAY;
+            }
+            if received {
+                flags |= FLAG_RECEIVED;
             }
 
             let source_name = app_name.as_deref().unwrap_or("");
@@ -1111,6 +1153,161 @@ mod tests {
         assert_eq!(g_ranges.len(), 2);
         assert_eq!(&german[g_ranges[0].clone()], "Straße");
         assert_eq!(&german[g_ranges[1].clone()], "Strasse");
+    }
+
+    #[test]
+    fn source_filter_unions_and_quoted_app_match_sqlite() {
+        use shelf_core::SourceFilter;
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let mut store = open(dir.path(), "macbook");
+
+        let brave = app("com.brave.Browser", "Brave Browser");
+        let agent = app("agent.claude", "Claude");
+
+        let t0 = clock.now_unix_ms();
+        let c_plain = capture(&mut store, &[vec![text("plain local clip")]], None, &clock);
+        clock.advance(1_000);
+        let c_web = capture(
+            &mut store,
+            &[vec![
+                text("brave web clip"),
+                rep("org.chromium.source-url", "https://example.com/docs"),
+            ]],
+            Some(&brave),
+            &clock,
+        );
+        let t_after_web = clock.advance(1_000);
+        let c_agent = capture(
+            &mut store,
+            &[vec![text("agent clip")]],
+            Some(&agent),
+            &clock,
+        );
+        clock.advance(1_000);
+        let mut remote_clip = c_plain.clone();
+        remote_clip.id = ItemId::from_unix_ms(clock.now_unix_ms(), [0xEE; 10]);
+        remote_clip.origin_device = DeviceId::new("linux-desk");
+        remote_clip.updated_at_ms = clock.now_unix_ms();
+        remote_clip.search_text = "other device clip".into();
+        remote_clip.preview_text = "other device clip".into();
+        remote_clip.source_url = None;
+        remote_clip.source_app = None;
+        let op = SyncOp {
+            op_id: ItemId::from_unix_ms(clock.now_unix_ms(), [0xEF; 10]),
+            hlc: Hlc::new(clock.now_unix_ms(), 0, DeviceId::new("linux-desk")),
+            item_id: remote_clip.id,
+            kind: SyncOpKind::InsertItem {
+                item: Box::new(remote_clip.clone()),
+            },
+        };
+        store.apply_remote_sync_op(&op, &clock).unwrap();
+
+        let idx = store.build_mem_index().unwrap();
+        assert!(idx.has_other_device_clips());
+
+        // Union of web OR agent (not empty intersection).
+        let web_or_agent = ParsedQuery {
+            sources: SourceFilter {
+                web: true,
+                agent: true,
+                other_device: false,
+            },
+            ..Default::default()
+        };
+        let sql_wa: Vec<ItemId> = store
+            .search(&web_or_agent, 50, 0)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let mem_wa = idx.search(&web_or_agent, None, 50, 0).ids;
+        assert_eq!(mem_wa, sql_wa);
+        assert_eq!(mem_wa, vec![c_agent.id, c_web.id]);
+
+        // Union of web OR agent OR other_device.
+        let all_sources = ParsedQuery {
+            sources: SourceFilter {
+                web: true,
+                agent: true,
+                other_device: true,
+            },
+            ..Default::default()
+        };
+        let sql_all: Vec<ItemId> = store
+            .search(&all_sources, 50, 0)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let mem_all = idx.search(&all_sources, None, 50, 0).ids;
+        assert_eq!(mem_all, sql_all);
+        assert_eq!(mem_all, vec![remote_clip.id, c_agent.id, c_web.id]);
+        assert!(!mem_all.contains(&c_plain.id));
+
+        // Time AND (Web OR Agent OR OtherDevice).
+        let timed = ParsedQuery {
+            after_ms: Some(t_after_web),
+            sources: all_sources.sources,
+            ..Default::default()
+        };
+        assert!(t0 < t_after_web);
+        let sql_timed: Vec<ItemId> = store
+            .search(&timed, 50, 0)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let mem_timed = idx.search(&timed, None, 50, 0).ids;
+        assert_eq!(mem_timed, sql_timed);
+        assert_eq!(mem_timed, vec![remote_clip.id, c_agent.id]);
+
+        // Quoted app name with spaces matches cleanly in both MemIndex and SQLite.
+        let app_q = ParsedQuery::parse(r#"app:"Brave Browser""#);
+        assert_eq!(app_q.app.as_deref(), Some("brave browser"));
+        let sql_app: Vec<ItemId> = store
+            .search(&app_q, 50, 0)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        let mem_app = idx.search(&app_q, None, 50, 0).ids;
+        assert_eq!(mem_app, sql_app);
+        assert_eq!(mem_app, vec![c_web.id]);
+
+        // Inline from:other / is:other matches received clips in both.
+        for raw in ["from:other", "is:other"] {
+            let q = ParsedQuery::parse(raw);
+            let sql_ids: Vec<ItemId> = store
+                .search(&q, 50, 0)
+                .unwrap()
+                .items
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            let mem_ids = idx.search(&q, None, 50, 0).ids;
+            assert_eq!(mem_ids, sql_ids, "parity mismatch for {raw}");
+            assert_eq!(mem_ids, vec![remote_clip.id]);
+        }
+
+        // has_other_device_clips reflects upsert_with_origin and stays false without received clips.
+        let mut inc = MemIndex::new();
+        assert!(!inc.has_other_device_clips());
+        inc.upsert(&c_plain, to_i64(c_plain.updated_at_ms), None, false);
+        assert!(!inc.has_other_device_clips());
+        inc.upsert_with_origin(
+            &remote_clip,
+            to_i64(remote_clip.updated_at_ms),
+            None,
+            true,
+            true,
+        );
+        assert!(inc.has_other_device_clips());
     }
 
     #[test]

@@ -316,6 +316,21 @@ fn page_query(
             .sql
             .push_str(" AND (i.received = 1 OR i.representations_json != '[]')");
     }
+    if !query.sources.is_empty() {
+        let mut clauses = Vec::with_capacity(3);
+        if query.sources.web {
+            clauses.push("i.site IS NOT NULL");
+        }
+        if query.sources.agent {
+            clauses.push("i.source_bundle_id LIKE 'agent.%'");
+        }
+        if query.sources.other_device {
+            clauses.push("i.received != 0");
+        }
+        filter
+            .sql
+            .push_str(&format!(" AND ({})", clauses.join(" OR ")));
+    }
     if let Some(device) = &query.device {
         filter.sql.push_str(
             " AND (instr(lower(i.origin_device), ?) > 0 \
