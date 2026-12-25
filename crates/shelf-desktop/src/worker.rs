@@ -46,6 +46,8 @@ const HOUSEKEEP_MS: u64 = 60_000;
 const ERASE_GRACE_MS: u64 = 1_000;
 /// How soon to try again when another program was using the history.
 const RETRY_MS: u64 = 2_000;
+/// Tries to write what still waits when Shelf quits. SQLite waits a few seconds at each.
+const TRIES_AT_QUIT: usize = 4;
 /// Copies held while another program has the history. The person is told of any more.
 const MAX_WAITING_COPIES: usize = 32;
 /// Who the audit log says decided a pairing.
@@ -517,9 +519,20 @@ impl Worker {
                     self.handle(cmd);
                 }
             }
-            self.do_what_is_due();
+            // An undo is sent before its time is up, and an erase falls due only after that. So with
+            // the clock read first, any undo still in time is in the inbox by now, and goes first.
+            let now = self.clock.now_unix_ms();
+            waiting.extend(inbox.try_iter());
+            let is_undo = |cmd: &WorkerCommand| matches!(cmd, WorkerCommand::RestoreItem { .. });
+            if !waiting.iter().any(is_undo) {
+                self.do_what_is_due(now);
+            }
         }
-        self.write_waiting();
+        for _ in 0..TRIES_AT_QUIT {
+            if !self.unwritten.is_empty() {
+                self.write_waiting();
+            }
+        }
         if !self.unwritten.is_empty() {
             let lost = self.unwritten.len();
             eprintln!("shelf-desktop: the history was busy, so the last {lost} changes are lost");
@@ -551,8 +564,7 @@ impl Worker {
             .min()
     }
 
-    fn do_what_is_due(&mut self) {
-        let now = self.clock.now_unix_ms();
+    fn do_what_is_due(&mut self, now: u64) {
         let mut due = Vec::new();
         self.timers.retain(|(at, timer)| {
             let is_due = *at <= now;
@@ -1209,7 +1221,7 @@ mod tests {
         });
         assert_eq!(worker.next_deadline(), Some(1_000_020));
         clock.advance(20);
-        worker.do_what_is_due();
+        worker.do_what_is_due(clock.now_unix_ms());
         assert_eq!(worker.next_deadline(), None);
 
         // The socket wakes it without being polled.
