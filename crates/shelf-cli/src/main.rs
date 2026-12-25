@@ -22,7 +22,6 @@ use shelf_platform::{
     ClipboardBackend, FakePlatform, MAX_REPRESENTATION_BYTES, PasteInjectorBackend,
 };
 use shelf_protocol::DeviceId;
-#[cfg(target_os = "linux")]
 use shelf_store::default_data_dir;
 use shelf_store::{ShelfStore, StoreConfig};
 
@@ -444,13 +443,30 @@ fn start_app(data_dir: &Path) -> Result<(), CmdError> {
     clippy::disallowed_methods,
     reason = "home(process): detached shelf-desktop launch requested explicitly via `shelf toggle --spawn`"
 )]
-fn start_app(_data_dir: &Path) -> Result<(), CmdError> {
-    let sibling = std::env::current_exe()
+fn start_app(data_dir: &Path) -> Result<(), CmdError> {
+    // The installed command is a link to the one inside the app.
+    let folder = std::env::current_exe()
+        .and_then(std::fs::canonicalize)
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("shelf-desktop")))
-        .filter(|p| p.is_file());
-    let bin = sibling.unwrap_or_else(|| "shelf-desktop".into());
-    std::process::Command::new(bin)
+        .and_then(|p| p.parent().map(Path::to_owned));
+    let bundle = folder.as_deref().and_then(|f| {
+        f.ancestors()
+            .find(|a| a.extension().is_some_and(|e| e == "app"))
+    });
+    // Opened as an app, it is Shelf that needs permission to press keys and not the terminal.
+    let is_usual = data_dir == default_data_dir() && std::env::var_os("SHELF_DATA_DIR").is_none();
+    let mut command = if let Some(bundle) = bundle.filter(|_| is_usual) {
+        let mut open = std::process::Command::new("/usr/bin/open");
+        open.arg("-a").arg(bundle);
+        open
+    } else {
+        let beside = folder.map(|f| f.join("shelf-desktop"));
+        let program = beside.filter(|p| p.is_file());
+        let mut run = std::process::Command::new(program.unwrap_or_else(|| "shelf-desktop".into()));
+        run.env("SHELF_DATA_DIR", data_dir);
+        run
+    };
+    command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

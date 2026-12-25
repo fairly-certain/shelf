@@ -317,6 +317,10 @@ fn nothing_here(s: &ShelfState, look: &Look) -> Vec<El> {
     let filter = s.active_filter;
     let typed = s.search_edit.text.trim();
     let (say, way_out) = match (typed.is_empty(), filter) {
+        _ if s.is_opening() => (
+            "Opening your history".to_owned(),
+            "The first time after an update, this can take a minute.",
+        ),
         (true, FilterTab::All) => (
             "Nothing copied yet".to_owned(),
             "Copy something anywhere and it shows up here.",

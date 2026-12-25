@@ -237,6 +237,27 @@ systemctl --user daemon-reload
 gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
   --method org.freedesktop.DBus.ReloadConfig >/dev/null
 systemctl --user enable "$UNIT"
+
+# `shelf mcp serve`, `shelf watch` and `shelf sync serve`: an old one left running would go on using
+# a history that the new version has changed, and would find nothing in it.
+stop_old_commands() {
+  local entry pid words stopped=""
+  for entry in /proc/[0-9]*; do
+    pid="${entry#/proc/}"
+    [[ -O "$entry" && "$(basename "$(readlink "$entry/exe" 2>/dev/null)")" =~ ^shelf( \(deleted\))?$ ]] ||
+      continue
+    [[ -n "$(find "$entry/fd" -lname "$LIB_DIR/history.sqlite" -print -quit 2>/dev/null)" ]] || continue
+    words="$(tr '\0' ' ' <"$entry/cmdline" 2>/dev/null)" || continue
+    [[ " $words" =~ " mcp "|" watch "|" sync serve " ]] || continue
+    if kill "$pid" 2>/dev/null; then
+      stopped+="  $words"$'\n'
+    fi
+  done
+  if [[ -n "$stopped" ]]; then
+    printf 'Stopped these. Start them again, or reconnect the program that uses them:\n%s' "$stopped"
+  fi
+}
+stop_old_commands
 # Any other copy still running is stopped by the one this starts.
 systemctl --user restart "$UNIT"
 

@@ -877,7 +877,18 @@ def installing_again_replaces_the_running_one(desk: Desk) -> None:
     own = f"{keys}.custom-keybinding:/{keys.replace('.', '/')}/custom-keybindings/shelf-super/"
     before = set(desk.processes())
     subprocess.run(["gsettings", "set", own, "binding", "<Super>y"], env=desk.env, check=True)
+    command = Path(desk.env["HOME"]) / ".local/bin/shelf"
+    server = subprocess.Popen([command, "mcp", "serve"], env=desk.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE)
+    ask = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+           "params": {"name": "shelf_list", "arguments": {}}}
+    server.stdin.write(json.dumps(ask).encode() + b"\n")
+    server.stdin.flush()
+    server.stdout.readline()
     desk.install()
+    if server.poll() is None:
+        server.kill()
+        raise Failed("an old `shelf mcp serve` was left on the new history")
     listed = desk.status()["shortcuts"]
     subprocess.run(["gsettings", "set", own, "binding", "<Shift><Super>b"], env=desk.env, check=True)
     time.sleep(1)

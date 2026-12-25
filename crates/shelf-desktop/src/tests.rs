@@ -1660,6 +1660,25 @@ fn long_history(count: u64) -> Elsewhere {
 }
 
 #[test]
+fn an_empty_strip_only_says_so_once_the_history_has_been_read() {
+    let other = Elsewhere::new();
+    let mut state = ShelfState::headless_base();
+    state.worker = Some(other.worker());
+    assert!(state.is_opening(), "nothing has been read yet");
+    state.notice = Some(Notice::Fatal("Shelf could not open its history".into()));
+    assert!(!state.is_opening(), "and nothing ever will be");
+    drop(state);
+    other.clock.advance(1);
+    let rig = other.open_shelf();
+    let says = |words: &str| {
+        let all = rig.rt.elements();
+        all.iter().any(|e| e.text.as_deref() == Some(words))
+    };
+    assert!(says("Nothing copied yet"));
+    assert!(!says("Opening your history"));
+}
+
+#[test]
 fn what_a_person_waited_for_is_saved_as_times_and_nothing_else() {
     let (other, _) = abc();
     let mut rig = other.open_shelf();

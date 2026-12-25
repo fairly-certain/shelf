@@ -366,6 +366,13 @@ impl ShelfState {
         matches!(self.panel, Panel::Waiting | Panel::Open)
     }
 
+    /// Nothing has been read yet, so an empty strip does not mean an empty history.
+    pub(crate) const fn is_opening(&self) -> bool {
+        self.worker.is_some()
+            && self.shown.is_none()
+            && !matches!(self.notice, Some(Notice::Fatal(_)))
+    }
+
     /// Something was copied. Reading it can take seconds, so another thread does that.
     pub(crate) fn on_clipboard_change(&mut self) {
         self.copies_heard += 1;
