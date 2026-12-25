@@ -182,8 +182,7 @@ fn apply_in_tx(
             marks.title_set,
         ])?;
     }
-    relay_sync_op(tx, op, now_ms)?;
-    match (row, &op.kind) {
+    let applied = match (row, &op.kind) {
         (Some((seq, ..)), kind) => {
             if saved_changed {
                 tx.prepare_cached("UPDATE items SET is_saved = ?1 WHERE seq = ?2")?
@@ -238,7 +237,7 @@ fn apply_in_tx(
                     thumb_backfilled = true;
                 }
             }
-            Ok(changed || thumb_backfilled)
+            changed || thumb_backfilled
         }
         (None, SyncOpKind::InsertItem { item }) => {
             let mut item = ClipItem::clone(item);
@@ -295,30 +294,35 @@ fn apply_in_tx(
                 &peer_actor,
                 None,
             )?;
-            Ok(true)
+            true
         }
         // Kept until the clip itself arrives.
-        (None, _) => Ok(false),
-    }
+        (None, _) => false,
+    };
+    relay_sync_op(tx, op, now_ms)?;
+    Ok(applied)
 }
 
 /// Inserts a valid remote non-local-only op into `sync_ops` preserving its original `op_id` and
 /// `hlc_device` so 3-device chains (`A <-> B <-> C`) relay without echoing back to the author.
+///
+/// Relayed `InsertItem` ops store compact `relay_item` rows with an empty payload (hydrated from
+/// `items` on egress), avoiding duplicating 23k+ clip JSON blobs in `history.sqlite`.
 fn relay_sync_op(tx: &Transaction<'_>, op: &SyncOp, now_ms: u64) -> Result<(), StoreError> {
     if op.hlc.wall_ms > shelf_core::merge::LAST_WALL_MS {
         return Ok(());
     }
-    let op_kind = match &op.kind {
+    let (op_kind, payload_json) = match &op.kind {
         SyncOpKind::InsertItem { item } => {
             if item.is_local_only {
                 return Ok(());
             }
-            "insert_item"
+            ("relay_item", String::new())
         }
-        SyncOpKind::TombstoneItem { .. } => "tombstone_item",
-        SyncOpKind::SetSaved { .. } => "set_saved",
-        SyncOpKind::SetTitle { .. } => "set_title",
-        SyncOpKind::Used { .. } => "used",
+        SyncOpKind::TombstoneItem { .. } => ("tombstone_item", serde_json::to_string(op)?),
+        SyncOpKind::SetSaved { .. } => ("set_saved", serde_json::to_string(op)?),
+        SyncOpKind::SetTitle { .. } => ("set_title", serde_json::to_string(op)?),
+        SyncOpKind::Used { .. } => ("used", serde_json::to_string(op)?),
     };
     tx.prepare_cached(
         "INSERT OR IGNORE INTO sync_ops (
@@ -333,7 +337,7 @@ fn relay_sync_op(tx: &Transaction<'_>, op: &SyncOp, now_ms: u64) -> Result<(), S
         op.hlc.device_id.as_str(),
         op.item_id.to_string(),
         op_kind,
-        serde_json::to_string(op)?,
+        payload_json,
         to_i64(now_ms),
     ])?;
     Ok(())

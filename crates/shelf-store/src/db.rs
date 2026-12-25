@@ -1154,7 +1154,7 @@ impl ShelfStore {
                AND (?2 IS NULL OR hlc_device != ?2)
                AND (
                    (
-                       op_kind = 'backfill_item'
+                       op_kind IN ('backfill_item', 'relay_item')
                        AND EXISTS (
                            SELECT 1 FROM items i
                            WHERE i.id = sync_ops.item_id
@@ -1163,7 +1163,7 @@ impl ShelfStore {
                        )
                    )
                    OR (
-                       op_kind != 'backfill_item'
+                       op_kind NOT IN ('backfill_item', 'relay_item')
                        AND json_valid(payload_json)
                        AND coalesce(json_extract(payload_json, '$.kind.item.is_local_only'), 0) = 0
                    )
@@ -1194,7 +1194,7 @@ impl ShelfStore {
         let mut backfill_stmt = None;
         for row in rows {
             let raw = row?;
-            if raw.op_kind == "backfill_item" {
+            if raw.op_kind == "backfill_item" || raw.op_kind == "relay_item" {
                 let (Ok(op_id), Ok(item_id)) =
                     (ItemId::from_str(&raw.op_id), ItemId::from_str(&raw.item_id))
                 else {
