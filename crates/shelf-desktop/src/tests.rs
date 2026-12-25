@@ -3186,3 +3186,54 @@ fn phase2_latency_benchmarks() {
     }
     report("paste_handoff", paste_samples);
 }
+
+
+#[test]
+fn preview_object_shadow_reveal_chars_and_reply_link_preserve_bytes() {
+    let mut rig = Elsewhere::new().start();
+    let payload = "echo ok\x1b[201~\u{202E}!";
+    rig.desk.simulate_user_copy(
+        vec![
+            rep(TEXT, payload.as_bytes()),
+            rep("public.html", b"<p>echo ok</p>"),
+        ],
+        None,
+    );
+    rig.rt.update(|s, _| s.on_clipboard_change());
+    rig.until("it is listed", |r| r.rt.state.list.len() == 1);
+    let id = rig.rt.state.list.slots()[0].id;
+    rig.toggle();
+    rig.settle();
+    rig.rt.state.list.edit_card(id, |card| {
+        card.is_agent = true;
+        card.is_remote = true;
+        card.machine = Some("Linux box".to_owned());
+        card.reply_to_short = Some("7KQ2".to_owned());
+        card.attestation_label = Some("reported by Linux box".to_owned());
+    });
+    rig.rt.state.on_clipboard_id = Some(id);
+    rig.press(Key::Text(" ".to_owned()));
+    rig.until("full text loaded", |r| r.rt.state.preview_full_text.is_some());
+    rig.settle();
+
+    // Object shadow shows live clipboard status, offered formats, and explicit Copy as plain.
+    assert!(rig.rt.find("preview-object-shadow").is_some());
+    assert!(shows(&rig, "On clipboard"));
+    assert!(shows(&rig, "Offers "));
+    assert!(rig.rt.find("copy-plain").is_some());
+
+    // Flat reply link slot renders cleanly.
+    assert!(rig.rt.find("preview-reply-link").is_some());
+    assert!(shows(&rig, "↳ 7KQ2"));
+
+    // Hidden/control character caution shows and toggles read-only display without mutating bytes.
+    assert!(rig.rt.find("preview-hidden-chars").is_some());
+    assert!(!rig.rt.state.reveal_hidden_chars);
+    rig.rt.click("toggle-reveal-chars");
+    rig.settle();
+    assert!(rig.rt.state.reveal_hidden_chars);
+    assert!(shows(&rig, "⟨ESC⟩[201~⟨RLO⟩"));
+    // Stored bytes remain untouched.
+    let stored = rig.rt.state.preview_full_text.as_deref().unwrap();
+    assert_eq!(stored, payload);
+}
