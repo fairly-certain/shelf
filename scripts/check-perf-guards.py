@@ -23,7 +23,8 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 FORBIDDEN_CLI_DEPS = {"rune", "shelf-desktop", "rune-highlights", "rune-gpu"}
-ERASABLE_TABLES = ("inline_blobs", "items", "item_context", "clip_events")
+FORBIDDEN_OCR_DEPS = {"shelf-sense", "oar-ocr", "ort"}
+ERASABLE_TABLES = ("inline_blobs", "items", "item_context", "item_ocr", "clip_events")
 SEARCH_TEXT_STUFF_RE = re.compile(
     r"search_edit\.text\s*\.\s*(?:push_str|push|insert_str)\s*\([^\n]*(?:after:|before:|is:|has:|from:|app:|site:|type:)"
 )
@@ -42,6 +43,35 @@ def check_cli_no_gui_deps(cli_manifest_text: str) -> list[str]:
         for dep in sorted(FORBIDDEN_CLI_DEPS & set(table)):
             errors.append(
                 f"crates/shelf-cli/Cargo.toml [{section}] must not depend on GUI crate {dep!r}"
+            )
+    return errors
+
+
+def _iter_dep_tables(data: dict[str, object]) -> list[tuple[str, dict[str, object]]]:
+    sections: list[tuple[str, dict[str, object]]] = []
+    for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+        table = data.get(section)
+        if isinstance(table, dict):
+            sections.append((section, table))
+    targets = data.get("target")
+    if isinstance(targets, dict):
+        for target_name, target_table in targets.items():
+            if not isinstance(target_table, dict):
+                continue
+            for section in ("dependencies", "dev-dependencies", "build-dependencies"):
+                table = target_table.get(section)
+                if isinstance(table, dict):
+                    sections.append((f"target.{target_name}.{section}", table))
+    return sections
+
+
+def check_no_ocr_deps(manifest_text: str, rel_path: str) -> list[str]:
+    data = tomllib.loads(manifest_text)
+    errors: list[str] = []
+    for section, table in _iter_dep_tables(data):
+        for dep in sorted(FORBIDDEN_OCR_DEPS & set(table)):
+            errors.append(
+                f"{rel_path} [{section}] must not depend on out-of-process OCR crate {dep!r}"
             )
     return errors
 
@@ -127,7 +157,15 @@ def run_all(root: pathlib.Path) -> tuple[list[str], int]:
     scanned = 0
 
     cli_toml = root / "crates/shelf-cli/Cargo.toml"
-    errors.extend(check_cli_no_gui_deps(cli_toml.read_text(encoding="utf-8")))
+    cli_toml_text = cli_toml.read_text(encoding="utf-8")
+    errors.extend(check_cli_no_gui_deps(cli_toml_text))
+    errors.extend(check_no_ocr_deps(cli_toml_text, "crates/shelf-cli/Cargo.toml"))
+    scanned += 1
+
+    desktop_toml = root / "crates/shelf-desktop/Cargo.toml"
+    errors.extend(
+        check_no_ocr_deps(desktop_toml.read_text(encoding="utf-8"), "crates/shelf-desktop/Cargo.toml")
+    )
     scanned += 1
 
     schema_rs = root / "crates/shelf-store/src/schema.rs"
@@ -156,6 +194,48 @@ def run_all(root: pathlib.Path) -> tuple[list[str], int]:
 def self_test() -> None:
     assert check_cli_no_gui_deps('[dependencies]\nshelf-core = { path = "../shelf-core" }\n') == []
     assert check_cli_no_gui_deps('[dependencies]\nrune = "0.1"\n') != []
+    assert (
+        check_no_ocr_deps(
+            '[dependencies]\nshelf-core = { path = "../shelf-core" }\n',
+            "crates/shelf-desktop/Cargo.toml",
+        )
+        == []
+    )
+    for bad in ("shelf-sense", "oar-ocr", "ort"):
+        assert (
+            check_no_ocr_deps(
+                f'[dependencies]\n{bad} = "0.1"\n',
+                "crates/shelf-desktop/Cargo.toml",
+            )
+            != []
+        )
+        assert (
+            check_no_ocr_deps(
+                f'[target.\'cfg(target_os = "linux")\'.dependencies]\n{bad} = "0.1"\n',
+                "crates/shelf-desktop/Cargo.toml",
+            )
+            != []
+        )
+        assert (
+            check_no_ocr_deps(
+                f'[target.\'cfg(target_os = "macos")\'.dev-dependencies]\n{bad} = "0.1"\n',
+                "crates/shelf-cli/Cargo.toml",
+            )
+            != []
+        )
+
+    assert (
+        check_no_without_rowid_on_erasable_tables(
+            "CREATE TABLE item_ocr (item_seq INTEGER PRIMARY KEY, ocr_text TEXT);"
+        )
+        == []
+    )
+    assert (
+        check_no_without_rowid_on_erasable_tables(
+            "CREATE TABLE item_ocr (item_seq INTEGER PRIMARY KEY, ocr_text TEXT) WITHOUT ROWID;"
+        )
+        != []
+    )
 
     assert (
         check_no_without_rowid_on_erasable_tables(

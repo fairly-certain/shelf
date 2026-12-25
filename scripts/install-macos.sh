@@ -84,27 +84,35 @@ case "$PROFILE" in
     ;;
 esac
 
-echo "Building $BIN_NAME and shelf CLI ($PROFILE)..."
-# Build separately so `shelf` CLI does not unify `rune-objc` features and link Metal/AVFoundation.
+echo "Building $BIN_NAME, shelf CLI, and shelf-sense ($PROFILE)..."
+# Build separately so `shelf` CLI and `shelf-sense` do not unify `rune-objc` features.
 # Cargo looks for its config from the current folder, not from --manifest-path, so name it.
 if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
   cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
   cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-cli --profile "$CARGO_PROFILE"
+  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --profile "$CARGO_PROFILE"
 else
   env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
     cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
   env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
     cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-cli --profile "$CARGO_PROFILE"
+  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --profile "$CARGO_PROFILE"
 fi
 
 BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$BIN_NAME"
 CLI_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/shelf"
+SENSE_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/shelf-sense"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Expected binary at $BIN_PATH" >&2
   exit 1
 fi
 if [[ ! -x "$CLI_BIN_PATH" ]]; then
   echo "Expected CLI binary at $CLI_BIN_PATH" >&2
+  exit 1
+fi
+if [[ ! -x "$SENSE_BIN_PATH" ]]; then
+  echo "Expected shelf-sense binary at $SENSE_BIN_PATH" >&2
   exit 1
 fi
 
@@ -123,6 +131,7 @@ mkdir -p "$INSTALL_DIR" "$HOME/.local/bin"
 INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
 DEST_APP="$INSTALL_DIR/$APP_NAME"
 CLI_LINK="$HOME/.local/bin/shelf"
+SENSE_LINK="$HOME/.local/bin/shelf-sense"
 STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.shelf-stage.XXXXXX")"
 STOPPED=""
 # The apps that were asked to quit, and until when to wait for them.
@@ -138,7 +147,7 @@ running_from_app() {
 # However this ends, copies are only kept while the app runs, and what was stopped is named.
 finish() {
   trap '' INT TERM HUP
-  rm -rf "$STAGE_DIR" "$CLI_LINK.$$" || true
+  rm -rf "$STAGE_DIR" "$CLI_LINK.$$" "$SENSE_LINK.$$" || true
   if [[ -n "$QUITTING" ]]; then
     # shellcheck disable=SC2086 # One argument for each.
     while kill -0 $QUITTING 2>/dev/null; do
@@ -199,7 +208,7 @@ stop_shelf() {
           QUITTING+=" $pid"
           quit_app "$pid" || kill "$pid" 2>/dev/null || true
           ;;
-        shelf)
+        shelf|shelf-sense)
           # Something may start it again and again.
           [[ "$STOPPED" == *"  $command"$'\n'* ]] || STOPPED+="  $command"$'\n'
           kill "$pid" 2>/dev/null || true
@@ -227,6 +236,10 @@ cp "$BIN_PATH" "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 chmod 755 "$STAGE_APP/Contents/MacOS/$BIN_NAME"
 cp "$CLI_BIN_PATH" "$STAGE_APP/Contents/MacOS/shelf"
 chmod 755 "$STAGE_APP/Contents/MacOS/shelf"
+cp "$SENSE_BIN_PATH" "$STAGE_APP/Contents/MacOS/shelf-sense"
+chmod 755 "$STAGE_APP/Contents/MacOS/shelf-sense"
+swiftc -O -target "$(uname -m)-apple-macos14.0" "$REPO_DIR/crates/shelf-sense/macos/shelf-vision-ocr.swift" -o "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
+chmod 755 "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
 
 cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -265,11 +278,21 @@ cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
-  codesign --force --deep --identifier "$BUNDLE_ID" --sign "-" "$STAGE_APP" >/dev/null
-else
-  codesign --force --deep --options runtime --identifier "$BUNDLE_ID" --sign "$CODESIGN_IDENTITY" "$STAGE_APP" >/dev/null
-fi
+sign_bin() {
+  local id="$1" path="$2"
+  if [[ "$CODESIGN_IDENTITY" == "-" ]]; then
+    codesign --force --identifier "$id" --sign "-" "$path" >/dev/null
+  else
+    codesign --force --options runtime --identifier "$id" --sign "$CODESIGN_IDENTITY" "$path" >/dev/null
+  fi
+}
+
+# Sign nested CLI and OCR helpers with distinct identifiers before signing the app bundle
+# (without --deep, so their identifiers are preserved and sealed into the outer signature).
+sign_bin "${BUNDLE_ID}.cli" "$STAGE_APP/Contents/MacOS/shelf"
+sign_bin "${BUNDLE_ID}.sense" "$STAGE_APP/Contents/MacOS/shelf-sense"
+sign_bin "${BUNDLE_ID}.vision-ocr" "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
+sign_bin "$BUNDLE_ID" "$STAGE_APP"
 codesign --verify --deep --strict "$STAGE_APP"
 
 touch "$STAGE_APP"
@@ -279,6 +302,8 @@ stop_shelf "Nothing was replaced."
 # The command is the one inside the app, so both change in the same step.
 ln -s "$DEST_APP/Contents/MacOS/shelf" "$CLI_LINK.$$"
 mv -f "$CLI_LINK.$$" "$CLI_LINK"
+ln -s "$DEST_APP/Contents/MacOS/shelf-sense" "$SENSE_LINK.$$"
+mv -f "$SENSE_LINK.$$" "$SENSE_LINK"
 if [[ -e "$DEST_APP" ]]; then
   swap "$STAGE_APP" "$DEST_APP"
 else
@@ -288,4 +313,7 @@ fi
 # Something may have started the old version again just before it was replaced.
 stop_shelf "The new version is installed."
 
-echo "Installed $DEST_APP and $CLI_LINK ($PROFILE, $PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')"
+# Warm Apple Vision / CoreML graph compilation detached in the background so first real OCR is fast.
+nohup "$DEST_APP/Contents/MacOS/shelf-sense" warm >/dev/null 2>&1 </dev/null &
+
+echo "Installed $DEST_APP, $CLI_LINK, and $SENSE_LINK ($PROFILE, $PKG_VERSION build $BUILD_NUMBER, $GIT_SHA, signed with '$CODESIGN_IDENTITY')"

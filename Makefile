@@ -1,6 +1,6 @@
 # Shelf — Native clipboard shelf & cross-device pasteboard engine (Fairly Certain).
 
-.PHONY: run build check fmt fmt-fix clippy test pins path-deps perf-guards scripts-test hooks climb climb-build climb-log climb-keep climb-budget polish tokens snap qa-linux qa-remote migrate install-cli install install-dev open clean
+.PHONY: run build check fmt fmt-fix clippy test pins path-deps perf-guards scripts-test hooks climb climb-build climb-log climb-keep climb-budget polish tokens snap qa-linux qa-remote migrate install-cli install-sense install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -146,6 +146,22 @@ install-cli:
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/shelf" "$(HOME)/.local/bin/.shelf.new"
 	mv -f "$(HOME)/.local/bin/.shelf.new" "$(HOME)/.local/bin/shelf"
+
+install-sense:
+ifeq ($(UNAME_S),Linux)
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-sense --features oar-ocr
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/shelf-sense" "$(HOME)/.local/bin/.shelf-sense.new"
+	mv -f "$(HOME)/.local/bin/.shelf-sense.new" "$(HOME)/.local/bin/shelf-sense"
+else
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-sense
+	mkdir -p "$(HOME)/.local/bin"
+	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/shelf-sense" "$(HOME)/.local/bin/.shelf-sense.new"
+	mv -f "$(HOME)/.local/bin/.shelf-sense.new" "$(HOME)/.local/bin/shelf-sense"
+	swiftc -O -target "$$(uname -m)-apple-macos14.0" crates/shelf-sense/macos/shelf-vision-ocr.swift -o "$(HOME)/.local/bin/.shelf-vision-ocr.new"
+	chmod 755 "$(HOME)/.local/bin/.shelf-vision-ocr.new"
+	mv -f "$(HOME)/.local/bin/.shelf-vision-ocr.new" "$(HOME)/.local/bin/shelf-vision-ocr"
+endif
 
 install:
 ifeq ($(UNAME_S),Linux)

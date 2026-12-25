@@ -929,8 +929,8 @@ impl ShelfStore {
             )
             .optional()?;
         if is_local_only == Some(false) {
-            let op =
-                announcement(&tx, &self.device_id, id)?.unwrap_or(SyncOpKind::SetTitle { title });
+            let op = announcement(&tx, &self.device_id, id, None)?
+                .unwrap_or(SyncOpKind::SetTitle { title });
             append_sync_op(&tx, &self.device_id, clock.now_unix_ms(), id, op)?;
         }
         tx.commit()?;
@@ -1111,7 +1111,7 @@ impl ShelfStore {
         let at_ms = next_use(&tx, &self.device_id, now_ms)?;
         set_used(&tx, seq, to_i64(at_ms))?;
         if !is_local_only {
-            let news = news_of_use(&tx, &self.device_id, id, at_ms)?;
+            let news = news_of_use(&tx, &self.device_id, id, at_ms, None)?;
             append_sync_op(&tx, &self.device_id, now_ms, id, news)?;
         }
         tx.commit()?;
@@ -1204,7 +1204,7 @@ impl ShelfStore {
                     Some(stmt) => stmt,
                     None => backfill_stmt.insert(
                         self.conn
-                            .prepare_cached(&format!("{} WHERE i.id = ?1", select_items()))?,
+                            .prepare_cached(&format!("{} WHERE i.id = ?1", select_sync_items()))?,
                     ),
                 };
                 let Ok(Some((item, true))) =
@@ -2123,8 +2123,14 @@ fn insert_item_in_tx(
     let op = match placed {
         Placed::Known => None,
         _ if item.is_local_only => None,
-        Placed::New => announcement(tx, device, stored_id)?,
-        Placed::Bumped { at_ms } => Some(news_of_use(tx, device, stored_id, at_ms)?),
+        Placed::New => announcement(tx, device, stored_id, Some(item.kind == ContentKind::Image))?,
+        Placed::Bumped { at_ms } => Some(news_of_use(
+            tx,
+            device,
+            stored_id,
+            at_ms,
+            Some(item.kind == ContentKind::Image),
+        )?),
     };
     if let Some(op) = op {
         append_sync_op(tx, device, now_ms, stored_id, op)?;
@@ -2138,11 +2144,12 @@ fn news_of_use(
     device: &DeviceId,
     id: ItemId,
     at_ms: u64,
+    is_image: Option<bool>,
 ) -> Result<SyncOpKind, StoreError> {
     // Only the latest use counts, so the journal need not remember the others.
     tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind = 'used'")?
         .execute(params![id.to_string()])?;
-    Ok(announcement(tx, device, id)?.unwrap_or(SyncOpKind::Used { at_ms }))
+    Ok(announcement(tx, device, id, is_image)?.unwrap_or(SyncOpKind::Used { at_ms }))
 }
 
 /// The whole clip, for a clip of this device that others have not been told of: a new one, or an
@@ -2155,6 +2162,7 @@ fn announcement(
     tx: &Transaction<'_>,
     device: &DeviceId,
     id: ItemId,
+    is_image: Option<bool>,
 ) -> Result<Option<SyncOpKind>, StoreError> {
     let id = id.to_string();
     let untold: Option<bool> = tx
@@ -2171,9 +2179,14 @@ fn announcement(
     if untold != Some(true) {
         return Ok(None);
     }
-    let read = tx
-        .prepare_cached(&format!("{} WHERE i.id = ?1", select_items()))?
-        .query_row(params![id], read_row)?;
+    // Text/file/link clips never have `item_ocr` rows, so skip the `item_ocr` join on the hot
+    // capture path when the caller already knows `item.kind != Image`.
+    let sql = if is_image == Some(false) {
+        format!("{} WHERE i.id = ?1", select_items())
+    } else {
+        format!("{} WHERE i.id = ?1", select_sync_items())
+    };
+    let read = tx.prepare_cached(&sql)?.query_row(params![id], read_row)?;
     Ok(match read {
         (item, true) => Some(SyncOpKind::InsertItem {
             item: Box::new(item),
@@ -2377,7 +2390,7 @@ fn set_saved_in_tx(
         )
         .optional()?;
     if is_local_only == Some(false) {
-        let op = announcement(tx, device, id)?.unwrap_or(SyncOpKind::SetSaved { is_saved });
+        let op = announcement(tx, device, id, None)?.unwrap_or(SyncOpKind::SetSaved { is_saved });
         append_sync_op(tx, device, clock.now_unix_ms(), id, op)?;
     }
     Ok(is_local_only.is_some())
@@ -2539,10 +2552,27 @@ pub(crate) const ITEM_COLUMNS: &str = "i.id, i.created_at_ms, i.updated_at_ms, i
     i.source_bundle_id, a.name, a.accent_argb, a.icon_hash, i.representations_json, i.is_saved,
     i.is_local_only, i.deleted_at_ms, i.source_url";
 
+/// Columns [`row_to_clip_item`] reads for sync hydration, preserving `base_search_text` so local
+/// OCR text cached in `item_ocr` never leaves the device over sync.
+const SYNC_ITEM_COLUMNS: &str = "i.id, i.created_at_ms, i.updated_at_ms, i.origin_device,
+    i.kind, i.details_json, i.title, i.preview_text, COALESCE(o.base_search_text, i.search_text),
+    i.content_hash, i.source_bundle_id, a.name, a.accent_argb, a.icon_hash,
+    i.representations_json, i.is_saved, i.is_local_only, i.deleted_at_ms, i.source_url";
+
 /// The start of a statement that reads whole clips with [`row_to_clip_item`].
 fn select_items() -> String {
     format!(
         "SELECT {ITEM_COLUMNS} FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id"
+    )
+}
+
+/// The start of a statement that reads whole clips for peer sync, stripping local OCR text via
+/// `COALESCE(o.base_search_text, i.search_text)`.
+fn select_sync_items() -> String {
+    format!(
+        "SELECT {SYNC_ITEM_COLUMNS} FROM items i \
+         LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id \
+         LEFT JOIN item_ocr o ON o.item_seq = i.seq"
     )
 }
 

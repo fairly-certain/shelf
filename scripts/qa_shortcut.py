@@ -223,7 +223,7 @@ class Desk:
         """Runs the real installer, which starts Shelf and says so only if all is in order."""
         script = Path(__file__).with_name("install-linux.sh")
         done = subprocess.run(
-            ["bash", script, "--profile", "dev", "--no-deps"],
+            ["bash", script, "--profile", "dev", "--no-deps", "--no-sense"],
             env=self.env, capture_output=True, text=True, timeout=60, check=False,
         )
         if done.returncode != 0:

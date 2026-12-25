@@ -20,7 +20,7 @@ use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
-pub(crate) const SCHEMA_VERSION: i64 = 9;
+pub(crate) const SCHEMA_VERSION: i64 = 10;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
@@ -96,6 +96,9 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         }
         if found < 9 {
             apply_step_9(&tx)?;
+        }
+        if found < 10 {
+            apply_step_10(&tx)?;
         }
         tx.commit()?;
     } else if is_any_left_behind(conn)? || has_missing_filter_indexes(conn)? {
@@ -365,6 +368,29 @@ pub(crate) fn apply_step_9(tx: &Transaction<'_>) -> Result<(), StoreError> {
              CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_ops_op_id ON sync_ops(op_id);",
         )?;
     }
+    tx.pragma_update(None, "user_version", 9)?;
+    Ok(())
+}
+
+/// Applies schema step 10 idempotently inside `tx`: creates the rowid-safe `item_ocr` sidecar
+/// table for on-demand OCR text cache keyed by `(item_seq, content_hash, model_name, model_version)`.
+/// Kept as a standard rowid table (`INTEGER PRIMARY KEY`, never `WITHOUT ROWID`) so erased clip
+/// OCR bytes are zeroed cleanly under `PRAGMA secure_delete = ON`.
+pub(crate) fn apply_step_10(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS item_ocr (
+             item_seq         INTEGER PRIMARY KEY REFERENCES items(seq) ON DELETE CASCADE,
+             item_id          TEXT NOT NULL,
+             content_hash     TEXT NOT NULL,
+             model_name       TEXT NOT NULL,
+             model_version    TEXT NOT NULL,
+             base_search_text TEXT NOT NULL,
+             ocr_text         TEXT NOT NULL,
+             word_count       INTEGER NOT NULL DEFAULT 0,
+             indexed_at_ms    INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_item_ocr_item_id ON item_ocr (item_id);",
+    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -1949,6 +1975,54 @@ mod tests {
         let mut conn = raw(dir.path());
         let tx = conn.transaction().unwrap();
         apply_step_9(&tx).unwrap();
+        tx.commit().unwrap();
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn upgrading_from_schema_9_to_10_adds_item_ocr_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        build_v4(dir.path(), 10);
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
+        apply_step_6(&tx, &blobs).unwrap();
+        apply_step_7(&tx).unwrap();
+        apply_step_8(&tx).unwrap();
+        apply_step_9(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 9);
+        drop(conn);
+
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        let ddl: String = store
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'item_ocr'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !ddl.to_ascii_uppercase().contains("WITHOUT ROWID"),
+            "item_ocr must remain a standard rowid table: {ddl}"
+        );
+        let has_idx: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_item_ocr_item_id')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_idx);
+
+        // Re-running step 10 directly is idempotent.
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        apply_step_10(&tx).unwrap();
         tx.commit().unwrap();
         check_index(&store.conn);
     }

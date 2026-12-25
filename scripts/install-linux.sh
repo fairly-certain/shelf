@@ -2,7 +2,7 @@
 # Build and install Shelf (`shelf-desktop` and `shelf` CLI) on Linux, and start it.
 #
 # Usage:
-#   scripts/install-linux.sh [--profile release|dev] [--no-deps]
+#   scripts/install-linux.sh [--profile release|dev] [--no-deps] [--no-sense]
 #
 # One systemd user service runs Shelf. Login, the app grid and every shortcut go through it, so
 # there is never a second copy. The service stops any older copy that is still running.
@@ -30,6 +30,7 @@ LIB_DIR="$DATA_HOME/shelf"
 export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 INSTALL_DEPS=1
+INSTALL_SENSE=1
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -39,6 +40,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-deps)
       INSTALL_DEPS=0
+      shift
+      ;;
+    --no-sense)
+      INSTALL_SENSE=0
       shift
       ;;
     -h|--help)
@@ -145,6 +150,20 @@ if [[ ! -x "$CLI_BIN" ]]; then
   echo "Expected binary at $CLI_BIN" >&2
   exit 1
 fi
+if [[ "$INSTALL_SENSE" == 1 ]]; then
+  echo "Building shelf-sense with oar-ocr ($PROFILE)..."
+  if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features oar-ocr "${CARGO_FLAGS[@]}"
+  else
+    env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+      cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features oar-ocr "${CARGO_FLAGS[@]}"
+  fi
+  SENSE_BIN="$TARGET_DIR/$TARGET_SUBDIR/shelf-sense"
+  if [[ ! -x "$SENSE_BIN" ]]; then
+    echo "Expected shelf-sense binary at $SENSE_BIN" >&2
+    exit 1
+  fi
+fi
 
 # Puts what comes in on standard input, or the file given third, in place in one step.
 place() {
@@ -157,6 +176,9 @@ place() {
 }
 
 place 0755 "$BIN_DIR/shelf" "$CLI_BIN"
+if [[ "$INSTALL_SENSE" == 1 ]]; then
+  place 0755 "$BIN_DIR/shelf-sense" "$SENSE_BIN"
+fi
 place 0755 "$LIB_DIR/shelf-desktop" "$DESKTOP_BIN"
 
 # On Ubuntu, AMD's own driver package has a libdrm that must not come before the system's.
@@ -222,11 +244,11 @@ stop_old_commands() {
   local entry pid words stopped=""
   for entry in /proc/[0-9]*; do
     pid="${entry#/proc/}"
-    [[ -O "$entry" && "$(basename "$(readlink "$entry/exe" 2>/dev/null)")" =~ ^shelf( \(deleted\))?$ ]] ||
+    [[ -O "$entry" && "$(basename "$(readlink "$entry/exe" 2>/dev/null)")" =~ ^shelf(-sense)?( \(deleted\))?$ ]] ||
       continue
     [[ -n "$(find "$entry/fd" -lname "$LIB_DIR/history.sqlite" -print -quit 2>/dev/null)" ]] || continue
     words="$(tr '\0' ' ' <"$entry/cmdline" 2>/dev/null)" || continue
-    [[ " $words" =~ " mcp "|" watch "|" sync serve " ]] || continue
+    [[ " $words" =~ " mcp "|" watch "|" sync serve "|" ocr "|" rebuild " ]] || continue
     if kill "$pid" 2>/dev/null; then
       stopped+="  $words"$'\n'
     fi
