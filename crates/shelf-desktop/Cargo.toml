@@ -8,6 +8,7 @@ publish.workspace = true
 description = "Native Anomaly Rune clipboard shelf UI for macOS and Linux."
 
 [dependencies]
+hyper-util.workspace = true
 reqwest.workspace = true
 rune.workspace = true
 rune-highlights.workspace = true

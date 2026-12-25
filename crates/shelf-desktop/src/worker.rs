@@ -26,7 +26,8 @@ use shelf_protocol::{
 };
 use shelf_store::{
     DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor,
-    ShelfStore, SiteIcon, StoreConfig, StoreError, Unfinished, ingest_clipboard_items,
+    ShelfStore, SiteIcon, StoreConfig, StoreError, Unfinished, Wait, copied_from,
+    ingest_clipboard_items,
 };
 
 use shelf_sync::{PairingRequest, pending_pairings};
@@ -48,7 +49,7 @@ const HOUSEKEEP_MS: u64 = 60_000;
 const ERASE_GRACE_MS: u64 = 1_000;
 /// How soon to try again when another program was reading the history.
 const ERASE_RETRY_MS: u64 = 2_000;
-/// How long to leave a site alone that has no icon, and one that could not be reached.
+/// How long to leave a site alone that has no icon or may not be asked, and one that did not answer.
 const NO_ICON_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const NO_ANSWER_MS: u64 = 60 * 60 * 1_000;
 /// Settings key for whether websites are asked for their icons.
@@ -485,11 +486,14 @@ impl Worker {
         };
         let mut worker = Self {
             last_counts: counts(&store),
-            show_site_icons: store
-                .get_setting(SETTING_SITE_ICONS)
-                .ok()
-                .flatten()
-                .unwrap_or(true),
+            show_site_icons: match store.get_setting(SETTING_SITE_ICONS) {
+                Ok(chosen) => chosen.unwrap_or(true),
+                // It may say no.
+                Err(err) => {
+                    eprintln!("shelf-desktop: could not read a setting, so no icons ({err})");
+                    false
+                }
+            },
             site_icons,
             store,
             data_dir,
@@ -669,18 +673,27 @@ impl Worker {
             }
             WorkerCommand::WantSiteIcons { ids } => {
                 for id in ids {
-                    if let Ok(Some(item)) = self.store.get_item(id) {
-                        self.want_site_icon(&item, false);
+                    let item = self.store.get_item(id).ok().flatten();
+                    if let Some(page) =
+                        item.and_then(|item| Page::parse(item.source_url.as_deref()?))
+                    {
+                        self.want_site_icon(page, false);
                     }
                 }
             }
             WorkerCommand::SiteAnswered { site, answer } => self.on_site_answer(site, answer),
             WorkerCommand::ShowSiteIcons(show) => {
-                self.show_site_icons = show;
                 if !show {
                     self.site_icons.stop();
                 }
-                drop(self.store.set_setting(SETTING_SITE_ICONS, &show));
+                match self.store.set_setting(SETTING_SITE_ICONS, &show) {
+                    Ok(()) => self.show_site_icons = show,
+                    Err(err) => {
+                        eprintln!("shelf-desktop: could not keep a setting ({err})");
+                        // The switch goes back to what is so.
+                        self.emit_status();
+                    }
+                }
             }
             WorkerCommand::LoadPage { id } => {
                 if let Some(address) = self.way_back(id) {
@@ -861,14 +874,15 @@ impl Worker {
     }
 
     /// Asks a site for its icon unless it is held, was not to be had a while ago, or nobody wants it.
-    fn want_site_icon(&mut self, item: &ClipItem, was_just_there: bool) {
-        let page = item.source_url.as_deref().and_then(Page::parse);
-        let Some(page) = page.filter(|_| self.show_site_icons) else {
+    fn want_site_icon(&mut self, page: Page, was_just_there: bool) {
+        if !self.show_site_icons {
             return;
-        };
+        }
         let is_due = match self.store.site_icon(page.site()) {
             Ok(SiteIcon::Unknown) => true,
-            Ok(SiteIcon::NotUntil(at_ms)) => at_ms <= self.clock.now_unix_ms(),
+            Ok(SiteIcon::NotUntil(wait)) => {
+                wait.until_ms <= self.clock.now_unix_ms() || (was_just_there && wait.is_private)
+            }
             Ok(SiteIcon::Here(_)) | Err(_) => false,
         };
         if is_due {
@@ -880,13 +894,17 @@ impl Worker {
     }
 
     fn on_site_answer(&mut self, site: String, answer: Answer) {
-        self.site_icons.answered(&site, &answer);
-        let now = self.clock.now_unix_ms();
+        if !self.site_icons.answered(&site) {
+            return;
+        }
+        let wait = |for_ms| Wait {
+            until_ms: self.clock.now_unix_ms().saturating_add(for_ms),
+            is_private: answer == Answer::Private,
+        };
         let icon = match answer {
+            Answer::Nothing | Answer::Private => Err(wait(NO_ICON_MS)),
+            Answer::Unreachable => Err(wait(NO_ANSWER_MS)),
             Answer::Icon(picture) => Ok(picture),
-            Answer::Nothing => Err(now.saturating_add(NO_ICON_MS)),
-            Answer::Unreachable => Err(now.saturating_add(NO_ANSWER_MS)),
-            Answer::Private => return,
         };
         if let Ok(Some(icon)) = self.store.save_site_icon(&site, icon) {
             self.out.send(WorkerEvent::SiteIcon { site, icon });
@@ -982,8 +1000,11 @@ impl Worker {
             &IngestOptions::default(),
         );
         let trouble = match outcome {
-            Ok(IngestOutcome::Stored { item, .. }) => {
-                self.want_site_icon(&item, true);
+            Ok(IngestOutcome::Stored { .. }) => {
+                // By this copy alone. The clip may have come from elsewhere before.
+                if let Some(page) = copied_from(&items).as_deref().and_then(Page::parse) {
+                    self.want_site_icon(page, true);
+                }
                 self.sync_soon();
                 self.out.send(WorkerEvent::StoreMutated);
                 lost

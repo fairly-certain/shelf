@@ -26,29 +26,41 @@ const MAX_SITE_ICON_EDGE_PX: u32 = 1024;
 pub enum SiteIcon {
     /// Held, as a picture [`BlobStore::get_thumb`](crate::BlobStore::get_thumb) returns.
     Here(ContentHash),
-    /// Asked for without success. Not worth asking again before this time.
-    NotUntil(u64),
+    /// Asked for without success.
+    NotUntil(Wait),
     /// Never asked for.
     Unknown,
+}
+
+/// How long to leave a site alone that gave no icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Wait {
+    pub until_ms: u64,
+    /// Its name leads nowhere that everyone can go, so asking again would only tell a name server
+    /// about it once more. Someone who has just been there is another matter.
+    pub is_private: bool,
 }
 
 impl ShelfStore {
     /// What is known about the icon of `site`, as [`Page::site`](shelf_core::Page::site) names it.
     pub fn site_icon(&self, site: &str) -> Result<SiteIcon, StoreError> {
-        let row: Option<(Option<String>, Option<i64>)> = self
+        let row: Option<(Option<String>, Option<i64>, bool)> = self
             .conn
-            .prepare_cached("SELECT icon_hash, retry_at_ms FROM site_icons WHERE site = ?1")?
-            .query_row(params![site], |r| Ok((r.get(0)?, r.get(1)?)))
+            .prepare_cached(
+                "SELECT icon_hash, retry_at_ms, is_private FROM site_icons WHERE site = ?1",
+            )?
+            .query_row(params![site], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .optional()?;
-        let Some((hash, retry_at_ms)) = row else {
+        let Some((hash, retry_at_ms, is_private)) = row else {
             return Ok(SiteIcon::Unknown);
         };
         let hash = hash.and_then(|hash| ContentHash::from_str(&hash).ok());
-        let retry_at_ms = retry_at_ms.and_then(|ms| u64::try_from(ms).ok());
-        Ok(hash.map_or_else(
-            || SiteIcon::NotUntil(retry_at_ms.unwrap_or(0)),
-            SiteIcon::Here,
-        ))
+        let until_ms = retry_at_ms.and_then(|ms| u64::try_from(ms).ok());
+        let wait = Wait {
+            until_ms: until_ms.unwrap_or(0),
+            is_private,
+        };
+        Ok(hash.map_or(SiteIcon::NotUntil(wait), SiteIcon::Here))
     }
 
     /// Keeps the icon of `site` from [`clean_icon`], or that there was none and when to ask again.
@@ -56,11 +68,11 @@ impl ShelfStore {
     pub fn save_site_icon(
         &mut self,
         site: &str,
-        icon: Result<Vec<u8>, u64>,
+        icon: Result<Vec<u8>, Wait>,
     ) -> Result<Option<ContentHash>, StoreError> {
-        let (files, retry_at_ms) = match icon {
+        let (files, wait) = match icon {
             Ok(webp) => (vec![self.blobs().stage_thumb(webp)], None),
-            Err(retry_at_ms) => (Vec::new(), Some(to_i64(retry_at_ms))),
+            Err(wait) => (Vec::new(), Some(wait)),
         };
         let hash = files.first().map(|file| file.hash());
         let tx = schema::begin_capture(&self.conn)?;
@@ -69,9 +81,15 @@ impl ShelfStore {
             return Ok(None);
         }
         tx.prepare_cached(
-            "INSERT OR REPLACE INTO site_icons (site, icon_hash, retry_at_ms) VALUES (?1, ?2, ?3)",
+            "INSERT OR REPLACE INTO site_icons (site, icon_hash, retry_at_ms, is_private)
+             VALUES (?1, ?2, ?3, ?4)",
         )?
-        .execute(params![site, hash.map(|hash| hash.to_hex()), retry_at_ms])?;
+        .execute(params![
+            site,
+            hash.map(|hash| hash.to_hex()),
+            wait.map(|wait| to_i64(wait.until_ms)),
+            wait.is_some_and(|wait| wait.is_private),
+        ])?;
         landing.write(&tx, self.blobs())?;
         landing::commit(tx, landing)?;
         Ok(hash)
@@ -98,6 +116,15 @@ fn has_clips(conn: &Connection, site: &str) -> Result<bool, StoreError> {
             "SELECT EXISTS(SELECT 1 FROM items INDEXED BY idx_items_recency WHERE site = ?1)",
         )?
         .query_row(params![site], |r| r.get(0))?)
+}
+
+/// The colours of a picture [`BlobStore::get_thumb`](crate::BlobStore::get_thumb) returned: red,
+/// green, blue and opacity for each dot, in sRGB.
+#[must_use]
+pub fn dots_of(picture: &[u8]) -> Option<Vec<[u8; 4]>> {
+    let format = image::guess_format(picture).ok()?;
+    let picture = image::load_from_memory_with_format(picture, format).ok()?;
+    Some(picture.to_rgba8().pixels().map(|dot| dot.0).collect())
 }
 
 /// Turns whatever a site sent into a small WebP picture, or `None` if it is not a plain picture of a

@@ -1,7 +1,9 @@
 //! Which page a clip came from: found in what each browser writes, searched by, and forgotten.
 
+use crate::IngestSourceApp;
+
 use super::{capture, erase, files_containing, files_under, open, png, rep, send, text};
-use crate::{ShelfStore, SiteIcon, clean_icon};
+use crate::{ShelfStore, SiteIcon, Wait, clean_icon};
 use shelf_core::{Clock, FakeClock, ParsedQuery};
 use shelf_protocol::{ClipItem, ContentKind};
 
@@ -100,6 +102,51 @@ fn clips_are_found_by_site_here_and_on_the_other_device() {
 }
 
 #[test]
+fn the_same_thing_copied_on_another_page_is_one_clip_from_the_page_copied_last() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut store = open(dir.path(), "linux");
+    let copy = |store: &mut ShelfStore, page: Option<&str>, app: &str| {
+        clock.advance(1_000);
+        let html = rep("public.html", "<b>npm install</b>");
+        let mut formats = vec![text("npm install"), html];
+        formats.extend(page.map(|page| rep(SOURCE_URL, page)));
+        let app = IngestSourceApp {
+            bundle_id: app.into(),
+            name: app.into(),
+            accent_argb: None,
+            icon_png: None,
+        };
+        capture(store, &[formats], Some(&app), &clock)
+    };
+    let first = copy(&mut store, Some("https://zebrafinch.example/one"), "chrome");
+    let utis: Vec<_> = first.representations.iter().map(|r| &r.uti).collect();
+    assert_eq!(utis, ["public.utf8-plain-text", "public.html"]);
+    let wait = Wait {
+        until_ms: 77,
+        is_private: false,
+    };
+    store
+        .save_site_icon("zebrafinch.example", Err(wait))
+        .unwrap();
+
+    let page = "https://docs.example/two";
+    let again = copy(&mut store, Some(page), "firefox");
+    assert_eq!(again.id, first.id);
+    assert_eq!(again.source_url.as_deref(), Some(page));
+    assert_eq!(again.source_app.unwrap().name, "firefox");
+    let found = |query| store.search(&at(query), 10, 0).unwrap().items.len();
+    assert_eq!((found("docs.example"), found("zebrafinch.example")), (1, 0));
+    let icon = store.site_icon("zebrafinch.example").unwrap();
+    assert_eq!(icon, SiteIcon::Unknown);
+
+    // Copied somewhere that has no address, it still came from the last page known.
+    let elsewhere = copy(&mut store, None, "zed");
+    assert_eq!(elsewhere.id, first.id);
+    assert_eq!(elsewhere.source_url.as_deref(), Some(page));
+}
+
+#[test]
 fn an_icon_is_kept_once_per_site_and_goes_with_its_last_clip() {
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::new(1_766_586_000_000);
@@ -115,8 +162,15 @@ fn an_icon_is_kept_once_per_site_and_goes_with_its_last_clip() {
     let site = "zebrafinch.example";
     assert_eq!(store.site_icon(site).unwrap(), SiteIcon::Unknown);
 
-    assert_eq!(store.save_site_icon(site, Err(77)).unwrap(), None);
-    assert_eq!(store.site_icon(site).unwrap(), SiteIcon::NotUntil(77));
+    for is_private in [true, false] {
+        let until_ms = 77;
+        let wait = Wait {
+            until_ms,
+            is_private,
+        };
+        assert_eq!(store.save_site_icon(site, Err(wait)).unwrap(), None);
+        assert_eq!(store.site_icon(site).unwrap(), SiteIcon::NotUntil(wait));
+    }
 
     let icon = clean_icon(&png(3)).unwrap();
     let hash = store

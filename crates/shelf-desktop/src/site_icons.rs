@@ -4,33 +4,40 @@
 //! Nobody else is asked, and nothing is said about the person or the page they were on: no cookies,
 //! no referrer, no path. What comes back is not trusted. It is read up to a limit, may not lead to a
 //! machine on the person's own network, and is kept only if it is a plain picture.
+//!
+//! Finding out whether a name is private takes looking it up, so a name server hears of each site
+//! once. Where a proxy is set up nobody is asked: whoever runs it chose what may go around it.
+//! Browsers with a proxy or a VPN of their own, and proxies set by a script, cannot be seen from here.
 
 use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::Arc;
-use std::thread::JoinHandle;
 use std::time::Duration;
 
+use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::dns::{Name, Resolve, Resolving};
 use reqwest::{Client, StatusCode, Url, header, redirect};
 use shelf_core::Page;
 use shelf_core::page::is_public_ip;
 use shelf_store::{MAX_SITE_ICON_BYTES, clean_icon};
-use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender, error::SendError};
 use tokio::task::JoinSet;
 
 /// Sites asked at the same time.
 const AT_ONCE: usize = 4;
 /// The thread leaves when it has had nothing to do for this long.
 const IDLE: Duration = Duration::from_secs(20);
-/// How long one request may take, from looking the name up to the last byte.
+/// How long one site may take over everything, from looking its name up to the last byte.
 const PATIENCE: Duration = Duration::from_secs(8);
 const MAX_REDIRECTS: usize = 3;
 /// How much of a front page to read. Icons are named near its start.
 const MAX_FRONT_PAGE_BYTES: usize = 256 * 1024;
+/// The most that is read of one tag, and of tags that name an icon.
+const MAX_TAG_BYTES: usize = 2 * 1024;
+const MAX_ICON_TAGS: usize = 100;
 /// Icons to try when a front page names several.
 const MAX_NAMED: usize = 2;
 /// Said by every browser, and it is all that is said.
@@ -54,7 +61,7 @@ pub(crate) enum Answer {
     Nothing,
     /// The site did not answer, or this machine is offline.
     Unreachable,
-    /// The site is on a private network, so it was not asked.
+    /// No name everyone can reach leads there, so it was not asked.
     Private,
 }
 
@@ -64,11 +71,10 @@ type OnAnswer = dyn Fn(String, Answer) + Send + Sync;
 pub(crate) struct SiteIcons {
     net: Net,
     on_answer: Arc<OnAnswer>,
-    thread: Option<(UnboundedSender<Ask>, JoinHandle<()>)>,
+    /// The thread's inbox. It leaves once this is dropped.
+    asks: Option<UnboundedSender<Ask>>,
     /// Asked and not answered yet.
     asked: HashSet<String>,
-    /// Found to be private. Asking again would only tell a name server about them once more.
-    private: HashSet<String>,
 }
 
 impl fmt::Debug for SiteIcons {
@@ -89,72 +95,52 @@ impl SiteIcons {
         Self {
             net,
             on_answer: Arc::new(on_answer),
-            thread: None,
+            asks: None,
             asked: HashSet::new(),
-            private: HashSet::new(),
         }
     }
 
-    pub(crate) fn ask(&mut self, ask: Ask) {
-        if self
-            .thread
-            .as_ref()
-            .is_some_and(|(asks, _)| asks.is_closed())
-        {
-            // It had nothing to do and left.
-            self.stop();
-        }
-        let site = ask.page.site();
-        let is_known_private = !ask.was_just_there && self.private.contains(site);
-        if is_known_private || !self.asked.insert(site.to_owned()) {
+    pub(crate) fn ask(&mut self, mut ask: Ask) {
+        let site = ask.page.site().to_owned();
+        if !self.asked.insert(site.clone()) {
             return;
         }
-        if let Some((asks, _)) = &self.thread {
-            // Should it leave this very moment, the next ask starts afresh.
-            drop(asks.send(ask));
-            return;
+        if let Some(asks) = &self.asks {
+            match asks.send(ask) {
+                Ok(()) => return,
+                // It had nothing to do and left.
+                Err(SendError(unheard)) => ask = unheard,
+            }
         }
         let (asks, waiting) = mpsc::unbounded_channel();
         drop(asks.send(ask));
         match start(self.net.clone(), waiting, Arc::clone(&self.on_answer)) {
-            Ok(thread) => self.thread = Some((asks, thread)),
-            Err(err) => eprintln!("shelf-desktop: could not start asking for icons ({err})"),
+            Ok(()) => self.asks = Some(asks),
+            Err(err) => {
+                self.asked.remove(&site);
+                eprintln!("shelf-desktop: could not start asking for icons ({err})");
+            }
         }
     }
 
-    pub(crate) fn answered(&mut self, site: &str, answer: &Answer) {
-        self.asked.remove(site);
-        if *answer == Answer::Private {
-            self.private.insert(site.to_owned());
-        }
+    /// Whether anyone still wants what came of asking `site`.
+    pub(crate) fn answered(&mut self, site: &str) -> bool {
+        self.asked.remove(site)
     }
 
-    /// Drops whatever is being asked, so it can be asked again. Takes no longer than looking at one
-    /// picture.
+    /// Drops whatever is being asked, so it can be asked again. Never waits: an answer already on
+    /// its way finds that nobody wants it.
     pub(crate) fn stop(&mut self) {
         self.asked.clear();
-        if let Some((asks, thread)) = self.thread.take() {
-            drop(asks);
-            drop(thread.join());
-        }
-    }
-}
-
-impl Drop for SiteIcons {
-    fn drop(&mut self) {
-        self.stop();
+        self.asks = None;
     }
 }
 
 #[expect(
     clippy::disallowed_methods,
-    reason = "home(spawn): SiteIcons owns this thread and joins it once its sender is dropped"
+    reason = "home(spawn): SiteIcons ends this thread by dropping its sender, and waits for nothing"
 )]
-fn start(
-    net: Net,
-    mut asks: UnboundedReceiver<Ask>,
-    on_answer: Arc<OnAnswer>,
-) -> io::Result<JoinHandle<()>> {
+fn start(net: Net, mut asks: UnboundedReceiver<Ask>, on_answer: Arc<OnAnswer>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -162,13 +148,14 @@ fn start(
         .name("shelf-site-icons".into())
         .spawn(move || {
             runtime.block_on(serve(&net, &mut asks, &on_answer));
-            // A name server that does not answer must not keep anyone waiting.
+            // A name server that does not answer must not keep the thread here.
             runtime.shutdown_background();
         })
+        .map(drop)
 }
 
 async fn serve(net: &Net, asks: &mut UnboundedReceiver<Ask>, on_answer: &Arc<OnAnswer>) {
-    let Some(client) = net.client(Reach::Public) else {
+    let Some(public) = net.asker(Reach::Public) else {
         return;
     };
     // Newest first: it is the one being looked at.
@@ -188,9 +175,9 @@ async fn serve(net: &Net, asks: &mut UnboundedReceiver<Ask>, on_answer: &Arc<OnA
         while running.len() < AT_ONCE
             && let Some(ask) = waiting.pop()
         {
-            let (net, client, on_answer) = (net.clone(), client.clone(), Arc::clone(on_answer));
+            let (net, public, on_answer) = (net.clone(), public.clone(), Arc::clone(on_answer));
             running.spawn(async move {
-                let answer = net.find_icon(&client, &ask).await;
+                let answer = net.find_icon(&public, &ask).await;
                 on_answer(ask.page.site().to_owned(), answer);
             });
         }
@@ -202,6 +189,7 @@ async fn serve(net: &Net, asks: &mut UnboundedReceiver<Ask>, on_answer: &Arc<OnA
 pub(crate) struct Net {
     pub(crate) lookup: Lookup,
     pub(crate) place: fn(IpAddr) -> Place,
+    pub(crate) proxies: fn() -> Matcher,
     /// Trusted instead of what the system trusts.
     pub(crate) authority: Option<reqwest::Certificate>,
     pub(crate) patience: Duration,
@@ -229,7 +217,12 @@ pub(crate) enum Place {
 
 fn place(ip: IpAddr) -> Place {
     if is_public_ip(ip) {
-        Place::Everyone
+        // At home every machine may have a public address, with a wall around them all.
+        if own_address(ip).is_some_and(|own| is_same_network(own, ip)) {
+            Place::Private
+        } else {
+            Place::Everyone
+        }
     } else if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
         Place::Here
     } else {
@@ -237,11 +230,41 @@ fn place(ip: IpAddr) -> Place {
     }
 }
 
+/// The address this machine would reach `ip` from, or `None` when there is no way there. Sends
+/// nothing.
+fn own_address(ip: IpAddr) -> Option<IpAddr> {
+    let any: IpAddr = match ip {
+        IpAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
+        IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+    };
+    let socket = UdpSocket::bind((any, 0)).ok()?;
+    socket.connect((ip, 443)).ok()?;
+    Some(socket.local_addr().ok()?.ip())
+}
+
+/// Whether both are in the block of addresses that one home or office is given.
+fn is_same_network(a: IpAddr, b: IpAddr) -> bool {
+    match (a, b) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.segments()[..3] == b.segments()[..3],
+        _ => false,
+    }
+}
+
+/// Whether there is no way out of this network, by looking for one to addresses nobody has.
+fn is_offline() -> bool {
+    let nobody: [IpAddr; 2] = [
+        Ipv4Addr::new(192, 0, 2, 1).into(),
+        Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1).into(),
+    ];
+    nobody.into_iter().all(|ip| own_address(ip).is_none())
+}
+
 impl Net {
-    pub(crate) const fn real() -> Self {
+    pub(crate) fn real() -> Self {
         Self {
             lookup: Lookup::System,
             place,
+            proxies: Matcher::from_system,
             authority: None,
             patience: PATIENCE,
         }
@@ -250,6 +273,7 @@ impl Net {
 
 /// Why there was no answer.
 enum Trouble {
+    /// It may not be asked.
     Private,
     Unreachable,
 }
@@ -258,7 +282,7 @@ impl From<reqwest::Error> for Trouble {
     fn from(err: reqwest::Error) -> Self {
         let mut cause: Option<&(dyn Error + 'static)> = Some(&err);
         while let Some(err) = cause {
-            if err.is::<IsPrivate>() {
+            if err.is::<NotPublic>() {
                 return Self::Private;
             }
             cause = err.source();
@@ -268,46 +292,39 @@ impl From<reqwest::Error> for Trouble {
 }
 
 impl Net {
-    async fn find_icon(&self, client: &Client, ask: &Ask) -> Answer {
+    async fn find_icon(&self, public: &Asker, ask: &Ask) -> Answer {
         let Some(front) = ask.page.front().and_then(|front| Url::parse(&front).ok()) else {
             return Answer::Nothing;
         };
-        let mut found = if ask.page.may_be_public() {
-            look(client, &front).await
-        } else {
-            Err(Trouble::Private)
-        };
-        if matches!(found, Err(Trouble::Private))
-            && ask.was_just_there
-            && let Some(host) = front.host_str()
-            && let Some(client) = self.client(Reach::Only(host.to_owned()))
-        {
-            found = look(&client, &front).await;
-        }
-        match found {
+        let found = tokio::time::timeout(self.patience, async {
+            let found = public.look(&front).await;
+            if ask.was_just_there
+                && matches!(found, Err(Trouble::Private))
+                && let Some(host) = front.host_str()
+                && let Some(only) = self.asker(Reach::Only(host.to_owned()))
+            {
+                return only.look(&front).await;
+            }
+            found
+        });
+        match found.await.unwrap_or(Err(Trouble::Unreachable)) {
             Ok(Some(icon)) => Answer::Icon(icon),
             Ok(None) => Answer::Nothing,
-            Err(Trouble::Unreachable) => Answer::Unreachable,
-            Err(Trouble::Private) => Answer::Private,
+            // Someone was there a moment ago, so it is somewhere.
+            Err(Trouble::Private) if !ask.was_just_there => Answer::Private,
+            Err(_) => Answer::Unreachable,
         }
     }
 
-    fn client(&self, reach: Reach) -> Option<Client> {
-        let names = Names {
-            net: self.clone(),
-            reach: reach.clone(),
+    fn asker(&self, reach: Reach) -> Option<Asker> {
+        let rule = Rule {
+            reach,
+            place: self.place,
+            proxies: Arc::new((self.proxies)()),
         };
-        let place = self.place;
+        let on_the_way = rule.clone();
         let redirects = redirect::Policy::custom(move |attempt| {
-            let next = attempt.url();
-            let is_fine = match (&reach, next.host()) {
-                (Reach::Only(host), Some(_)) => next.host_str() == Some(host),
-                (Reach::Public, Some(url::Host::Ipv4(ip))) => place(ip.into()) == Place::Everyone,
-                (Reach::Public, Some(url::Host::Ipv6(ip))) => place(ip.into()) == Place::Everyone,
-                (Reach::Public, Some(url::Host::Domain(_))) => true,
-                (_, None) => false,
-            };
-            let is_fine = is_fine && next.scheme() == "https";
+            let is_fine = on_the_way.check(attempt.url()).is_ok();
             if is_fine && attempt.previous().len() <= MAX_REDIRECTS {
                 attempt.follow()
             } else {
@@ -320,13 +337,18 @@ impl Net {
             .referer(false)
             .no_proxy()
             .user_agent(USER_AGENT)
-            .timeout(self.patience)
             .pool_max_idle_per_host(1)
-            .dns_resolver(Arc::new(names));
+            .dns_resolver(Arc::new(Names {
+                lookup: self.lookup.clone(),
+                rule: rule.clone(),
+            }));
         if let Some(authority) = &self.authority {
             client = client.tls_certs_only([authority.clone()]);
         }
-        client.build().ok()
+        Some(Asker {
+            client: client.build().ok()?,
+            rule,
+        })
     }
 }
 
@@ -338,89 +360,138 @@ enum Reach {
     Only(String),
 }
 
-/// A name that leads to a machine on a private network.
-#[derive(Debug)]
-struct IsPrivate;
+/// What may be asked. Every request goes by it: the first, those a site redirects to, and those for
+/// icons a page names.
+#[derive(Clone)]
+struct Rule {
+    reach: Reach,
+    place: fn(IpAddr) -> Place,
+    proxies: Arc<Matcher>,
+}
 
-impl fmt::Display for IsPrivate {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("the site is on a private network")
+impl Rule {
+    /// By the address alone. Where a name leads is checked by [`Names`] once it is known.
+    fn check(&self, url: &Url) -> Result<(), Trouble> {
+        let is_fine = match (url.host(), &self.reach) {
+            (Some(_), Reach::Only(host)) if url.host_str() != Some(host) => false,
+            (Some(url::Host::Ipv4(ip)), _) => self.allows(ip.into()),
+            (Some(url::Host::Ipv6(ip)), _) => self.allows(ip.into()),
+            (Some(url::Host::Domain(_)), Reach::Only(_)) => true,
+            (Some(url::Host::Domain(_)), Reach::Public) => {
+                Page::parse(url.as_str()).is_some_and(|page| page.may_be_public())
+            }
+            (None, _) => false,
+        };
+        if !is_fine || url.scheme() != "https" {
+            return Err(Trouble::Private);
+        }
+        let through = url.as_str().parse().ok();
+        match through.and_then(|url| self.proxies.intercept(&url)) {
+            Some(_) => Err(Trouble::Unreachable),
+            None => Ok(()),
+        }
+    }
+
+    fn allows(&self, ip: IpAddr) -> bool {
+        match (self.place)(ip.to_canonical()) {
+            Place::Everyone => true,
+            Place::Private => matches!(self.reach, Reach::Only(_)),
+            Place::Here => false,
+        }
     }
 }
 
-impl Error for IsPrivate {}
+/// A name that does not lead to a machine everyone can reach.
+#[derive(Debug)]
+struct NotPublic;
+
+impl fmt::Display for NotPublic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the site is not public")
+    }
+}
+
+impl Error for NotPublic {}
 
 /// Looks names up and leaves out the addresses that may not be reached. The connection goes to one of
 /// these addresses and no other, so a name cannot change its mind in between.
 struct Names {
-    net: Net,
-    reach: Reach,
+    lookup: Lookup,
+    rule: Rule,
 }
 
 impl Resolve for Names {
     fn resolve(&self, name: Name) -> Resolving {
-        let (lookup, place) = (self.net.lookup.clone(), self.net.place);
-        let anywhere = matches!(&self.reach, Reach::Only(host) if host == name.as_str());
+        let (lookup, rule) = (self.lookup.clone(), self.rule.clone());
         Box::pin(async move {
-            let found: Vec<SocketAddr> = match lookup {
-                Lookup::System => tokio::net::lookup_host((name.as_str(), 0)).await?.collect(),
+            let mut found: Vec<SocketAddr> = match lookup {
+                Lookup::System => match tokio::net::lookup_host((name.as_str(), 0)).await {
+                    Ok(found) => found.collect(),
+                    Err(err) if is_offline() => return Err(err.into()),
+                    // A work name is known only at work, and a site that closed is known nowhere.
+                    Err(_) => Vec::new(),
+                },
                 #[cfg(test)]
                 Lookup::Fixed(find) => find(name.as_str()).into_iter().collect(),
             };
-            let is_fine = |at: &SocketAddr| match place(at.ip().to_canonical()) {
-                Place::Everyone => true,
-                Place::Private => anywhere,
-                Place::Here => false,
-            };
-            let is_known = !found.is_empty();
-            let fine: Vec<SocketAddr> = found.into_iter().filter(is_fine).collect();
-            if is_known && fine.is_empty() {
-                return Err(IsPrivate.into());
+            found.retain(|at| rule.allows(at.ip()));
+            if found.is_empty() {
+                return Err(NotPublic.into());
             }
-            Ok(Box::new(fine.into_iter()) as reqwest::dns::Addrs)
+            Ok(Box::new(found.into_iter()) as reqwest::dns::Addrs)
         })
     }
 }
 
-/// The icon of the site whose front page is at `front`, over https.
-async fn look(client: &Client, front: &Url) -> Result<Option<Vec<u8>>, Trouble> {
-    let Ok(usual) = front.join("favicon.ico") else {
-        return Ok(None);
-    };
-    let (_, sent) = get(client, usual, MAX_SITE_ICON_BYTES).await?;
-    if let Some(icon) = clean_icon(&sent) {
-        return Ok(Some(icon));
-    }
-    let (at, page) = get(client, front.clone(), MAX_FRONT_PAGE_BYTES).await?;
-    for icon in icons_named(&String::from_utf8_lossy(&page), &at) {
-        // One that cannot be had is no reason to give up on the next.
-        if let Ok((_, sent)) = get(client, icon, MAX_SITE_ICON_BYTES).await
-            && let Some(icon) = clean_icon(&sent)
-        {
-            return Ok(Some(icon));
-        }
-    }
-    Ok(None)
+/// A client and the rule it goes by.
+#[derive(Clone)]
+struct Asker {
+    client: Client,
+    rule: Rule,
 }
 
-/// Up to `limit` bytes from `url`, and where they came from in the end. Nothing when the site says
-/// there is nothing.
-async fn get(client: &Client, url: Url, limit: usize) -> Result<(Url, Vec<u8>), Trouble> {
-    let request = client.get(url).header(header::ACCEPT, "*/*");
-    let mut response = request.send().await?;
-    let status = response.status();
-    if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(Trouble::Unreachable);
-    }
-    let mut body = Vec::new();
-    if status.is_success() {
-        while body.len() < limit
-            && let Some(chunk) = response.chunk().await?
-        {
-            body.extend_from_slice(&chunk[..chunk.len().min(limit - body.len())]);
+impl Asker {
+    /// The icon of the site whose front page is at `front`, over https.
+    async fn look(&self, front: &Url) -> Result<Option<Vec<u8>>, Trouble> {
+        let Ok(usual) = front.join("favicon.ico") else {
+            return Ok(None);
+        };
+        let (_, sent) = self.get(usual, MAX_SITE_ICON_BYTES).await?;
+        if let Some(icon) = clean_icon(&sent) {
+            return Ok(Some(icon));
         }
+        let (at, page) = self.get(front.clone(), MAX_FRONT_PAGE_BYTES).await?;
+        for icon in icons_named(&String::from_utf8_lossy(&page), &at) {
+            // One that cannot be had is no reason to give up on the next.
+            if let Ok((_, sent)) = self.get(icon, MAX_SITE_ICON_BYTES).await
+                && let Some(icon) = clean_icon(&sent)
+            {
+                return Ok(Some(icon));
+            }
+        }
+        Ok(None)
     }
-    Ok((response.url().clone(), body))
+
+    /// Up to `limit` bytes from `url`, and where they came from in the end. Nothing when the site says
+    /// there is nothing.
+    async fn get(&self, url: Url, limit: usize) -> Result<(Url, Vec<u8>), Trouble> {
+        self.rule.check(&url)?;
+        let request = self.client.get(url).header(header::ACCEPT, "*/*");
+        let mut response = request.send().await?;
+        let status = response.status();
+        if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(Trouble::Unreachable);
+        }
+        let mut body = Vec::new();
+        if status.is_success() {
+            while body.len() < limit
+                && let Some(chunk) = response.chunk().await?
+            {
+                body.extend_from_slice(&chunk[..chunk.len().min(limit - body.len())]);
+            }
+        }
+        Ok((response.url().clone(), body))
+    }
 }
 
 /// The icons an HTML page names, the most fitting size first.
@@ -430,9 +501,17 @@ fn icons_named(html: &str, at: &Url) -> Vec<Url> {
     let mut found: Vec<(u32, Url)> = Vec::new();
     // Lowercasing ASCII only keeps every byte offset, so one position indexes both.
     let lower = html.to_ascii_lowercase();
-    for (start, _) in lower.match_indices("<link") {
-        let tag = &html[start + "<link".len()..];
-        let attributes = attributes(&tag[..end_of_tag(tag)]);
+    let mut at_byte = 0;
+    while found.len() < MAX_ICON_TAGS
+        && let Some(start) = lower[at_byte..].find("<link")
+    {
+        at_byte += start + "<link".len();
+        let tag = &html[at_byte..html.floor_char_boundary(at_byte + MAX_TAG_BYTES)];
+        // No byte is read twice, whatever the page is made of. A tag without an end names nothing.
+        let end = end_of_tag(tag);
+        at_byte += end.unwrap_or(tag.len());
+        let Some(end) = end else { continue };
+        let attributes = attributes(&tag[..end]);
         let value = |name: &str| {
             let mut all = attributes.iter();
             all.find(|(key, _)| key == name).map(|(_, value)| &**value)
@@ -470,19 +549,17 @@ fn icons_named(html: &str, at: &Url) -> Vec<Url> {
 }
 
 /// Where the tag that `rest` begins inside ends. A `>` in quotes does not end it.
-fn end_of_tag(rest: &str) -> usize {
+fn end_of_tag(rest: &str) -> Option<usize> {
     let mut quote = None;
-    rest.bytes()
-        .position(|byte| {
-            match (quote, byte) {
-                (None, b'>') => return true,
-                (None, b'"' | b'\'') => quote = Some(byte),
-                (Some(open), _) if open == byte => quote = None,
-                _ => {}
-            }
-            false
-        })
-        .unwrap_or(rest.len())
+    rest.bytes().position(|byte| {
+        match (quote, byte) {
+            (None, b'>') => return true,
+            (None, b'"' | b'\'') => quote = Some(byte),
+            (Some(open), _) if open == byte => quote = None,
+            _ => {}
+        }
+        false
+    })
 }
 
 fn attributes(tag: &str) -> Vec<(String, String)> {
@@ -512,6 +589,7 @@ fn attributes(tag: &str) -> Vec<(String, String)> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Mutex, PoisonError};
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -522,6 +600,8 @@ pub(crate) mod tests {
 
     use super::*;
 
+    const PATIENCE_HERE: Duration = Duration::from_secs(3);
+
     /// How a pretend site answers `GET path`: a status, further headers and a body.
     type Reply = (u16, &'static str, Vec<u8>);
 
@@ -530,6 +610,9 @@ pub(crate) mod tests {
     pub(crate) struct Sites {
         pub(crate) net: Net,
         heard: Arc<Mutex<Vec<String>>>,
+        looked_up: Arc<Mutex<Vec<String>>>,
+        /// Connections made to the private network, whatever came of them.
+        reached: Arc<AtomicUsize>,
         _runtime: tokio::runtime::Runtime,
     }
 
@@ -537,7 +620,7 @@ pub(crate) mod tests {
         pub(crate) fn open() -> Self {
             let public = [
                 "good", "www.good", "moved", "files", "named", "none", "vector", "plain", "round",
-                "sly", "busy", "silent", "endless",
+                "sly", "busy", "silent", "endless", "slow",
             ];
             let mut names = public.map(|name| format!("{name}.example")).to_vec();
             names.push("*.private.example".to_owned());
@@ -565,33 +648,43 @@ pub(crate) mod tests {
                 .build()
                 .unwrap();
             let heard: Arc<Mutex<Vec<String>>> = Arc::default();
-            let listen = |at: &str| {
-                let listener = runtime.block_on(TcpListener::bind(at)).unwrap();
-                let address = listener.local_addr().unwrap();
-                let (tls, heard) = (tls.clone(), Arc::clone(&heard));
+            let reached: Arc<AtomicUsize> = Arc::default();
+            let open = |at: &str| runtime.block_on(TcpListener::bind(at)).unwrap();
+            let listeners = [open("127.0.0.1:0"), open("[::1]:0")];
+            let [public, private] = [0, 1].map(|i: usize| listeners[i].local_addr().unwrap());
+            for (listener, counts) in listeners.into_iter().zip([false, true]) {
+                let (tls, heard, reached) = (tls.clone(), Arc::clone(&heard), Arc::clone(&reached));
                 runtime.spawn(async move {
                     while let Ok((stream, _)) = listener.accept().await {
-                        tokio::spawn(answer(tls.clone(), stream, Arc::clone(&heard)));
+                        reached.fetch_add(usize::from(counts), Ordering::SeqCst);
+                        let heard = Arc::clone(&heard);
+                        tokio::spawn(answer(tls.clone(), stream, heard, private.port()));
                     }
                 });
-                address
-            };
-            let (public, private) = (listen("127.0.0.1:0"), listen("[::1]:0"));
+            }
+            let looked_up: Arc<Mutex<Vec<String>>> = Arc::default();
+            let asked_for = Arc::clone(&looked_up);
             Self {
+                looked_up,
                 net: Net {
-                    lookup: Lookup::Fixed(Arc::new(move |name| match name {
-                        "nowhere.example" => None,
-                        _ if name.ends_with(".private.example") => Some(private),
-                        _ => Some(public),
+                    lookup: Lookup::Fixed(Arc::new(move |name| {
+                        asked_for.lock().unwrap().push(name.to_owned());
+                        match name {
+                            "nowhere.example" => None,
+                            _ if name.ends_with(".private.example") => Some(private),
+                            _ => Some(public),
+                        }
                     })),
                     place: |ip| match ip {
                         IpAddr::V4(_) => Place::Everyone,
                         IpAddr::V6(_) => Place::Private,
                     },
+                    proxies: || Matcher::builder().build(),
                     authority: Some(reqwest::Certificate::from_der(trusted.der()).unwrap()),
-                    patience: Duration::from_millis(1_500),
+                    patience: PATIENCE_HERE,
                 },
                 heard,
+                reached,
                 _runtime: runtime,
             }
         }
@@ -600,6 +693,11 @@ pub(crate) mod tests {
         pub(crate) fn heard(&self) -> Vec<String> {
             let mut heard = self.heard.lock().unwrap_or_else(PoisonError::into_inner);
             heard.drain(..).collect()
+        }
+
+        /// Every name looked up since the last call.
+        pub(crate) fn looked_up(&self) -> Vec<String> {
+            std::mem::take(&mut self.looked_up.lock().unwrap())
         }
 
         fn ask(&self, address: &str, was_just_there: bool) -> Answer {
@@ -612,12 +710,17 @@ pub(crate) mod tests {
                 page,
                 was_just_there,
             };
-            let client = self.net.client(Reach::Public).unwrap();
-            runtime.block_on(self.net.find_icon(&client, &ask))
+            let public = self.net.asker(Reach::Public).unwrap();
+            runtime.block_on(self.net.find_icon(&public, &ask))
         }
     }
 
-    async fn answer(tls: TlsAcceptor, stream: TcpStream, heard: Arc<Mutex<Vec<String>>>) {
+    async fn answer(
+        tls: TlsAcceptor,
+        stream: TcpStream,
+        heard: Arc<Mutex<Vec<String>>>,
+        private_port: u16,
+    ) {
         let Ok(mut stream) = tls.accept(stream).await else {
             return;
         };
@@ -641,11 +744,17 @@ pub(crate) mod tests {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(format!("{host}{path}"));
-        let Some((status, headers, body)) = reply(&host, &path) else {
+        if host == "slow.example" {
+            tokio::time::sleep(PATIENCE_HERE.mul_f32(0.6)).await;
+        }
+        let Some((status, headers, mut body)) = reply(&host, &path) else {
             // Says nothing, and stays on the line.
             tokio::time::sleep(Duration::from_secs(60)).await;
             return;
         };
+        if let Ok(html) = std::str::from_utf8(&body) {
+            body = html.replace("PORT", &private_port.to_string()).into();
+        }
         let head = format!(
             "HTTP/1.1 {status} x\r\nset-cookie: who=you\r\nconnection: close\r\n{headers}\r\n"
         );
@@ -679,9 +788,11 @@ pub(crate) mod tests {
                 to("location: https://router.private.example/reboot\r\n")
             }
             ("sly.example", "/") => page(
-                "<link rel=icon href=//router.private.example/a.png>\
-                 <link rel=icon href=https://127.0.0.1/b.png>",
+                "<link rel=icon sizes=48x48 href=https://[::1]:PORT/b.png>\
+                 <link rel=icon href=https://router.private.example/a.png>",
             ),
+            ("slow.example", "/") => page("<link rel=icon href=/late.png>"),
+            ("slow.example", "/late.png") => picture(),
             ("wiki.private.example", "/favicon.ico") => picture(),
             ("other.private.example", "/favicon.ico") => {
                 to("location: https://router.private.example/reboot\r\n")
@@ -734,6 +845,8 @@ pub(crate) mod tests {
             ("round.example", Answer::Nothing),
             ("busy.example", Answer::Unreachable),
             ("silent.example", Answer::Unreachable),
+            // Each answer comes in time, and all of them together do not.
+            ("slow.example", Answer::Unreachable),
             ("nowhere.example", Answer::Unreachable),
         ] {
             let answer = sites.ask(&format!("https://{site}/"), true);
@@ -757,6 +870,7 @@ pub(crate) mod tests {
         assert_eq!(sites.heard(), [""; 0]);
         assert_eq!(sites.ask(wiki, true), icon);
         assert_eq!(sites.heard(), ["wiki.private.example/favicon.ico"]);
+        assert_eq!(sites.reached.swap(0, Ordering::SeqCst), 1);
 
         // A page elsewhere, or another machine there, cannot send Shelf to one.
         for start in ["sly.example", "other.private.example"] {
@@ -764,7 +878,95 @@ pub(crate) mod tests {
             assert!(!matches!(answer, Answer::Icon(_)), "{start}");
             let heard = sites.heard();
             assert!(heard.iter().all(|h| h.starts_with(start)), "{heard:?}");
+            // Not even a connection, which `heard` cannot tell when it ends before the request.
+            let own = usize::from(start == "other.private.example");
+            let reached = sites.reached.swap(0, Ordering::SeqCst);
+            assert!(reached <= own * heard.len(), "{start}: {reached}");
         }
+    }
+
+    #[test]
+    fn a_name_that_leads_nowhere_is_left_alone_unless_the_person_was_just_there() {
+        let sites = Sites::open();
+        let nowhere = "https://nowhere.example/";
+        assert_eq!(sites.ask(nowhere, false), Answer::Private);
+        assert_eq!(sites.ask(nowhere, true), Answer::Unreachable);
+    }
+
+    #[test]
+    fn a_home_with_a_public_address_for_every_machine_is_still_a_home() {
+        let ip = |text: &str| text.parse::<IpAddr>().unwrap();
+        let own = ip("2a02:8084:1:2:aa::1");
+        assert!(is_same_network(own, ip("2a02:8084:1:2:bb::9")));
+        assert!(is_same_network(own, ip("2a02:8084:1:7::9")));
+        assert!(!is_same_network(own, ip("2a02:8084:2:2:aa::1")));
+        assert!(!is_same_network(ip("89.100.1.2"), ip("89.100.1.3")));
+    }
+
+    #[test]
+    fn nobody_is_asked_where_a_proxy_is_set_up() {
+        let mut sites = Sites::open();
+        sites.net.proxies = || {
+            let proxy = Matcher::builder().all("http://proxy.example:3128");
+            proxy.no("www.good.example").build()
+        };
+        for page in ["https://good.example/", "https://wiki.private.example/"] {
+            assert_eq!(sites.ask(page, true), Answer::Unreachable);
+        }
+        assert_eq!(sites.heard(), [""; 0]);
+        // What may go around it still does.
+        let icon = sites.ask("https://www.good.example/", false);
+        assert!(matches!(icon, Answer::Icon(_)), "{icon:?}");
+    }
+
+    #[test]
+    fn a_page_made_to_take_forever_to_read_does_not() {
+        let at = Url::parse("https://a.example/").unwrap();
+        let started = tokio::time::Instant::now();
+        for part in [
+            "<link a=b '",
+            "<link\"rel=\"icon\"href=x",
+            "<link rel=icon href=x>",
+        ] {
+            let page = part.repeat(MAX_FRONT_PAGE_BYTES / part.len());
+            assert!(icons_named(&page, &at).len() <= MAX_NAMED);
+        }
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // One tag left open does not hide the rest.
+        let page = format!(
+            "<link title='{}<link rel=icon href=/a.png>",
+            " ".repeat(MAX_TAG_BYTES)
+        );
+        assert_eq!(icons_named(&page, &at)[0].path(), "/a.png");
+    }
+
+    #[test]
+    fn stopping_waits_for_nothing() {
+        let sites = Sites::open();
+        let (is_answering, is_done) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        let (tell, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        let (answering, done): (_, Arc<AtomicBool>) =
+            (Arc::clone(&is_answering), Arc::clone(&is_done));
+        let mut icons = SiteIcons::new(sites.net, move |_, _| {
+            answering.store(true, Ordering::SeqCst);
+            // As long as a picture or a page takes to read, on a day when that takes long.
+            let waited = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            done.store(waited.is_err(), Ordering::SeqCst);
+        });
+        icons.ask(Ask {
+            page: Page::parse("https://good.example/").unwrap(),
+            was_just_there: false,
+        });
+        while !is_answering.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        icons.stop();
+        assert!(!is_done.load(Ordering::SeqCst));
+        // The answer comes when nobody wants it any more.
+        assert!(!icons.answered("good.example"));
+        drop(tell);
     }
 
     #[test]
@@ -785,10 +987,9 @@ pub(crate) mod tests {
         }
         for _ in 0..2 {
             let (site, answer) = answers.recv_timeout(wait).unwrap();
-            icons.answered(&site, &answer);
+            assert_eq!(answer == Answer::Private, site == "wiki.private.example");
+            assert!(icons.answered(&site));
         }
-        // Known to be private, so not even looked up again.
-        icons.ask(ask("https://wiki.private.example/d"));
         icons.ask(ask("https://silent.example/"));
         icons.stop();
         assert!(answers.recv_timeout(Duration::from_millis(50)).is_err());

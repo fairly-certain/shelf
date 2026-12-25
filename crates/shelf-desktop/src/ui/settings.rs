@@ -52,6 +52,7 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                     s.login_item_enabled,
                     look,
                     ShelfState::toggle_login_item,
+                    None,
                 ))
                 .child(setting(
                     "site-icons",
@@ -59,6 +60,8 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                     s.show_site_icons,
                     look,
                     ShelfState::toggle_site_icons,
+                    // One request without a page, a cookie or a name is still a request.
+                    Some("Asks each site you copy from"),
                 ))
                 .child(setting(
                     "agents-read",
@@ -66,6 +69,7 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                     agents.allow_read,
                     look,
                     |st, _| st.update_agent_policy(|p| p.allow_read = !p.allow_read),
+                    None,
                 ))
                 .child(setting(
                     "agents-add",
@@ -78,6 +82,7 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                             p.allow_live_clipboard_write = !adds;
                         });
                     },
+                    None,
                 ))
                 .child(pasting(s, look))
                 .child(line(
@@ -148,6 +153,8 @@ fn setting(
     on: bool,
     look: &Look,
     flip: impl Fn(&mut ShelfState, &mut Tx) + 'static,
+    // What it does that its name does not say.
+    also: Option<&'static str>,
 ) -> El {
     let p = look.p;
     let (wide, high) = (look.with_text(SWITCH_WIDTH), look.with_text(SWITCH_HEIGHT));
@@ -162,8 +169,13 @@ fn setting(
         track = track.justify_end();
     }
     let track = track.child(el().size(knob, knob).radius(knob * 0.5).fill(p.knob));
-    line(key, name, track.a11y_hidden(), look)
+    let mut value = row().shrink().gap(APART).center_y().a11y_hidden();
+    if let Some(also) = also {
+        value = value.child(words(also, look.body(), p.tertiary).shrink().truncate());
+    }
+    line(key, name, value.child(track), look)
         .role("switch")
+        .description(also.unwrap_or_default())
         .label(name)
         .checked(on)
         .focusable(true)

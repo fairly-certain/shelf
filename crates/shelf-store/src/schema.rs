@@ -135,7 +135,9 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
          CREATE TABLE site_icons (
              site        TEXT PRIMARY KEY,
              icon_hash   TEXT,
-             retry_at_ms INTEGER
+             retry_at_ms INTEGER,
+             -- Its name leads nowhere that everyone can go.
+             is_private  INTEGER NOT NULL DEFAULT 0
          ) WITHOUT ROWID;
 
          -- All that is left of an erased clip.

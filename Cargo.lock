@@ -1203,9 +1203,11 @@ dependencies = [
  "pin-project-lite",
  "socket2",
  "sync_wrapper",
+ "system-configuration",
  "tokio",
  "tower-service",
  "tracing",
+ "windows-registry",
 ]
 
 [[package]]
@@ -3814,6 +3816,7 @@ dependencies = [
 name = "shelf-desktop"
 version = "0.1.0"
 dependencies = [
+ "hyper-util",
  "image",
  "rcgen",
  "reqwest",

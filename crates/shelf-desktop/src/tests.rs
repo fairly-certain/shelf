@@ -1567,6 +1567,101 @@ fn an_older_clip_has_its_site_asked_only_once_someone_is_looking() {
     assert_eq!(sites.heard(), [""; 0]);
 }
 
+/// A paired machine sends words with an address of its choosing, and the person copies the same words
+/// here, in an app that is no browser. They were never at that address.
+#[test]
+fn copying_what_another_machine_sent_does_not_reach_where_it_says_it_is_from() {
+    let sites = Sites::open();
+    let mut far = Elsewhere::new();
+    let id = far.copy_text("Kind regards");
+    let mut item = far.item(id);
+    item.origin_device = DeviceId::new("linux:0123456789abcdef");
+    item.source_url = Some("https://wiki.private.example/".to_owned());
+    let mut here = Elsewhere::new();
+    here.net = sites.net.clone();
+    let words = far
+        .store
+        .blobs()
+        .get_blob(item.representations[0].blob_hash);
+    let words = here.store.blobs().stage_blob(&words.unwrap().unwrap());
+    let op = shelf_protocol::SyncOp {
+        op_id: ItemId::from_unix_ms(1, [9; 10]),
+        hlc: shelf_protocol::Hlc {
+            wall_ms: item.updated_at_ms,
+            counter: 0,
+            device_id: item.origin_device.clone(),
+        },
+        item_id: id,
+        kind: shelf_protocol::SyncOpKind::InsertItem {
+            item: Box::new(item),
+        },
+    };
+    let clock = here.clock.clone();
+    here.store
+        .apply_remote_sync_ops_batch(&[(1, op)], &[words.unwrap()], clock.as_ref())
+        .unwrap();
+    let mut rig = here.open_shelf();
+    rig.desk
+        .simulate_user_copy(vec![rep(TEXT, b"Kind regards")], None);
+    rig.hear_copy();
+    rig.settle();
+    rig.pass(500);
+    rig.settle();
+    assert_eq!(rig.order(), [id], "it is the same clip");
+    assert_eq!(sites.heard(), [""; 0]);
+}
+
+#[test]
+fn a_private_name_is_looked_up_once_and_not_every_hour_or_after_every_start() {
+    let sites = Sites::open();
+    let mut other = Elsewhere::new();
+    other.net = sites.net.clone();
+    for (words, page) in [
+        ("a", "https://payroll.private.example/x"),
+        ("b", "https://nowhere.example/x"),
+        ("c", "http://abcdefghijklmnop.onion/x"),
+    ] {
+        other.copy(&[&[(TEXT, words.as_bytes()), (PAGE, page.as_bytes())]]);
+    }
+    let mut looked_up = Vec::new();
+    for _ in 0..3 {
+        let clock = other.clock.clone();
+        let mut rig = other.open_shelf();
+        for _ in 0..3 {
+            rig.pass(500);
+            rig.settle();
+            rig.toggle();
+            rig.settle();
+            clock.advance(61 * 60 * 1_000);
+            rig.toggle();
+            rig.settle();
+        }
+        looked_up.extend(sites.looked_up());
+        rig.rt.update(|s, _| s.shut_down());
+        other = rig.other;
+    }
+    looked_up.sort();
+    assert_eq!(looked_up, ["nowhere.example", "payroll.private.example"]);
+    // Being there again is another matter.
+    let mut rig = other.start();
+    copy_in_browser(&mut rig, "d", "https://payroll.private.example/y");
+    rig.until("the site is asked", |_| !sites.heard().is_empty());
+}
+
+#[test]
+fn a_setting_that_cannot_be_read_is_not_taken_for_a_yes() {
+    let sites = Sites::open();
+    let mut other = Elsewhere::new();
+    other.net = sites.net.clone();
+    other.store.set_setting("show_site_icons", &"no").unwrap();
+    let mut rig = other.open_shelf();
+    assert!(!rig.rt.state.show_site_icons);
+    copy_in_browser(&mut rig, "quiet", "https://good.example/");
+    rig.until("it is listed", |r| card_of(r, "quiet").is_some());
+    rig.settle();
+    assert_eq!(sites.heard(), [""; 0]);
+}
+
 #[test]
 fn no_website_hears_from_shelf_once_that_is_switched_off() {
     let sites = Sites::open();

@@ -116,9 +116,13 @@ fn erased_clips_are_in_no_file_on_either_device_and_never_reach_a_third() {
         .unwrap();
     let mut cursor = 0;
     send(&a, &mut b, &mut cursor, &clock);
+    let wait = crate::Wait {
+        until_ms: 9,
+        is_private: false,
+    };
     for store in [&mut a, &mut b] {
         store
-            .save_site_icon(&format!("{CANARY}.example"), Err(9))
+            .save_site_icon(&format!("{CANARY}.example"), Err(wait))
             .unwrap();
     }
     // Copies kept beside the store: a fetched file, a download cut short, and an agent's export.

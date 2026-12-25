@@ -8,6 +8,17 @@ Native, ultra-low-memory visual clipboard shelf and cross-device pasteboard engi
 - **Rich content recognition**: colours (swatches + conversions), code (syntax-highlighted with `rune-highlights`), links, images, files (QuickLook thumbnails + live path status), and structured text.
 - **Zero cloud lock-in, cross-device ready**: local-first today on macOS, architected from Day 1 for Linux desktop and sovereign E2EE peer-to-peer sync across macOS, Linux, iOS, and Android.
 
+## Where a clip came from
+
+A browser says which page something was copied on. Shelf keeps that address beside the clip, shows the site and the path, and `⌘O` (`Ctrl+O` on Linux) opens the page at the copied words. The rest of the address can hold a token, so it is never shown, logged or put on the clipboard. An agent gets it only by asking for that clip.
+
+**Show website icons** in Settings is on to begin with. While it is:
+
+- Shelf asks the site itself, over https, for its icon: `/favicon.ico`, or the one its front page names. It sends no cookies, no referrer and no path, and asks no icon service.
+- A site is asked when you copy something there, or when an older clip from it stays in view. What came back is kept. A site without an icon is left alone for a week.
+- A site on a private network is asked only right after you copied something there on this machine. To find out that a name is private, Shelf has to look it up. So your name server hears the name of each older site once, and again after a week if it leads nowhere and you look at the clip again.
+- Nothing is asked where the system or `HTTPS_PROXY` names a proxy. Shelf cannot see a proxy chosen by a script (PAC) or in GNOME's settings, or a VPN inside a browser. If you use one of those, switch the icons off.
+
 ## Architecture & Plan
 See [shelf-plan.md](shelf-plan.md) for the crate dependency graph, memory budget, Paste.app lossless migration pipeline, and phased roadmap.
 

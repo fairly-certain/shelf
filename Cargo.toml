@@ -68,6 +68,8 @@ iroh = { version = "1.6", default-features = false, features = ["tls-aws-lc-rs"]
 lzfse_rust = "0.2"
 plist = "1"
 postcard = { version = "1", features = ["alloc"] }
+# Reads the proxy settings of the machine. Part of `reqwest`.
+hyper-util = { version = "0.1", default-features = false, features = ["client-proxy", "client-proxy-system"] }
 # The HTTP client Iroh already brings into the app, with the TLS it already uses.
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
