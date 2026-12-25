@@ -7,6 +7,7 @@ pub mod blobs;
 pub mod db;
 pub mod durable;
 mod erase;
+pub mod events;
 pub mod ingest;
 mod landing;
 pub mod mem_index;
@@ -27,6 +28,11 @@ pub use db::{
     ShareState, ShelfStore, StoreConfig, StoreStats, SyncPeerRecord, default_data_dir,
 };
 pub use erase::{EraseReport, Unfinished};
+pub use events::{
+    AgentReadsSummary, BeforeImageRecord, DurableEvent, EVENT_KIND_BEFORE_IMAGE, EVENT_KIND_COPIED,
+    EVENT_KIND_COPIED_AGAIN, EVENT_KIND_COPIED_OUT, EVENT_KIND_ERASED, EVENT_KIND_PASTED,
+    EVENT_KIND_STORED, EVENT_KIND_TRIGGER,
+};
 pub use ingest::{
     IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation,
     ingest_clipboard_items, ingest_clipboard_items_with_provenance,
