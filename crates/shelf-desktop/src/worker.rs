@@ -935,6 +935,30 @@ impl Worker {
                 }
                 return;
             }
+            ShelfNotifyEvent::ItemStored { item_id, .. } => {
+                if let Some(ref bc) = self.broadcaster
+                    && let Ok(events) = self.store.events_after(
+                        self.store.latest_event_seq().unwrap_or(0).saturating_sub(8),
+                        16,
+                    )
+                    && let Some(ev) = events
+                        .into_iter()
+                        .rev()
+                        .find(|e| e.item_id == Some(item_id))
+                {
+                    bc.broadcast(PushEvent {
+                        seq: ev.seq,
+                        boot_epoch: self.store.boot_epoch(),
+                        event_id: ev.event_id,
+                        kind: ev.kind,
+                        item_id: ev.item_id,
+                        source: ev.source,
+                        device: Some(ev.device_id),
+                        actor_name: ev.actor_name,
+                        at_ms: ev.at_ms,
+                    });
+                }
+            }
             ShelfNotifyEvent::SyncUpdated => {
                 self.reconcile_sync();
                 self.emit_status();
@@ -1971,33 +1995,47 @@ impl Worker {
                     return read_denied();
                 }
                 let now_ms = self.clock.now_unix_ms();
-                let mut parsed = parse_query_with_offset(&text, now_ms, self.local_utc_offset_secs);
-                if !all_history && parsed.after_ms.is_none() {
-                    parsed.after_ms = Some(now_ms.saturating_sub(86_400_000));
-                }
-                let offset = cursor
-                    .as_deref()
-                    .and_then(|c| c.strip_prefix("off:").unwrap_or(c).parse::<usize>().ok())
-                    .unwrap_or(0);
-                let clamped_limit = limit.clamp(1, 50);
-                let hit = self
-                    .mem_index
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .search(
-                        &parsed,
-                        Some(&policy),
-                        clamped_limit.saturating_add(1),
-                        offset,
-                    );
-                let has_more = hit.ids.len() > clamped_limit;
-                let page_ids = if has_more {
-                    &hit.ids[..clamped_limit]
-                } else {
-                    &hit.ids[..]
+                let mut parsed = match self.store.parse_query(&text, self.clock.as_ref()) {
+                    Ok(p) => p,
+                    Err(err) => return err_reply(err.to_string(), 1),
                 };
-                let items = self.summaries_for_ids(page_ids, &policy);
-                let next_cursor = has_more.then(|| format!("off:{}", offset + items.len()));
+                if !all_history
+                    && !parsed.saved_only
+                    && parsed.after_ms.is_none()
+                    && parsed.before_ms.is_none()
+                {
+                    parsed.recent_or_saved_after_ms = Some(now_ms.saturating_sub(86_400_000));
+                }
+                let decoded_cursor = match cursor.as_deref() {
+                    Some(token) => match shelf_store::SearchCursor::decode(token) {
+                        Some(c) => Some(c),
+                        None => {
+                            return err_reply(
+                                "invalid pagination cursor; pass the exact next_cursor returned by the previous call"
+                                    .to_owned(),
+                                2,
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let clamped_limit = limit.clamp(1, 50);
+                let page = match self.store.search_for_agent_after(
+                    &parsed,
+                    &policy,
+                    clamped_limit,
+                    decoded_cursor,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => return err_reply(err.to_string(), 1),
+                };
+                let items: Vec<ItemSummary> = page
+                    .items
+                    .iter()
+                    .filter_map(|item| self.item_summary(item, false).ok())
+                    .collect();
+                let next_cursor = page.next.map(|c| c.encode());
+                let has_more = next_cursor.is_some();
                 let found = format!("{} results", items.len());
                 self.record_socket_audit(agent, AgentAction::Search, None, Some(&found));
                 ok_json(serde_json::to_string(&serde_json::json!({

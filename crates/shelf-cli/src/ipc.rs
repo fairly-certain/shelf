@@ -808,14 +808,27 @@ pub fn query_listener(data_dir: &Path, query: &SocketQuery) -> Option<SocketRepl
 
 /// Connects to `<data_dir>/shelf.sock` as a push event subscriber and delivers each [`PushFrame`]
 /// to `on_frame` until `on_frame` returns `false`, `max_wait` expires, or the server closes.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "home(time): blocking UnixStream subscriber enforces real socket read deadline"
-)]
 pub fn subscribe_events(
     data_dir: &Path,
     req: &SubscribeRequest,
     max_wait: Duration,
+    on_frame: impl FnMut(PushFrame) -> bool,
+) -> SubscribeOutcome {
+    subscribe_events_cancellable(data_dir, req, max_wait, None, |_| {}, on_frame)
+}
+
+/// Like [`subscribe_events`], additionally polling `cancel_rx` and invoking `on_progress(elapsed)`
+/// every ~15 seconds while keeping one persistent Unix socket subscription open.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): blocking UnixStream subscriber enforces real socket read deadline and progress ticks"
+)]
+pub fn subscribe_events_cancellable(
+    data_dir: &Path,
+    req: &SubscribeRequest,
+    max_wait: Duration,
+    cancel_rx: Option<&std::sync::mpsc::Receiver<()>>,
+    mut on_progress: impl FnMut(u64),
     mut on_frame: impl FnMut(PushFrame) -> bool,
 ) -> SubscribeOutcome {
     let path = socket_path(data_dir);
@@ -831,7 +844,9 @@ pub fn subscribe_events(
     let Ok(mut stream) = UnixStream::connect(&path) else {
         return SubscribeOutcome::Unavailable;
     };
-    let deadline = std::time::Instant::now() + max_wait;
+    let started = std::time::Instant::now();
+    let deadline = started + max_wait;
+    let mut next_progress = started + Duration::from_secs(15);
     let init_timeout = QUERY_WAIT.min(max_wait.max(Duration::from_millis(1)));
     if stream.set_write_timeout(Some(init_timeout)).is_err()
         || stream.write_all(line.as_bytes()).is_err()
@@ -843,13 +858,31 @@ pub fn subscribe_events(
     };
     let mut reader = BufReader::new(read_stream);
     let mut saw_frame = false;
+    let poll_slice = Duration::from_millis(200);
     loop {
+        if let Some(rx) = cancel_rx {
+            match rx.try_recv() {
+                Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return SubscribeOutcome::Stopped;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         let now = std::time::Instant::now();
         if now >= deadline {
             return SubscribeOutcome::TimedOut;
         }
+        if now >= next_progress {
+            on_progress(now.duration_since(started).as_secs());
+            next_progress = now + Duration::from_secs(15);
+        }
         let remaining = deadline.duration_since(now);
-        if reader.get_ref().set_read_timeout(Some(remaining)).is_err() {
+        let slice = if cancel_rx.is_some() {
+            remaining.min(poll_slice)
+        } else {
+            remaining.min(Duration::from_secs(15))
+        };
+        if reader.get_ref().set_read_timeout(Some(slice)).is_err() {
             return SubscribeOutcome::Disconnected;
         }
         let mut buf = Vec::new();
@@ -885,7 +918,7 @@ pub fn subscribe_events(
                 }
             }
             Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
-                return SubscribeOutcome::TimedOut;
+                continue;
             }
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => {

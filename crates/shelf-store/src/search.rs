@@ -177,22 +177,6 @@ impl ShelfStore {
         self.search_from(query, Some(policy), limit, &start)
     }
 
-    /// Current SQLite `PRAGMA data_version`, which increments whenever another connection commits.
-    pub fn data_version(&self) -> Result<i64, StoreError> {
-        Ok(self
-            .conn
-            .query_row("PRAGMA data_version", [], |r| r.get(0))?)
-    }
-
-    /// Highest monotonic `seq` currently stored in local `clip_events` (`0` when empty).
-    pub fn latest_event_seq(&self) -> Result<i64, StoreError> {
-        Ok(self
-            .conn
-            .query_row("SELECT coalesce(max(seq), 0) FROM clip_events", [], |r| {
-                r.get(0)
-            })?)
-    }
-
     /// Appends a local-only lifecycle event to `clip_events` and returns its committed `seq`.
     pub fn record_event_with_seq(
         &self,

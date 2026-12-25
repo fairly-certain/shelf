@@ -285,7 +285,9 @@ fn spawn_wait<'scope, 'env, W: Write + Send + 'env>(
     }
 
     let default_after = ops.store.latest_event_seq().unwrap_or(0);
-    let spec = WaitSpec::from_args(&args, default_after);
+    let mut spec = WaitSpec::from_args(&args, default_after);
+    spec.agent = Some(ops.agent_name.clone());
+    spec.label = Some("claimed".to_owned());
     let progress_token = req
         .params
         .get("_meta")
@@ -306,7 +308,7 @@ fn spawn_wait<'scope, 'env, W: Write + Send + 'env>(
         .name("shelf-mcp-wait".to_owned())
         .spawn_scoped(scope, move || {
             let outcome = open_wait_store(&data_dir, device_id).and_then(|store| {
-                wait_for_event(&store, &spec, Some(&cancel_rx), |elapsed_sec| {
+                wait_for_event(&store, &data_dir, &spec, Some(&cancel_rx), |elapsed_sec| {
                     if let Some(ref token) = progress_token {
                         let note = json!({
                             "jsonrpc": "2.0",

@@ -16,13 +16,14 @@ use crate::args::{Args, Command, MAX_WAIT_SECS, Surface};
 use crate::content::{representations, resolve_type, type_name};
 use crate::files;
 use crate::ipc::{
-    MAX_SOCKET_COPY_RAW_BYTES, MAX_SOCKET_PUT_RAW_BYTES, MUTATE_WAIT,
+    MAX_SOCKET_COPY_RAW_BYTES, MAX_SOCKET_PUT_RAW_BYTES, MUTATE_WAIT, PushEvent, PushFrame,
     SOCKET_ERR_FALLBACK_TOO_LARGE, SocketCallOutcome, SocketCopyPayload, SocketQuery, SocketRep,
-    SocketReply, query_listener, query_listener_with_timeout,
+    SocketReply, SubscribeOutcome, SubscribeRequest, query_listener, query_listener_with_timeout,
+    subscribe_events_cancellable,
 };
 use crate::ops::{
-    AppStatus, AuditRow, CmdError, CopyResult, EventRow, ItemSummary, ListResult, Offer, PathCheck,
-    PutResult, ShelfOps, StalenessStatus, StatusResult, WhyResult,
+    AppStatus, AuditRow, CmdError, CopyResult, EventRow, ItemSummary, ListResult, Offer,
+    PagedListResult, PathCheck, PutResult, ShelfOps, StalenessStatus, StatusResult, WhyResult,
 };
 
 const DEFAULT_LIMIT: u64 = 20;
@@ -81,11 +82,46 @@ pub fn try_socket_query(
 ) -> Option<Result<Reply, CmdError>> {
     let fake_platform = std::env::args_os().any(|a| a == "--fake-platform");
     let agent = agent.map(ToOwned::to_owned);
+    let count =
+        |name, default| usize::try_from(args.count(name).unwrap_or(default)).unwrap_or(usize::MAX);
     match command.name {
         "put" if !fake_platform => {
             return try_socket_put(data_dir, args, agent);
         }
         "copy" if !fake_platform => return try_socket_copy(data_dir, args, agent),
+        "find" => {
+            let raw_words = args.text("query").unwrap_or_default();
+            let (cleaned_words, _, _) = strip_find_tokens(raw_words);
+            if mistyped_filter(&cleaned_words).is_some() {
+                return None;
+            }
+            let query = SocketQuery::Find {
+                text: cleaned_words,
+                limit: count("limit", DEFAULT_FIND_LIMIT),
+                cursor: args.text("cursor").map(str::to_owned),
+                agent,
+                all_history: true,
+            };
+            return match query_listener(data_dir, &query)? {
+                SocketReply::Ok { payload_json } => {
+                    let found: PagedListResult = serde_json::from_str(&payload_json).ok()?;
+                    let mut body: String = found.items.iter().map(|item| line(item, now)).collect();
+                    if let Some(ref next) = found.next_cursor {
+                        body.push_str(&format!("-- more: cursor={next}\n"));
+                    }
+                    let mut reply = match Reply::about_clips(&found, body) {
+                        Ok(r) => r,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    if found.items.is_empty() {
+                        reply.notes.push("nothing found".to_owned());
+                        reply.exit_code = 0;
+                    }
+                    Some(Ok(reply))
+                }
+                SocketReply::Err { message, code } => Some(Err(wire_error(code, message)?)),
+            };
+        }
         "get"
             if args.switch("meta")
                 && !args.switch("raw")
@@ -501,20 +537,25 @@ pub fn run(
         }
         "undo-copy" => {
             let done = ops.undo_copy()?;
-            Reply::new(
-                &done,
+            let text = if done.restored {
                 format!(
                     "restored {}\n",
                     done.restored_item_id.as_deref().unwrap_or("-")
-                ),
-            )
+                )
+            } else {
+                format!(
+                    "not restored: {}\n",
+                    done.reason.as_deref().unwrap_or("nothing to undo")
+                )
+            };
+            Reply::new(&done, text)
         }
         "trigger" => {
             let source = args.text("source").unwrap_or_default();
             let done = ops.trigger(source, args.text("item"), args.text("detail"))?;
             Reply::new(&done, format!("event {}\n", done.seq))
         }
-        "wait" => wait_cmd(ops, args),
+        "wait" => wait_cmd(ops, args, asked_by),
         "save" | "unsave" => {
             let saved = command.name == "save" && args.switch_or("saved", true);
             let item = ops.set_saved(id, saved)?;
@@ -1371,6 +1412,8 @@ pub struct WaitSpec {
     pub kind: Option<String>,
     pub gesture: Option<String>,
     pub device: Option<String>,
+    pub agent: Option<String>,
+    pub label: Option<String>,
     pub timeout_sec: u64,
 }
 
@@ -1390,95 +1433,253 @@ impl WaitSpec {
             kind: args.text("kind").map(|s| s.trim().to_ascii_lowercase()),
             gesture: args.text("gesture").map(|s| s.trim().to_ascii_lowercase()),
             device: args.text("device").map(|s| s.trim().to_ascii_lowercase()),
+            agent: None,
+            label: None,
             timeout_sec,
         }
     }
 }
 
-/// Checks whether `(seq, event)` matches `spec`'s optional `kind`, `gesture`, and `device` filters.
+/// Checks whether a [`shelf_store::DurableEvent`] matches `spec`'s optional filters.
 #[must_use]
-pub fn event_matches(
+pub fn durable_event_matches(
     store: &ShelfStore,
     spec: &WaitSpec,
-    event: &shelf_protocol::ClipEvent,
+    event: &shelf_store::DurableEvent,
 ) -> bool {
     if let Some(ref want_kind) = spec.kind
-        && event.kind.as_str() != want_kind.as_str()
+        && !event.kind.eq_ignore_ascii_case(want_kind)
     {
         return false;
     }
     if let Some(ref want_gesture) = spec.gesture {
-        let detail_ok = event
-            .detail
+        let source_ok = event
+            .source
             .as_deref()
-            .is_some_and(|d| d.to_ascii_lowercase().contains(want_gesture.as_str()));
-        let app_ok = event
-            .app_name
+            .is_some_and(|s| s.to_ascii_lowercase().contains(want_gesture.as_str()));
+        let actor_ok = event
+            .actor_name
             .as_deref()
             .is_some_and(|a| a.to_ascii_lowercase().contains(want_gesture.as_str()));
-        if !detail_ok && !app_ok {
+        if !source_ok && !actor_ok {
             return false;
         }
     }
     if let Some(ref want_device) = spec.device {
-        let Some(item_id) = event.item_id else {
-            return false;
-        };
-        let Ok(Some(item)) = store.get_item(item_id) else {
-            return false;
-        };
-        if !item
-            .origin_device
-            .as_str()
+        let dev_ok = event
+            .device_id
             .to_ascii_lowercase()
-            .contains(want_device.as_str())
-        {
+            .contains(want_device.as_str());
+        let item_dev_ok = event.item_id.is_some_and(|id| {
+            store.get_item(id).ok().flatten().is_some_and(|item| {
+                item.origin_device
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains(want_device.as_str())
+            })
+        });
+        if !dev_ok && !item_dev_ok {
             return false;
         }
     }
     true
 }
 
-/// Waits for the first matching event strictly after `spec.after_seq`, polling `PRAGMA data_version`
-/// via `cancel_rx.recv_timeout(WAIT_POLL_INTERVAL)` so it never calls `std::thread::sleep`.
+fn push_event_matches(store: &ShelfStore, spec: &WaitSpec, ev: &PushEvent) -> bool {
+    if let Some(ref want_kind) = spec.kind
+        && !ev.kind.eq_ignore_ascii_case(want_kind)
+    {
+        return false;
+    }
+    if let Some(ref want_gesture) = spec.gesture {
+        let source_ok = ev
+            .source
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(want_gesture.as_str()));
+        let actor_ok = ev
+            .actor_name
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains(want_gesture.as_str()));
+        if !source_ok && !actor_ok {
+            return false;
+        }
+    }
+    if let Some(ref want_device) = spec.device {
+        let dev_ok = ev
+            .device
+            .as_deref()
+            .is_some_and(|d| d.to_ascii_lowercase().contains(want_device.as_str()));
+        let item_dev_ok = ev.item_id.is_some_and(|id| {
+            store.get_item(id).ok().flatten().is_some_and(|item| {
+                item.origin_device
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains(want_device.as_str())
+            })
+        });
+        if !dev_ok && !item_dev_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn durable_event_json(ev: &shelf_store::DurableEvent, boot_epoch: u64) -> serde_json::Value {
+    serde_json::json!({
+        "seq": ev.seq,
+        "boot_epoch": boot_epoch,
+        "event_id": ev.event_id,
+        "at_ms": ev.at_ms,
+        "kind": ev.kind,
+        "item_id": ev.item_id.map(|i| i.to_string()),
+        "source": ev.source,
+        "device": ev.device_id,
+        "actor_name": ev.actor_name,
+    })
+}
+
+fn push_event_json(ev: &PushEvent) -> serde_json::Value {
+    serde_json::json!({
+        "seq": ev.seq,
+        "boot_epoch": ev.boot_epoch,
+        "event_id": ev.event_id,
+        "at_ms": ev.at_ms,
+        "kind": ev.kind,
+        "item_id": ev.item_id.map(|i| i.to_string()),
+        "source": ev.source,
+        "device": ev.device,
+        "actor_name": ev.actor_name,
+    })
+}
+
+/// Waits for the first matching event strictly after `spec.after_seq`.
 ///
-/// P2 integration seam: prefer warm `shelf.sock` push subscription when available.
+/// Checks durable SQLite history first, then subscribes to warm `shelf.sock` push frames for
+/// `< 10 ms` wakeups (also registering the live waiter in `Shelf.app`), and falls back seamlessly
+/// to `PRAGMA data_version` polling via `cancel_rx.recv_timeout(WAIT_POLL_INTERVAL)` when closed.
 #[expect(
     clippy::disallowed_methods,
     reason = "home(time): bounded wait deadline for shelf_wait / shelf wait"
 )]
 pub fn wait_for_event(
     store: &ShelfStore,
+    data_dir: &Path,
     spec: &WaitSpec,
     cancel_rx: Option<&std::sync::mpsc::Receiver<()>>,
     mut on_progress: impl FnMut(u64),
 ) -> Result<serde_json::Value, CmdError> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(spec.timeout_sec);
     let mut last_seq = spec.after_seq;
+    let boot_epoch = store.boot_epoch();
+
+    // 1. Check durable events already committed strictly after `after_seq`.
+    for ev in store.events_after(last_seq, 64)? {
+        last_seq = ev.seq;
+        if durable_event_matches(store, spec, &ev) {
+            return Ok(serde_json::json!({
+                "timed_out": false,
+                "cursor_seq": ev.seq,
+                "boot_epoch": boot_epoch,
+                "transport": "durable",
+                "event": durable_event_json(&ev, boot_epoch),
+            }));
+        }
+    }
+
+    // 2. Prefer warm `shelf.sock` push subscription when available.
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if !remaining.is_zero() {
+        let sub_req = SubscribeRequest {
+            after_seq: Some(last_seq),
+            boot_epoch: None,
+            kind: spec.kind.clone(),
+            source: spec.gesture.clone(),
+            device: spec.device.clone(),
+            agent: spec.agent.clone(),
+            label: spec.label.clone(),
+        };
+        let mut matched: Option<serde_json::Value> = None;
+        let outcome = subscribe_events_cancellable(
+            data_dir,
+            &sub_req,
+            remaining,
+            cancel_rx,
+            &mut on_progress,
+            |frame| match frame {
+                PushFrame::Ready { .. } => true,
+                PushFrame::Lagged {
+                    earliest_seq,
+                    boot_epoch: srv_epoch,
+                } => {
+                    matched = Some(serde_json::json!({
+                        "timed_out": false,
+                        "lagged": true,
+                        "earliest_seq": earliest_seq,
+                        "cursor_seq": last_seq,
+                        "boot_epoch": srv_epoch,
+                        "transport": "push",
+                        "event": null,
+                    }));
+                    false
+                }
+                PushFrame::Item(ev) => {
+                    if ev.seq > last_seq {
+                        last_seq = ev.seq;
+                        if push_event_matches(store, spec, &ev) {
+                            matched = Some(serde_json::json!({
+                                "timed_out": false,
+                                "cursor_seq": ev.seq,
+                                "boot_epoch": ev.boot_epoch,
+                                "transport": "push",
+                                "event": push_event_json(&ev),
+                            }));
+                            return false;
+                        }
+                    }
+                    true
+                }
+            },
+        );
+        if let Some(payload) = matched {
+            return Ok(payload);
+        }
+        if outcome == SubscribeOutcome::TimedOut {
+            return Ok(serde_json::json!({
+                "timed_out": true,
+                "cursor_seq": last_seq,
+                "boot_epoch": boot_epoch,
+                "transport": "push",
+                "event": null,
+            }));
+        }
+        if outcome == SubscribeOutcome::Stopped {
+            return Ok(serde_json::json!({
+                "timed_out": true,
+                "cancelled": true,
+                "cursor_seq": last_seq,
+                "boot_epoch": boot_epoch,
+                "transport": "push",
+                "event": null,
+            }));
+        }
+    }
+
+    // 3. Fallback: SQLite `PRAGMA data_version` polling when `Shelf.app` is closed.
     let mut last_data_version = store.data_version().unwrap_or(0);
     let mut next_progress = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let mut checked_initial = false;
-
     loop {
         let current_dv = store.data_version().unwrap_or(last_data_version);
-        if !checked_initial || current_dv != last_data_version {
-            checked_initial = true;
+        if current_dv != last_data_version {
             last_data_version = current_dv;
-            let batch = store.events_after_seq(last_seq, 50)?;
-            for (seq, ev) in batch {
-                last_seq = seq;
-                if event_matches(store, spec, &ev) {
+            for ev in store.events_after(last_seq, 64)? {
+                last_seq = ev.seq;
+                if durable_event_matches(store, spec, &ev) {
                     return Ok(serde_json::json!({
                         "timed_out": false,
-                        "cursor_seq": seq,
-                        "event": {
-                            "seq": seq,
-                            "at_ms": ev.at_ms,
-                            "kind": ev.kind,
-                            "item_id": ev.item_id.map(|i| i.to_string()),
-                            "app_name": ev.app_name,
-                            "detail": ev.detail,
-                        }
+                        "cursor_seq": ev.seq,
+                        "boot_epoch": boot_epoch,
+                        "transport": "poll",
+                        "event": durable_event_json(&ev, boot_epoch),
                     }));
                 }
             }
@@ -1488,7 +1689,9 @@ pub fn wait_for_event(
             return Ok(serde_json::json!({
                 "timed_out": true,
                 "cursor_seq": last_seq,
-                "event": null
+                "boot_epoch": boot_epoch,
+                "transport": "poll",
+                "event": null,
             }));
         }
         if now >= next_progress {
@@ -1506,7 +1709,9 @@ pub fn wait_for_event(
                         "timed_out": true,
                         "cancelled": true,
                         "cursor_seq": last_seq,
-                        "event": null
+                        "boot_epoch": boot_epoch,
+                        "transport": "poll",
+                        "event": null,
                     }));
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
@@ -1517,15 +1722,25 @@ pub fn wait_for_event(
     }
 }
 
-fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
+fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Reply, CmdError> {
     let default_after = ops.store.latest_event_seq().unwrap_or(0);
-    let spec = WaitSpec::from_args(args, default_after);
-    // Print starting cursor to stderr immediately so harness kills can resume without losing events.
-    let result = wait_for_event(ops.store, &spec, None, |_| {})?;
+    let mut spec = WaitSpec::from_args(args, default_after);
+    spec.agent = Some(ops.agent_name.clone());
+    spec.label = Some("claimed".to_owned());
+    if asked_by == Surface::Cli {
+        // Print starting cursor to stderr immediately so harness kills can resume without losing events.
+        eprintln!("shelf: cursor_seq={}", spec.after_seq);
+    }
+    let result = wait_for_event(ops.store, &ops.data_dir, &spec, None, |_| {})?;
     let timed_out = result["timed_out"].as_bool().unwrap_or(true);
     let cursor = result["cursor_seq"].as_i64().unwrap_or(spec.after_seq);
     let text = if timed_out {
         format!("timed_out cursor_seq={cursor}\n")
+    } else if result["lagged"].as_bool() == Some(true) {
+        format!(
+            "lagged earliest_seq={}\n",
+            result["earliest_seq"].as_i64().unwrap_or(0)
+        )
     } else {
         format!(
             "event seq={cursor} kind={}\n",
@@ -1536,7 +1751,7 @@ fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
         json: result,
         text,
         body: None,
-        notes: vec![format!("cursor_seq={}", spec.after_seq)],
+        notes: Vec::new(),
         exit_code: 0,
     };
     if timed_out {
@@ -1558,33 +1773,89 @@ fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdEr
         .count("timeout-sec")
         .unwrap_or(DEFAULT_WAIT_SECS)
         .min(MAX_WAIT_SECS);
+    let boot_epoch = ops.store.boot_epoch();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
     let mut last_seq = start_seq;
     let mut collected = Vec::new();
     let mut body = String::new();
-    // P2 integration seam: prefer warm `shelf.sock` push subscription when available.
-    loop {
-        for (seq, ev) in ops.store.events_after_seq(last_seq, 50)? {
-            last_seq = seq;
-            let row = serde_json::json!({
-                "seq": seq,
-                "at_ms": ev.at_ms,
-                "kind": ev.kind,
-                "item_id": ev.item_id.map(|i| i.to_string()),
-                "app_name": ev.app_name,
-                "detail": ev.detail,
-            });
-            body.push_str(&format!("{row}\n"));
-            collected.push(row);
+
+    for ev in ops.store.events_after(last_seq, 64)? {
+        last_seq = ev.seq;
+        let row = durable_event_json(&ev, boot_epoch);
+        body.push_str(&format!("{row}\n"));
+        collected.push(row);
+    }
+
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let sub_req = SubscribeRequest {
+        after_seq: Some(last_seq),
+        boot_epoch: None,
+        kind: None,
+        source: None,
+        device: None,
+        agent: Some(ops.agent_name.clone()),
+        label: Some("follow".to_owned()),
+    };
+    let push_outcome = if remaining.is_zero() {
+        SubscribeOutcome::TimedOut
+    } else {
+        subscribe_events_cancellable(
+            &ops.data_dir,
+            &sub_req,
+            remaining,
+            None,
+            |_| {},
+            |frame| match frame {
+                PushFrame::Ready { .. } => true,
+                PushFrame::Lagged {
+                    earliest_seq,
+                    boot_epoch: srv_epoch,
+                } => {
+                    let row = serde_json::json!({
+                        "event": "lagged",
+                        "earliest_seq": earliest_seq,
+                        "boot_epoch": srv_epoch,
+                    });
+                    body.push_str(&format!("{row}\n"));
+                    collected.push(row);
+                    false
+                }
+                PushFrame::Item(ev) => {
+                    if ev.seq > last_seq {
+                        last_seq = ev.seq;
+                        let row = push_event_json(&ev);
+                        body.push_str(&format!("{row}\n"));
+                        collected.push(row);
+                    }
+                    true
+                }
+            },
+        )
+    };
+
+    if matches!(
+        push_outcome,
+        SubscribeOutcome::Unavailable | SubscribeOutcome::Disconnected
+    ) {
+        loop {
+            for ev in ops.store.events_after(last_seq, 64)? {
+                last_seq = ev.seq;
+                let row = durable_event_json(&ev, boot_epoch);
+                body.push_str(&format!("{row}\n"));
+                collected.push(row);
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::park_timeout(
+                WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
+            );
         }
-        let now = std::time::Instant::now();
-        if now >= deadline {
-            break;
-        }
-        std::thread::park_timeout(WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)));
     }
     let payload = serde_json::json!({
         "cursor_seq": last_seq,
+        "boot_epoch": boot_epoch,
         "timed_out": collected.is_empty(),
         "events": collected,
     });
@@ -1613,7 +1884,15 @@ pub fn open_wait_store(
 pub fn is_valid_event_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "copied" | "copied_again" | "pasted" | "copied_out" | "agent_read" | "search_miss"
+        "stored"
+            | "trigger"
+            | "copied"
+            | "copied_again"
+            | "pasted"
+            | "copied_out"
+            | "agent_read"
+            | "search_miss"
+            | "erased"
     )
 }
 
