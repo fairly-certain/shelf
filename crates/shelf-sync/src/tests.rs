@@ -884,7 +884,7 @@ async fn deletes_cross_and_deleted_content_does_not() {
     assert_eq!(linux.store().get_item(never_sent).unwrap(), None);
     assert_eq!(linux.store().get_item(undone).unwrap(), None);
     let text = hash_bytes(b"deleted before linux ever synced");
-    assert!(!linux.store().blobs().has_blob(text));
+    assert!(!linux.store().has_stored_blob(text).unwrap());
 
     // Undo: the clip that was held back now crosses, and so does what came after it.
     assert!(mac.store().restore_item(undone).unwrap());
@@ -900,7 +900,7 @@ async fn deletes_cross_and_deleted_content_does_not() {
     linux.sync().await;
     assert_eq!(mac.store().get_item(both).unwrap(), None);
     let text = hash_bytes(b"deleted after both have it");
-    assert!(!mac.store().blobs().has_blob(text));
+    assert!(!mac.store().has_stored_blob(text).unwrap());
 
     // A device paired later learns nothing of what was deleted.
     let phone = Machine::start("phone").await;
@@ -956,7 +956,7 @@ async fn a_peer_that_lies_leaves_nothing_behind() {
     ] {
         let (state, ()) = tokio::join!(linux.fetch(id), tell(&liar, lie, hash));
         assert!(failed_with(&state, "not this clip"), "{lie:?}: {state:?}");
-        assert!(!linux.store().blobs().has_blob(hash), "{lie:?}");
+        assert!(!linux.store().has_stored_blob(hash).unwrap(), "{lie:?}");
         assert_eq!(linux.partial_bytes(), 0, "{lie:?}");
     }
 }

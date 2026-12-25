@@ -236,7 +236,10 @@ fn run(seed: u64) {
     let summary = |device: &Device| -> Vec<(ItemId, String, bool, u64)> {
         for item in device.shown() {
             let hash = item.representations[0].blob_hash;
-            assert!(device.store.blobs().has_blob(hash), "seed {seed}: {item:?}");
+            assert!(
+                device.store.has_stored_blob(hash).unwrap(),
+                "seed {seed}: {item:?}"
+            );
         }
         let line = |i: ClipItem| (i.id, i.preview_text, i.is_saved, i.updated_at_ms);
         let clips = device.shown().into_iter();

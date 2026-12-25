@@ -639,7 +639,7 @@ async fn sync(
         let same = item
             .representations
             .iter()
-            .all(|rep| stores[1].blobs().has_blob(rep.blob_hash));
+            .all(|rep| stores[1].has_stored_blob(rep.blob_hash).unwrap_or(false));
         round.check(same, || "its content did not arrive".to_owned())?;
     }
     Ok(())
