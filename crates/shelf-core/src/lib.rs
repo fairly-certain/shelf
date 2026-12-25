@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod classify;
 pub mod clock;
+pub mod context;
 pub mod merge;
 pub mod page;
 pub mod privacy;
@@ -15,10 +16,14 @@ pub use agent::{
 };
 pub use classify::{ClassificationInput, ClassificationResult, classify, hash_bytes};
 pub use clock::{Clock, FakeClock, SystemClock};
+pub use context::{
+    DiffSummary, JsonSummary, JwtSummary, card_micro_fact, decode_unix_timestamp,
+    format_utc_timestamp, inspect_diff, inspect_json_shape, inspect_jwt, preview_extra_facts,
+};
 pub use merge::{Marks, TIME_ALLOWANCE_MS};
 pub use page::Page;
 pub use privacy::{CaptureDecision, PrivacyPolicy};
-pub use query::{LocalTime, ParsedQuery, QueryTerm};
+pub use query::{LocalTime, ParsedQuery, QueryChip, QueryTerm, fold_for_search};
 
 /// Convenience classifier for plain UTF-8 text snippets.
 #[must_use]

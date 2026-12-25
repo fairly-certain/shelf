@@ -1,35 +1,62 @@
-//! Fast search query parser supporting inline filters (`type:`, `app:`, `site:`, `is:saved`,
-//! `after:`, `before:`, `-term`, `"quoted phrases"`) and safe SQLite FTS5 `MATCH` compilation.
+//! Fast search query parser supporting inline filters (`type:`, `lang:`, `app:`, `site:`,
+//! `device:`, `is:saved`, `from:agent`, `has:page`, `is:away`, `after:`, `before:`, `-term`,
+//! `"quoted phrases"`), removable filter chips, highlight-term extraction, diacritic folding, and
+//! safe SQLite FTS5 `MATCH` compilation.
 
 use std::str::FromStr;
 
-use shelf_protocol::ContentKind;
+use shelf_protocol::{CodeLanguage, ContentKind};
 
 use crate::page::site_filter;
+
+/// Inline removable filter chip parsed from a search query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryChip {
+    /// Canonical filter prefix (for example `"type"`, `"lang"`, `"app"`, `"site"`).
+    pub prefix: &'static str,
+    /// Normalised filter value (for example `"rust"`, `"github.com"`, `"saved"`).
+    pub value: String,
+    /// Exact raw token as typed in the search input, used to remove the chip cleanly.
+    pub raw_token: String,
+    /// Short human-readable label for rendering in the search bar.
+    pub label: String,
+}
 
 /// Structured representation of a user's search bar input.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ParsedQuery {
     /// Optional content kind filter (`type:image`, `t:code`, etc.).
     pub kind: Option<ContentKind>,
+    /// Optional code language filter (`lang:rust`, `l:py`).
+    pub lang: Option<CodeLanguage>,
     /// Optional source app substring filter (`app:arc`, `from:safari`).
     pub app: Option<String>,
     /// Optional filter on the site a clip was copied from (`site:github.com`), as
     /// [`site_filter`](crate::page::site_filter) returns it. Matches from the start of any part of
     /// the name, so `github` finds `gist.github.com`.
     pub site: Option<String>,
+    /// Optional origin device substring filter (`device:mac`, `on:linux`).
+    pub device: Option<String>,
     /// Restrict results to Saved / Starred items (`is:saved`, `saved:true`).
     pub saved_only: bool,
+    /// Restrict results to clips authored by an agent (`from:agent`, `is:agent`).
+    pub agent_only: bool,
+    /// Restrict results to clips copied from a web page (`has:page`, `is:web`).
+    pub has_page: bool,
+    /// Restrict results to clips whose full content lives on another device (`is:away`, `is:remote`).
+    pub away_only: bool,
     /// Only clips last used at or after this Unix time in milliseconds (`after:monday` includes
-    /// Monday).
+    /// Monday; relative durations such as `after:1h` or `after:7d` subtract from `now_ms`).
     pub after_ms: Option<u64>,
     /// Only clips last used before this Unix time in milliseconds (`before:monday` leaves Monday
-    /// out).
+    /// out; relative durations subtract from `now_ms`).
     pub before_ms: Option<u64>,
     /// Positive free-text terms and quoted phrases.
     pub terms: Vec<QueryTerm>,
     /// Negated terms (`-draft`).
     pub excluded_terms: Vec<String>,
+    /// Inline filter chips parsed from the raw search string.
+    pub chips: Vec<QueryChip>,
 }
 
 /// Single positive search term or exact quoted phrase.
@@ -59,6 +86,16 @@ impl std::fmt::Debug for LocalTime<'_> {
 }
 
 impl LocalTime<'_> {
+    /// Unix timestamp in milliseconds for `word`: either a relative duration (`15m`, `1h`, `6h`,
+    /// `24h`, `7d`, `30d`, `week`, `month`) subtracted from `now_ms`, or the first millisecond of a
+    /// named local day (`today`, `yesterday`, weekday, `YYYY-MM-DD`).
+    fn bound_ms(&self, word: &str) -> Option<u64> {
+        if let Some(duration_ms) = parse_relative_duration_ms(word) {
+            return Some(self.now_ms.saturating_sub(duration_ms));
+        }
+        self.day_start_ms(word)
+    }
+
     /// First millisecond of the day named by `word`: an ISO date, `today`, `yesterday`, or a
     /// weekday, which means its most recent occurrence and may be today.
     fn day_start_ms(&self, word: &str) -> Option<u64> {
@@ -86,6 +123,30 @@ impl LocalTime<'_> {
 }
 
 const SECS_PER_DAY: i64 = 86_400;
+
+fn parse_relative_duration_ms(word: &str) -> Option<u64> {
+    let lower = word.to_ascii_lowercase();
+    let secs = match lower.as_str() {
+        "week" => 7 * 86_400u64,
+        "month" => 30 * 86_400u64,
+        _ => {
+            let (digits, unit) = lower.split_at(lower.len().checked_sub(1)?);
+            let value: u64 = digits.parse().ok()?;
+            if value == 0 {
+                return None;
+            }
+            let unit_secs = match unit {
+                "m" => 60u64,
+                "h" => 3_600u64,
+                "d" => 86_400u64,
+                "w" => 7 * 86_400u64,
+                _ => return None,
+            };
+            value.checked_mul(unit_secs)?
+        }
+    };
+    secs.checked_mul(1_000)
+}
 
 fn weekday_index(word: &str) -> Option<i64> {
     let names = [
@@ -163,19 +224,74 @@ impl ParsedQuery {
                 && let Ok(kind) = ContentKind::from_str(rest)
             {
                 out.kind = Some(kind);
+                out.push_chip(QueryChip {
+                    prefix: "type",
+                    value: kind.as_str().to_owned(),
+                    raw_token: tok.to_owned(),
+                    label: kind_chip_label(kind).to_owned(),
+                });
+                continue;
+            }
+            if let Some(rest) = strip_prefix_ci(tok, "lang:").or_else(|| strip_prefix_ci(tok, "l:"))
+                && let Ok(lang) = CodeLanguage::from_str(rest)
+            {
+                out.lang = Some(lang);
+                out.push_chip(QueryChip {
+                    prefix: "lang",
+                    value: lang.as_str().to_owned(),
+                    raw_token: tok.to_owned(),
+                    label: lang.label().to_owned(),
+                });
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("from:agent") || tok.eq_ignore_ascii_case("is:agent") {
+                out.agent_only = true;
+                out.push_flag_chip(QueryChip {
+                    prefix: "from",
+                    value: "agent".to_owned(),
+                    raw_token: tok.to_owned(),
+                    label: "Agent".to_owned(),
+                });
                 continue;
             }
             if let Some(rest) =
                 strip_prefix_ci(tok, "app:").or_else(|| strip_prefix_ci(tok, "from:"))
                 && !rest.is_empty()
             {
-                out.app = Some(rest.to_ascii_lowercase());
+                let value = rest.to_ascii_lowercase();
+                out.app = Some(value.clone());
+                out.push_chip(QueryChip {
+                    prefix: "app",
+                    value: value.clone(),
+                    raw_token: tok.to_owned(),
+                    label: format!("app:{value}"),
+                });
                 continue;
             }
             if let Some(site) = strip_prefix_ci(tok, "site:").map(site_filter)
                 && !site.is_empty()
             {
-                out.site = Some(site);
+                out.site = Some(site.clone());
+                out.push_chip(QueryChip {
+                    prefix: "site",
+                    value: site.clone(),
+                    raw_token: tok.to_owned(),
+                    label: format!("site:{site}"),
+                });
+                continue;
+            }
+            if let Some(rest) =
+                strip_prefix_ci(tok, "device:").or_else(|| strip_prefix_ci(tok, "on:"))
+                && !rest.is_empty()
+            {
+                let value = rest.to_ascii_lowercase();
+                out.device = Some(value.clone());
+                out.push_chip(QueryChip {
+                    prefix: "device",
+                    value: value.clone(),
+                    raw_token: tok.to_owned(),
+                    label: format!("device:{value}"),
+                });
                 continue;
             }
             if tok.eq_ignore_ascii_case("is:saved")
@@ -184,19 +300,59 @@ impl ParsedQuery {
                 || tok.eq_ignore_ascii_case("saved:true")
             {
                 out.saved_only = true;
+                out.push_flag_chip(QueryChip {
+                    prefix: "is",
+                    value: "saved".to_owned(),
+                    raw_token: tok.to_owned(),
+                    label: "Saved".to_owned(),
+                });
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("has:page") || tok.eq_ignore_ascii_case("is:web") {
+                out.has_page = true;
+                out.push_flag_chip(QueryChip {
+                    prefix: "has",
+                    value: "page".to_owned(),
+                    raw_token: tok.to_owned(),
+                    label: "From web".to_owned(),
+                });
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("is:away") || tok.eq_ignore_ascii_case("is:remote") {
+                out.away_only = true;
+                out.push_flag_chip(QueryChip {
+                    prefix: "is",
+                    value: "away".to_owned(),
+                    raw_token: tok.to_owned(),
+                    label: "Away".to_owned(),
+                });
                 continue;
             }
             if let Some(local) = local {
                 if let Some(rest) = strip_prefix_ci(tok, "after:")
-                    && let Some(ms) = local.day_start_ms(rest)
+                    && let Some(ms) = local.bound_ms(rest)
                 {
+                    let value = rest.to_ascii_lowercase();
                     out.after_ms = Some(ms);
+                    out.push_chip(QueryChip {
+                        prefix: "after",
+                        value: value.clone(),
+                        raw_token: tok.to_owned(),
+                        label: format!("after:{value}"),
+                    });
                     continue;
                 }
                 if let Some(rest) = strip_prefix_ci(tok, "before:")
-                    && let Some(ms) = local.day_start_ms(rest)
+                    && let Some(ms) = local.bound_ms(rest)
                 {
+                    let value = rest.to_ascii_lowercase();
                     out.before_ms = Some(ms);
+                    out.push_chip(QueryChip {
+                        prefix: "before",
+                        value: value.clone(),
+                        raw_token: tok.to_owned(),
+                        label: format!("before:{value}"),
+                    });
                     continue;
                 }
             }
@@ -247,6 +403,242 @@ impl ParsedQuery {
     #[must_use]
     pub fn is_unsearchable(&self) -> bool {
         !self.terms.is_empty() && self.to_fts5_match().is_none()
+    }
+
+    /// Deduplicated, lowercased positive tokens and phrases for UI substring highlighting.
+    #[must_use]
+    pub fn highlight_terms(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(self.terms.len());
+        for term in &self.terms {
+            let raw = match term {
+                QueryTerm::Token(s) | QueryTerm::Phrase(s) => s.trim(),
+            };
+            if raw.is_empty() {
+                continue;
+            }
+            let lower = raw.to_lowercase();
+            if !out.contains(&lower) {
+                out.push(lower);
+            }
+        }
+        out
+    }
+
+    /// Inline removable filter chips corresponding to active filters in this query.
+    #[must_use]
+    pub fn active_chips(&self) -> Vec<QueryChip> {
+        if !self.chips.is_empty() {
+            return self.chips.clone();
+        }
+        let mut out = Vec::new();
+        if let Some(kind) = self.kind {
+            out.push(QueryChip {
+                prefix: "type",
+                value: kind.as_str().to_owned(),
+                raw_token: format!("type:{}", kind.as_str()),
+                label: kind_chip_label(kind).to_owned(),
+            });
+        }
+        if let Some(lang) = self.lang {
+            out.push(QueryChip {
+                prefix: "lang",
+                value: lang.as_str().to_owned(),
+                raw_token: format!("lang:{}", lang.as_str()),
+                label: lang.label().to_owned(),
+            });
+        }
+        if let Some(app) = &self.app {
+            out.push(QueryChip {
+                prefix: "app",
+                value: app.clone(),
+                raw_token: format!("app:{app}"),
+                label: format!("app:{app}"),
+            });
+        }
+        if let Some(site) = &self.site {
+            out.push(QueryChip {
+                prefix: "site",
+                value: site.clone(),
+                raw_token: format!("site:{site}"),
+                label: format!("site:{site}"),
+            });
+        }
+        if let Some(device) = &self.device {
+            out.push(QueryChip {
+                prefix: "device",
+                value: device.clone(),
+                raw_token: format!("device:{device}"),
+                label: format!("device:{device}"),
+            });
+        }
+        if self.saved_only {
+            out.push(QueryChip {
+                prefix: "is",
+                value: "saved".to_owned(),
+                raw_token: "is:saved".to_owned(),
+                label: "Saved".to_owned(),
+            });
+        }
+        if self.agent_only {
+            out.push(QueryChip {
+                prefix: "from",
+                value: "agent".to_owned(),
+                raw_token: "from:agent".to_owned(),
+                label: "Agent".to_owned(),
+            });
+        }
+        if self.has_page {
+            out.push(QueryChip {
+                prefix: "has",
+                value: "page".to_owned(),
+                raw_token: "has:page".to_owned(),
+                label: "From web".to_owned(),
+            });
+        }
+        if self.away_only {
+            out.push(QueryChip {
+                prefix: "is",
+                value: "away".to_owned(),
+                raw_token: "is:away".to_owned(),
+                label: "Away".to_owned(),
+            });
+        }
+        out
+    }
+
+    /// Removes the first unquoted occurrence of `raw_token` from `input` while keeping quotes and
+    /// all other tokens intact.
+    #[must_use]
+    pub fn remove_chip(input: &str, raw_token: &str) -> String {
+        let mut kept = Vec::new();
+        let mut removed = false;
+        let bytes = input.as_bytes();
+        let mut i = 0;
+
+        while i < bytes.len() {
+            while i < input.len() {
+                let ch = input[i..].chars().next().unwrap_or(' ');
+                if ch.is_whitespace() {
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if i >= input.len() {
+                break;
+            }
+            let start = i;
+            let mut in_quotes = false;
+            let mut saw_quote = false;
+            while i < input.len() {
+                let ch = input[i..].chars().next().unwrap_or(' ');
+                if ch == '"' {
+                    in_quotes = !in_quotes;
+                    saw_quote = true;
+                    i += 1;
+                } else if ch.is_whitespace() && !in_quotes {
+                    break;
+                } else {
+                    i += ch.len_utf8();
+                }
+            }
+            let slice = &input[start..i];
+            if !removed && !saw_quote && slice == raw_token {
+                removed = true;
+            } else {
+                kept.push(slice);
+            }
+        }
+        kept.join(" ")
+    }
+
+    fn push_chip(&mut self, chip: QueryChip) {
+        if let Some(pos) = self.chips.iter().position(|c| c.prefix == chip.prefix) {
+            self.chips[pos] = chip;
+        } else {
+            self.chips.push(chip);
+        }
+    }
+
+    fn push_flag_chip(&mut self, chip: QueryChip) {
+        if !self
+            .chips
+            .iter()
+            .any(|c| c.prefix == chip.prefix && c.value == chip.value)
+        {
+            self.chips.push(chip);
+        }
+    }
+}
+
+const fn kind_chip_label(kind: ContentKind) -> &'static str {
+    match kind {
+        ContentKind::Text => "Text",
+        ContentKind::Code => "Code",
+        ContentKind::Link => "Link",
+        ContentKind::Image => "Image",
+        ContentKind::File => "File",
+        ContentKind::Colour => "Colour",
+    }
+}
+
+/// Folds ASCII and common European Latin diacritics to lowercase search form matching FTS5
+/// `unicode61 remove_diacritics 2` (plus `ł`, `ø`, `æ`, `œ`, and `ß`).
+#[must_use]
+pub fn fold_for_search(input: &str) -> String {
+    if input.is_ascii() {
+        return input.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_ascii() {
+            out.push(ch.to_ascii_lowercase());
+            continue;
+        }
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        if let Some(folded) = fold_latin_char(ch) {
+            out.push_str(folded);
+        } else {
+            for lower in ch.to_lowercase() {
+                out.push(lower);
+            }
+        }
+    }
+    out
+}
+
+const fn fold_latin_char(ch: char) -> Option<&'static str> {
+    match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å'
+        | 'Ā' | 'Ă' | 'Ą' => Some("a"),
+        'æ' | 'Æ' => Some("ae"),
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => Some("c"),
+        'ď' | 'đ' | 'Ď' | 'Đ' => Some("d"),
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ'
+        | 'Ė' | 'Ę' | 'Ě' => Some("e"),
+        'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' => Some("g"),
+        'ĥ' | 'ħ' | 'Ĥ' | 'Ħ' => Some("h"),
+        'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī'
+        | 'Ĭ' | 'Į' | 'İ' => Some("i"),
+        'ĵ' | 'Ĵ' => Some("j"),
+        'ķ' | 'Ķ' => Some("k"),
+        'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => Some("l"),
+        'ñ' | 'ń' | 'ņ' | 'ň' | 'Ñ' | 'Ń' | 'Ņ' | 'Ň' => Some("n"),
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø'
+        | 'Ō' | 'Ŏ' | 'Ő' => Some("o"),
+        'œ' | 'Œ' => Some("oe"),
+        'ŕ' | 'ŗ' | 'ř' | 'Ŕ' | 'Ŗ' | 'Ř' => Some("r"),
+        'ś' | 'ŝ' | 'ş' | 'š' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' => Some("s"),
+        'ß' | 'ẞ' => Some("ss"),
+        'ţ' | 'ť' | 'ŧ' | 'Ţ' | 'Ť' | 'Ŧ' => Some("t"),
+        'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ'
+        | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' => Some("u"),
+        'ŵ' | 'Ŵ' => Some("w"),
+        'ý' | 'ÿ' | 'ŷ' | 'Ý' | 'Ÿ' | 'Ŷ' => Some("y"),
+        'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => Some("z"),
+        _ => None,
     }
 }
 
@@ -413,5 +805,112 @@ mod tests {
         // Not a date, so it stays a search word.
         assert_eq!(at(now, "after:2026-02-29"), (None, None));
         assert!(!ParsedQuery::parse("after:2026-02-29").terms.is_empty());
+    }
+
+    #[test]
+    fn parses_new_filters_and_relative_durations() {
+        let local = LocalTime {
+            now_ms: 1_800_000_000_000,
+            utc_offset_at: &|_| 0,
+        };
+        let q = ParsedQuery::parse_local(
+            "l:py on:Linux from:agent has:page is:away after:7d before:15m",
+            &local,
+        );
+        assert_eq!(q.lang, Some(CodeLanguage::Python));
+        assert_eq!(q.device.as_deref(), Some("linux"));
+        assert_eq!(q.app, None);
+        assert!(q.agent_only);
+        assert!(q.has_page);
+        assert!(q.away_only);
+        assert_eq!(q.after_ms, Some(1_800_000_000_000 - 7 * 86_400_000));
+        assert_eq!(q.before_ms, Some(1_800_000_000_000 - 15 * 60_000));
+
+        assert_eq!(
+            ParsedQuery::parse_local("after:1h", &local).after_ms,
+            Some(1_800_000_000_000 - 3_600_000)
+        );
+        assert_eq!(
+            ParsedQuery::parse_local("after:6h", &local).after_ms,
+            Some(1_800_000_000_000 - 6 * 3_600_000)
+        );
+        assert_eq!(
+            ParsedQuery::parse_local("after:24h", &local).after_ms,
+            Some(1_800_000_000_000 - 24 * 3_600_000)
+        );
+        assert_eq!(
+            ParsedQuery::parse_local("after:30d", &local).after_ms,
+            Some(1_800_000_000_000 - 30 * 86_400_000)
+        );
+        assert_eq!(
+            ParsedQuery::parse_local("after:week", &local).after_ms,
+            Some(1_800_000_000_000 - 7 * 86_400_000)
+        );
+        assert_eq!(
+            ParsedQuery::parse_local("after:month", &local).after_ms,
+            Some(1_800_000_000_000 - 30 * 86_400_000)
+        );
+        assert_eq!(ParsedQuery::parse_local("after:0d", &local).after_ms, None);
+        assert!(ParsedQuery::parse("is:agent is:web is:remote").agent_only);
+        assert!(ParsedQuery::parse("is:agent is:web is:remote").has_page);
+        assert!(ParsedQuery::parse("is:agent is:web is:remote").away_only);
+        assert_eq!(ParsedQuery::parse("lang:rs").lang, Some(CodeLanguage::Rust));
+        assert_eq!(
+            ParsedQuery::parse("device:mac").device.as_deref(),
+            Some("mac")
+        );
+    }
+
+    #[test]
+    fn chips_highlight_terms_and_remove_chip() {
+        let local = LocalTime {
+            now_ms: 1_800_000_000_000,
+            utc_offset_at: &|_| 0,
+        };
+        let raw = r#"type:code l:py "fn main" rust RUST after:7d is:saved"#;
+        let q = ParsedQuery::parse_local(raw, &local);
+        assert_eq!(q.highlight_terms(), vec!["fn main", "rust"]);
+
+        let chips = q.active_chips();
+        assert_eq!(chips.len(), 4);
+        assert_eq!(chips[0].prefix, "type");
+        assert_eq!(chips[0].raw_token, "type:code");
+        assert_eq!(chips[0].label, "Code");
+        assert_eq!(chips[1].prefix, "lang");
+        assert_eq!(chips[1].value, "python");
+        assert_eq!(chips[1].raw_token, "l:py");
+        assert_eq!(chips[2].prefix, "after");
+        assert_eq!(chips[2].label, "after:7d");
+        assert_eq!(chips[3].prefix, "is");
+        assert_eq!(chips[3].label, "Saved");
+
+        assert_eq!(
+            ParsedQuery::remove_chip(raw, "l:py"),
+            r#"type:code "fn main" rust RUST after:7d is:saved"#
+        );
+        assert_eq!(
+            ParsedQuery::remove_chip(r#"type:code "type:code" rust"#, "type:code"),
+            r#""type:code" rust"#
+        );
+        assert_eq!(ParsedQuery::remove_chip("lang:rust", "lang:rust"), "");
+    }
+
+    #[test]
+    fn folds_ascii_irish_polish_and_european_diacritics() {
+        assert_eq!(fold_for_search("Hello World 123"), "hello world 123");
+        assert_eq!(
+            fold_for_search("Fáilte Éireann Ór Úll Íosa"),
+            "failte eireann or ull iosa"
+        );
+        assert_eq!(
+            fold_for_search("Zażółć gęślą jaźń ŁÓDŹ"),
+            "zazolc gesla jazn lodz"
+        );
+        assert_eq!(
+            fold_for_search("Übergrößer Façade Niño"),
+            "ubergrosser facade nino"
+        );
+        // NFD decomposed combining accent (as macOS file names use).
+        assert_eq!(fold_for_search("cafe\u{0301}"), "cafe");
     }
 }

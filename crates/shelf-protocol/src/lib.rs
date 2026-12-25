@@ -23,6 +23,9 @@ pub enum ProtocolError {
     /// Unknown content kind string.
     #[error("unknown content kind: {0}")]
     UnknownContentKind(String),
+    /// Unknown code language string or alias.
+    #[error("unknown code language: {0}")]
+    UnknownCodeLanguage(String),
 }
 
 /// Globally unique, time-ordered clipboard item identifier (RFC 9562 UUIDv7).
@@ -310,6 +313,30 @@ pub enum CodeLanguage {
 }
 
 impl CodeLanguage {
+    /// Canonical lowercase storage tag for SQLite and search queries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rust => "rust",
+            Self::TypeScript => "typescript",
+            Self::JavaScript => "javascript",
+            Self::Python => "python",
+            Self::Swift => "swift",
+            Self::Go => "go",
+            Self::Sql => "sql",
+            Self::Json => "json",
+            Self::Yaml => "yaml",
+            Self::Toml => "toml",
+            Self::Shell => "shell",
+            Self::Diff => "diff",
+            Self::Html => "html",
+            Self::Css => "css",
+            Self::Markdown => "markdown",
+            Self::StackTrace => "stack_trace",
+            Self::Generic => "generic",
+        }
+    }
+
     /// Human-friendly badge label rendered on code cards.
     #[must_use]
     pub const fn label(self) -> &'static str {
@@ -331,6 +358,39 @@ impl CodeLanguage {
             Self::Markdown => "Markdown",
             Self::StackTrace => "Trace",
             Self::Generic => "Code",
+        }
+    }
+}
+
+impl fmt::Display for CodeLanguage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for CodeLanguage {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rs" | "rust" => Ok(Self::Rust),
+            "ts" | "typescript" => Ok(Self::TypeScript),
+            "js" | "javascript" => Ok(Self::JavaScript),
+            "py" | "python" => Ok(Self::Python),
+            "swift" => Ok(Self::Swift),
+            "go" | "golang" => Ok(Self::Go),
+            "sql" => Ok(Self::Sql),
+            "json" => Ok(Self::Json),
+            "yaml" | "yml" => Ok(Self::Yaml),
+            "toml" => Ok(Self::Toml),
+            "sh" | "bash" | "zsh" | "shell" => Ok(Self::Shell),
+            "diff" | "patch" => Ok(Self::Diff),
+            "html" => Ok(Self::Html),
+            "css" => Ok(Self::Css),
+            "md" | "markdown" => Ok(Self::Markdown),
+            "trace" | "stacktrace" | "stack_trace" => Ok(Self::StackTrace),
+            "generic" | "code" => Ok(Self::Generic),
+            other => Err(ProtocolError::UnknownCodeLanguage(other.to_owned())),
         }
     }
 }
@@ -629,6 +689,95 @@ pub struct SourceAppMeta {
     pub icon_hash: Option<ContentHash>,
 }
 
+/// Local-only window, document, repository, or page context captured alongside a clip.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceContext {
+    /// Title of the frontmost window when the clip was copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_title: Option<String>,
+    /// Active document path reported by the source application.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_path: Option<String>,
+    /// Git repository name inferred from the active document path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_repo: Option<String>,
+    /// Git branch name inferred from the active repository `HEAD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_branch: Option<String>,
+    /// Web page title when copied from a browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
+}
+
+impl SourceContext {
+    /// Returns `true` when no context fields are populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.window_title.is_none()
+            && self.document_path.is_none()
+            && self.git_repo.is_none()
+            && self.git_branch.is_none()
+            && self.page_title.is_none()
+    }
+}
+
+/// Kind of local lifecycle event recorded in the append-only `clip_events` trail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipEventKind {
+    Copied,
+    CopiedAgain,
+    Pasted,
+    CopiedOut,
+    AgentRead,
+    SearchMiss,
+}
+
+impl ClipEventKind {
+    /// Canonical lowercase storage tag for SQLite.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Copied => "copied",
+            Self::CopiedAgain => "copied_again",
+            Self::Pasted => "pasted",
+            Self::CopiedOut => "copied_out",
+            Self::AgentRead => "agent_read",
+            Self::SearchMiss => "search_miss",
+        }
+    }
+}
+
+impl fmt::Display for ClipEventKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Single local-only lifecycle event attached to a clip (or search miss when `item_id` is `None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipEvent {
+    pub at_ms: u64,
+    pub item_id: Option<ItemId>,
+    pub kind: ClipEventKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_bundle_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Aggregated paste and destination trail summary for a clip card or preview passport.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipTrailSummary {
+    pub paste_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_pasted_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_targets: Vec<String>,
+}
+
 /// Canonical persisted clipboard item shared across local store, UI, migrator, and sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipItem {
@@ -796,5 +945,78 @@ mod tests {
         let encoded = serde_json::to_string(&op).unwrap();
         let decoded: SyncOp = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, op);
+    }
+
+    #[test]
+    fn code_language_parses_common_aliases() {
+        let cases = [
+            ("rs", CodeLanguage::Rust),
+            ("Rust", CodeLanguage::Rust),
+            ("ts", CodeLanguage::TypeScript),
+            ("typescript", CodeLanguage::TypeScript),
+            ("js", CodeLanguage::JavaScript),
+            ("javascript", CodeLanguage::JavaScript),
+            ("py", CodeLanguage::Python),
+            ("python", CodeLanguage::Python),
+            ("swift", CodeLanguage::Swift),
+            ("go", CodeLanguage::Go),
+            ("golang", CodeLanguage::Go),
+            ("sql", CodeLanguage::Sql),
+            ("json", CodeLanguage::Json),
+            ("yaml", CodeLanguage::Yaml),
+            ("yml", CodeLanguage::Yaml),
+            ("toml", CodeLanguage::Toml),
+            ("sh", CodeLanguage::Shell),
+            ("bash", CodeLanguage::Shell),
+            ("zsh", CodeLanguage::Shell),
+            ("shell", CodeLanguage::Shell),
+            ("diff", CodeLanguage::Diff),
+            ("patch", CodeLanguage::Diff),
+            ("html", CodeLanguage::Html),
+            ("css", CodeLanguage::Css),
+            ("md", CodeLanguage::Markdown),
+            ("markdown", CodeLanguage::Markdown),
+            ("trace", CodeLanguage::StackTrace),
+            ("stacktrace", CodeLanguage::StackTrace),
+            ("stack_trace", CodeLanguage::StackTrace),
+            ("generic", CodeLanguage::Generic),
+            ("code", CodeLanguage::Generic),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(input.parse::<CodeLanguage>().unwrap(), expected, "{input}");
+        }
+        assert!("brainfuck".parse::<CodeLanguage>().is_err());
+    }
+
+    #[test]
+    fn source_context_and_clip_event_round_trip() {
+        let empty = SourceContext::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+
+        let ctx = SourceContext {
+            window_title: Some("lib.rs — shelf".into()),
+            document_path: Some("/repo/crates/shelf-protocol/src/lib.rs".into()),
+            git_repo: Some("shelf".into()),
+            git_branch: Some("main".into()),
+            page_title: None,
+        };
+        assert!(!ctx.is_empty());
+        let decoded_ctx: SourceContext =
+            serde_json::from_str(&serde_json::to_string(&ctx).unwrap()).unwrap();
+        assert_eq!(decoded_ctx, ctx);
+
+        let ev = ClipEvent {
+            at_ms: 1_700_000_000_000,
+            item_id: Some(ItemId::from_unix_ms(1_700_000_000_000, [2; 10])),
+            kind: ClipEventKind::Pasted,
+            app_bundle_id: Some("dev.zed.Zed".into()),
+            app_name: Some("Zed".into()),
+            detail: None,
+        };
+        let decoded_ev: ClipEvent =
+            serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
+        assert_eq!(decoded_ev, ev);
+        assert_eq!(ClipEventKind::CopiedAgain.as_str(), "copied_again");
     }
 }
