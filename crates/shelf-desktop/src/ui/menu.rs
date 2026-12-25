@@ -48,6 +48,7 @@ pub(super) fn over(menu: &CardMenu, window: (f32, f32), look: &Look) -> Option<E
     let top = y.min(window_height - height - SNUG).max(SNUG);
     Some(
         el().key("menu-backdrop")
+            .label("Close the menu")
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
             .on_background_press(|st: &mut ShelfState, tx: &mut Tx| st.close_menu(tx))
             .child(list.pin(Some(left), Some(top), None, None)),

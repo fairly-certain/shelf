@@ -12,7 +12,7 @@
 - `shelf-platform`: portable OS traits + deterministic `fake` backend + target-gated OS adapters (`macos`, future `linux`). The only workspace crate permitted to contain `unsafe` FFI (`undocumented_unsafe_blocks = "deny"`).
 - `shelf-cli`: agent-first `shelf` CLI + `shelf mcp serve` stdio MCP server (Phase 4). Zero Rune/GUI deps, `#![forbid(unsafe_code)]`, bounded inline outputs, and explicit `AgentPolicy` privacy boundaries.
 - `shelf-migrate`: read-only importer for Setapp Paste backups/live stores. Never mutates source DBs.
-- `shelf-desktop`: Anomaly Rune native UI binary. `#![forbid(unsafe_code)]`. Never imports `tokio` or `iroh` directly into the default v1 graph.
+- `shelf-desktop`: Anomaly Rune native UI binary. `#![forbid(unsafe_code)]`. Only `sync_bridge.rs` may name `tokio`; `iroh` stays behind `shelf-sync`.
 - `shelf-climb`: made-up history, timing samplers and work budgets. Never shipped, and nothing depends on it.
 
 ## Local Builds & Quality Gates (Ohm)

@@ -187,6 +187,8 @@ pub(crate) enum WorkerCommand {
     RefreshStatus,
     /// Release SQLite scratch pages (`PRAGMA shrink_memory` + passive WAL checkpoint).
     TrimMemory,
+    /// What [`crate::timings`] has to say, for its file.
+    SaveTimings(String),
     /// Another program wrote to `shelf.sock`.
     FromSocket(ShelfNotifyEvent),
     /// GNOME's overview keeps the keyboard from every window.
@@ -885,6 +887,10 @@ impl Worker {
                 self.read_key_repeat();
             }
             WorkerCommand::TrimMemory => drop(self.store.trim_memory()),
+            WorkerCommand::SaveTimings(text) => {
+                let file = self.data_dir.join(crate::timings::TIMINGS_FILE);
+                drop(shelf_store::durable::write_atomic(&file, text.as_bytes()));
+            }
             WorkerCommand::FromSocket(event) => self.on_socket_event(event),
             #[cfg(target_os = "linux")]
             WorkerCommand::LeaveOverview => shelf_platform::linux::app::leave_overview(),

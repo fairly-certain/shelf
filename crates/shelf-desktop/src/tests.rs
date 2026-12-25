@@ -1472,6 +1472,7 @@ fn text_selected_in_the_search_box_or_the_preview_is_what_command_c_copies() {
     assert_eq!(rig.rt.state.notice, None);
 
     rig.press(Key::Escape);
+    rig.settle();
     rig.press(Key::Text(" ".to_owned()));
     let shown = |rig: &Rig| {
         let words = rig.rt.elements();
@@ -1656,6 +1657,35 @@ fn long_history(count: u64) -> Elsewhere {
         )
         .unwrap();
     other
+}
+
+#[test]
+fn what_a_person_waited_for_is_saved_as_times_and_nothing_else() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.rt.state.on_drawn();
+    rig.press(Key::Right);
+    rig.rt.state.on_drawn();
+    rig.type_text("alpha");
+    rig.rt.frame(1.0 / 60.0);
+    // The frame that shows the letters is not yet the one that shows what they found.
+    rig.rt.state.on_drawn();
+    let file = rig.other.dir.path().join("timings.json");
+    let times = |rig: &mut Rig| -> serde_json::Value {
+        rig.rt.state.save_timings();
+        rig.settle();
+        serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap()
+    };
+    let waited = times(&mut rig);
+    let count = |waited: &serde_json::Value, name: &str| waited[name].as_array().unwrap().len();
+    assert_eq!(
+        ["open", "step", "search", "paste"].map(|name| count(&waited, name)),
+        [1, 1, 0, 0]
+    );
+    rig.rt.state.on_drawn();
+    let waited = times(&mut rig);
+    assert_eq!(count(&waited, "search"), 1);
+    assert!(!waited.to_string().contains("alpha"));
 }
 
 #[test]

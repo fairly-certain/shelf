@@ -24,10 +24,6 @@ mod sync_bridge;
 #[cfg(test)]
 mod tests;
 mod theme;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the call sites land with the F0 interface work")
-)]
 mod timings;
 #[cfg(debug_assertions)]
 mod turns;
@@ -79,7 +75,11 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
         .on_modifiers(ui::on_modifiers)
         .on_popup_menu(ShelfState::draw_menu)
         .on_focus(ShelfState::handle_focus_change)
-        .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
+        .on_rest(|s: &mut ShelfState, _tx| {
+            s.save_timings();
+            s.trim_memory(false)
+        })
+        .on_frame_drawn(|rt| rt.state.on_drawn())
         .on_active_trim(|s: &mut ShelfState, _tx| s.trim_memory(false))
         .on_memory_warning(|s: &mut ShelfState, _tx| s.trim_memory(true))
         .on_close(|s: &mut ShelfState, _tx| s.shut_down())

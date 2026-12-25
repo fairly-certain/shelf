@@ -1,11 +1,11 @@
 //! How long the things a person waits for took, measured inside the running app. Durations only: no
 //! clip, no app name, no search word.
 //!
-//! Each kind keeps its last 1,000. [`Timings::save`] puts them in `timings.json` in the data folder,
-//! which `shelf status --timings` and `make climb AREA=open` read.
+//! Each kind keeps its last 1,000. The worker puts them in `timings.json` in the data folder while the
+//! app rests, which `shelf status --timings` and `make climb AREA=open` read.
 
+use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::path::Path;
 use std::time::Instant;
 
 /// File name inside the data folder. `shelf-cli` reads the same one.
@@ -15,7 +15,7 @@ const KEPT: usize = 1_000;
 /// A wait, from what the person did to what they saw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
-    /// Hotkey to the first frame showing the right clips, pictures included.
+    /// Shelf being asked to open to the first frame with its pictures in it.
     Open,
     /// Arrow key to the frame with the next clip lit.
     Step,
@@ -23,66 +23,61 @@ pub(crate) enum Wait {
     Search,
     /// Return to the paste keys being sent.
     Paste,
-    /// The system saying the clipboard changed to the clip being searchable.
-    Capture,
-    /// One frame to the next while the list is moving.
-    Scroll,
 }
 
-const ALL: [(Wait, &str); 6] = [
+const ALL: [(Wait, &str); 4] = [
     (Wait::Open, "open"),
     (Wait::Step, "step"),
     (Wait::Search, "search"),
     (Wait::Paste, "paste"),
-    (Wait::Capture, "capture"),
-    (Wait::Scroll, "scroll"),
 ];
 
+/// A frame is only lent the state it was drawn from, so this can be written to through a shared one.
 #[derive(Debug, Default)]
-pub(crate) struct Timings {
+pub(crate) struct Timings(RefCell<Waits>);
+
+#[derive(Debug, Default)]
+struct Waits {
+    has_news: bool,
     started: [Option<Instant>; ALL.len()],
     took_ms: [VecDeque<f64>; ALL.len()],
 }
 
 impl Timings {
     /// The person did something. A second start before the end begins again.
-    pub(crate) fn start(&mut self, wait: Wait) {
-        self.started[wait as usize] = Some(now());
+    pub(crate) fn start(&self, wait: Wait) {
+        self.0.borrow_mut().started[wait as usize] = Some(now());
     }
 
-    /// They saw the result now.
-    pub(crate) fn end(&mut self, wait: Wait) {
-        self.end_at(wait, now());
+    /// They see the result now. Says nothing about a wait that did not start.
+    pub(crate) fn end(&self, wait: Wait) {
+        let mut waits = self.0.borrow_mut();
+        let Some(start) = waits.started[wait as usize].take() else {
+            return;
+        };
+        waits.has_news = true;
+        let took = &mut waits.took_ms[wait as usize];
+        took.truncate(KEPT - 1);
+        took.push_front(start.elapsed().as_secs_f64() * 1_000.0);
     }
 
-    /// They saw the result at `at`, for a frame whose time on screen the system reports.
-    pub(crate) fn end_at(&mut self, wait: Wait, at: Instant) {
-        if let Some(start) = self.started[wait as usize].take() {
-            let took = &mut self.took_ms[wait as usize];
-            took.truncate(KEPT - 1);
-            took.push_front(at.saturating_duration_since(start).as_secs_f64() * 1_000.0);
+    /// Everything kept, as the file has it, if there is anything new since the last time.
+    pub(crate) fn news(&self) -> Option<String> {
+        let mut waits = self.0.borrow_mut();
+        if !std::mem::take(&mut waits.has_news) {
+            return None;
         }
-    }
-
-    /// It came to nothing, so it says nothing about speed.
-    pub(crate) fn forget(&mut self, wait: Wait) {
-        self.started[wait as usize] = None;
-    }
-
-    /// Writes everything kept. Call it when nobody is waiting, such as from `on_rest`.
-    pub(crate) fn save(&self, data_dir: &Path) -> std::io::Result<()> {
         let all: serde_json::Map<String, serde_json::Value> = ALL
             .iter()
             .map(|(wait, name)| {
-                let took: Vec<f64> = self.took_ms[*wait as usize]
+                let took: Vec<f64> = waits.took_ms[*wait as usize]
                     .iter()
                     .map(|ms| (ms * 1_000.0).round() / 1_000.0)
                     .collect();
                 ((*name).to_owned(), took.into())
             })
             .collect();
-        let text = serde_json::Value::from(all).to_string();
-        shelf_store::durable::write_atomic(&data_dir.join(TIMINGS_FILE), text.as_bytes())
+        Some(serde_json::Value::from(all).to_string())
     }
 }
 
@@ -97,29 +92,30 @@ fn now() -> Instant {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
-    fn waits_are_kept_apart_newest_first_and_saved_by_name() {
-        let mut timings = Timings::default();
+    fn waits_are_kept_apart_and_told_once() {
+        let timings = Timings::default();
+        assert_eq!(timings.news(), None);
         timings.start(Wait::Open);
-        let opened = timings.started[Wait::Open as usize].unwrap();
-        timings.start(Wait::Paste);
-        timings.forget(Wait::Paste);
-        timings.end(Wait::Paste);
-        timings.end_at(Wait::Open, opened + Duration::from_micros(12_345));
+        timings.end(Wait::Open);
         timings.end(Wait::Open);
         for _ in 0..KEPT + 5 {
             timings.start(Wait::Step);
             timings.end(Wait::Step);
         }
-        assert_eq!(timings.took_ms[Wait::Step as usize].len(), KEPT);
-
-        let dir = tempfile::tempdir().unwrap();
-        timings.save(dir.path()).unwrap();
-        let text = std::fs::read_to_string(dir.path().join(TIMINGS_FILE)).unwrap();
-        let saved: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(saved["open"], serde_json::json!([12.345]));
-        assert_eq!(saved["paste"], serde_json::json!([]));
+        timings.start(Wait::Paste);
+        let said: serde_json::Value = serde_json::from_str(&timings.news().unwrap()).unwrap();
+        let times = |name: &str| said[name].as_array().unwrap().len();
+        assert_eq!(
+            [
+                times("open"),
+                times("step"),
+                times("search"),
+                times("paste")
+            ],
+            [1, KEPT, 0, 0]
+        );
+        assert_eq!(timings.news(), None);
     }
 }

@@ -187,11 +187,11 @@ fn scene_in_order(order: [usize; 7]) -> ShelfState {
     state
 }
 
-/// File, token and prose clips, with one that is not the newest selected.
+/// File, token and prose clips first, with one that is not the newest selected.
 #[must_use]
 pub(crate) fn scene_files_and_tokens() -> ShelfState {
-    let mut state = scene_default();
-    state.list.select_index(4);
+    let mut state = scene_in_order([6, 5, 1, 0, 2, 3, 4]);
+    state.list.select_index(1);
     state
 }
 

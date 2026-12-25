@@ -26,6 +26,7 @@ use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::press::Commands;
 use crate::theme::{Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
+use crate::timings::{Timings, Wait};
 #[cfg(debug_assertions)]
 use crate::turns::Turns;
 use crate::worker::{
@@ -184,6 +185,7 @@ pub(crate) struct ShelfState {
     notice_since_ms: u64,
     /// Still to be said, when there is room for it and somebody to read it.
     unsaid: Vec<Notice>,
+    pub(crate) timings: Timings,
     #[cfg(debug_assertions)]
     pub(crate) turns: Turns,
     readings: Readings,
@@ -277,6 +279,7 @@ impl ShelfState {
             unsaid: Vec::new(),
             #[cfg(debug_assertions)]
             turns: Turns::default(),
+            timings: Timings::default(),
             readings: Readings::default(),
             shown: None,
             chose: false,
@@ -814,6 +817,7 @@ impl ShelfState {
         if edited || self.readings.searched.is_none() && !self.search_edit.text.is_empty() {
             self.reset_preview_payload();
             tx.scroll_to_instant("strip", 0.0, 0.0);
+            self.timings.start(Wait::Search);
             self.start_search();
         }
     }
@@ -836,6 +840,7 @@ impl ShelfState {
     pub(crate) fn move_selection(&mut self, delta: isize, tx: &mut Tx) {
         self.move_on();
         if self.list.step(delta).is_some() {
+            self.timings.start(Wait::Step);
             self.show_selected(tx);
         }
     }
@@ -1054,6 +1059,7 @@ impl ShelfState {
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         self.dismiss_notice(tx);
         self.paste = loading;
+        self.timings.start(Wait::Paste);
         self.send(WorkerCommand::LoadContent {
             id,
             plain_only,
@@ -1132,7 +1138,7 @@ impl ShelfState {
                 None
             };
             match outcome {
-                Some(PasteOutcome::Pasted) => {}
+                Some(PasteOutcome::Pasted) => self.timings.end(Wait::Paste),
                 Some(PasteOutcome::PastedDuringSecureInput) => {
                     self.tell(Notice::SecureInput, tx);
                 }
@@ -1713,6 +1719,7 @@ impl ShelfState {
             "show_shelf (has_token={})",
             activation_token.as_deref().is_some_and(|t| !t.is_empty())
         ));
+        self.timings.start(Wait::Open);
         self.previous_app_pid = self.desktop.front_pid();
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
@@ -1780,6 +1787,29 @@ impl ShelfState {
         tx.scroll_to_instant("strip", 0.0, 0.0);
         self.start_search();
         self.trim_memory(false);
+    }
+
+    /// A frame of this state is on its way to the screen.
+    pub(crate) fn on_drawn(&self) {
+        if !self.is_open() {
+            return;
+        }
+        self.timings.end(Wait::Step);
+        if !self.readings.awaiting {
+            self.timings.end(Wait::Search);
+        }
+        let (thumbs, icons) = self.pictures_in(self.on_screen.clone());
+        if thumbs.iter().all(|hash| self.thumbs.is_settled(hash))
+            && icons.iter().all(|hash| self.icons.is_settled(hash))
+        {
+            self.timings.end(Wait::Open);
+        }
+    }
+
+    pub(crate) fn save_timings(&self) {
+        if let Some(text) = self.timings.news() {
+            self.send(WorkerCommand::SaveTimings(text));
+        }
     }
 
     /// Lets go of what is not needed. Invoked on hide and by Rune's rest, trim and memory-warning

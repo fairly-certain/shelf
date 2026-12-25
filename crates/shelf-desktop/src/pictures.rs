@@ -42,6 +42,11 @@ impl Pictures {
         self.held.get(&hash).map(|h| &h.image)
     }
 
+    /// Whether there is nothing to wait for: it is here, or there is none.
+    pub(crate) fn is_settled(&self, hash: &ContentHash) -> bool {
+        self.held.contains_key(hash) || self.absent.contains(hash)
+    }
+
     /// An icon, and on which cards it needs something behind it.
     pub(crate) fn icon(&self, hash: ContentHash) -> Option<(&Image, Faint)> {
         self.held.get(&hash).map(|h| (&h.image, h.faint))

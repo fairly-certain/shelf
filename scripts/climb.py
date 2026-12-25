@@ -42,13 +42,11 @@ DESKTOP_AIMS = {
     "step": 10.0,
     "search-box": 10.0,
     "paste": 10.0,
-    "capture-in-app": 10.0,
-    "scroll": None,
     # These are read from outside, from the running process.
     "idle": 5.0,
     "footprint": 45.0,
 }
-STAMPED_AS = {"search-box": "search", "capture-in-app": "capture"}
+STAMPED_AS = {"search-box": "search"}
 
 
 # --- numbers -----------------------------------------------------------------------------------

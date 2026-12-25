@@ -115,6 +115,10 @@ class State:
             and int(e["fill"][7:9], 16) > 40
             and e["path"].count("/") > 0
         ]
+        # What is drawn over the rest without dimming it. Its letters are not those of the text below.
+        self.menus = [
+            (e["path"], e["rect"]) for e in tree["elements"] if e.get("role") == "menu"
+        ]
         self.nodes: list[tuple[dict, list[dict]]] = []
         self._walk(tree["accessibility"], [])
         self.scrolling = {
@@ -133,6 +137,21 @@ class State:
     @staticmethod
     def clickable(node: dict) -> bool:
         return "click" in (node.get("actions") or [])
+
+    def ink_of(self, element: dict, x: float, y: float, w: float, h: float) -> bool:
+        """Whether this element's letters reach this sliver, going by the parts no menu covers."""
+        for path, menu in self.menus:
+            hidden = None if element["path"].startswith(path + "/") else meet([x, y, w, h], menu)
+            if hidden:
+                left, top, wide, high = hidden
+                parts = (
+                    [x, y, w, top - y],
+                    [x, top + high, w, y + h - top - high],
+                    [x, y, left - x, h],
+                    [left + wide, y, x + w - left - wide, h],
+                )
+                return any(self.ink_at(*part) for part in parts if part[2] > 0 and part[3] > 0)
+        return self.ink_at(x, y, w, h)
 
     def ink_at(self, x: float, y: float, w: float, h: float) -> bool:
         """Whether letters reach this sliver. Text that fades out before the edge, or loses only the
@@ -226,13 +245,13 @@ def check_cut(state: State):
         for left, top, wide, high in edges[1:] if scrolled else edges:
             right, bottom = left + wide, top + high
             if x < left - 1:
-                across |= state.ink_at(left, seen[1], 2, seen[3])
+                across |= state.ink_of(e, left, seen[1], 2, seen[3])
             if x + w > right + 1:
-                across |= state.ink_at(right - 2, seen[1], 2, seen[3])
+                across |= state.ink_of(e, right - 2, seen[1], 2, seen[3])
             if y < top - 1:
-                down |= state.ink_at(seen[0], top, seen[2], 2)
+                down |= state.ink_of(e, seen[0], top, seen[2], 2)
             if y + h > bottom + 1:
-                down |= state.ink_at(seen[0], bottom - 2, seen[2], 2)
+                down |= state.ink_of(e, seen[0], bottom - 2, seen[2], 2)
         if across or down:
             yield "cut", f"{short(e)} {'cut at the side' if across else 'cut through a line'}"
 
@@ -600,6 +619,14 @@ def self_test() -> None:
     faded = copy.deepcopy(good)
     faded["elements"][2].update(rect=[16, 56, 252, 36])
     assert check_state(faded, [], Blank()) == []
+
+    # Text cut under a menu is the menu's business, and text cut beside it is not.
+    for menu, expected in (([10, 80, 300, 60], set()), ([100, 80, 300, 60], {"cut"})):
+        covered = copy.deepcopy(good)
+        covered["elements"][2].update(rect=[16, 56, 252, 36])
+        above = {**covered["elements"][0], "path": "root/menu", "rect": menu, "role": "menu"}
+        covered["elements"].append(above)
+        assert {r for r, _ in check_state(covered, [])} == expected
 
     larger, largest, more = (copy.deepcopy(good) for _ in range(3))
     for tree, by in ((larger, 1.5), (largest, 2)):

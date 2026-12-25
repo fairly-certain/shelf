@@ -71,7 +71,7 @@ check: pins path-deps scripts-test fmt clippy test
 #   make climb AREA=search                    this build against the baseline
 #   make climb AREA=search OLD=dir NEW=dir    two builds, taking turns
 #   make climb AREA=open TIMINGS=file         what the running app stamped: open step search-box
-#                                             paste capture-in-app scroll
+#                                             paste
 #   make climb AREA=idle PID=n                wake-ups or footprint of a running app
 #   make climb-log AREA=search WHY="..."      log an attempt that was thrown away
 #   make climb-keep AREA=search WHY="..."     log it as kept and move the baseline
