@@ -5,6 +5,7 @@
 //! free value when two clips share one. It is also the clip's row number in the search index, so a
 //! search walks matches newest first and stops at one page instead of sorting every match.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
@@ -13,7 +14,7 @@ use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 use crate::StoreError;
 use crate::blobs::BlobStore;
 use crate::db::{item_id_or_digest, lossy_text, migrate_schema};
-use crate::transfer::LEGACY_ORIGIN;
+use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
 pub(crate) const SCHEMA_VERSION: i64 = 6;
@@ -149,7 +150,7 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
          INSERT INTO pending_erase SELECT 'vacuum', '' WHERE EXISTS (SELECT 1 FROM items);",
     )?;
     adopt_rows(tx, blobs)?;
-    drop_missing_icons(tx, blobs)?;
+    drop_unusable_icons(tx, blobs)?;
     // One rebuild is much quicker than having the triggers index each row as it is adopted.
     tx.execute_batch(
         "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
@@ -189,7 +190,27 @@ fn has_unadopted_rows(conn: &Connection) -> Result<bool, StoreError> {
 /// Older versions stored clips whose files never came, so only a file that is on disk is counted as
 /// the clip's own. That goes for clips captured here too: one whose file was lost is asked for on the
 /// other devices, or copied again, and has it from then on.
+///
+/// A file being on disk is not enough for a received clip when a clip kept to this device names it
+/// too: the file is that clip's, and the other device only said that it had the same. The received
+/// clip can be fetched from there.
 fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError> {
+    // SQLite keeps whatever it is given, and a number that is not one would stop whoever reads it. A
+    // clip whose time is lost goes by when it was made, and one that may be private stays here.
+    tx.execute(
+        "UPDATE items SET
+             created_at_ms = CAST(created_at_ms AS INTEGER),
+             updated_at_ms = CAST(iif(typeof(updated_at_ms) = 'integer', updated_at_ms,
+                 created_at_ms) AS INTEGER),
+             deleted_at_ms = CAST(deleted_at_ms AS INTEGER),
+             is_saved = CAST(is_saved AS INTEGER),
+             is_local_only = iif(typeof(is_local_only) = 'integer', is_local_only, 1)
+         WHERE recency IS NULL AND (typeof(created_at_ms) <> 'integer'
+             OR typeof(updated_at_ms) <> 'integer' OR typeof(is_saved) <> 'integer'
+             OR typeof(is_local_only) <> 'integer'
+             OR typeof(deleted_at_ms) NOT IN ('integer', 'null'))",
+        [],
+    )?;
     let rows: Vec<(i64, i64)> = tx
         .prepare(
             "SELECT seq, updated_at_ms FROM items WHERE recency IS NULL
@@ -197,42 +218,62 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
         )?
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<_, _>>()?;
-    let mut read =
-        tx.prepare("SELECT representations_json, details_json, id FROM items WHERE seq = ?1")?;
-    // Older versions journalled every clip captured here, and wrote `item_sync_state` for every clip
-    // that came from elsewhere. Imported clips have neither until they are starred, on either device.
-    // So it also takes an origin that a paired device goes by. A clip whose origin is this device's
-    // own old name came from elsewhere only if another with the same system spoke of it last.
-    let mut write = tx.prepare(
-        "UPDATE items SET recency = ?1, source_url = ?2, received = NOT is_local_only
-             AND NOT EXISTS (SELECT 1 FROM sync_ops o
-                 WHERE o.item_id = items.id AND (o.op_kind = 'insert_item' OR origin_device = ?4))
-             AND EXISTS (SELECT 1 FROM item_sync_state s WHERE s.item_id = items.id
-                 AND (origin_device <> ?4 OR s.last_hlc_device = ?4
-                     OR s.last_hlc_device LIKE substr(?4, length('local:') + 1) || ':%'))
-             AND EXISTS (SELECT 1 FROM sync_peers p
-                 WHERE origin_device IN ('local:mac', 'local:linux')
-                     OR substr(p.endpoint_id, 1, 16)
-                         = substr(origin_device, instr(origin_device, ':') + 1))
-         WHERE seq = ?3",
+    let private: Vec<String> = tx
+        .prepare("SELECT representations_json, details_json FROM items WHERE is_local_only")?
+        .query_map([], |r| {
+            Ok(format!("{} {}", lossy_text(r, 0)?, lossy_text(r, 1)?))
+        })?
+        .collect::<Result<_, _>>()?;
+    let private: HashSet<ContentHash> = private.iter().flat_map(|json| digests_in(json)).collect();
+    // Older versions journalled every clip captured here, and sent no clip but captured ones. One
+    // that was captured and is not in the journal therefore came from another device, and one that
+    // was not captured was imported here.
+    let mut read = tx.prepare(
+        "SELECT representations_json, details_json, id, content_hash, max(created_at_ms, 0),
+             NOT is_local_only AND NOT EXISTS (SELECT 1 FROM sync_ops o
+                 WHERE o.item_id = items.id AND o.op_kind = 'insert_item')
+         FROM items WHERE seq = ?1",
     )?;
+    let mut write =
+        tx.prepare("UPDATE items SET recency = ?1, source_url = ?2, received = ?3 WHERE seq = ?4")?;
+    let old_id = "(SELECT id FROM items WHERE seq = ?2)";
     let mut rename = [
-        tx.prepare("UPDATE OR IGNORE items SET id = ?1 WHERE id = ?2")?,
-        tx.prepare("UPDATE OR IGNORE item_sync_state SET item_id = ?1 WHERE item_id = ?2")?,
-        tx.prepare("UPDATE sync_ops SET item_id = ?1 WHERE item_id = ?2")?,
+        tx.prepare(&format!(
+            "UPDATE OR IGNORE item_sync_state SET item_id = ?1 WHERE item_id = {old_id}"
+        ))?,
+        tx.prepare(&format!(
+            "UPDATE sync_ops SET item_id = ?1 WHERE item_id = {old_id}"
+        ))?,
+        tx.prepare("UPDATE OR IGNORE items SET id = ?1 WHERE seq = ?2")?,
     ];
     let mut last = i64::MIN;
     for (seq, updated_at_ms) in rows {
-        let (reps_json, details_json, id) = read.query_row(params![seq], |r| {
-            Ok((lossy_text(r, 0)?, lossy_text(r, 1)?, lossy_text(r, 2)?))
+        let (reps_json, details_json, id, is_received) = read.query_row(params![seq], |r| {
+            let (id, content_hash) = (lossy_text(r, 2)?, lossy_text(r, 3)?);
+            let (created_at_ms, is_untold): (u64, bool) = (r.get(4)?, r.get(5)?);
+            let was_captured = content_hash
+                .parse()
+                .is_ok_and(|hash| capture_id(hash, created_at_ms).to_string() == id);
+            Ok((
+                lossy_text(r, 0)?,
+                lossy_text(r, 1)?,
+                id,
+                is_untold && was_captured,
+            ))
         })?;
         // A clip whose ID cannot be read is known by another from now on, so it can be deleted.
-        let readable_id = item_id_or_digest(&id).to_string();
+        let readable_id = id
+            .parse()
+            .unwrap_or_else(|_| item_id_or_digest(&format!("{seq} {id}")))
+            .to_string();
         if readable_id != id {
             for table in &mut rename {
-                table.execute(params![readable_id, id])?;
+                table.execute(params![readable_id, seq])?;
             }
         }
+        let is_here = |hash: ContentHash, role| {
+            blobs.has(hash, role) && !(is_received && private.contains(&hash))
+        };
         let reps: Result<Vec<RepresentationMeta>, _> = serde_json::from_str(&reps_json);
         let details: Result<ItemDetails, _> = serde_json::from_str(&details_json);
         // A row this build cannot read keeps its place, its text and every file it names.
@@ -246,7 +287,7 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
             .flat_map(|json| digests_in(json))
         {
             for role in [ROLE_BLOB, ROLE_THUMB] {
-                if blobs.has(digest, role) {
+                if is_here(digest, role) {
                     add_ref(tx, seq, digest, role)?;
                 }
             }
@@ -254,26 +295,30 @@ fn adopt_rows(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError>
         let (reps, details) = (reps.unwrap_or_default(), details.ok());
         let source_url = reps
             .iter()
-            .find(|rep| rep.uti == SOURCE_URL_UTI)
+            .find(|rep| rep.uti == SOURCE_URL_UTI && is_here(rep.blob_hash, ROLE_BLOB))
             .and_then(|rep| blobs.get_blob(rep.blob_hash).ok().flatten())
             .and_then(|bytes| source_url_from_bytes(&bytes));
         last = free_recency(tx, updated_at_ms.max(last.saturating_add(1)))?;
-        write.execute(params![last, source_url, seq, LEGACY_ORIGIN])?;
-        add_refs(tx, seq, &reps, details.as_ref(), |hash, role| {
-            blobs.has(hash, role)
-        })?;
+        write.execute(params![last, source_url, is_received, seq])?;
+        add_refs(tx, seq, &reps, details.as_ref(), is_here)?;
     }
     Ok(())
 }
 
-/// Forgets app icons that never came, so that the next device to have one can supply it.
-fn drop_missing_icons(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError> {
+/// Forgets app icons that never came, so that the next device to have one can supply it, and any that
+/// is a clip's preview. Older versions took another device's word for which file is an icon, and an
+/// icon outlives every clip.
+fn drop_unusable_icons(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError> {
     let icons: Vec<String> = tx
         .prepare("SELECT DISTINCT icon_hash FROM apps WHERE icon_hash IS NOT NULL")?
         .query_map([], |r| lossy_text(r, 0))?
         .collect::<Result<_, _>>()?;
     for icon in icons {
-        if !icon.parse().is_ok_and(|hash| blobs.has(hash, ROLE_THUMB)) {
+        let is_usable = match icon.parse::<ContentHash>() {
+            Ok(hash) => blobs.has(hash, ROLE_THUMB) && !is_a_preview(tx, hash)?,
+            Err(_) => false,
+        };
+        if !is_usable {
             tx.execute(
                 "UPDATE apps SET icon_hash = NULL WHERE icon_hash = ?1",
                 params![icon],
@@ -281,6 +326,14 @@ fn drop_missing_icons(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), Sto
         }
     }
     Ok(())
+}
+
+fn is_a_preview(conn: &Connection, hash: ContentHash) -> Result<bool, StoreError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM blob_refs WHERE hash = ?1 AND role = ?2)",
+        params![hash.0, ROLE_THUMB],
+        |r| r.get(0),
+    )?)
 }
 
 /// Finds the content digests in JSON of any shape, complete or not: 64 hex digits, or the array of 32
@@ -374,8 +427,9 @@ mod tests {
 
     use super::*;
     use crate::tests::{capture_local_only, erase};
+    use crate::transfer::LEGACY_ORIGIN;
     use crate::{ContentPart, PartialAccess, ShelfStore, StoreConfig, Unavailable};
-    use shelf_core::{FakeClock, ParsedQuery, classify_text, hash_bytes};
+    use shelf_core::{Clock, FakeClock, ParsedQuery, classify_text, hash_bytes};
     use shelf_protocol::{
         DeviceId, FileEntry, FileMeta, Hlc, ImageFormat, ImageMeta, ItemId, ItemPresence, SyncOp,
         SyncOpKind,
@@ -443,19 +497,19 @@ mod tests {
         id.parse().unwrap()
     }
 
-    fn pair(conn: &Connection) {
-        for device in [OTHER, TWIN] {
-            let key = device.split_once(':').unwrap().1;
-            conn.execute(
-                "INSERT INTO sync_peers (endpoint_id, name, addrs_json, created_at_ms)
-                 VALUES (?1, 'peer', '[]', 7)",
-                [key.repeat(4)],
-            )
+    /// Makes clip `seq` one that `origin` captured and sent, and about which `by` spoke last. As
+    /// [`insert_as_v4`] leaves them, clips are like imported ones.
+    fn received(conn: &Connection, seq: i64, origin: &str, by: &str) {
+        let sql = "SELECT content_hash, created_at_ms FROM items WHERE seq = ?1";
+        let (hash, at_ms): (String, u64) = conn
+            .query_row(sql, [seq], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap();
-        }
+        let id = capture_id(hash.parse().unwrap(), at_ms);
+        set(conn, seq, "id", &id.to_string());
+        heard_from(conn, seq, origin, by);
     }
 
-    /// Makes clip `seq` one from `origin`, about which `by` spoke last.
+    /// Makes clip `seq` one that says it is from `origin`, and about which `by` spoke last.
     fn heard_from(conn: &Connection, seq: i64, origin: &str, by: &str) {
         set(conn, seq, "origin_device", origin);
         conn.execute(
@@ -860,16 +914,18 @@ mod tests {
         let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
         build_v4(dirs[0].path(), 20);
         let conn = raw(dirs[0].path());
-        pair(&conn);
-        // Imported and then starred here, received, and received and then starred here.
-        heard_from(&conn, 10, LEGACY_ORIGIN, "mac");
-        star(&conn, 10);
-        heard_from(&conn, 12, OTHER, OTHER);
-        heard_from(&conn, 13, OTHER, "mac");
+        // Imported and then starred here, with the importer's own names for either system.
+        for (seq, origin) in [(10, LEGACY_ORIGIN), (11, OTHER_LEGACY)] {
+            heard_from(&conn, seq, origin, "mac");
+            star(&conn, seq);
+        }
+        // Received, and received and then starred here.
+        received(&conn, 12, OTHER, OTHER);
+        received(&conn, 13, OTHER_LEGACY, "mac");
         star(&conn, 13);
         // Received from a machine that went by the same name as this one.
-        heard_from(&conn, 14, LEGACY_ORIGIN, TWIN);
-        let ids = [10, 12, 13, 14].map(|seq| id_of(&conn, seq));
+        received(&conn, 14, LEGACY_ORIGIN, TWIN);
+        let ids = [10, 11, 12, 13, 14].map(|seq| id_of(&conn, seq));
         drop(conn);
 
         let mut store = open(dirs[0].path());
@@ -884,7 +940,7 @@ mod tests {
             .filter(|(_, op)| matches!(op.kind, SyncOpKind::InsertItem { .. }))
             .map(|(_, op)| op.item_id)
             .collect();
-        assert_eq!(announced, [ids[0]]);
+        assert_eq!(announced, ids[..2]);
         let config = StoreConfig::new(dirs[1].path().to_path_buf());
         let mut other = ShelfStore::open(&config, DeviceId::new("linux")).unwrap();
         other
@@ -915,6 +971,8 @@ mod tests {
         // it was imported here.
         let clips = [
             (LEGACY_ORIGIN, "mac", true, true),
+            // Imported under the importer's name for the other system.
+            (OTHER_LEGACY, "mac", true, true),
             // Imported with `--device-id`.
             ("from-paste", "mac", true, true),
             // Imported on both devices and starred on the other.
@@ -926,33 +984,30 @@ mod tests {
             (OTHER, "mac", true, false),
             (LEGACY_ORIGIN, TWIN, false, false),
         ];
-        for is_paired in [true, false] {
-            let dir = tempfile::tempdir().unwrap();
-            build_v4(dir.path(), 20);
-            let conn = raw(dir.path());
-            conn.execute("DELETE FROM sync_peers", []).unwrap();
-            if is_paired {
-                pair(&conn);
-            }
-            for (seq, (origin, by, is_starred, _)) in (10..).zip(clips) {
-                set(&conn, seq, "kind", "file");
-                set(&conn, seq, "details_json", &file);
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 20);
+        let conn = raw(dir.path());
+        for (seq, (origin, by, is_starred, is_ours)) in (10..).zip(clips) {
+            set(&conn, seq, "kind", "file");
+            set(&conn, seq, "details_json", &file);
+            if is_ours {
                 heard_from(&conn, seq, origin, by);
-                if is_starred {
-                    star(&conn, seq);
-                }
+            } else {
+                received(&conn, seq, origin, by);
             }
-            drop(conn);
+            if is_starred {
+                star(&conn, seq);
+            }
+        }
+        drop(conn);
 
-            let store = open(dir.path());
-            for (seq, (origin, by, _, is_ours)) in (10..).zip(clips) {
-                let item = store.get_item(id_of(&store.conn, seq)).unwrap().unwrap();
-                let is_here = store.item_presence(&item) == ItemPresence::Here;
-                // Nothing can have come from another device when there never was one.
-                assert_eq!(is_here, is_ours || !is_paired, "{origin} {by} {is_paired}");
-                let paths = store.local_file_paths(&item);
-                assert_eq!(paths == [Path::new(path)], is_here, "{origin} {by}");
-            }
+        let store = open(dir.path());
+        for (seq, (origin, by, _, is_ours)) in (10..).zip(clips) {
+            let item = store.get_item(id_of(&store.conn, seq)).unwrap().unwrap();
+            let is_here = store.item_presence(&item) == ItemPresence::Here;
+            assert_eq!(is_here, is_ours, "{origin} {by}");
+            let paths = store.local_file_paths(&item);
+            assert_eq!(paths == [Path::new(path)], is_ours, "{origin} {by}");
         }
     }
 
@@ -965,9 +1020,8 @@ mod tests {
         let secrets = ["one secret", "two secret", "three secret"];
         let hash = |i: usize| hash_bytes(secrets[i].as_bytes());
         let conn = raw(dir.path());
-        pair(&conn);
         set(&conn, 10, "representations_json", &text_rep(hash(0)));
-        heard_from(&conn, 10, OTHER, OTHER);
+        received(&conn, 10, OTHER, OTHER);
         // Captured here.
         set(&conn, 11, "representations_json", &text_rep(hash(1)));
         // Only partly readable.
@@ -1007,6 +1061,124 @@ mod tests {
             assert!(store.publish(ids[i], &partial.finish().unwrap()).unwrap());
             let item = store.get_item(ids[i]).unwrap().unwrap();
             assert_eq!(store.item_presence(&item), ItemPresence::Here);
+        }
+    }
+
+    /// The file is there because of a clip kept to this device. Another device named the same.
+    #[test]
+    fn a_received_clip_does_not_get_the_file_of_a_private_one() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 60);
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let conn = raw(dir.path());
+        // Clip 51 is a picture that was copied from a page. Clip 10 names all of its files, clip 11
+        // does so in a form this build cannot read, and an app's icon is said to be its preview.
+        for column in ["representations_json", "details_json"] {
+            let sql = format!(
+                "UPDATE items SET {column} = (SELECT {column} FROM items
+                WHERE seq = 51) WHERE seq IN (10, 11)"
+            );
+            conn.execute(&sql, []).unwrap();
+        }
+        let sql = "SELECT representations_json FROM items WHERE seq = 51";
+        let json: String = conn.query_row(sql, [], |r| r.get(0)).unwrap();
+        set(
+            &conn,
+            11,
+            "representations_json",
+            &json.replace("byte_size", "size"),
+        );
+        for seq in [10, 11] {
+            received(&conn, seq, OTHER, OTHER);
+        }
+        conn.execute("UPDATE items SET is_local_only = 1 WHERE seq = 51", [])
+            .unwrap();
+        let reps: Vec<RepresentationMeta> = serde_json::from_str(&json).unwrap();
+        let (content, page) = (reps[0].blob_hash, reps[1].blob_hash);
+        conn.execute("UPDATE apps SET icon_hash = ?1", [content.to_hex()])
+            .unwrap();
+        let [theirs, unread, private] = [10, 11, 51].map(|seq| id_of(&conn, seq));
+        drop(conn);
+
+        let mut store = open(dir.path());
+        for id in [theirs, unread] {
+            for hash in [content, page] {
+                let grant = store.grant(id, ContentPart::Blob(hash)).unwrap();
+                assert_eq!(grant, Err(Unavailable::Elsewhere));
+            }
+            assert!(!store.has_preview(id, content).unwrap());
+            let item = store.get_item(id).unwrap().unwrap();
+            assert_eq!(item.source_url, None);
+            assert_eq!(item.source_app.unwrap().icon_hash, None);
+        }
+        // It still has them itself, and they go when it does.
+        let item = store.get_item(private).unwrap().unwrap();
+        assert_eq!(store.item_presence(&item), ItemPresence::Here);
+        assert_eq!(item.source_url.as_deref(), Some("https://page/50"));
+        erase(&mut store, private, &FakeClock::new(1_766_586_000_000));
+        assert!(!store.blobs().has_blob(content) && !store.blobs().has_blob(page));
+        assert!(!blobs.thumb_path(content).exists());
+    }
+
+    /// SQLite stores text in a column of numbers, and bytes that are not text in one of text.
+    #[test]
+    fn no_damaged_value_keeps_the_rest_from_opening_syncing_or_being_erased() {
+        for (column, value) in [
+            ("updated_at_ms", "'x'"),
+            ("updated_at_ms", "1.5"),
+            ("updated_at_ms", "-5"),
+            ("updated_at_ms", "-9223372036854775808"),
+            ("created_at_ms", "'x'"),
+            ("created_at_ms", "-5"),
+            ("deleted_at_ms", "'x'"),
+            ("is_saved", "'x'"),
+            ("is_local_only", "'x'"),
+            ("representations_json", "x'ff'"),
+            ("content_hash", "x'ff'"),
+            ("title", "x'ff'"),
+            ("id", "x'ff'"),
+            ("id", "CAST(x'61ff62' AS TEXT)"),
+        ] {
+            let what = format!("{column} = {value}");
+            let dir = tempfile::tempdir().unwrap();
+            build_v4(dir.path(), 20);
+            let conn = raw(dir.path());
+            // Two such clips, one live and one deleted, and another deleted one.
+            conn.execute(
+                "UPDATE items SET deleted_at_ms = 5 WHERE seq IN (9, 12)",
+                [],
+            )
+            .unwrap();
+            for (seq, value) in [(8, value), (9, &value.replace("61ff62", "61fe62"))] {
+                let sql =
+                    format!("UPDATE OR IGNORE items SET {column} = {value} WHERE seq = {seq}");
+                conn.execute(&sql, []).unwrap();
+            }
+            drop(conn);
+
+            let mut store = open(dir.path());
+            let clock = FakeClock::new(1_766_586_000_000);
+            // Clip 6 was deleted already.
+            let live = if column == "deleted_at_ms" { 16 } else { 17 };
+            let listed = store.search(&ParsedQuery::default(), 100, 0).unwrap();
+            assert_eq!(listed.items.len(), live, "{what}");
+            let id = id_of(&store.conn, 8);
+            let starred = SyncOp {
+                op_id: ItemId::from_unix_ms(1, [1; 10]),
+                hlc: Hlc::new(clock.now_unix_ms(), 0, DeviceId::new(OTHER)),
+                item_id: id,
+                kind: SyncOpKind::SetSaved { is_saved: true },
+            };
+            store.apply_remote_sync_op(&starred, &clock).unwrap();
+            // What may have been private is taken to be.
+            let is_told = store.get_item(id).unwrap().unwrap().is_saved;
+            assert_eq!(is_told, column != "is_local_only", "{what}");
+            let report = store.erase_hidden_older_than(1_000, &clock).unwrap();
+            assert_eq!(
+                (report.erased, report.unfinished),
+                (20 - live as u64, None),
+                "{what}"
+            );
         }
     }
 

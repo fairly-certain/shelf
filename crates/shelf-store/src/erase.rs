@@ -18,7 +18,7 @@ use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
-use crate::db::{ShelfStore, append_sync_op, to_i64};
+use crate::db::{ShelfStore, append_sync_op, lossy_text, to_i64};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB, is_rewrite_ahead};
 
 /// How long emptying the write-ahead log waits for other connections to finish reading.
@@ -80,7 +80,7 @@ impl ShelfStore {
             .prepare_cached(
                 "SELECT id FROM items INDEXED BY idx_items_hidden WHERE deleted_at_ms <= ?1",
             )?
-            .query_map(params![to_i64(cutoff_ms)], |r| r.get(0))?
+            .query_map(params![to_i64(cutoff_ms)], |r| lossy_text(r, 0))?
             .collect::<Result<_, _>>()?;
         let ids: Vec<ItemId> = ids.iter().filter_map(|id| id.parse().ok()).collect();
         self.erase_items(&ids, clock)
