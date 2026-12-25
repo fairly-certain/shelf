@@ -17,6 +17,8 @@ const KEPT: usize = 1_000;
 pub(crate) enum Wait {
     /// Shelf being asked to open to the first frame with its pictures in it.
     Open,
+    /// Shelf being asked to open to the very first rendered frame (before pictures settle).
+    OpenFrame,
     /// Arrow key to the frame with the next clip lit.
     Step,
     /// Keystroke in the search box to the frame with its results.
@@ -27,8 +29,9 @@ pub(crate) enum Wait {
     Close,
 }
 
-const ALL: [(Wait, &str); 5] = [
+const ALL: [(Wait, &str); 6] = [
     (Wait::Open, "open"),
+    (Wait::OpenFrame, "open_frame"),
     (Wait::Step, "step"),
     (Wait::Search, "search"),
     (Wait::Paste, "paste"),
@@ -106,6 +109,8 @@ mod tests {
         let timings = Timings::default();
         assert_eq!(timings.news(), None);
         timings.start(Wait::Open);
+        timings.start(Wait::OpenFrame);
+        timings.end(Wait::OpenFrame);
         timings.end(Wait::Open);
         timings.end(Wait::Open);
         for _ in 0..KEPT + 5 {
@@ -120,12 +125,13 @@ mod tests {
         assert_eq!(
             [
                 times("open"),
+                times("open_frame"),
                 times("step"),
                 times("search"),
                 times("paste"),
                 times("close"),
             ],
-            [1, KEPT, 0, 0, 1]
+            [1, 1, KEPT, 0, 0, 1]
         );
         assert_eq!(timings.news(), None);
     }

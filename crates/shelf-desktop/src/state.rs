@@ -1,6 +1,6 @@
 //! What Shelf is showing and what each key, click, clip and answer does to it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
@@ -99,6 +99,8 @@ const KEYBOARD_ASKS: u8 = 6;
 /// How often, and how many times, to look whether the shortcut that closes the shelf has come up.
 const KEYS_HELD_MS: u64 = 20;
 const KEYS_HELD_CHECKS: u8 = 50;
+/// Safety cap when live key state confirms the shortcut key is still physically held (5 s).
+const KEYS_HELD_MAX_CHECKS: u8 = 250;
 
 /// A fetch that lands this soon after Return pastes by itself. After that the person has moved on.
 const PASTE_ON_ARRIVAL_MS: u64 = 500;
@@ -328,11 +330,52 @@ impl CardCache {
         self.order.clear();
     }
 
+    fn retain_ids(&mut self, keep: &HashSet<ItemId>) {
+        self.map.retain(|id, _| keep.contains(id));
+        self.map.shrink_to_fit();
+        self.order.retain(|id| keep.contains(id));
+        self.order.shrink_to_fit();
+    }
+
     fn clear_and_shrink(&mut self) {
         self.map.clear();
         self.map.shrink_to_fit();
         self.order.clear();
         self.order.shrink_to_fit();
+    }
+}
+
+/// Cached panel geometry so unchanged bounds skip redundant `handle.place()` calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PlacedPanel {
+    is_notice: bool,
+    view_mode: ViewMode,
+    x_bits: u32,
+    y_bits: u32,
+    w_bits: u32,
+    h_bits: u32,
+    scale_bits: u32,
+}
+
+impl PlacedPanel {
+    const fn new(
+        is_notice: bool,
+        view_mode: ViewMode,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        scale_factor: f32,
+    ) -> Self {
+        Self {
+            is_notice,
+            view_mode,
+            x_bits: x.to_bits(),
+            y_bits: y.to_bits(),
+            w_bits: w.to_bits(),
+            h_bits: h.to_bits(),
+            scale_bits: scale_factor.to_bits(),
+        }
     }
 }
 
@@ -836,6 +879,9 @@ pub(crate) struct ShelfState {
     /// The shortcut was pressed to close the shelf and has not come up yet. How many more times to
     /// look before closing all the same.
     closing: Option<u8>,
+    /// Extra polls allowed up to [`KEYS_HELD_MAX_CHECKS`] when live key state confirms the
+    /// shortcut key is still physically held down.
+    closing_extra: u8,
     /// Counts the times the shelf began to wait for the keyboard. Timers of older ones are ignored.
     keyboard_waits: u64,
     /// How many more times to ask for it.
@@ -862,7 +908,12 @@ pub(crate) struct ShelfState {
     /// the clean newest-first order for the next open (without disturbing cards while visible).
     order_changed: bool,
     /// Timestamp of the last `WorkerCommand::RefreshStatus` request (throttled to 30 s on open).
-    last_status_refresh_ms: Option<u64>,
+    last_status_refresh_ms: Cell<Option<u64>>,
+    /// Deferred `RefreshStatus` requested during `show_shelf()` and flushed after `Wait::Open`
+    /// settles so reopen `LoadCards`/`LoadPictures` never wait behind `reconcile_sync()`.
+    pending_status_refresh: Cell<bool>,
+    /// Last applied panel geometry for skipping redundant `handle.place()` calls.
+    last_placed: Cell<Option<PlacedPanel>>,
     /// Multi-slot speculative paste payload LRU cache (`<= 8` items, `<= 8 MiB`).
     prefetched: PrefetchCache,
     /// In-flight `WorkerCommand::PrefetchContent` requests to avoid duplicates.
@@ -980,6 +1031,7 @@ impl ShelfState {
             has_keyboard: false,
             commands: Commands::default(),
             closing: None,
+            closing_extra: 0,
             keyboard_waits: 0,
             keyboard_asks: 0,
             local_utc_offset_secs: 0,
@@ -992,7 +1044,9 @@ impl ShelfState {
             hold_settle_at_ms: None,
             dirty_while_hidden: false,
             order_changed: false,
-            last_status_refresh_ms: None,
+            last_status_refresh_ms: Cell::new(None),
+            pending_status_refresh: Cell::new(false),
+            last_placed: Cell::new(None),
             prefetched: PrefetchCache::default(),
             prefetch_in_flight: HashSet::new(),
             hidden_at_ms: None,
@@ -1057,6 +1111,7 @@ impl ShelfState {
 
     /// A monitor was added, removed, moved or scaled.
     pub(crate) fn on_displays_changed(&self) {
+        self.last_placed.set(None);
         self.place_panel();
     }
 
@@ -1217,6 +1272,7 @@ impl ShelfState {
             }
             WorkerEvent::SiteIcon { site, icon } => {
                 self.list.set_site_icon(&site, icon);
+                self.icons.clear_absent();
                 self.load_pictures();
                 self.is_open()
             }
@@ -1229,6 +1285,8 @@ impl ShelfState {
             }
             WorkerEvent::StoreMutated => {
                 self.clear_derived_caches();
+                self.thumbs.clear_absent();
+                self.icons.clear_absent();
                 if !self.is_open() {
                     if self.mem_index.is_some() {
                         self.start_search();
@@ -2946,6 +3004,7 @@ impl ShelfState {
         }
         if self.panel == Panel::Open && pressed_at_ms.is_some() && self.commands.is_letter_down() {
             self.closing = Some(KEYS_HELD_CHECKS);
+            self.closing_extra = KEYS_HELD_MAX_CHECKS - KEYS_HELD_CHECKS;
             self.start_timer(Timer::KeysHeld, KEYS_HELD_MS);
             return false;
         }
@@ -2958,7 +3017,23 @@ impl ShelfState {
             return false;
         };
         self.commands.see(self.desktop.key_moves());
-        if checks_left == 0 || !self.commands.is_letter_down() {
+        let letter_down = self.commands.is_letter_down();
+        let keycodes = self.commands.tracked_keycodes();
+        let physical_down = if keycodes.is_empty() {
+            None
+        } else {
+            self.desktop.is_any_keycode_down(keycodes)
+        };
+        if !letter_down || physical_down == Some(false) {
+            self.hide_shelf(tx);
+            return true;
+        }
+        if checks_left == 0 {
+            if physical_down == Some(true) && self.closing_extra > 0 {
+                self.closing_extra -= 1;
+                self.start_timer(Timer::KeysHeld, KEYS_HELD_MS);
+                return false;
+            }
             self.hide_shelf(tx);
             return true;
         }
@@ -3026,6 +3101,7 @@ impl ShelfState {
     /// keyboard watches and any needed search follow.
     fn show_shelf(&mut self, activation_token: Option<String>, tx: &mut Tx) {
         self.timings.start(Wait::Open);
+        self.timings.start(Wait::OpenFrame);
         self.idle_evict_at_ms = None;
         tx.cancel_wake(IDLE_EVICT_WAKE_KEY);
         self.cancel_hold_settle(tx);
@@ -3064,6 +3140,9 @@ impl ShelfState {
             self.say(next);
         }
 
+        // Watch raw keys before opening the window so X11 events are captured before focus lands.
+        let sees_keys = self.desktop.watch_keys(true);
+        self.commands.watch(sees_keys);
         self.place_panel();
         if let Some(ref handle) = self.app_handle {
             match activation_token.filter(|token| !token.is_empty()) {
@@ -3077,8 +3156,6 @@ impl ShelfState {
             .previous_app_pid
             .and_then(|pid| self.desktop.app_identity_for_pid(pid).map(|(_, name)| name));
         self.expect_keyboard();
-        let sees_keys = self.desktop.watch_keys(true);
-        self.commands.watch(sees_keys);
         // Zero-work open: skip redundant search when the list is already warm and clean.
         if self.shown.is_none() || self.dirty_while_hidden {
             self.start_search();
@@ -3096,10 +3173,10 @@ impl ShelfState {
         }
         let should_refresh_status = self
             .last_status_refresh_ms
+            .get()
             .is_none_or(|at| now_ms.saturating_sub(at) >= STATUS_REFRESH_INTERVAL_MS);
         if should_refresh_status {
-            self.last_status_refresh_ms = Some(now_ms);
-            self.send(WorkerCommand::RefreshStatus);
+            self.pending_status_refresh.set(true);
         }
     }
 
@@ -3115,8 +3192,10 @@ impl ShelfState {
         if was_open {
             self.timings.start(Wait::Close);
             self.timings.cancel(Wait::Open);
+            self.timings.cancel(Wait::OpenFrame);
             self.timings.cancel(Wait::Step);
         }
+        self.pending_status_refresh.set(false);
         if reason != CloseReason::Paste {
             self.timings.cancel(Wait::Paste);
         }
@@ -3137,6 +3216,7 @@ impl ShelfState {
         }
 
         self.closing = None;
+        self.closing_extra = 0;
         self.commands.see(self.desktop.key_moves());
         self.commands.watch(false);
         self.desktop.watch_keys(false);
@@ -3271,8 +3351,9 @@ impl ShelfState {
                 self.dirty_while_hidden = true;
             }
         }
-        // Keep pictures around the visible range warm (`0..FIRST_SCREEN` after a reset, or the
-        // preserved scroll window while inside the 60 s reopen grace) so reopening does not stall.
+        // Keep pictures and card metadata around the visible range warm (`0..FIRST_SCREEN` after
+        // a reset, or the preserved scroll window while inside the 60 s reopen grace) so reopening
+        // does not stall waiting on `LoadCards` or `LoadPictures`.
         let keep_start = self.on_screen.start.min(self.list.len());
         let keep_end = self
             .on_screen
@@ -3282,6 +3363,16 @@ impl ShelfState {
         let (thumbs, icons) = self.pictures_in(keep_start..keep_end);
         self.thumbs.keep_only(&thumbs);
         self.icons.keep_only(&icons);
+        let first_end = FIRST_SCREEN.min(self.list.len());
+        let slots = self.list.slots();
+        let mut keep_cards = HashSet::with_capacity(first_end + (keep_end - keep_start));
+        for slot in &slots[..first_end] {
+            keep_cards.insert(slot.id);
+        }
+        for slot in &slots[keep_start..keep_end] {
+            keep_cards.insert(slot.id);
+        }
+        self.card_cache.retain_ids(&keep_cards);
         self.preview_image = None;
         self.clear_and_shrink_derived_caches();
         self.reset_preview_payload();
@@ -3317,6 +3408,7 @@ impl ShelfState {
         if !self.is_open() {
             return;
         }
+        self.timings.end(Wait::OpenFrame);
         self.timings.end(Wait::Step);
         if !self.readings.awaiting {
             self.timings.end(Wait::Search);
@@ -3326,6 +3418,11 @@ impl ShelfState {
             && icons.iter().all(|hash| self.icons.is_settled(hash))
         {
             self.timings.end(Wait::Open);
+            if self.pending_status_refresh.replace(false) {
+                self.last_status_refresh_ms
+                    .set(Some(self.clock.now_unix_ms()));
+                self.send(WorkerCommand::RefreshStatus);
+            }
         }
     }
 
@@ -3335,20 +3432,53 @@ impl ShelfState {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn card_cache_contains(&self, id: ItemId) -> bool {
+        self.card_cache.map.contains_key(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn card_cache_len(&self) -> usize {
+        self.card_cache.map.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_status_refresh(&self) -> bool {
+        self.pending_status_refresh.get()
+    }
+
     /// Lets go of what is not needed. Invoked on hide and by Rune's rest, trim and memory-warning
     /// hooks. While hidden the first screen's pictures stay, unless memory is short.
     pub(crate) fn trim_memory(&mut self, urgent: bool) -> bool {
         if !self.is_open() {
             if urgent {
                 self.evict_idle_caches();
+                self.card_cache.clear_and_shrink();
                 return false;
             }
-            let first = FIRST_SCREEN.max(self.on_screen.len());
-            let (thumbs, icons) = self.pictures_in(0..first);
+            let past_reopen_grace = self.hidden_at_ms.is_some_and(|at| {
+                self.clock.now_unix_ms().saturating_sub(at) >= REOPEN_RESET_AFTER_MS
+            });
+            let (keep_start, keep_end) = if past_reopen_grace || self.scroll_reset_pending {
+                let end = FIRST_SCREEN.max(self.on_screen.len()).min(self.list.len());
+                (0, end)
+            } else {
+                let start = self.on_screen.start.min(self.list.len());
+                let end = self
+                    .on_screen
+                    .end
+                    .max(start.saturating_add(FIRST_SCREEN))
+                    .min(self.list.len());
+                (start, end)
+            };
+            let (thumbs, icons) = self.pictures_in(keep_start..keep_end);
             self.thumbs.keep_only(&thumbs);
             self.icons.keep_only(&icons);
+            return false;
         }
-        self.send(WorkerCommand::TrimMemory);
+        if urgent {
+            self.send(WorkerCommand::TrimMemory);
+        }
         false
     }
 
@@ -3436,7 +3566,6 @@ impl ShelfState {
     }
 
     fn clear_and_shrink_derived_caches(&mut self) {
-        self.card_cache.clear_and_shrink();
         self.preview_cache.clear_and_shrink();
         self.span_cache.borrow_mut().clear_and_shrink();
         self.card_render_cache.borrow_mut().clear_and_shrink();
@@ -3600,7 +3729,9 @@ impl ShelfState {
         self.settings_open = !self.settings_open;
         self.close_preview();
         if self.settings_open {
-            self.last_status_refresh_ms = Some(self.clock.now_unix_ms());
+            self.last_status_refresh_ms
+                .set(Some(self.clock.now_unix_ms()));
+            self.pending_status_refresh.set(false);
             self.send(WorkerCommand::RefreshStatus);
             tx.focus("open-at-login", false);
         } else {
@@ -3639,7 +3770,9 @@ impl ShelfState {
             return true;
         }
         if ev.key == Key::Escape {
-            self.step_back(tx);
+            if !tx.key_repeat() {
+                self.step_back(tx);
+            }
             return true;
         }
         if ev.is_command(',') {
@@ -3838,6 +3971,19 @@ impl ShelfState {
             };
             let width = NOTICE_WIDTH.min(bounds.width);
             let x = bounds.x + (bounds.width - width) * 0.5;
+            let next = PlacedPanel::new(
+                true,
+                self.view_mode,
+                x,
+                bounds.y,
+                width,
+                NOTICE_HEIGHT,
+                bounds.scale_factor,
+            );
+            if self.last_placed.get() == Some(next) {
+                return;
+            }
+            self.last_placed.set(Some(next));
             #[cfg(target_os = "linux")]
             shelf_platform::linux::dock(shelf_platform::ShelfBounds { x, width, ..bounds });
             handle.place(
@@ -3856,6 +4002,19 @@ impl ShelfState {
                 return;
             };
             let (x, y, width, height) = stack_placement_rect(work, self.last_caret_bounds);
+            let next = PlacedPanel::new(
+                false,
+                self.view_mode,
+                x,
+                y,
+                width,
+                height,
+                work.scale_factor,
+            );
+            if self.last_placed.get() == Some(next) {
+                return;
+            }
+            self.last_placed.set(Some(next));
             #[cfg(target_os = "linux")]
             shelf_platform::linux::dock(shelf_platform::ShelfBounds {
                 x,
@@ -3889,6 +4048,19 @@ impl ShelfState {
         let Some(bounds) = active_bounds(height) else {
             return;
         };
+        let next = PlacedPanel::new(
+            false,
+            self.view_mode,
+            bounds.x,
+            bounds.y,
+            bounds.width,
+            height,
+            bounds.scale_factor,
+        );
+        if self.last_placed.get() == Some(next) {
+            return;
+        }
+        self.last_placed.set(Some(next));
         #[cfg(target_os = "linux")]
         shelf_platform::linux::dock(bounds);
         handle.place(

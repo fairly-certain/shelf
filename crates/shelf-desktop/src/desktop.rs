@@ -107,6 +107,13 @@ impl Desktop {
             .map_or_else(Vec::new, |keys| keys.take_key_moves())
     }
 
+    /// Whether any of `keycodes` is currently physically held down, if the platform can tell.
+    pub(crate) fn is_any_keycode_down(&self, keycodes: &[u32]) -> Option<bool> {
+        self.key_watch
+            .as_ref()
+            .and_then(|keys| keys.is_any_keycode_down(keycodes))
+    }
+
     /// Asks for the keyboard as a taskbar would for a person who clicked Shelf in it.
     pub(crate) fn ask_for_keyboard(&self) {
         self.activate(i32::try_from(std::process::id()).unwrap_or(-1));

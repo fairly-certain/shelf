@@ -92,9 +92,9 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
         .on_focus(ShelfState::handle_focus_change)
         .on_rest(|s: &mut ShelfState, _tx| {
             s.save_timings();
-            let keep = s.trim_memory(false);
-            shelf_platform::memory::release_unused_heap();
-            keep
+            // Skip synchronous `malloc_zone_pressure_relief` on quick hides; `evict_idle_caches`
+            // reclaims heap and SQLite pages once hidden for 9 s.
+            s.trim_memory(false)
         })
         .on_frame_drawn(|rt| rt.state.on_drawn())
         .on_active_trim(|s: &mut ShelfState, _tx| {

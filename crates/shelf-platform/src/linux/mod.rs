@@ -9,6 +9,7 @@ pub mod inject;
 mod keys;
 mod marks;
 mod mime;
+mod portal;
 mod process;
 mod session;
 pub mod workspace;

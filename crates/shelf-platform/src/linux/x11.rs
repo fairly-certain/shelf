@@ -240,16 +240,29 @@ impl X11 {
     }
 
     /// Every key that went down or came up since the last call: when, which, and whether down.
+    ///
+    /// Strips X11 synthetic auto-repeat release+press pairs (same keycode and same server time).
     pub(crate) fn key_moves(&self) -> Vec<(u32, u32, bool)> {
         // With its answer comes everything the server has said up to now.
         self.conn.sync().ok();
-        std::iter::from_fn(|| self.conn.poll_for_event().ok()?)
+        let raw = std::iter::from_fn(|| self.conn.poll_for_event().ok()?)
             .filter_map(|event| match event {
                 Event::XinputRawKeyPress(key) => Some((key.time, key.detail, true)),
                 Event::XinputRawKeyRelease(key) => Some((key.time, key.detail, false)),
                 _ => None,
             })
-            .collect()
+            .collect();
+        filter_autorepeat_pairs(raw)
+    }
+
+    /// Whether any of `keycodes` is currently physically pressed according to the X11 server.
+    ///
+    /// Returns `None` while pinned `rune-x11` (rev `7455332`) does not expose X11 `QueryKeymap`
+    /// (opcode 44) and `shelf-platform` denies `unsafe_code`. Once `rune-x11` adds
+    /// `query_keymap`, plug the 32-byte reply into [`keymap_has_any_down`].
+    pub(crate) fn is_any_keycode_down(&self, keycodes: &[u32]) -> Option<bool> {
+        let _ = keycodes;
+        None
     }
 
     /// The primary monitor, or the first when none is marked.
@@ -263,5 +276,119 @@ impl X11 {
             .monitors;
         let primary = monitors.iter().position(|m| m.primary).unwrap_or(0);
         monitors.into_iter().nth(primary)
+    }
+}
+
+/// Strips synthetic X11 auto-repeat pairs: any `RawKeyRelease` followed later in the same batch
+/// at the exact same X11 server timestamp by a `RawKeyPress` for the same keycode (even when a
+/// modifier event interleaves at that timestamp).
+pub(super) fn filter_autorepeat_pairs(raw: Vec<(u32, u32, bool)>) -> Vec<(u32, u32, bool)> {
+    let mut drop_idx = vec![false; raw.len()];
+    for i in 0..raw.len() {
+        if drop_idx[i] {
+            continue;
+        }
+        let (t0, k0, d0) = raw[i];
+        if d0 {
+            continue;
+        }
+        for j in (i + 1)..raw.len() {
+            if drop_idx[j] {
+                continue;
+            }
+            let (t1, k1, d1) = raw[j];
+            if t1 == t0 && d1 && k1 == k0 {
+                drop_idx[i] = true;
+                drop_idx[j] = true;
+                break;
+            }
+        }
+    }
+    raw.into_iter()
+        .enumerate()
+        .filter_map(|(i, ev)| (!drop_idx[i]).then_some(ev))
+        .collect()
+}
+
+/// Tests whether any keycode in `keycodes` has its bit set in a 32-byte X11 `QueryKeymap` reply.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "ready for XcbConn::query_keymap once pinned rune-x11 exposes opcode 44"
+    )
+)]
+pub(super) fn keymap_has_any_down(keymap: &[u8; 32], keycodes: &[u32]) -> bool {
+    keycodes.iter().any(|&code| {
+        if code >= 256 {
+            return false;
+        }
+        let byte = (code / 8) as usize;
+        let bit = code % 8;
+        (keymap[byte] & (1u8 << bit)) != 0
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_synthetic_x11_autorepeat_release_press_pairs() {
+        let raw = vec![
+            (100, 56, true),
+            // Synthetic repeat pair for keycode 56 at timestamp 600.
+            (600, 56, false),
+            (600, 56, true),
+            // Real release followed by later press at a different timestamp.
+            (650, 56, false),
+            (720, 56, true),
+            // Release of key 56 and immediate press of key 38 at the same time: keep both.
+            (800, 56, false),
+            (800, 38, true),
+        ];
+        assert_eq!(
+            filter_autorepeat_pairs(raw),
+            vec![
+                (100, 56, true),
+                (650, 56, false),
+                (720, 56, true),
+                (800, 56, false),
+                (800, 38, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn filters_autorepeat_pair_with_interleaved_modifier_at_same_timestamp() {
+        let raw = vec![
+            (100, 56, true),
+            // Synthetic repeat pair for keycode 56 at timestamp 900 with modifier 37 interleaved.
+            (900, 56, false),
+            (900, 37, true),
+            (900, 56, true),
+            // Different timestamp must not be paired.
+            (950, 56, false),
+            (951, 56, true),
+        ];
+        assert_eq!(
+            filter_autorepeat_pairs(raw),
+            vec![
+                (100, 56, true),
+                (900, 37, true),
+                (950, 56, false),
+                (951, 56, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn keymap_bitmask_checks_exact_keycode_bit() {
+        let mut keymap = [0u8; 32];
+        // X11 keycode 56 = byte 7, bit 0.
+        keymap[7] = 1 << 0;
+        assert!(keymap_has_any_down(&keymap, &[56]));
+        assert!(keymap_has_any_down(&keymap, &[38, 56]));
+        assert!(!keymap_has_any_down(&keymap, &[55, 57, 256]));
     }
 }

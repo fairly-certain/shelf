@@ -7,6 +7,8 @@
 //!
 //! Where Shelf registers a shortcut itself, Rune passes on one press for both.
 
+use std::collections::HashSet;
+
 use shelf_platform::KeyMove;
 
 /// No second press comes this soon. A keyboard's own first repeat comes after 250 ms on Linux, and
@@ -34,6 +36,10 @@ pub(crate) struct Commands {
     letter_up_ms: Option<u64>,
     /// One went down since Shelf began to watch.
     letter_pressed: bool,
+    /// Non-modifier keycodes currently held down since Shelf began to watch.
+    down_keycodes: HashSet<u32>,
+    /// Non-modifier keycode(s) associated with the active shortcut hold, if observed.
+    tracked_keycodes: Vec<u32>,
 }
 
 impl Default for Commands {
@@ -46,6 +52,8 @@ impl Default for Commands {
             sees_keys: false,
             letter_up_ms: None,
             letter_pressed: false,
+            down_keycodes: HashSet::new(),
+            tracked_keycodes: Vec::new(),
         }
     }
 }
@@ -82,17 +90,40 @@ impl Commands {
         self.sees_keys = sees_keys;
         self.letter_pressed = false;
         self.letter_up_ms = None;
+        self.down_keycodes.clear();
+        self.tracked_keycodes.clear();
     }
 
     pub(crate) fn see(&mut self, moves: Vec<KeyMove>) {
-        for key in moves.iter().filter(|key| !key.is_modifier) {
+        for key in moves {
+            if key.is_modifier {
+                self.moves.push(key);
+                continue;
+            }
             if key.down {
+                // Ignore duplicate press events for a keycode already held down (e.g. X11 repeat).
+                if !self.down_keycodes.insert(key.keycode) {
+                    continue;
+                }
                 self.letter_pressed = true;
+                if !self.tracked_keycodes.contains(&key.keycode) {
+                    self.tracked_keycodes.push(key.keycode);
+                }
+                self.moves.push(key);
             } else {
-                self.letter_up_ms = Some(key.at_ms);
+                self.down_keycodes.remove(&key.keycode);
+                if self.down_keycodes.is_empty() {
+                    self.letter_up_ms = Some(key.at_ms);
+                    self.tracked_keycodes.retain(|&code| code != key.keycode);
+                }
+                self.moves.push(key);
             }
         }
-        self.moves.extend(moves);
+    }
+
+    /// Tracked non-modifier shortcut keycode(s) currently observed as pressed.
+    pub(crate) fn tracked_keycodes(&self) -> &[u32] {
+        &self.tracked_keycodes
     }
 
     /// Whether the letter of the last command's shortcut has not been seen to come up.
@@ -125,6 +156,7 @@ mod tests {
             commands.see(
                 seen.map(|up| KeyMove {
                     at_ms: 100_000 + up,
+                    keycode: 56,
                     down: false,
                     is_modifier: false,
                 })
@@ -174,6 +206,7 @@ mod tests {
         // The first press was over before Shelf had the keyboard. The second begins with Ctrl.
         commands.see(vec![KeyMove {
             at_ms: 1_480,
+            keycode: 37,
             down: true,
             is_modifier: true,
         }]);
@@ -206,5 +239,92 @@ mod tests {
             assert_ne!(heard, held);
             assert_eq!(count(&heard, &[]).len(), 1, "{heard:?}");
         }
+    }
+
+    #[test]
+    fn duplicate_press_is_ignored_and_only_tracked_keycode_releases_letter() {
+        let mut commands = Commands::default();
+        commands.watch(true);
+        // Shortcut key 'b' (X11 keycode 56) goes down at 1_000.
+        commands.see(vec![KeyMove {
+            at_ms: 1_000,
+            keycode: 56,
+            down: true,
+            is_modifier: false,
+        }]);
+        assert!(commands.is_new_press(1_000));
+        assert_eq!(commands.tracked_keycodes(), [56]);
+        // Duplicate repeat press on already-down keycode 56 is ignored.
+        commands.see(vec![KeyMove {
+            at_ms: 1_480,
+            keycode: 56,
+            down: true,
+            is_modifier: false,
+        }]);
+        assert!(
+            !commands.is_new_press(1_500),
+            "duplicate down on already-held keycode must not look like a new press"
+        );
+        assert!(commands.is_letter_down());
+
+        // Releasing an unrelated key (e.g. 'a' = 38) must not release the held shortcut key 56.
+        commands.see(vec![KeyMove {
+            at_ms: 1_520,
+            keycode: 38,
+            down: false,
+            is_modifier: false,
+        }]);
+        assert_eq!(commands.tracked_keycodes(), [56]);
+        assert!(commands.is_letter_down());
+
+        // Releasing the tracked shortcut key 56 clears it.
+        commands.see(vec![KeyMove {
+            at_ms: 1_540,
+            keycode: 56,
+            down: false,
+            is_modifier: false,
+        }]);
+        assert!(commands.tracked_keycodes().is_empty());
+        assert!(!commands.is_letter_down());
+    }
+
+    #[test]
+    fn pre_held_shortcut_release_clears_letter_down_after_other_key_tap() {
+        let mut commands = Commands::default();
+        commands.watch(true);
+        // Shortcut key 56 was already held before watch(true) started.
+        assert!(commands.is_new_press(1_000));
+        assert!(commands.is_letter_down());
+
+        // User briefly taps and releases another key (38) while 56 stays held.
+        commands.see(vec![
+            KeyMove {
+                at_ms: 1_050,
+                keycode: 38,
+                down: true,
+                is_modifier: false,
+            },
+            KeyMove {
+                at_ms: 1_080,
+                keycode: 38,
+                down: false,
+                is_modifier: false,
+            },
+        ]);
+        assert!(commands.tracked_keycodes().is_empty());
+
+        // A later repeat arrives past the 250 ms RUN_WITHIN_MS window of key 38's release.
+        assert!(commands.is_new_press(1_500));
+        assert!(commands.is_letter_down());
+
+        // Now the pre-held shortcut key 56 is released; it was never seen going down.
+        commands.see(vec![KeyMove {
+            at_ms: 1_520,
+            keycode: 56,
+            down: false,
+            is_modifier: false,
+        }]);
+        assert!(commands.tracked_keycodes().is_empty());
+        assert!(!commands.is_letter_down());
     }
 }

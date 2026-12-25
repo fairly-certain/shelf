@@ -4,10 +4,13 @@
 //! while reaching X11 windows only. There the answer is always "copied, press Ctrl+V" unless
 //! `ydotool` is installed. The way in is the RemoteDesktop portal, which asks the user once.
 
+use std::os::unix::fs::FileTypeExt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use rune_notify::{Identity, Notification};
 
+use crate::linux::portal;
 use crate::linux::process::{command_exists, run_status};
 use crate::linux::session::{is_gnome, is_wayland};
 use crate::{PasteInjectorBackend, PasteOutcome, PlatformError};
@@ -35,23 +38,52 @@ fn usable_tool(wayland: bool, gnome: bool, installed: impl Fn(&str) -> bool) -> 
     candidates.iter().copied().find(|(name, _)| installed(name))
 }
 
+fn ydotool_socket_candidates() -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(explicit) = std::env::var_os("YDOTOOL_SOCKET").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(explicit));
+    }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+        paths.push(PathBuf::from(runtime).join(".ydotool_socket"));
+    }
+    let uid = rustix::process::getuid().as_raw();
+    paths.push(PathBuf::from(format!("/run/user/{uid}/.ydotool_socket")));
+    paths.push(PathBuf::from("/tmp/.ydotool_socket"));
+    paths
+}
+
+fn ydotool_socket_exists(candidates: &[PathBuf]) -> bool {
+    candidates
+        .iter()
+        .any(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()))
+}
+
 fn detect_tool() -> Option<Tool> {
     let wayland = is_wayland();
     if !wayland && std::env::var_os("DISPLAY").is_none_or(|v| v.is_empty()) {
         return None;
     }
-    usable_tool(wayland, is_gnome(), command_exists)
+    let ydotool_ready = ydotool_socket_exists(&ydotool_socket_candidates());
+    usable_tool(wayland, is_gnome(), |name| {
+        command_exists(name) && (name != "ydotool" || ydotool_ready)
+    })
 }
 
 impl PasteInjectorBackend for LinuxPasteInjector {
     fn has_accessibility_permission(&self) -> bool {
-        detect_tool().is_some()
+        if detect_tool().is_some() {
+            return true;
+        }
+        is_wayland() && is_gnome() && portal::has_active_or_saved_session()
     }
 
     fn send_paste_shortcut(&self) -> Result<PasteOutcome, PlatformError> {
         let pasted =
             detect_tool().is_some_and(|(tool, args)| run_status(tool, args, INJECT_TIMEOUT));
         if pasted {
+            return Ok(PasteOutcome::Pasted);
+        }
+        if is_wayland() && is_gnome() && portal::send_ctrl_v() {
             return Ok(PasteOutcome::Pasted);
         }
         self.ask_to_paste();
@@ -84,5 +116,31 @@ mod tests {
         assert_eq!(usable_tool(true, true, x11_and_wlroots_tools), None);
         assert_eq!(usable_tool(true, false, x11_and_wlroots_tools), Some(WTYPE));
         assert_eq!(usable_tool(false, true, |_| true), Some(XDOTOOL));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture creates a regular file in a throwaway temp dir to prove it is rejected as a non-socket"
+    )]
+    fn ydotool_requires_live_unix_socket() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("shelf-ydotool-test-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&dir));
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+
+        let missing = dir.join("missing.sock");
+        assert!(!ydotool_socket_exists(std::slice::from_ref(&missing)));
+
+        let regular = dir.join("not-a-socket");
+        assert!(std::fs::write(&regular, b"stale").is_ok());
+        assert!(!ydotool_socket_exists(std::slice::from_ref(&regular)));
+
+        let sock = dir.join(".ydotool_socket");
+        let _listener = UnixListener::bind(&sock).expect("bind test unix socket");
+        assert!(ydotool_socket_exists(&[missing, regular, sock]));
+
+        drop(std::fs::remove_dir_all(&dir));
     }
 }

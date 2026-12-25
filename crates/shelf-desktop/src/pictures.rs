@@ -15,6 +15,9 @@ struct Held {
     shown_at: u64,
 }
 
+/// Maximum number of missing picture hashes remembered across hides.
+const MAX_ABSENT: usize = 512;
+
 /// A bounded set of decoded pictures. One instance holds thumbnails, another app icons.
 #[derive(Debug)]
 pub(crate) struct Pictures {
@@ -80,6 +83,9 @@ impl Pictures {
         match picture {
             Some((bytes, faint)) => self.insert(hash, cache.load(bytes), faint),
             None => {
+                if self.absent.len() >= MAX_ABSENT {
+                    self.absent.clear();
+                }
                 self.absent.insert(hash);
             }
         }
@@ -109,10 +115,21 @@ impl Pictures {
     }
 
     /// Lets go of everything except `keep`.
+    ///
+    /// Keeps known-absent hashes (bounded to [`MAX_ABSENT`]) so missing thumbnails/icons do not
+    /// trigger an async worker round-trip on every reopen.
     pub(crate) fn keep_only(&mut self, keep: &HashSet<ContentHash>) {
         self.held.retain(|hash, _| keep.contains(hash));
         self.held.shrink_to_fit();
         self.asked.clear();
+        if self.absent.len() > MAX_ABSENT / 2 {
+            self.absent.retain(|hash| keep.contains(hash));
+            self.absent.shrink_to_fit();
+        }
+    }
+
+    /// Forgets known-absent hashes after a store mutation where new pictures may have arrived.
+    pub(crate) fn clear_absent(&mut self) {
         self.absent.clear();
     }
 
@@ -148,5 +165,30 @@ mod tests {
             p.insert(*hash, px(&cache), Faint::default());
         }
         assert_eq!(p.len(), 5, "all five are on screen");
+    }
+
+    #[test]
+    fn absent_hashes_survive_keep_only_and_clear_on_mutation() {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let missing = hash_bytes(b"missing-thumb");
+        let keep_hash = hash_bytes(b"present-thumb");
+        let mut keep = HashSet::new();
+        keep.insert(keep_hash);
+
+        let mut p = Pictures::new(4);
+        assert_eq!(p.want([missing]), [missing]);
+        p.admit(&cache, missing, None);
+        assert!(p.is_settled(&missing));
+
+        p.keep_only(&keep);
+        assert!(p.is_settled(&missing), "absent hash survives keep_only");
+        assert!(
+            p.want([missing]).is_empty(),
+            "must not re-ask worker for known-absent picture after hide"
+        );
+
+        p.clear_absent();
+        assert!(!p.is_settled(&missing));
+        assert_eq!(p.want([missing]), [missing]);
     }
 }

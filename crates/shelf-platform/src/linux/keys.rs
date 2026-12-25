@@ -33,10 +33,18 @@ impl KeyWatchBackend for LinuxKeyWatch {
             .into_iter()
             .map(|(time, key, down)| KeyMove {
                 at_ms: now.saturating_sub(u64::from(server_now.wrapping_sub(time))),
+                keycode: key,
                 down,
                 is_modifier: MODIFIERS.contains(&key),
             })
             .collect()
+    }
+
+    fn is_any_keycode_down(&self, keycodes: &[u32]) -> Option<bool> {
+        if !std::env::var_os("WAYLAND_DISPLAY").is_none_or(|v| v.is_empty()) {
+            return None;
+        }
+        x11::with(|server| server.is_any_keycode_down(keycodes))
     }
 }
 

@@ -339,6 +339,8 @@ pub trait PasteInjectorBackend: Send {
 pub struct KeyMove {
     /// Milliseconds since the machine started.
     pub at_ms: u64,
+    /// Platform keycode (e.g. X11 keycode on Linux).
+    pub keycode: u32,
     pub down: bool,
     pub is_modifier: bool,
 }
@@ -350,6 +352,13 @@ pub trait KeyWatchBackend: Send {
 
     /// What moved since the last call.
     fn take_key_moves(&self) -> Vec<KeyMove>;
+
+    /// Returns `Some(true)` if any of `keycodes` is physically held down right now, `Some(false)`
+    /// if none are, or `None` when the backend cannot query live key state.
+    fn is_any_keycode_down(&self, keycodes: &[u32]) -> Option<bool> {
+        let _ = keycodes;
+        None
+    }
 }
 
 /// Active display bottom-docking geometry contract.

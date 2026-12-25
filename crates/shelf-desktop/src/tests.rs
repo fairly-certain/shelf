@@ -984,6 +984,7 @@ impl OnLinux {
     fn key(&self, down: bool, is_modifier: bool) {
         self.rig.desk.simulate_key(KeyMove {
             at_ms: self.now_ms,
+            keycode: if is_modifier { 37 } else { 56 },
             down,
             is_modifier,
         });
@@ -1710,8 +1711,8 @@ fn what_a_person_waited_for_is_saved_as_times_and_nothing_else() {
     let waited = times(&mut rig);
     let count = |waited: &serde_json::Value, name: &str| waited[name].as_array().unwrap().len();
     assert_eq!(
-        ["open", "step", "search", "paste"].map(|name| count(&waited, name)),
-        [1, 1, 1, 0]
+        ["open", "open_frame", "step", "search", "paste"].map(|name| count(&waited, name)),
+        [1, 1, 1, 1, 0]
     );
     assert!(!waited.to_string().contains("alpha"));
 }
@@ -2626,7 +2627,7 @@ fn timings_record_close_and_paste_alongside_open_step_and_search() {
     rig.rt.state.save_timings();
     rig.settle();
     let waited: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
-    for key in ["open", "step", "search", "paste", "close"] {
+    for key in ["open", "open_frame", "step", "search", "paste", "close"] {
         let len = waited[key]
             .as_array()
             .unwrap_or_else(|| panic!("missing timings key {key}: {waited}"))
@@ -3628,4 +3629,79 @@ fn reopen_preserves_scroll_within_60s_and_resets_to_newest_after_60s() {
         0.0,
         "trackpad scroll must reset to 0 after 60 s"
     );
+}
+
+#[test]
+fn idle_eviction_keeps_visible_card_cache_and_urgent_trim_clears_it() {
+    let mut other = Elsewhere::new();
+    let mut ids = Vec::new();
+    for i in 0..20usize {
+        ids.push(other.copy_text(&format!("card-{i:02} content for cache retention")));
+    }
+    let mut rig = other.open_shelf();
+    // Newest clip is index 0.
+    let newest = *ids.last().unwrap();
+    assert!(rig.rt.state.card_cache_contains(newest));
+    assert!(rig.rt.state.card_cache_len() > 0);
+
+    // Hide and trigger 9 s idle eviction: first-screen card metadata stays warm.
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
+    rig.rt.state.evict_idle_caches();
+    assert!(
+        rig.rt.state.card_cache_contains(newest),
+        "first-screen card_cache entry must survive 9 s idle eviction"
+    );
+
+    // Urgent memory pressure clears card_cache completely.
+    rig.rt.state.trim_memory(true);
+    assert_eq!(
+        rig.rt.state.card_cache_len(),
+        0,
+        "urgent trim_memory(true) must clear card_cache"
+    );
+}
+
+#[test]
+fn open_defers_status_refresh_until_first_settled_draw() {
+    let (other, _) = abc();
+    let mut rig = other.start();
+    assert!(!rig.rt.state.pending_status_refresh());
+
+    rig.toggle();
+    assert!(rig.rt.state.is_open());
+    assert!(
+        rig.rt.state.pending_status_refresh(),
+        "show_shelf must defer RefreshStatus until after Wait::Open settles"
+    );
+
+    rig.settle();
+    rig.rt.state.on_drawn();
+    assert!(
+        !rig.rt.state.pending_status_refresh(),
+        "on_drawn must flush deferred RefreshStatus once visible pictures settle"
+    );
+}
+
+#[test]
+fn repeated_escape_does_not_step_back_or_close() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Text(" ".to_owned()));
+    assert!(rig.rt.state.preview_open);
+
+    // Held Escape repeat must be ignored and leave preview and panel open.
+    rig.rt.repeat_key(Key::Escape.into());
+    rig.turn();
+    assert!(rig.rt.state.preview_open);
+    assert!(rig.rt.state.is_open());
+
+    // Real Escape press closes preview, and a repeat must not immediately close the panel.
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.preview_open);
+    assert!(rig.rt.state.is_open());
+
+    rig.rt.repeat_key(Key::Escape.into());
+    rig.turn();
+    assert!(rig.rt.state.is_open());
 }
