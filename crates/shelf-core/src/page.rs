@@ -224,7 +224,7 @@ fn text_directive(text: &str) -> Option<String> {
         .map(|block| block.split_whitespace().collect::<Vec<_>>())
         .filter(|words| !words.is_empty());
     let first = blocks.next()?;
-    let last = blocks.last();
+    let last = blocks.next_back();
     let escaped = |words: &[&str]| -> Option<String> {
         let run = words.join(" ");
         (run.len() <= MAX_RUN_BYTES).then(|| escape(&run))

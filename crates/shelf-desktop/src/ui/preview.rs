@@ -131,6 +131,7 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     let mut line = row()
         .key("preview-facts")
         .w_full()
+        .px(INSET)
         .gap(APART)
         .child(quiet(app).shrink().truncate());
     for fact in facts(&item.details) {
@@ -142,12 +143,7 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     let copied = words(item.copied.as_str(), look.detail(), p.tertiary);
     line = line.child(el().grow(1.0)).child(copied);
 
-    let mut known = col()
-        .w_full()
-        .px(INSET)
-        .pt(APART)
-        .pb(INSET - HAIRLINE)
-        .gap(SNUG);
+    let mut known = col().w_full().pt(APART).pb(INSET - HAIRLINE).gap(SNUG);
     if let Some(page) = &item.page {
         known = known.child(way_back(s, item.id, page, look));
     }
@@ -158,18 +154,20 @@ fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
 fn way_back(s: &ShelfState, id: ItemId, page: &CardPage, look: &Look) -> El {
     let p = look.p;
     let open = Action::OpenPage;
-    let mut button = word_button("open-page", open.title(), p.accent, look)
-        // The words line up with what is below them. The button's own room hangs past the edge.
-        .mr(-NEAR)
-        .on_press(move |st: &mut ShelfState| {
+    let mut button = word_button("open-page", open.title(), p.accent, look).on_press(
+        move |st: &mut ShelfState| {
             st.open_page(id);
-        });
+        },
+    );
     if let Some(keys) = open.keys() {
         button = button.description(keys.menu_display());
     }
     row()
         .key("preview-page")
         .w_full()
+        .pl(INSET)
+        // The words on the button line up with what is below them.
+        .pr(INSET - NEAR)
         .gap(NEAR)
         .center_y()
         .child(site_icon(s, page, PAGE_ICON, look))
@@ -177,7 +175,12 @@ fn way_back(s: &ShelfState, id: ItemId, page: &CardPage, look: &Look) -> El {
             row()
                 .grow(1.0)
                 .shrink()
-                .child(words(page.site.as_str(), look.site(), p.text))
+                // The path gives way first, down to nothing. Only then is the site cut.
+                .child(
+                    words(page.site.as_str(), look.site(), p.text)
+                        .max_w_frac(1.0)
+                        .truncate(),
+                )
                 .child(
                     words(page.path.as_str(), look.body(), p.tertiary)
                         .shrink()

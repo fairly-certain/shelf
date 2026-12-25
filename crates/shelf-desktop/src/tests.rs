@@ -955,6 +955,8 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                     .map(|i| (&i.key, &i.role, &i.detail))
                     .collect();
                 assert!(issues.is_empty(), "{case}: {issues:?}");
+                let too_wide = rt.overflow_warnings();
+                assert!(too_wide.is_empty(), "{case}: {too_wide:?}");
                 for e in rt.elements() {
                     assert!(!e.path.contains("#dup"), "{case}: {} twice", e.path);
                     if e.role != "button" && e.role != "switch" {
@@ -1584,6 +1586,24 @@ fn no_website_hears_from_shelf_once_that_is_switched_off() {
     );
     let kept: Option<bool> = rig.other.store.get_setting("show_site_icons").unwrap();
     assert_eq!(kept, Some(false));
+}
+
+#[test]
+fn switching_website_icons_off_drops_what_is_being_asked() {
+    let sites = Sites::open();
+    let mut other = Elsewhere::new();
+    other.net = sites.net.clone();
+    let mut rig = other.open_shelf();
+    let asked = ["silent.example/favicon.ico"];
+    copy_in_browser(&mut rig, "slow", "https://silent.example/");
+    rig.until("the site is asked", |_| sites.heard() == asked);
+    rig.rt.update(|s, tx| s.toggle_site_icons(tx));
+    rig.settle();
+    rig.rt.update(|s, tx| s.toggle_site_icons(tx));
+    rig.settle();
+    rig.pass(500);
+    // Were the first request still open, the site would not be asked a second time.
+    rig.until("it is asked afresh", |_| sites.heard() == asked);
 }
 
 #[test]

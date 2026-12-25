@@ -96,20 +96,24 @@ impl SiteIcons {
     }
 
     pub(crate) fn ask(&mut self, ask: Ask) {
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(|(asks, _)| asks.is_closed())
+        {
+            // It had nothing to do and left.
+            self.stop();
+        }
         let site = ask.page.site();
         let is_known_private = !ask.was_just_there && self.private.contains(site);
         if is_known_private || !self.asked.insert(site.to_owned()) {
             return;
         }
-        let ask = match &self.thread {
-            Some((asks, _)) => match asks.send(ask) {
-                Ok(()) => return,
-                // It had nothing to do and left.
-                Err(unsent) => unsent.0,
-            },
-            None => ask,
-        };
-        self.stop();
+        if let Some((asks, _)) = &self.thread {
+            // Should it leave this very moment, the next ask starts afresh.
+            drop(asks.send(ask));
+            return;
+        }
         let (asks, waiting) = mpsc::unbounded_channel();
         drop(asks.send(ask));
         match start(self.net.clone(), waiting, Arc::clone(&self.on_answer)) {
@@ -125,8 +129,10 @@ impl SiteIcons {
         }
     }
 
-    /// Drops whatever is being asked. Takes no longer than looking at one picture.
+    /// Drops whatever is being asked, so it can be asked again. Takes no longer than looking at one
+    /// picture.
     pub(crate) fn stop(&mut self) {
+        self.asked.clear();
         if let Some((asks, thread)) = self.thread.take() {
             drop(asks);
             drop(thread.join());
@@ -205,8 +211,11 @@ pub(crate) struct Net {
 pub(crate) enum Lookup {
     System,
     #[cfg(test)]
-    Fixed(Arc<dyn Fn(&str) -> Option<SocketAddr> + Send + Sync>),
+    Fixed(FixedNames),
 }
+
+#[cfg(test)]
+type FixedNames = Arc<dyn Fn(&str) -> Option<SocketAddr> + Send + Sync>;
 
 /// Who can reach an address.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,7 +495,9 @@ fn attributes(tag: &str) -> Vec<(String, String)> {
         let (value, after) = match value.as_bytes().first() {
             Some(quote @ (b'"' | b'\'')) => {
                 let quote = char::from(*quote);
-                value[1..].split_once(quote).unwrap_or((&value[1..], ""))
+                value[1..]
+                    .split_once(quote)
+                    .unwrap_or_else(|| (&value[1..], ""))
             }
             _ => value.split_at(value.find(char::is_whitespace).unwrap_or(value.len())),
         };
@@ -641,7 +652,7 @@ pub(crate) mod tests {
         drop(stream.write_all(head.as_bytes()).await);
         drop(stream.write_all(&body).await);
         if host == "endless.example" {
-            while stream.write_all(&[7; 64 * 1024]).await.is_ok() {}
+            while stream.write_all(&[7; 8 * 1024]).await.is_ok() {}
         }
         drop(stream.shutdown().await);
     }

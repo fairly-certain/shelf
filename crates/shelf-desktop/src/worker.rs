@@ -677,6 +677,9 @@ impl Worker {
             WorkerCommand::SiteAnswered { site, answer } => self.on_site_answer(site, answer),
             WorkerCommand::ShowSiteIcons(show) => {
                 self.show_site_icons = show;
+                if !show {
+                    self.site_icons.stop();
+                }
                 drop(self.store.set_setting(SETTING_SITE_ICONS, &show));
             }
             WorkerCommand::LoadPage { id } => {
