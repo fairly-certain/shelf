@@ -1,6 +1,6 @@
 //! A card's menu, drawn by Shelf where the system has no menu of its own (Linux, headless runs).
 
-use rune::{El, Tx, col, el, row};
+use rune::{El, ScrollSpec, Tx, col, el, row};
 
 use super::words;
 use crate::menu::{Action, CardMenu};
@@ -8,10 +8,6 @@ use crate::state::ShelfState;
 use crate::theme::{
     APART, BAR_HEIGHT, CONTROL_RADIUS, EDGE, HAIRLINE, Look, MENU_WIDTH, NEAR, SNUG,
 };
-
-pub(super) fn key_of(action: Action) -> String {
-    format!("menu/{}", action.title())
-}
 
 /// The menu over everything else. A press anywhere outside it closes it.
 pub(super) fn over(menu: &CardMenu, window: (f32, f32), look: &Look) -> Option<El> {
@@ -46,6 +42,8 @@ pub(super) fn over(menu: &CardMenu, window: (f32, f32), look: &Look) -> Option<E
         height += line;
         list = list.child(entry(action, menu.lit == Some(at), line, look));
     }
+    let height = height.min(window_height - SNUG - SNUG);
+    let list = list.max_h(height).scroll(ScrollSpec::default());
     let left = x.min(window_width - width - EDGE).max(EDGE);
     let top = y.min(window_height - height - SNUG).max(SNUG);
     Some(
@@ -60,7 +58,7 @@ fn entry(action: Action, lit: bool, height: f32, look: &Look) -> El {
     let p = look.p;
     let keys = action.keys().map(|k| k.menu_display());
     let mut line = row()
-        .key(key_of(action))
+        .key(action.key())
         .role("menuitem")
         .label(action.title())
         .focusable(true)

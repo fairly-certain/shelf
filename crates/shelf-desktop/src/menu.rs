@@ -62,13 +62,15 @@ impl Action {
         keys.parse().ok()
     }
 
-    /// Whether a line goes above this one: using a clip, going back to where it came from, keeping
-    /// it, and losing it are apart.
+    /// Names its entry in the menu Shelf draws.
+    pub(crate) fn key(self) -> String {
+        format!("menu/{}", self.title())
+    }
+
+    /// Whether a line goes above this one: pasting a clip, taking it elsewhere, keeping it, and
+    /// losing it are apart.
     pub(crate) const fn starts_group(self) -> bool {
-        matches!(
-            self,
-            Self::Copy | Self::OpenPage | Self::Star | Self::Unstar | Self::Delete
-        )
+        matches!(self, Self::Copy | Self::Star | Self::Unstar | Self::Delete)
     }
 }
 

@@ -1037,7 +1037,14 @@ impl ShelfState {
                     tx.resolve_popup_menu(Some(action.title()));
                 }
             }
-            _ => self.close_menu(tx),
+            _ => {
+                self.close_menu(tx);
+                return true;
+            }
+        }
+        // Large text can make the menu taller than the window.
+        if let Some(action) = menu.lit_action() {
+            tx.scroll_into_view_in("card-menu", action.key());
         }
         true
     }

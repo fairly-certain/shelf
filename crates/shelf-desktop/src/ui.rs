@@ -190,7 +190,7 @@ fn bar(s: &ShelfState, look: &Look) -> El {
         .on_input_change(ShelfState::search_if_edited);
     let menu_entry = s.menu.as_ref().and_then(CardMenu::lit_action);
     if let Some(action) = menu_entry {
-        input = input.active_descendant(menu::key_of(action));
+        input = input.active_descendant(action.key());
     } else if let Some(id) = s.list.selected() {
         input = input.active_descendant(id.to_string());
     }
