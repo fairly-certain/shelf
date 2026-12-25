@@ -103,11 +103,14 @@ class Home:
         out = process.communicate(timeout=60)[0]
         return process.returncode, out
 
-    def apps(self) -> list[int]:
-        """The apps that run from this folder."""
+    def running(self, folder: Path) -> list[int]:
+        """The programs that run from `folder`."""
         lines = subprocess.check_output(["ps", "-axo", "pid=,comm="], text=True).splitlines()
         found = (line.split(None, 1) for line in lines)
-        return [int(pid) for pid, path in found if path.startswith(f"{self.app}/")]
+        return [int(pid) for pid, path in found if path.startswith(f"{folder}/")]
+
+    def apps(self) -> list[int]:
+        return self.running(self.app)
 
     def wait_for_apps(self, count: int) -> list[int]:
         deadline = time.monotonic() + 5
@@ -207,7 +210,7 @@ def main() -> int:
                 print(f"FAILED  {test.__name__}: {err!r}")
                 traceback.print_tb(err.__traceback__)
             finally:
-                for pid in home.apps():
+                for pid in home.running(home.root):
                     os.kill(pid, signal.SIGKILL)
     return min(failed, 1)
 
