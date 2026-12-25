@@ -238,6 +238,10 @@ fn read_commands_use_socket_fast_path_without_opening_sqlite() {
                     message: "not found".to_owned(),
                     code: 3,
                 },
+                SocketQuery::Put { .. } | SocketQuery::Copy { .. } => SocketReply::Err {
+                    message: "unexpected".to_owned(),
+                    code: 1,
+                },
             },
         )
         .unwrap();
@@ -247,6 +251,98 @@ fn read_commands_use_socket_fast_path_without_opening_sqlite() {
     assert_eq!(sh.json(&["search", "fast", "--json"])["count"], 1);
     assert_eq!(sh.run(&["search", "empty"]).status.code(), Some(3));
     assert!(!store_dir.join("history.sqlite").exists());
+}
+
+#[test]
+fn put_uses_socket_fast_path_without_opening_sqlite_and_falls_back_when_large() {
+    use shelf_cli::ipc::{IpcListener, MAX_SOCKET_PUT_RAW_BYTES, SocketQuery, SocketReply};
+    use shelf_cli::ops::{ItemSummary, PutResult};
+    use shelf_protocol::ContentKind;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let sh = Shell::new();
+    let store_dir = sh.0.path().join("store");
+    let socket_puts = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&socket_puts);
+    let fake_id = "01950000-0000-7000-8000-0000000000aa".to_owned();
+    let fake_id_srv = fake_id.clone();
+
+    let _ipc = IpcListener::bind(&store_dir)
+        .unwrap()
+        .spawn_with_queries(
+            |_| {},
+            move |query| match query {
+                SocketQuery::Put { title, .. } => {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    let result = PutResult {
+                        item: ItemSummary {
+                            id: fake_id_srv.clone(),
+                            short_id: "019500000000".to_owned(),
+                            kind: ContentKind::Text,
+                            created_at_ms: 1_766_586_000_000,
+                            updated_at_ms: 1_766_586_000_000,
+                            title,
+                            preview_text: "via socket".to_owned(),
+                            source_app: Some("Agent · cli".to_owned()),
+                            source_bundle_id: Some("agent.cli".to_owned()),
+                            site: None,
+                            source_url: None,
+                            is_saved: false,
+                            details: serde_json::json!({}),
+                            representations: Vec::new(),
+                        },
+                        deduplicated: false,
+                        first_source_app: None,
+                        copied_to_clipboard: false,
+                        copy_error: None,
+                        listener_notified: true,
+                    };
+                    SocketReply::Ok {
+                        payload_json: serde_json::to_string(&result).unwrap(),
+                    }
+                }
+                _ => SocketReply::Err {
+                    message: "unexpected".to_owned(),
+                    code: 1,
+                },
+            },
+        )
+        .unwrap();
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(process): runs the binary without --fake-platform to exercise socket put"
+    )]
+    let run_real = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_shelf"))
+            .env_remove("SHELF_AGENT")
+            .env("SHELF_DATA_DIR", &store_dir)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap()
+    };
+
+    // Small put goes over shelf.sock without creating history.sqlite.
+    let small = run_real(&["put", "via socket"]);
+    assert!(small.status.success(), "{}", stderr(&small));
+    assert_eq!(String::from_utf8(small.stdout).unwrap().trim(), fake_id);
+    assert_eq!(socket_puts.load(Ordering::SeqCst), 1);
+    assert!(!store_dir.join("history.sqlite").exists());
+
+    // Large file (> 256 KiB) skips the socket and falls back to SQLite.
+    let big = sh.file("big.txt", &vec![b'a'; MAX_SOCKET_PUT_RAW_BYTES + 1]);
+    let big_out = run_real(&["put", "--file", arg(&big)]);
+    assert!(big_out.status.success(), "{}", stderr(&big_out));
+    assert_eq!(socket_puts.load(Ordering::SeqCst), 1);
+    assert!(store_dir.join("history.sqlite").exists());
+    let stored_id = String::from_utf8(big_out.stdout).unwrap();
+    assert_ne!(stored_id.trim(), fake_id);
 }
 
 #[test]

@@ -163,7 +163,7 @@ pub struct Offer {
 
 /// Result of `put`. `item` carries the title and source of *this* put, even when the content was
 /// already on the shelf under others.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PutResult {
     pub item: ItemSummary,
     pub deduplicated: bool,
@@ -1071,13 +1071,16 @@ pub fn tidy(store: &mut ShelfStore, data_dir: &Path, clock: &dyn Clock) {
 }
 
 /// The hex digits of an ID or the start of one, or `None` if `given` is something else.
-fn id_digits(given: &str) -> Option<String> {
+#[must_use]
+pub fn id_digits(given: &str) -> Option<String> {
     let digits = given.trim().replace('-', "").to_ascii_lowercase();
     (digits.len() >= MIN_ID_DIGITS && digits.bytes().all(|b| b.is_ascii_hexdigit()))
         .then_some(digits)
 }
 
-fn is_latest(target: &str) -> bool {
+/// Returns `true` when `target` names the newest clip (`latest`, case-insensitive).
+#[must_use]
+pub fn is_latest(target: &str) -> bool {
     target.trim().eq_ignore_ascii_case("latest")
 }
 

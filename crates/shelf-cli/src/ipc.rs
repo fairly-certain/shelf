@@ -27,7 +27,13 @@ use tokio::time::{sleep, timeout};
 /// Default socket filename inside Shelf's data directory.
 pub const SOCKET_FILENAME: &str = "shelf.sock";
 /// Maximum bytes accepted per single IPC connection (bounds memory against malformed peers).
-const MAX_IPC_CONNECTION_BYTES: u64 = 64 * 1024;
+const MAX_IPC_CONNECTION_BYTES: u64 = 512 * 1024;
+/// Maximum total raw representation bytes eligible for `put` over `shelf.sock`.
+pub const MAX_SOCKET_PUT_RAW_BYTES: usize = 256 * 1024;
+/// Maximum total raw representation bytes eligible for `copy` over `shelf.sock`.
+pub const MAX_SOCKET_COPY_RAW_BYTES: usize = 256 * 1024;
+/// Sentinel error code telling the CLI to fall back seamlessly to SQLite without failing or auditing.
+pub const SOCKET_ERR_FALLBACK_TOO_LARGE: u8 = 250;
 /// Maximum bytes read from a single [`SocketReply`] line (comfortably fits 200 clip summaries).
 const MAX_IPC_REPLY_BYTES: u64 = 4 * 1024 * 1024;
 /// The listener's answer to an event it has taken.
@@ -42,6 +48,8 @@ const ANSWER_WAIT: Duration = Duration::from_secs(2);
 /// Tight read/write timeout for read-only [`query_listener`] calls so the CLI falls back to
 /// opening SQLite immediately when the app is busy or predates query RPC.
 const QUERY_WAIT: Duration = Duration::from_millis(150);
+/// Client timeout for mutating [`SocketQuery::Put`] and [`SocketQuery::Copy`] RPC calls.
+pub const MUTATE_WAIT: Duration = Duration::from_millis(500);
 /// Events held for a callback that is still busy with an earlier one. When it is full, senders
 /// wait.
 const MAX_WAITING_EVENTS: usize = 256;
@@ -80,7 +88,41 @@ pub enum ShelfNotifyEvent {
     },
 }
 
-/// Read-only query sent over `shelf.sock` to bypass opening SQLite when `Shelf.app` is warm.
+/// Base64-encoded clipboard representation exchanged over `shelf.sock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketRep {
+    pub uti: String,
+    pub bytes_b64: String,
+}
+
+impl SocketRep {
+    /// Encodes raw bytes into a [`SocketRep`].
+    #[must_use]
+    pub fn from_raw(uti: String, bytes: &[u8]) -> Self {
+        use base64::Engine;
+        Self {
+            uti,
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(bytes),
+        }
+    }
+
+    /// Decodes this [`SocketRep`] back into `(uti, raw_bytes)`.
+    pub fn into_raw(self) -> Result<(String, Vec<u8>), base64::DecodeError> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(self.bytes_b64)?;
+        Ok((self.uti, bytes))
+    }
+}
+
+/// Multi-item clipboard payload returned by [`SocketQuery::Copy`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SocketCopyPayload {
+    pub item_id: String,
+    pub plain_only: bool,
+    pub items: Vec<Vec<SocketRep>>,
+}
+
+/// RPC query sent over `shelf.sock` to bypass opening SQLite when `Shelf.app` is warm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "query", rename_all = "snake_case")]
 pub enum SocketQuery {
@@ -104,6 +146,30 @@ pub enum SocketQuery {
         id: ItemId,
         agent: Option<String>,
     },
+    Put {
+        reps: Vec<SocketRep>,
+        title: Option<String>,
+        save: bool,
+        copy: bool,
+        agent: Option<String>,
+    },
+    Copy {
+        target: String,
+        plain_only: bool,
+        agent: Option<String>,
+        max_bytes: usize,
+    },
+}
+
+/// Outcome of sending a [`SocketQuery`] over `shelf.sock`.
+///
+/// Distinguishes [`Self::Unavailable`] (safe to fall back to SQLite) from [`Self::TimedOut`]
+/// (request was already written to a query-capable listener, so mutating callers must not retry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SocketCallOutcome {
+    Reply(SocketReply),
+    Unavailable,
+    TimedOut,
 }
 
 /// Reply returned over `shelf.sock` after a [`QUERY_REPLY`] (`b'='`) prefix byte.
@@ -125,34 +191,72 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
     data_dir.join(SOCKET_FILENAME)
 }
 
+/// Sends a [`SocketQuery`] to `<data_dir>/shelf.sock` with `wait` as the socket read/write timeout.
+///
+/// Returns [`SocketCallOutcome::Unavailable`] when no listener is running, the request exceeds
+/// [`MAX_IPC_CONNECTION_BYTES`], connecting or writing fails, the peer predates query RPC (EOF),
+/// or the reply is malformed. Returns [`SocketCallOutcome::TimedOut`] only after the full query
+/// was written and waiting for the reply timed out.
+#[must_use]
+pub fn query_listener_with_timeout(
+    data_dir: &Path,
+    query: &SocketQuery,
+    wait: Duration,
+) -> SocketCallOutcome {
+    let path = socket_path(data_dir);
+    if !path.exists() {
+        return SocketCallOutcome::Unavailable;
+    }
+    let Ok(mut line) = serde_json::to_string(query) else {
+        return SocketCallOutcome::Unavailable;
+    };
+    line.push('\n');
+    if (line.len() as u64) > MAX_IPC_CONNECTION_BYTES {
+        return SocketCallOutcome::Unavailable;
+    }
+    let Ok(mut stream) = UnixStream::connect(&path) else {
+        return SocketCallOutcome::Unavailable;
+    };
+    if stream.set_write_timeout(Some(wait)).is_err() || stream.set_read_timeout(Some(wait)).is_err()
+    {
+        return SocketCallOutcome::Unavailable;
+    }
+    if stream.write_all(line.as_bytes()).is_err() || stream.shutdown(Shutdown::Write).is_err() {
+        return SocketCallOutcome::Unavailable;
+    }
+    let mut prefix = [0u8; 1];
+    if let Err(err) = stream.read_exact(&mut prefix) {
+        return if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) {
+            SocketCallOutcome::TimedOut
+        } else {
+            SocketCallOutcome::Unavailable
+        };
+    }
+    if prefix[0] != QUERY_REPLY {
+        return SocketCallOutcome::Unavailable;
+    }
+    let mut reader = BufReader::new(stream.take(MAX_IPC_REPLY_BYTES));
+    let mut reply_line = String::new();
+    match reader.read_line(&mut reply_line) {
+        Ok(n) if n > 0 && reply_line.ends_with('\n') => {}
+        Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+            return SocketCallOutcome::TimedOut;
+        }
+        _ => return SocketCallOutcome::Unavailable,
+    }
+    serde_json::from_str::<SocketReply>(reply_line.trim())
+        .map_or(SocketCallOutcome::Unavailable, SocketCallOutcome::Reply)
+}
+
 /// Sends a read-only [`SocketQuery`] to `<data_dir>/shelf.sock` with a tight [`QUERY_WAIT`]
 /// timeout. Returns `None` if no listener is running, the peer predates query RPC, or the request
 /// times out.
 #[must_use]
 pub fn query_listener(data_dir: &Path, query: &SocketQuery) -> Option<SocketReply> {
-    let path = socket_path(data_dir);
-    if !path.exists() {
-        return None;
+    match query_listener_with_timeout(data_dir, query, QUERY_WAIT) {
+        SocketCallOutcome::Reply(reply) => Some(reply),
+        SocketCallOutcome::Unavailable | SocketCallOutcome::TimedOut => None,
     }
-    let mut stream = UnixStream::connect(&path).ok()?;
-    stream.set_write_timeout(Some(QUERY_WAIT)).ok()?;
-    stream.set_read_timeout(Some(QUERY_WAIT)).ok()?;
-    let mut line = serde_json::to_string(query).ok()?;
-    line.push('\n');
-    stream.write_all(line.as_bytes()).ok()?;
-    stream.shutdown(Shutdown::Write).ok()?;
-    let mut prefix = [0u8; 1];
-    stream.read_exact(&mut prefix).ok()?;
-    if prefix[0] != QUERY_REPLY {
-        return None;
-    }
-    let mut reader = BufReader::new(stream.take(MAX_IPC_REPLY_BYTES));
-    let mut reply_line = String::new();
-    let n = reader.read_line(&mut reply_line).ok()?;
-    if n == 0 || !reply_line.ends_with('\n') {
-        return None;
-    }
-    serde_json::from_str::<SocketReply>(reply_line.trim()).ok()
 }
 
 /// Sends an event to the listener at `<data_dir>/shelf.sock`, if one is running, and waits at most
@@ -657,6 +761,14 @@ mod tests {
                         message: format!("missing {id} for {agent:?}"),
                         code: 3,
                     },
+                    SocketQuery::Put { .. } => SocketReply::Err {
+                        message: "unused".to_owned(),
+                        code: 1,
+                    },
+                    SocketQuery::Copy { .. } => SocketReply::Err {
+                        message: "unused".to_owned(),
+                        code: 1,
+                    },
                 },
             )
             .unwrap();
@@ -829,5 +941,164 @@ mod tests {
             None
         );
         responder.join().unwrap();
+    }
+
+    #[test]
+    fn socket_rep_and_put_copy_round_trip_within_512_kib_limit() {
+        let raw = vec![0xABu8; 256 * 1024];
+        let rep = SocketRep::from_raw("public.data".to_owned(), &raw);
+        let (uti, decoded) = rep.clone().into_raw().unwrap();
+        assert_eq!(uti, "public.data");
+        assert_eq!(decoded, raw);
+
+        let dir = tempfile::tempdir().unwrap();
+        let _thread =
+            IpcListener::bind(dir.path())
+                .unwrap()
+                .spawn_with_queries(
+                    |_| {},
+                    |query| {
+                        match query {
+                    SocketQuery::Put { reps, title, save, copy, agent } => SocketReply::Ok {
+                        payload_json: serde_json::json!({
+                            "count": reps.len(),
+                            "bytes": reps.into_iter().next().unwrap().into_raw().unwrap().1.len(),
+                            "title": title,
+                            "save": save,
+                            "copy": copy,
+                            "agent": agent,
+                        })
+                        .to_string(),
+                    },
+                    SocketQuery::Copy { target, plain_only, agent, max_bytes } => {
+                        let payload = SocketCopyPayload {
+                            item_id: target,
+                            plain_only,
+                            items: vec![vec![SocketRep::from_raw(
+                                "public.utf8-plain-text".to_owned(),
+                                format!("{agent:?}:{max_bytes}").as_bytes(),
+                            )]],
+                        };
+                        SocketReply::Ok {
+                            payload_json: serde_json::to_string(&payload).unwrap(),
+                        }
+                    }
+                    _ => SocketReply::Err {
+                        message: "unexpected".to_owned(),
+                        code: 1,
+                    },
+                }
+                    },
+                )
+                .unwrap();
+
+        let put_outcome = query_listener_with_timeout(
+            dir.path(),
+            &SocketQuery::Put {
+                reps: vec![rep],
+                title: Some("big".to_owned()),
+                save: true,
+                copy: false,
+                agent: Some("tester".to_owned()),
+            },
+            MUTATE_WAIT,
+        );
+        let SocketCallOutcome::Reply(SocketReply::Ok { payload_json }) = put_outcome else {
+            panic!("expected Reply(Ok), got {put_outcome:?}");
+        };
+        let v: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(v["bytes"], 256 * 1024);
+        assert_eq!(v["title"], "big");
+        assert_eq!(v["save"], true);
+        assert_eq!(v["copy"], false);
+        assert_eq!(v["agent"], "tester");
+
+        let copy_outcome = query_listener_with_timeout(
+            dir.path(),
+            &SocketQuery::Copy {
+                target: "latest".to_owned(),
+                plain_only: true,
+                agent: Some("tester".to_owned()),
+                max_bytes: MAX_SOCKET_COPY_RAW_BYTES,
+            },
+            MUTATE_WAIT,
+        );
+        let SocketCallOutcome::Reply(SocketReply::Ok { payload_json }) = copy_outcome else {
+            panic!("expected Reply(Ok), got {copy_outcome:?}");
+        };
+        let payload: SocketCopyPayload = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload.item_id, "latest");
+        assert!(payload.plain_only);
+        assert_eq!(payload.items.len(), 1);
+    }
+
+    #[test]
+    fn query_listener_with_timeout_distinguishes_unavailable_from_timed_out() {
+        let missing_dir = tempfile::tempdir().unwrap();
+        assert_eq!(
+            query_listener_with_timeout(
+                missing_dir.path(),
+                &SocketQuery::Latest {
+                    kind: None,
+                    agent: None,
+                },
+                Duration::from_millis(50),
+            ),
+            SocketCallOutcome::Unavailable
+        );
+
+        // Event-only listener closes without answering -> Unavailable (safe fallback).
+        let ev_dir = tempfile::tempdir().unwrap();
+        let ev_thread = IpcListener::bind(ev_dir.path())
+            .unwrap()
+            .spawn(|_| {})
+            .unwrap();
+        assert_eq!(
+            query_listener_with_timeout(
+                ev_dir.path(),
+                &SocketQuery::Latest {
+                    kind: None,
+                    agent: None,
+                },
+                Duration::from_millis(100),
+            ),
+            SocketCallOutcome::Unavailable
+        );
+        drop(ev_thread);
+
+        // Active query-capable listener that stalls past wait -> TimedOut (must not retry writes).
+        let slow_dir = tempfile::tempdir().unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let slow_thread = IpcListener::bind(slow_dir.path())
+            .unwrap()
+            .spawn_with_queries(
+                |_| {},
+                move |_| {
+                    assert!(held.recv().is_err());
+                    SocketReply::Ok {
+                        payload_json: "{}".to_owned(),
+                    }
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            query_listener_with_timeout(
+                slow_dir.path(),
+                &SocketQuery::Put {
+                    reps: vec![SocketRep::from_raw(
+                        "public.utf8-plain-text".to_owned(),
+                        b"hi",
+                    )],
+                    title: None,
+                    save: false,
+                    copy: false,
+                    agent: None,
+                },
+                Duration::from_millis(80),
+            ),
+            SocketCallOutcome::TimedOut
+        );
+        drop(release);
+        drop(slow_thread);
     }
 }
