@@ -46,7 +46,7 @@ pub(crate) fn begin_capture(conn: &Connection) -> Result<Transaction<'_>, StoreE
 
 pub(crate) fn is_rewrite_ahead(conn: &Connection) -> Result<bool, StoreError> {
     Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pending_erase WHERE kind = 'vacuum')",
+        "SELECT EXISTS(SELECT 1 FROM pending_erase WHERE kind IN ('vacuum', 'index'))",
         [],
         |r| r.get(0),
     )?)
@@ -135,7 +135,9 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
              erased_at_ms INTEGER NOT NULL
          ) WITHOUT ROWID;
 
-         -- Cleaning up after an erase that has been promised but not finished.
+         -- Cleaning up after an erase that has been promised but not finished: the clip's files,
+         -- old copies of it in the log ('pages'), and what takes a rewrite of the search index
+         -- ('index') or of the whole file ('vacuum').
          CREATE TABLE pending_erase (
              kind   TEXT NOT NULL,
              target TEXT NOT NULL,
