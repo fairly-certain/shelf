@@ -43,4 +43,10 @@
 
 ## What's Next
 
-Executing Phase 1 (Wave 1) in parallel with Helium subagents.
+Phases 1–4 are complete, verified across all 41 scenes (738 drawings, 0 polish failures), and ready for cross-machine verification and install on macOS and Linux.
+
+Follow-ups once used daily:
+- Measure real open, search, step, and paste timings (`shelf status --timings`) and hidden `vmmap`/`footprint` after an hour of use.
+- Attribute the remaining `Malloc Small` slabs via `MallocStackLogging=lite` if hidden footprint sits above 35 MB.
+- Wire full-display vertical caret placement for Stack mode in `shelf-platform` (`DisplayGeometryBackend`) so Stack anchors directly beneath the text caret line on macOS.
+

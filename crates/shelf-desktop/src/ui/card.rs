@@ -99,20 +99,22 @@ pub(super) fn build_card(s: &ShelfState, at: usize, slot: &Slot, width: f32, loo
         .w_full()
         .h_full()
         .clip_rounded(CARD_RADIUS)
-        .a11y_hidden();
+        .a11y_hidden()
+        .child(content(s, slot, item, place, &look))
+        .child(origin(s, item, width, &age, away, number, &look));
     if chosen {
         let glow = match &item.details {
             ItemDetails::Colour(c) => swatch_wash(c, CARD_GLOW_ALPHA),
             _ => p.selected_wash,
         };
-        inner = inner.child(el().w_full().h(CARD_GLOW_HEIGHT).fill(glow));
+        inner = inner.child(
+            el().h(CARD_GLOW_HEIGHT)
+                .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .fill(glow),
+        );
     }
     // Clipped one level in, because the ring is drawn outside the card.
-    frame.child(
-        inner
-            .child(content(s, slot, item, place, &look))
-            .child(origin(s, item, width, &age, away, number, &look)),
-    )
+    frame.child(inner)
 }
 
 /// Where a clip came from and when, or where its content is if that is not here.
@@ -312,7 +314,15 @@ fn reading(lines: Vec<El>) -> El {
         .scroll_edge_fade(TEXT_FADE)
         // Turning the wheel over a card moves the strip.
         .wheel_passes_below()
-        .child(col().w_full().px(INSET).pt(INSET).gap(NEAR).children(lines))
+        .child(
+            col()
+                .w_full()
+                .px(INSET)
+                .pt(INSET)
+                .pb(INSET)
+                .gap(NEAR)
+                .children(lines),
+        )
 }
 
 pub(super) fn swatch(colour: &ColourMeta, look: &Look) -> El {
