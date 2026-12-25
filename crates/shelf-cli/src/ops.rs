@@ -19,8 +19,8 @@ use shelf_protocol::{
 };
 use shelf_store::{
     IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SOURCE_URL_UTI,
-    ShelfStore, StoreError, StoreStats, Unfinished, ingest::decode_text, ingest_clipboard_items,
-    ingest_clipboard_items_with_provenance,
+    SearchCursor, ShelfStore, StoreError, StoreStats, Unfinished, ingest::decode_text,
+    ingest_clipboard_items, ingest_clipboard_items_with_provenance,
 };
 
 use crate::content::{
@@ -33,7 +33,15 @@ use crate::ipc::{ShelfNotifyEvent, notify_listener};
 /// Digits shown for a clip. An ID starts with its creation time in milliseconds, which is exactly
 /// these twelve, so a short ID printed now stays unique unless a clip is made in the same
 /// millisecond. Fewer digits would clash with the next clip a minute later.
-const SHORT_ID_DIGITS: usize = 12;
+pub const SHORT_ID_DIGITS: usize = 12;
+/// Default inline text budget for `get` before spilling to `<data-dir>/exports/`.
+pub const DEFAULT_GET_INLINE_BYTES: usize = 8 * 1024;
+/// Maximum head preview bytes sent inline when a clip spills to `<data-dir>/exports/`.
+pub const SPILL_PREVIEW_BYTES: usize = 512;
+/// Settings key storing bounded MCP idempotency keys (`Vec<(key, item_id, at_ms)>`).
+const SETTING_IDEMPOTENCY_KEYS: &str = "mcp_idempotency_keys";
+/// Maximum recent idempotency keys retained in `settings`.
+const MAX_IDEMPOTENCY_KEYS: usize = 200;
 /// How long a clip deleted outside the app can still be brought back.
 pub const UNDO_TIME_MS: u64 = 10 * 60_000;
 /// Fewest digits accepted, so a stray word or number is not taken for a clip.
@@ -124,11 +132,21 @@ pub struct RepSummary {
     pub byte_size: u64,
 }
 
-/// Result of `list` and `search`.
+/// Result of `list` and `search` (shared with `shelf-desktop` socket RPC).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListResult {
     pub count: usize,
     pub items: Vec<ItemSummary>,
+}
+
+/// Keyset-paginated result of `find` and `shelf_find`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagedListResult {
+    pub count: usize,
+    pub items: Vec<ItemSummary>,
+    pub has_more: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// One format of a clip with its exact bytes.
@@ -149,10 +167,26 @@ pub struct GetResult {
     pub byte_size: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
-    /// `text` is only the beginning. All of it is at `path`.
+    /// `text` is only the beginning or a slice. Full bytes are at `path` when spilled.
     pub truncated: bool,
+    /// `true` when content exceeded `max_bytes` or was binary/image and was written to `path`.
+    pub spilled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_range: Option<(usize, usize)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actor: Option<ActorMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ClipProvenance>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub staleness_verdict: Option<StalenessVerdict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// What to add with [`ShelfOps::put`].
@@ -166,6 +200,29 @@ pub struct Offer {
     pub in_reply_to: Option<ItemId>,
     pub explicit_agent: bool,
     pub is_mcp: bool,
+    pub idempotency_key: Option<String>,
+}
+
+/// Result of `shelf trigger`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TriggerResult {
+    pub seq: i64,
+    pub event_id: String,
+    pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    pub listener_notified: bool,
+}
+
+/// Result of `shelf undo-copy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UndoCopyResult {
+    pub restored: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored_item_id: Option<String>,
+    pub change_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Result of `put`. `item` carries the title and source of *this* put, even when the content was
@@ -470,6 +527,35 @@ impl ShelfOps<'_> {
         })
     }
 
+    /// Keyset-paginated search under [`AgentPolicy`] returning an opaque `next_cursor`.
+    pub fn search_paged(
+        &mut self,
+        query: &ParsedQuery,
+        limit: usize,
+        cursor: Option<SearchCursor>,
+        audit_action: AgentAction,
+    ) -> Result<PagedListResult, CmdError> {
+        let policy = self.reading_policy()?;
+        let page = self
+            .store
+            .search_for_agent_after(query, &policy, limit, cursor)?;
+        let found = format!("{} results", page.items.len());
+        self.record(audit_action, None, Some(&found));
+        let items = page
+            .items
+            .iter()
+            .map(|item| self.summary(item))
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_more = page.next.is_some();
+        let next_cursor = page.next.map(|c| c.encode());
+        Ok(PagedListResult {
+            count: items.len(),
+            items,
+            has_more,
+            next_cursor,
+        })
+    }
+
     /// Describes a clip without reading its content.
     pub fn describe(&mut self, target: &str) -> Result<ItemSummary, CmdError> {
         let policy = self.reading_policy()?;
@@ -521,13 +607,31 @@ impl ShelfOps<'_> {
         })
     }
 
-    /// Reads a clip for an agent: text inline up to the policy limit, anything else (and the whole
-    /// of longer text) as a file in Shelf's `exports/` folder.
+    /// Reads a clip for an agent: text inline up to `max_bytes` (default 8 KiB); binary/image or
+    /// oversized text spills to `<data-dir>/exports/` with only a short head preview inline
+    /// (`<= 512 B`) so callers never flood their context window.
     pub fn get(&mut self, target: &str, wanted: Option<&str>) -> Result<GetResult, CmdError> {
+        self.get_with_options(target, wanted, None, None, None)
+    }
+
+    /// Reads a clip with optional line slicing (`offset`, `limit`) and inline byte ceiling
+    /// (`max_bytes`, default [`DEFAULT_GET_INLINE_BYTES`]).
+    pub fn get_with_options(
+        &mut self,
+        target: &str,
+        wanted: Option<&str>,
+        line_offset: Option<usize>,
+        line_limit: Option<usize>,
+        max_bytes: Option<usize>,
+    ) -> Result<GetResult, CmdError> {
         let mut content = self.read(target, wanted)?;
-        let limit = self.store.load_agent_policy()?.max_inline_bytes;
+        let policy_limit = self.store.load_agent_policy()?.max_inline_bytes;
+        let inline_limit = max_bytes
+            .unwrap_or(DEFAULT_GET_INLINE_BYTES)
+            .min(policy_limit)
+            .clamp(256, 65_536);
+
         if wanted.is_none() && matches!(content.item.details, ItemDetails::File(_)) {
-            // One line per copied file. A single format holds only one of them.
             if self.store.item_presence(&content.item) != ItemPresence::Here {
                 return Err(not_here(&content.item));
             }
@@ -535,10 +639,47 @@ impl ShelfOps<'_> {
             (content.uti, content.mime) = plain_text();
             content.bytes = one_per_line(&paths).into_bytes();
         }
-        let text = is_textual(&content.mime).then(|| decode_text(&content.uti, &content.bytes));
-        let truncated = text.as_ref().is_some_and(|t| t.len() > limit);
-        let path = if truncated || text.is_none() {
+
+        let full_text =
+            is_textual(&content.mime).then(|| decode_text(&content.uti, &content.bytes));
+        let (actor, provenance) = self
+            .store
+            .item_provenance(content.item.id)
+            .unwrap_or((None, None));
+        let staleness_verdict = provenance
+            .as_ref()
+            .and_then(|p| p.source_ref.as_ref())
+            .map(|sref| crate::provenance::verify_source_ref(sref, None));
+        let warnings = crate::provenance::scan_secret_warnings(
+            full_text.as_deref(),
+            content.item.source_url.as_deref(),
+        );
+
+        let slicing = line_offset.is_some() || line_limit.is_some();
+        let (total_lines, line_range, selected_text) = match &full_text {
+            Some(text) => {
+                let lines: Vec<&str> = text.split_inclusive('\n').collect();
+                let total = lines.len();
+                if slicing {
+                    let start = line_offset.unwrap_or(0).min(total);
+                    let end = line_limit
+                        .map_or(total, |n| start.saturating_add(n))
+                        .min(total);
+                    let slice = lines[start..end].concat();
+                    (Some(total), Some((start, end)), Some(slice))
+                } else {
+                    (Some(total), None, Some(text.clone()))
+                }
+            }
+            None => (None, None, None),
+        };
+
+        let needs_spill = selected_text
+            .as_ref()
+            .is_none_or(|t| t.len() > inline_limit);
+        let (path, sha256, inline_text, truncated, spilled) = if needs_spill {
             let id = content.item.id;
+            let digest = crate::provenance::sha256_hex(&content.bytes);
             let exported = self.store.while_kept(id, || {
                 files::export(
                     &self.data_dir,
@@ -548,18 +689,37 @@ impl ShelfOps<'_> {
                     self.clock.now_unix_ms(),
                 )
             })?;
-            Some(exported.ok_or_else(|| not_found(format!("clip {id} was just deleted")))??)
+            let path =
+                exported.ok_or_else(|| not_found(format!("clip {id} was just deleted")))??;
+            // CRITICAL P0 FIX: never send multi-KiB text inline alongside a spill file.
+            let preview = selected_text
+                .as_deref()
+                .map(|t| truncate_utf8(t, SPILL_PREVIEW_BYTES));
+            (Some(path), Some(digest), preview, true, true)
         } else {
-            None
+            let partial_slice = match (total_lines, line_range) {
+                (Some(total), Some((start, end))) => start > 0 || end < total,
+                _ => false,
+            };
+            (None, None, selected_text, partial_slice, false)
         };
+
         Ok(GetResult {
             item: self.full_summary(&content.item)?,
             byte_size: content.bytes.len(),
             uti: content.uti,
             mime: content.mime,
-            text: text.map(|t| truncate_utf8(&t, limit)),
+            text: inline_text,
             truncated,
+            spilled,
             path,
+            sha256,
+            total_lines,
+            line_range,
+            actor,
+            provenance,
+            staleness_verdict,
+            warnings,
         })
     }
 
@@ -577,6 +737,27 @@ impl ShelfOps<'_> {
             return Err(denied(
                 "agents may not write the clipboard (Shelf settings)",
             ));
+        }
+        let idem_key = offer
+            .idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned);
+        if let Some(ref key) = idem_key {
+            if key.len() > 128 {
+                return Err(invalid("idempotency_key must be 128 characters or fewer"));
+            }
+            if let Some(existing) = self.lookup_idempotency_key(key, &policy)? {
+                return Ok(PutResult {
+                    item: self.summary(&existing)?,
+                    deduplicated: true,
+                    first_source_app: None,
+                    copied_to_clipboard: false,
+                    copy_error: None,
+                    listener_notified: false,
+                });
+            }
         }
 
         let provenance = agent_source_app(&self.agent_name);
@@ -646,6 +827,17 @@ impl ShelfOps<'_> {
             None
         };
         let copied = offer.copy && copy_error.is_none();
+        if let Some(ref key) = idem_key {
+            self.store_idempotency_key(key, item.id);
+        }
+        drop(self.store.record_event(&shelf_protocol::ClipEvent {
+            at_ms: self.clock.now_unix_ms(),
+            item_id: Some(item.id),
+            kind: ClipEventKind::Copied,
+            app_bundle_id: Some(source.bundle_id.clone()),
+            app_name: Some(source.name.clone()),
+            detail: Some("put".to_owned()),
+        }));
         self.record(
             AgentAction::Put,
             Some(item.id),
@@ -681,6 +873,12 @@ impl ShelfOps<'_> {
     /// Promotes an existing clip onto the live OS clipboard, keeping its pasteboard items apart
     /// and marking it so the watcher does not capture it again.
     pub fn copy(&mut self, target: &str, plain_only: bool) -> Result<CopyResult, CmdError> {
+        self.copy_as(target, plain_only.then_some("plain"))
+    }
+
+    /// Promotes an existing clip onto the live clipboard as `plain`, `html`, `raw`, or all
+    /// captured formats (`None`). Rejects `latest` and records a before-image for `undo-copy`.
+    pub fn copy_as(&mut self, target: &str, mode: Option<&str>) -> Result<CopyResult, CmdError> {
         self.check_client_allowed()?;
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_read || !policy.allow_live_clipboard_write {
@@ -688,15 +886,106 @@ impl ShelfOps<'_> {
                 "agents may not write the clipboard (Shelf settings)",
             ));
         }
+        if is_latest(target) {
+            return Err(invalid(
+                "copy rejects 'latest'; pass an explicit clip ID from shelf find/list or put",
+            ));
+        }
         let item = self.resolve_item(target, &policy)?;
-
-        let items = self.for_clipboard(&item, plain_only)?;
+        let plain_only = matches!(mode, Some("plain"));
+        let items = match mode {
+            None | Some("plain") => self.for_clipboard(&item, plain_only)?,
+            Some("html") => {
+                let rep = select_representation(&item, Some("public.html")).ok_or_else(|| {
+                    not_found(format!("clip {} has no text/html representation", item.id))
+                })?;
+                let bytes = self
+                    .store
+                    .content(item.id, rep.blob_hash)?
+                    .ok_or_else(|| not_here(&item))?;
+                vec![vec![ClipboardRepresentation {
+                    uti: rep.uti.clone(),
+                    bytes,
+                }]]
+            }
+            Some("raw") => {
+                let rep = select_representation(&item, None).ok_or_else(|| {
+                    not_found(format!("clip {} has no stored representations", item.id))
+                })?;
+                let bytes = self
+                    .store
+                    .content(item.id, rep.blob_hash)?
+                    .ok_or_else(|| not_here(&item))?;
+                vec![vec![ClipboardRepresentation {
+                    uti: rep.uti.clone(),
+                    bytes,
+                }]]
+            }
+            Some(other) => {
+                return Err(invalid(format!(
+                    "unsupported copy format '{other}'; use plain, html, or raw"
+                )));
+            }
+        };
+        // Fail closed when the current clipboard snapshot cannot be inspected: never persist a
+        // potentially concealed, transient, or unrelated before-image.
+        let (before_sensitive, live_first_hash) = match self.clipboard.read_snapshot() {
+            Ok(snap) => {
+                let sensitive = snap.is_concealed
+                    || snap.all_utis().iter().any(|u| {
+                        shelf_platform::is_concealed_uti(u)
+                            || matches!(
+                                *u,
+                                "org.nspasteboard.TransientType"
+                                    | "org.nspasteboard.AutoGeneratedType"
+                            )
+                    });
+                let first_hash = snap
+                    .items
+                    .first()
+                    .and_then(|reps| reps.first())
+                    .filter(|r| !r.bytes.is_empty())
+                    .map(|r| shelf_core::hash_bytes(&r.bytes));
+                (sensitive, first_hash)
+            }
+            Err(_) => (true, None),
+        };
+        let before_item_id = if before_sensitive {
+            None
+        } else {
+            self.store
+                .search_for_agent(&ParsedQuery::default(), &policy, 1, 0)?
+                .items
+                .into_iter()
+                .next()
+                .filter(|prev| {
+                    prev.id != item.id
+                        && live_first_hash
+                            .is_some_and(|h| prev.representations.iter().any(|r| r.blob_hash == h))
+                })
+                .map(|prev| prev.id)
+        };
         let representations_written = items.iter().map(Vec::len).sum();
         let change_count = self.clipboard.write_items(&items, true)?;
+        let os_gen = u64::try_from(change_count.max(0)).unwrap_or(0);
+        let mut fence = crate::events_cmd::WriteFence::load_persisted(self.store)
+            .unwrap_or_else(|_| crate::events_cmd::WriteFence::new());
+        fence.record_write(item.id, os_gen, format!("copy-{}", item.id));
+        drop(fence.persist_latest(self.store));
+        if let Some(before_id) = before_item_id {
+            drop(crate::events_cmd::record_before_image_for_copy(
+                self.store,
+                before_id,
+                item.id,
+                os_gen,
+                before_sensitive,
+                self.clock,
+            ));
+        }
         self.record(
             AgentAction::CopyToClipboard,
             Some(item.id),
-            Some(if plain_only { "plain" } else { "rich" }),
+            Some(mode.unwrap_or("rich")),
         );
         let _ = notify_listener(
             &self.data_dir,
@@ -711,12 +1000,91 @@ impl ShelfOps<'_> {
         })
     }
 
-    /// Sets or clears the saved mark on an item.
+    /// Restores the clip present before the last `shelf copy` only if the OS clipboard generation
+    /// still matches our write and policy permits reading/writing it.
+    pub fn undo_copy(&mut self) -> Result<UndoCopyResult, CmdError> {
+        self.check_client_allowed()?;
+        let policy = self.store.load_agent_policy()?;
+        if !policy.allow_read || !policy.allow_live_clipboard_write {
+            return Err(denied(
+                "agents may not write the clipboard (Shelf settings)",
+            ));
+        }
+        let mut fence = crate::events_cmd::WriteFence::load_persisted(self.store)
+            .unwrap_or_else(|_| crate::events_cmd::WriteFence::new());
+        let out = crate::events_cmd::run_undo_copy_with_policy(
+            self.store,
+            self.clipboard,
+            Some(&mut fence),
+            Some(&policy),
+            self.clock,
+        )?;
+        if out.restored {
+            drop(fence.persist_latest(self.store));
+        }
+        let change_count = out
+            .os_generation
+            .and_then(|g| i64::try_from(g).ok())
+            .or_else(|| self.clipboard.change_count().ok())
+            .unwrap_or(0);
+        Ok(UndoCopyResult {
+            restored: out.restored,
+            restored_item_id: out.before_item_id,
+            change_count,
+            reason: out.reason,
+        })
+    }
+
+    /// Appends a neutral trigger event to local `clip_events` and broadcasts over `shelf.sock`
+    /// without executing anything inside Shelf.
+    pub fn trigger(
+        &mut self,
+        source: &str,
+        item_target: Option<&str>,
+        detail: Option<&str>,
+    ) -> Result<TriggerResult, CmdError> {
+        let clean_source: String = source
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(64)
+            .collect();
+        let clean_source = clean_source.trim().to_owned();
+        if clean_source.is_empty() {
+            return Err(invalid("--source must not be empty"));
+        }
+        let item_id = match item_target {
+            Some(target) => Some(self.resolve_local_item(target)?.id),
+            None => None,
+        };
+        let out = crate::events_cmd::run_trigger_with_detail(
+            self.store,
+            &self.data_dir,
+            &clean_source,
+            item_id,
+            Some(&self.agent_name),
+            detail,
+            self.clock,
+        )?;
+        Ok(TriggerResult {
+            seq: out.seq,
+            event_id: out.event_id,
+            source: out.source,
+            item_id: out.item_id,
+            listener_notified: out.listener_notified,
+        })
+    }
+
+    /// Sets or clears the saved mark on an item (rejects `latest`).
     pub fn set_saved(&mut self, target: &str, saved: bool) -> Result<ItemSummary, CmdError> {
         self.check_client_allowed()?;
         let policy = self.store.load_agent_policy()?;
         if !policy.allow_put {
             return Err(denied("agents may not change clips (Shelf settings)"));
+        }
+        if is_latest(target) {
+            return Err(invalid(
+                "save/unsave rejects 'latest'; pass an explicit clip ID from shelf find/list or put",
+            ));
         }
         let item = self.resolve_item(target, &policy)?;
         let _ = self.store.set_saved(item.id, saved, self.clock)?;
@@ -760,7 +1128,7 @@ impl ShelfOps<'_> {
                 "delete needs a clip ID as shelf list prints it, at least {SHORT_ID_DIGITS} characters; latest or a shorter start may be another clip by now"
             )));
         }
-        let id = self.resolve_id(target, ShelfStore::ids_ever_starting_with)?;
+        let id = self.resolve_id(target, ShelfStore::ids_ever_starting_with, Some(&policy))?;
         let Some(item) = self.readable(id, &policy)? else {
             let digits = id.to_string().replace('-', "");
             return if self.store.ids_ever_starting_with(&digits, 1)?.is_empty() {
@@ -828,9 +1196,16 @@ impl ShelfOps<'_> {
             .collect())
     }
 
-    /// Erases all local-only `clip_events` rows in one command.
+    /// Erases all local-only `clip_events` rows and notifies a warm `Shelf.app` to rotate its
+    /// event stream epoch and clear its in-memory replay ring.
     pub fn clear_events(&self) -> Result<(), CmdError> {
         self.store.clear_events()?;
+        let _ = notify_listener(
+            &self.data_dir,
+            &ShelfNotifyEvent::EventsCleared {
+                boot_epoch: self.store.boot_epoch(),
+            },
+        );
         Ok(())
     }
 
@@ -982,30 +1357,112 @@ impl ShelfOps<'_> {
         })
     }
 
+    fn lookup_idempotency_key(
+        &self,
+        key: &str,
+        policy: &AgentPolicy,
+    ) -> Result<Option<ClipItem>, CmdError> {
+        let scoped = format!("{}\0{key}", self.agent_name);
+        let entries: Vec<(String, String, u64)> = self
+            .store
+            .get_setting(SETTING_IDEMPOTENCY_KEYS)?
+            .unwrap_or_default();
+        let Some((_, id_str, _)) = entries.iter().rev().find(|(k, _, _)| k == &scoped) else {
+            return Ok(None);
+        };
+        let Ok(id) = ItemId::from_str(id_str) else {
+            return Ok(None);
+        };
+        let Some(item) = self.store.get_item(id)? else {
+            return Ok(None);
+        };
+        if item.deleted_at_ms.is_some() {
+            return Ok(None);
+        }
+        let app = item.source_app.as_ref().map(|a| a.bundle_id.as_str());
+        if !policy.can_read_item(item.is_local_only, app) {
+            return Ok(None);
+        }
+        Ok(Some(item))
+    }
+
+    fn store_idempotency_key(&self, key: &str, id: ItemId) {
+        let scoped = format!("{}\0{key}", self.agent_name);
+        let mut entries: Vec<(String, String, u64)> = self
+            .store
+            .get_setting(SETTING_IDEMPOTENCY_KEYS)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        entries.retain(|(k, _, _)| k != &scoped);
+        entries.push((scoped, id.to_string(), self.clock.now_unix_ms()));
+        if entries.len() > MAX_IDEMPOTENCY_KEYS {
+            let drain = entries.len() - MAX_IDEMPOTENCY_KEYS;
+            entries.drain(..drain);
+        }
+        drop(self.store.set_setting(SETTING_IDEMPOTENCY_KEYS, &entries));
+    }
+
     /// `find` looks up the clips a start of an ID could mean.
     fn resolve_id(
         &self,
         given: &str,
         find: fn(&ShelfStore, &str, usize) -> Result<Vec<ItemId>, StoreError>,
+        policy: Option<&AgentPolicy>,
     ) -> Result<ItemId, CmdError> {
         let given = given.trim();
         let digits = id_digits(given).ok_or_else(|| {
             invalid(format!(
-                "{given} is not a clip ID; use one from shelf list, at least its first {MIN_ID_DIGITS} characters, or latest"
+                "{given} is not a clip ID; use one from shelf find/list, at least its first {MIN_ID_DIGITS} hex characters"
             ))
         })?;
         if let Ok(id) = ItemId::from_str(&digits) {
             return Ok(id);
         }
-        let found = find(self.store, &digits, 5)?;
+        let found = find(self.store, &digits, 10)?;
         match found.as_slice() {
             [] => Err(not_found(format!("no clip {given}"))),
             [id] => Ok(*id),
             several => {
-                let ids: Vec<String> = several.iter().map(ToString::to_string).collect();
+                let now = self.clock.now_unix_ms();
+                let mut lines = Vec::with_capacity(several.len());
+                for id in several {
+                    let row = match self.store.get_item(*id).ok().flatten() {
+                        Some(item)
+                            if policy.is_none_or(|p| {
+                                let app = item.source_app.as_ref().map(|a| a.bundle_id.as_str());
+                                p.can_read_item(item.is_local_only, app)
+                            }) =>
+                        {
+                            let secs = now.saturating_sub(item.updated_at_ms) / 1_000;
+                            let age = match secs {
+                                0..60 => format!("{secs}s"),
+                                60..3_600 => format!("{}m", secs / 60),
+                                3_600..86_400 => format!("{}h", secs / 3_600),
+                                _ => format!("{}d", secs / 86_400),
+                            };
+                            let actor = item.source_app.as_ref().map_or("-", |a| {
+                                a.name.strip_prefix("Agent · ").unwrap_or(&a.name)
+                            });
+                            let preview: String = item
+                                .preview_text
+                                .chars()
+                                .filter(|c| !c.is_control())
+                                .take(40)
+                                .collect();
+                            format!("  {id}	{age}	{actor}	{preview}")
+                        }
+                        _ => format!("  {id}	-	-	(unavailable)"),
+                    };
+                    lines.push(row);
+                }
                 Err(invalid(format!(
-                    "{given} matches more than one clip: {}",
-                    ids.join(", ")
+                    "{given} matches more than one clip:
+{}",
+                    lines.join(
+                        "
+"
+                    )
                 )))
             }
         }
@@ -1018,7 +1475,7 @@ impl ShelfOps<'_> {
                 .latest_item(None, Some(policy))?
                 .ok_or_else(|| not_found("the shelf is empty"));
         }
-        let id = self.resolve_id(target, ShelfStore::ids_starting_with)?;
+        let id = self.resolve_id(target, ShelfStore::ids_starting_with, Some(policy))?;
         self.readable(id, policy)?
             .filter(|item| item.deleted_at_ms.is_none())
             .ok_or_else(|| not_found(format!("no clip {id}")))
@@ -1031,7 +1488,7 @@ impl ShelfOps<'_> {
                 .latest_item(None, None)?
                 .ok_or_else(|| not_found("the shelf is empty"));
         }
-        let id = self.resolve_id(target, ShelfStore::ids_starting_with)?;
+        let id = self.resolve_id(target, ShelfStore::ids_starting_with, None)?;
         self.store
             .get_item(id)?
             .filter(|item| item.deleted_at_ms.is_none())
@@ -1443,7 +1900,8 @@ pub(crate) mod tests {
         assert!(!put.copied_to_clipboard);
         assert!(put.copy_error.unwrap().contains("no display"));
         assert_eq!(ops.latest(None, false).unwrap().id, put.item.id);
-        assert_eq!(ops.copy("latest", false).unwrap_err().exit_code(), 5);
+        assert_eq!(ops.copy("latest", false).unwrap_err().exit_code(), 2);
+        assert_eq!(ops.copy(&put.item.id, false).unwrap_err().exit_code(), 5);
     }
 
     #[test]
@@ -1738,7 +2196,7 @@ pub(crate) mod tests {
         let long = "é".repeat(40_000);
         let id = ops.put(offer(long.as_bytes(), None)).unwrap().item.id;
         let got = ops.get(&id, None).unwrap();
-        assert!(got.truncated && got.text.unwrap().len() <= 32 * 1024);
+        assert!(got.truncated && got.spilled && got.text.unwrap().len() <= SPILL_PREVIEW_BYTES);
         assert_eq!(std::fs::read(got.path.unwrap()).unwrap(), long.as_bytes());
         assert_eq!(ops.read(&id, None).unwrap().bytes, long.as_bytes());
     }

@@ -1,8 +1,9 @@
 //! The one table of Shelf commands, and the one parser behind it.
 //!
-//! CLI flags, `--help`, MCP input schemas and MCP argument checking all come from [`COMMANDS`], so
-//! `shelf search --kind image` and `shelf_search {"kind": "image"}` cannot drift apart. Anything
-//! not in the table is an error with a suggestion, never a guess.
+//! CLI flags, `--help`, MCP input schemas and MCP argument checking all come from [`COMMANDS`].
+//! MCP exposes exactly 5 orthogonal tools (`shelf_find`, `shelf_get`, `shelf_put`, `shelf_wait`,
+//! `shelf_copy`), while the CLI keeps all backward-compatible aliases and human-only commands.
+//! Anything not in the table is an error with a suggestion, never a guess.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -15,8 +16,16 @@ use shelf_store::default_data_dir;
 
 use crate::ops::CmdError;
 
-/// Most clips one list or search returns.
+/// Most clips one `list` or `search` returns on the CLI.
 const MAX_LIMIT: u64 = 200;
+/// Most clips one `find` / `shelf_find` returns.
+const MAX_FIND_LIMIT: u64 = 50;
+/// Hard ceiling for `shelf_wait` / `shelf wait` so calls stay under 60s tool timeouts.
+pub const MAX_WAIT_SECS: u64 = 55;
+/// Default inline text budget for `shelf_get` before spilling to `<data-dir>/exports/`.
+pub const DEFAULT_GET_MAX_BYTES: u64 = 8_192;
+/// Hard cap for `shelf_get`'s caller-supplied `max_bytes`.
+pub const MAX_GET_BYTES: u64 = 65_536;
 
 /// What a parameter accepts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +38,10 @@ pub enum Accepts {
     Count { min: u64, max: u64 },
     /// One of the six clip kinds.
     Kind,
+    /// One of a fixed set of lowercase string options.
+    Choice(&'static [&'static str]),
+    /// Additional representations: `"TYPE=LITERAL"`, `"TYPE=@PATH"`, or `{type, text?, path?}` on MCP.
+    Also,
 }
 
 /// Where a parameter exists.
@@ -46,6 +59,7 @@ pub struct Param {
     pub accepts: Accepts,
     pub surface: Surface,
     pub required: bool,
+    pub repeatable: bool,
     pub help: &'static str,
 }
 
@@ -73,28 +87,17 @@ pub struct Command {
     pub params: &'static [Param],
 }
 
-/// How a command is offered over MCP. Clients use the three answers to decide whether to ask the
+/// How a command is offered over MCP. Clients use these annotations to decide whether to ask the
 /// user first, so each describes the worst the tool can do.
 #[derive(Debug, Clone, Copy)]
 pub struct Tool {
     pub about: &'static str,
-    /// Changes no clip and not the clipboard. Audit rows and the files `get` answers with, in
-    /// Shelf's own folder, do not count.
+    /// Changes no clip and not the clipboard.
     pub reads_only: bool,
     /// Can take something away: a clip, or what was on the clipboard.
     pub destroys: bool,
-    /// Asking again in the same words changes nothing more. Not so for a tool that changes a clip
-    /// and takes `latest`, which may be another clip by then.
+    /// Asking again with the same arguments has no additional effect.
     pub repeatable: bool,
-}
-
-const fn reads(about: &'static str) -> Option<Tool> {
-    Some(Tool {
-        about,
-        reads_only: true,
-        destroys: false,
-        repeatable: true,
-    })
 }
 
 const fn param(
@@ -108,6 +111,7 @@ const fn param(
         accepts,
         surface,
         required: false,
+        repeatable: false,
         help,
     }
 }
@@ -117,16 +121,33 @@ const fn required(mut p: Param) -> Param {
     p
 }
 
+const fn repeatable(mut p: Param) -> Param {
+    p.repeatable = true;
+    p
+}
+
 const ID: Param = param(
     "id",
     Accepts::Text,
     Surface::Both,
-    "clip ID, a unique start of one, or latest",
+    "clip ID, unique prefix, or latest (reads only)",
 );
+const COPY_ID: Param = required(param(
+    "id",
+    Accepts::Text,
+    Surface::Both,
+    "clip ID or prefix (no latest)",
+));
 const KIND: Param = param(
     "kind",
     Accepts::Kind,
     Surface::Both,
+    "only text, code, link, image, file or colour",
+);
+const KIND_CLI: Param = param(
+    "kind",
+    Accepts::Kind,
+    Surface::Cli,
     "only text, code, link, image, file or colour",
 );
 const APP: Param = param(
@@ -135,10 +156,22 @@ const APP: Param = param(
     Surface::Both,
     "only from apps whose name contains this",
 );
+const APP_CLI: Param = param(
+    "app",
+    Accepts::Text,
+    Surface::Cli,
+    "only from apps whose name contains this",
+);
 const SITE: Param = param(
     "site",
     Accepts::Text,
     Surface::Both,
+    "only copied from this website, such as github.com",
+);
+const SITE_CLI: Param = param(
+    "site",
+    Accepts::Text,
+    Surface::Cli,
     "only copied from this website, such as github.com",
 );
 const LANG: Param = param(
@@ -147,10 +180,22 @@ const LANG: Param = param(
     Surface::Both,
     "only code in this language, such as rust, python or ts",
 );
+const LANG_CLI: Param = param(
+    "lang",
+    Accepts::Text,
+    Surface::Cli,
+    "only code in this language, such as rust, python or ts",
+);
 const DEVICE: Param = param(
     "device",
     Accepts::Text,
     Surface::Both,
+    "only from devices whose name or ID contains this",
+);
+const DEVICE_CLI: Param = param(
+    "device",
+    Accepts::Text,
+    Surface::Cli,
     "only from devices whose name or ID contains this",
 );
 const FROM_AGENT: Param = param(
@@ -159,10 +204,22 @@ const FROM_AGENT: Param = param(
     Surface::Both,
     "only clips added by an agent",
 );
+const FROM_AGENT_CLI: Param = param(
+    "from-agent",
+    Accepts::Switch,
+    Surface::Cli,
+    "only clips added by an agent",
+);
 const HAS_PAGE: Param = param(
     "has-page",
     Accepts::Switch,
     Surface::Both,
+    "only clips copied from a web page",
+);
+const HAS_PAGE_CLI: Param = param(
+    "has-page",
+    Accepts::Switch,
+    Surface::Cli,
     "only clips copied from a web page",
 );
 const AWAY: Param = param(
@@ -171,12 +228,19 @@ const AWAY: Param = param(
     Surface::Both,
     "only clips whose full content lives on another device",
 );
+const AWAY_CLI: Param = param(
+    "away",
+    Accepts::Switch,
+    Surface::Cli,
+    "only clips whose full content lives on another device",
+);
 const SAVED: Param = param("saved", Accepts::Switch, Surface::Both, "only saved clips");
-const ALL_HISTORY: Param = param(
+const SAVED_CLI: Param = param("saved", Accepts::Switch, Surface::Cli, "only saved clips");
+const ALL_HISTORY_CLI: Param = param(
     "all-history",
     Accepts::Switch,
-    Surface::Both,
-    "include clips older than 24h (agent default reads recent 24h + saved)",
+    Surface::Cli,
+    "include clips older than 24h",
 );
 const LIMIT: Param = param(
     "limit",
@@ -184,8 +248,8 @@ const LIMIT: Param = param(
         min: 1,
         max: MAX_LIMIT,
     },
-    Surface::Both,
-    "how many (default 20)",
+    Surface::Cli,
+    "how many (1-200, default 20)",
 );
 const OFFSET: Param = param(
     "offset",
@@ -193,34 +257,331 @@ const OFFSET: Param = param(
         min: 0,
         max: u32::MAX as u64,
     },
-    Surface::Both,
+    Surface::Cli,
     "skip this many",
 );
 const TYPE: Param = param(
     "type",
     Accepts::Text,
     Surface::Both,
-    "format, such as text/html or image/png",
+    "MIME type or UTI, e.g. text/html or image/png",
 );
+const COPY_AS_OPTIONS: &[&str] = &["plain", "html", "raw"];
 
-/// Every command, in `--help` order.
+/// Every command, in `--help` order. Exactly 5 carry `tool: Some(...)`.
 pub const COMMANDS: &[Command] = &[
     Command {
-        name: "latest",
-        words: Words::None,
-        about: "Show the newest clip",
+        name: "find",
+        words: Words::Joined("query"),
+        about: "Find clips (default: recent 24h + saved on MCP); TSV rows with cursor pagination",
         tool: Some(Tool {
-            about: "Newest clip, as one line. live=true captures the clipboard first.",
+            about: "Find clips as TSV rows (id, age, kind*, source, preview). Empty=count 0.",
+            reads_only: true,
+            destroys: false,
+            repeatable: true,
+        }),
+        params: &[
+            param(
+                "query",
+                Accepts::Text,
+                Surface::Both,
+                "text + tokens: from:me from:agent device: kind: lang: site: app: saved all-history after: before: -word \"phrase\"",
+            ),
+            param(
+                "limit",
+                Accepts::Count {
+                    min: 1,
+                    max: MAX_FIND_LIMIT,
+                },
+                Surface::Both,
+                "1-50, default 10",
+            ),
+            param(
+                "cursor",
+                Accepts::Text,
+                Surface::Both,
+                "next_cursor from prior call",
+            ),
+            KIND_CLI,
+            LANG_CLI,
+            APP_CLI,
+            SITE_CLI,
+            DEVICE_CLI,
+            SAVED_CLI,
+            FROM_AGENT_CLI,
+            HAS_PAGE_CLI,
+            AWAY_CLI,
+            ALL_HISTORY_CLI,
+        ],
+    },
+    Command {
+        name: "get",
+        words: Words::One("id"),
+        about: "Read a clip (or provenance/staleness with --meta); large text and binaries spill to exports/",
+        tool: Some(Tool {
+            about: "Read clip with provenance header. meta=true gives provenance/reps/staleness. Large/binary spills via resource_link.",
+            reads_only: true,
+            destroys: false,
+            repeatable: true,
+        }),
+        params: &[
+            param(
+                "id",
+                Accepts::Text,
+                Surface::Cli,
+                "clip ID, unique prefix, or latest",
+            ),
+            required(param(
+                "id",
+                Accepts::Text,
+                Surface::Mcp,
+                "clip ID, prefix, or latest",
+            )),
+            TYPE,
+            param(
+                "meta",
+                Accepts::Switch,
+                Surface::Both,
+                "return provenance, reps, staleness",
+            ),
+            param(
+                "offset",
+                Accepts::Count {
+                    min: 0,
+                    max: u32::MAX as u64,
+                },
+                Surface::Both,
+                "0-based line offset",
+            ),
+            param(
+                "limit",
+                Accepts::Count {
+                    min: 1,
+                    max: 10_000,
+                },
+                Surface::Both,
+                "max lines",
+            ),
+            param(
+                "max_bytes",
+                Accepts::Count {
+                    min: 256,
+                    max: MAX_GET_BYTES,
+                },
+                Surface::Mcp,
+                "default 8192, max 65536",
+            ),
+            param(
+                "max-bytes",
+                Accepts::Count {
+                    min: 256,
+                    max: MAX_GET_BYTES,
+                },
+                Surface::Cli,
+                "inline byte limit (default 8192, max 65536)",
+            ),
+            param(
+                "raw",
+                Accepts::Switch,
+                Surface::Cli,
+                "write exact bytes to stdout (non-TTY only)",
+            ),
+            param(
+                "out",
+                Accepts::Text,
+                Surface::Cli,
+                "write exact bytes to this file",
+            ),
+            param(
+                "force",
+                Accepts::Switch,
+                Surface::Cli,
+                "let --out replace an existing file",
+            ),
+        ],
+    },
+    Command {
+        name: "put",
+        words: Words::One("text"),
+        about: "Add a clip and print its ID (reads stdin only with - or --stdin)",
+        tool: Some(Tool {
+            about: "Add a clip (never touches clipboard). Pass text, base64, or path.",
             reads_only: false,
             destroys: false,
             repeatable: false,
         }),
         params: &[
+            param("text", Accepts::Text, Surface::Both, "plain text content"),
+            param(
+                "file",
+                Accepts::Text,
+                Surface::Cli,
+                "file path; its name becomes the title",
+            ),
+            param(
+                "stdin",
+                Accepts::Switch,
+                Surface::Cli,
+                "read clip bytes from stdin (same as `-`)",
+            ),
+            param("path", Accepts::Text, Surface::Mcp, "absolute file path"),
+            param(
+                "base64",
+                Accepts::Text,
+                Surface::Mcp,
+                "base64 bytes; requires type",
+            ),
+            TYPE,
+            repeatable(param(
+                "also",
+                Accepts::Also,
+                Surface::Cli,
+                "extra rep as TYPE=LITERAL or TYPE=@PATH (repeatable)",
+            )),
+            param(
+                "also",
+                Accepts::Also,
+                Surface::Mcp,
+                "TYPE=LITERAL, TYPE=@PATH, or {type,text?,path?}",
+            ),
+            param(
+                "in-reply-to",
+                Accepts::Text,
+                Surface::Cli,
+                "parent clip UUID when replying",
+            ),
+            param(
+                "in_reply_to",
+                Accepts::Text,
+                Surface::Mcp,
+                "parent clip UUID when replying",
+            ),
+            param("title", Accepts::Text, Surface::Both, "short label"),
+            param("save", Accepts::Switch, Surface::Both, "mark as saved"),
+            param(
+                "idempotency-key",
+                Accepts::Text,
+                Surface::Cli,
+                "dedup key for retries",
+            ),
+            param(
+                "idempotency_key",
+                Accepts::Text,
+                Surface::Mcp,
+                "dedup key for retries",
+            ),
+            param(
+                "copy",
+                Accepts::Switch,
+                Surface::Cli,
+                "also replace the live clipboard",
+            ),
+        ],
+    },
+    Command {
+        name: "wait",
+        words: Words::None,
+        about: "Wait for the next local clip event (timeout exits 0 with timed_out=true)",
+        tool: Some(Tool {
+            about: "Wait for next event after after_seq. Timeout: isError=false, timed_out=true.",
+            reads_only: true,
+            destroys: false,
+            repeatable: false,
+        }),
+        params: &[
+            param(
+                "after-seq",
+                Accepts::Count {
+                    min: 0,
+                    max: i64::MAX as u64,
+                },
+                Surface::Cli,
+                "events after seq",
+            ),
+            param(
+                "after_seq",
+                Accepts::Count {
+                    min: 0,
+                    max: i64::MAX as u64,
+                },
+                Surface::Mcp,
+                "events after seq",
+            ),
+            param(
+                "kind",
+                Accepts::Text,
+                Surface::Both,
+                "stored, trigger, copied, copied_again, pasted, copied_out, erased",
+            ),
+            param(
+                "gesture",
+                Accepts::Text,
+                Surface::Both,
+                "trigger/gesture label filter",
+            ),
+            param(
+                "device",
+                Accepts::Text,
+                Surface::Both,
+                "origin device substring filter",
+            ),
+            param(
+                "timeout-sec",
+                Accepts::Count {
+                    min: 0,
+                    max: MAX_WAIT_SECS,
+                },
+                Surface::Cli,
+                "seconds to wait (default 45, max 55)",
+            ),
+            param(
+                "timeout_sec",
+                Accepts::Count {
+                    min: 0,
+                    max: MAX_WAIT_SECS,
+                },
+                Surface::Mcp,
+                "default 45, max 55",
+            ),
+        ],
+    },
+    Command {
+        name: "copy",
+        words: Words::One("id"),
+        about: "Put an existing clip on the live clipboard (rejects latest)",
+        tool: Some(Tool {
+            about: "Replace live clipboard with a clip ID (rejects latest).",
+            reads_only: false,
+            destroys: true,
+            repeatable: false,
+        }),
+        params: &[
+            COPY_ID,
+            param(
+                "as",
+                Accepts::Choice(COPY_AS_OPTIONS),
+                Surface::Both,
+                "plain, html, raw (default: all)",
+            ),
+            param(
+                "plain",
+                Accepts::Switch,
+                Surface::Cli,
+                "text only (alias for --as plain)",
+            ),
+        ],
+    },
+    Command {
+        name: "latest",
+        words: Words::None,
+        about: "Show the newest clip",
+        tool: None,
+        params: &[
             KIND,
             param(
                 "live",
                 Accepts::Switch,
-                Surface::Both,
+                Surface::Cli,
                 "capture the clipboard first",
             ),
         ],
@@ -229,9 +590,7 @@ pub const COMMANDS: &[Command] = &[
         name: "list",
         words: Words::None,
         about: "Recent clips, newest first, one per line",
-        tool: reads(
-            "Recent clips, newest first. One line each: ID, age, kind (* = saved), app, preview.",
-        ),
+        tool: None,
         params: &[
             KIND,
             LANG,
@@ -242,24 +601,28 @@ pub const COMMANDS: &[Command] = &[
             FROM_AGENT,
             HAS_PAGE,
             AWAY,
-            ALL_HISTORY,
+            ALL_HISTORY_CLI,
             LIMIT,
             OFFSET,
+            param(
+                "cursor",
+                Accepts::Text,
+                Surface::Cli,
+                "next_cursor from prior call",
+            ),
         ],
     },
     Command {
         name: "search",
         words: Words::Joined("query"),
-        about: "Find clips by word or filter (lang:, device:, from:agent, has:page, is:away, after:/before:)",
-        tool: reads(
-            "Find clips by word. Same lines as shelf_list. In query, -word excludes, \"a phrase\" is exact, lang:rust, device:mac, from:agent, has:page, is:away, is:saved, app:zed, and site:github.com filter, and after:/before: take a date (today, tuesday, 2026-12-01) or relative duration (15m, 1h, 7d, week, month).",
-        ),
+        about: "Find clips by word or filter (lang:, device:, from:me, from:agent, has:page, is:away, after:/before:)",
+        tool: None,
         params: &[
             param(
                 "query",
                 Accepts::Text,
-                Surface::Both,
-                "words and filters: -word, \"a phrase\", lang:, app:, site:, device:, from:agent, has:page, is:saved, is:away, after:/before: (date or 1h, 7d, week)",
+                Surface::Cli,
+                "words and filters: -word, \"a phrase\", lang:, app:, site:, device:, from:me, from:agent, has:page, is:saved, is:away, after:/before:",
             ),
             KIND,
             LANG,
@@ -270,146 +633,40 @@ pub const COMMANDS: &[Command] = &[
             FROM_AGENT,
             HAS_PAGE,
             AWAY,
-            ALL_HISTORY,
+            ALL_HISTORY_CLI,
             LIMIT,
             OFFSET,
-        ],
-    },
-    Command {
-        name: "get",
-        words: Words::One("id"),
-        about: "Read a clip (default: latest). Pictures and long text go to a file and its path is printed",
-        tool: reads(
-            "Read a clip (default latest). Text comes back inline. Pictures, other binary and text over 32 KiB are written to a file in Shelf's own folder, kept for a day, and the path returned.",
-        ),
-        params: &[
-            ID,
-            TYPE,
             param(
-                "meta",
-                Accepts::Switch,
-                Surface::Both,
-                "describe the clip as JSON, with the page it came from, instead of reading it",
-            ),
-            param(
-                "raw",
-                Accepts::Switch,
-                Surface::Cli,
-                "write the exact bytes to stdout",
-            ),
-            param(
-                "out",
+                "cursor",
                 Accepts::Text,
                 Surface::Cli,
-                "write the exact bytes to this file",
+                "next_cursor from prior call",
             ),
-            param(
-                "force",
-                Accepts::Switch,
-                Surface::Cli,
-                "let --out replace a file",
-            ),
-        ],
-    },
-    Command {
-        name: "put",
-        words: Words::One("text"),
-        about: "Add a clip from stdin, text or a file, and print its ID",
-        tool: Some(Tool {
-            about: "Add a clip and return its ID. Give exactly one of text, path or base64.",
-            reads_only: false,
-            destroys: true,
-            repeatable: false,
-        }),
-        params: &[
-            param("text", Accepts::Text, Surface::Both, "the text itself"),
-            param(
-                "file",
-                Accepts::Text,
-                Surface::Cli,
-                "a file; its name becomes the title",
-            ),
-            param(
-                "path",
-                Accepts::Text,
-                Surface::Mcp,
-                "absolute path of a file you made, such as a screenshot. Hidden files and private folders are refused",
-            ),
-            param(
-                "base64",
-                Accepts::Text,
-                Surface::Mcp,
-                "file content; needs type",
-            ),
-            TYPE,
-            param("title", Accepts::Text, Surface::Both, "short label"),
-            param(
-                "in-reply-to",
-                Accepts::Text,
-                Surface::Both,
-                "parent clip ID when this clip replies to another",
-            ),
-            param("save", Accepts::Switch, Surface::Both, "mark as saved"),
-            param(
-                "copy",
-                Accepts::Switch,
-                Surface::Both,
-                "also replace what is on the user's clipboard",
-            ),
-            param("agent", Accepts::Text, Surface::Mcp, "your name"),
-        ],
-    },
-    Command {
-        name: "copy",
-        words: Words::One("id"),
-        about: "Put an existing clip on the clipboard",
-        tool: Some(Tool {
-            about: "Put an existing clip on the user's clipboard, ready to paste.",
-            reads_only: false,
-            destroys: true,
-            repeatable: false,
-        }),
-        params: &[
-            required(ID),
-            param("plain", Accepts::Switch, Surface::Both, "text only"),
         ],
     },
     Command {
         name: "save",
         words: Words::One("id"),
-        about: "Mark a clip as saved",
-        tool: Some(Tool {
-            about: "Mark a clip as saved, or not with saved=false.",
-            reads_only: false,
-            destroys: false,
-            repeatable: false,
-        }),
-        params: &[
-            required(ID),
-            param("saved", Accepts::Switch, Surface::Mcp, "default true"),
-        ],
+        about: "Mark a clip as saved (rejects latest)",
+        tool: None,
+        params: &[COPY_ID],
     },
     Command {
         name: "unsave",
         words: Words::One("id"),
-        about: "Remove the saved mark",
+        about: "Remove the saved mark (rejects latest)",
         tool: None,
-        params: &[required(ID)],
+        params: &[COPY_ID],
     },
     Command {
         name: "delete",
         words: Words::One("id"),
         about: "Delete a clip for good at once, here and on paired devices",
-        tool: Some(Tool {
-            about: "Delete a clip. It is gone from Shelf at once, and soon after for good, here and on paired devices.",
-            reads_only: false,
-            destroys: true,
-            repeatable: true,
-        }),
+        tool: None,
         params: &[required(param(
             "id",
             Accepts::Text,
-            Surface::Both,
+            Surface::Cli,
             "clip ID as a list prints it",
         ))],
     },
@@ -424,7 +681,7 @@ pub const COMMANDS: &[Command] = &[
         name: "status",
         words: Words::None,
         about: "Where the data is, how many clips, and what agents may do",
-        tool: reads("Where the data is, how many clips, and what agents may do."),
+        tool: None,
         params: &[param(
             "timings",
             Accepts::Switch,
@@ -440,9 +697,35 @@ pub const COMMANDS: &[Command] = &[
         params: &[required(ID)],
     },
     Command {
+        name: "trigger",
+        words: Words::None,
+        about: "Append a neutral trigger event for external watchers (no in-app execution)",
+        tool: None,
+        params: &[
+            required(param(
+                "source",
+                Accepts::Text,
+                Surface::Cli,
+                "trigger label such as popclip, service, shortcut, or card",
+            )),
+            param(
+                "item",
+                Accepts::Text,
+                Surface::Cli,
+                "optional clip ID associated with this trigger",
+            ),
+            param(
+                "detail",
+                Accepts::Text,
+                Surface::Cli,
+                "optional short detail label",
+            ),
+        ],
+    },
+    Command {
         name: "events",
         words: Words::None,
-        about: "Local clip lifecycle events, newest first, or --clear to wipe them",
+        about: "Local clip lifecycle events, newest first, --follow to stream, or --clear to wipe",
         tool: None,
         params: &[
             param(
@@ -452,12 +735,50 @@ pub const COMMANDS: &[Command] = &[
                 "how many (default 50)",
             ),
             param(
+                "after-seq",
+                Accepts::Count {
+                    min: 0,
+                    max: i64::MAX as u64,
+                },
+                Surface::Cli,
+                "only events strictly after this seq",
+            ),
+            param(
+                "follow",
+                Accepts::Switch,
+                Surface::Cli,
+                "stream new events as JSON lines until timeout or interrupt",
+            ),
+            param(
+                "timeout-sec",
+                Accepts::Count {
+                    min: 0,
+                    max: MAX_WAIT_SECS,
+                },
+                Surface::Cli,
+                "stop --follow after this many seconds (default 45, max 55)",
+            ),
+            param(
                 "clear",
                 Accepts::Switch,
                 Surface::Cli,
                 "erase all local clip events",
             ),
         ],
+    },
+    Command {
+        name: "undo-copy",
+        words: Words::None,
+        about: "Restore the clipboard before the last Shelf copy if unchanged since",
+        tool: None,
+        params: &[],
+    },
+    Command {
+        name: "agents",
+        words: Words::Raw("list | approve NAME | revoke NAME"),
+        about: "List, approve, or revoke MCP agent client preferences",
+        tool: None,
+        params: &[],
     },
     Command {
         name: "audit",
@@ -542,8 +863,8 @@ To test without touching real clips or the real clipboard, use both:
   shelf --data-dir \"$(mktemp -d)\" --fake-platform put hello
 
 EXIT CODES
-  0 done   1 other failure   2 wrong usage   3 nothing found
-  4 not allowed   5 no clipboard here (a put was still stored)
+  0 done (including zero-match find, wait timeout, headless put --copy)
+  1 other failure   2 wrong usage   3 not found   4 not allowed   5 no clipboard
 ";
 
 const GLOBAL_FLAGS: &[&str] = &[
@@ -566,6 +887,11 @@ impl Args {
     }
 
     #[must_use]
+    pub fn any_text(&self, first: &str, second: &str) -> Option<&str> {
+        self.text(first).or_else(|| self.text(second))
+    }
+
+    #[must_use]
     pub fn switch(&self, name: &str) -> bool {
         self.switch_or(name, false)
     }
@@ -578,6 +904,19 @@ impl Args {
     #[must_use]
     pub fn count(&self, name: &str) -> Option<u64> {
         self.0.get(name).and_then(Value::as_u64)
+    }
+
+    #[must_use]
+    pub fn any_count(&self, first: &str, second: &str) -> Option<u64> {
+        self.count(first).or_else(|| self.count(second))
+    }
+
+    #[must_use]
+    pub fn list(&self, name: &str) -> &[Value] {
+        self.0
+            .get(name)
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
     }
 
     #[must_use]
@@ -629,8 +968,6 @@ pub fn tool(name: &str) -> Option<&'static Command> {
 
 /// Parses a command line, without the program name.
 pub fn parse_cli(words: &[String]) -> Result<Invocation, CmdError> {
-    // Help wins over everything, including other mistakes, so asking about a command can never
-    // run it.
     let asks_for_help = words
         .iter()
         .take_while(|w| *w != "--")
@@ -657,7 +994,6 @@ pub fn parse_cli(words: &[String]) -> Result<Invocation, CmdError> {
             continue;
         }
         let is_raw = command.is_some_and(|c| matches!(c.words, Words::Raw(_)));
-        // `- a list item` and `--- a/file` are text, not flags.
         let prose = word
             .split('=')
             .next()
@@ -720,14 +1056,23 @@ pub fn parse_cli(words: &[String]) -> Result<Invocation, CmdError> {
                 } else {
                     from_word(p, value(name)?)
                 };
-                if args.0.contains_key(p.name) {
-                    return Err(usage(format!("--{name} was given twice")));
+                if p.repeatable {
+                    let item = checked(p, &parsed, "--")?;
+                    match args.0.get_mut(p.name) {
+                        Some(Value::Array(arr)) => arr.push(item),
+                        _ => {
+                            args.0.insert(p.name, Value::Array(vec![item]));
+                        }
+                    }
+                } else {
+                    if args.0.contains_key(p.name) {
+                        return Err(usage(format!("--{name} was given twice")));
+                    }
+                    args.0.insert(p.name, checked(p, &parsed, "--")?);
                 }
-                args.0.insert(p.name, checked(p, &parsed, "--")?);
             }
             None => match command {
                 None if word == "help" => {
-                    // `shelf help put` reads as `shelf put --help`.
                     let topic: Vec<String> = rest.cloned().chain(["--help".to_owned()]).collect();
                     return parse_cli(&topic);
                 }
@@ -788,7 +1133,7 @@ pub fn parse_cli(words: &[String]) -> Result<Invocation, CmdError> {
             return Err(usage(format!("{name} was given twice")));
         }
     }
-    require(cmd, &args, &format!("shelf {}", cmd.name))?;
+    require(cmd, &args, Surface::Cli, &format!("shelf {}", cmd.name))?;
     Ok(Invocation::Run {
         command: cmd,
         args,
@@ -812,16 +1157,16 @@ pub fn parse_tool(cmd: &'static Command, given: &Map<String, Value>) -> Result<A
             args.0.insert(p.name, checked(p, value, "")?);
         }
     }
-    require(cmd, &args, &format!("shelf_{}", cmd.name))?;
+    require(cmd, &args, Surface::Mcp, &format!("shelf_{}", cmd.name))?;
     Ok(args)
 }
 
-fn require(cmd: &Command, args: &Args, caller: &str) -> Result<(), CmdError> {
-    match cmd
-        .params
-        .iter()
-        .find(|p| p.required && !args.0.contains_key(p.name))
-    {
+fn require(cmd: &Command, args: &Args, surface: Surface, caller: &str) -> Result<(), CmdError> {
+    match cmd.params.iter().find(|p| {
+        p.required
+            && (p.surface == Surface::Both || p.surface == surface)
+            && !args.0.contains_key(p.name)
+    }) {
         Some(p) => Err(usage(format!("{caller} needs {}: {}", p.name, p.help))),
         None => Ok(()),
     }
@@ -874,6 +1219,46 @@ fn checked(p: &Param, value: &Value, dashes: &str) -> Result<Value, CmdError> {
                     "{dashes}{name} must be text, code, link, image, file or colour"
                 ))
             }),
+        Accepts::Choice(options) => value
+            .as_str()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| options.contains(&s.as_str()))
+            .map(Value::from)
+            .ok_or_else(|| {
+                usage(format!(
+                    "{dashes}{name} must be one of {}",
+                    options.join(", ")
+                ))
+            }),
+        Accepts::Also => {
+            if dashes == "--" {
+                value
+                    .as_str()
+                    .filter(|s| s.contains('='))
+                    .map(|_| value.clone())
+                    .ok_or_else(|| usage("--also must be TYPE=LITERAL or TYPE=@PATH".to_owned()))
+            } else if let Some(arr) = value.as_array() {
+                for entry in arr {
+                    let ok = match entry {
+                        Value::String(s) => s.contains('='),
+                        Value::Object(obj) => obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| !t.trim().is_empty()),
+                        _ => false,
+                    };
+                    if !ok {
+                        return Err(usage(
+                            "each also entry must be \"TYPE=LITERAL\", \"TYPE=@PATH\", or {type, text?, path?}"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                Ok(value.clone())
+            } else {
+                Err(usage("also must be an array".to_owned()))
+            }
+        }
     }
 }
 
@@ -925,7 +1310,7 @@ pub fn help() -> String {
     let mut out =
         String::from("shelf: your clipboard history, for people and agents\n\nCOMMANDS\n");
     for c in COMMANDS {
-        out.push_str(&format!("  {:<8} {}\n", c.name, c.about));
+        out.push_str(&format!("  {:<10} {}\n", c.name, c.about));
     }
     out.push_str("\nshelf COMMAND --help lists a command's flags.\n\n");
     out.push_str(GLOBAL_HELP);
@@ -936,7 +1321,12 @@ fn command_help(cmd: &'static Command) -> String {
     let words = match cmd.words {
         Words::None => String::new(),
         Words::One("serve") => " serve".to_owned(),
-        Words::One(name) if cmd.params.iter().any(|p| p.name == name && p.required) => {
+        Words::One(name)
+            if cmd
+                .params
+                .iter()
+                .any(|p| p.name == name && p.required && p.surface != Surface::Mcp) =>
+        {
             format!(" {}", name.to_uppercase())
         }
         Words::One(name) | Words::Joined(name) => format!(" [{}]", name.to_uppercase()),
@@ -955,16 +1345,20 @@ fn command_help(cmd: &'static Command) -> String {
         let shown = match p.accepts {
             Accepts::Switch => format!("--{}", p.name),
             Accepts::Count { .. } => format!("--{} N", p.name),
-            Accepts::Text | Accepts::Kind => format!("--{} {}", p.name, p.name.to_uppercase()),
+            Accepts::Also => "--also TYPE=VAL".to_owned(),
+            Accepts::Text | Accepts::Kind | Accepts::Choice(_) => {
+                format!("--{} {}", p.name, p.name.to_uppercase())
+            }
         };
-        out.push_str(&format!("  {shown:<18} {}\n", p.help));
+        out.push_str(&format!("  {shown:<20} {}\n", p.help));
     }
     out.push('\n');
     out.push_str(MORE_HELP);
     out
 }
 
-/// MCP `tools/list` entries, in table order.
+/// MCP `tools/list` entries, in table order (no JSON Schema default/min/max/pattern/examples,
+/// since Codex strips them; bounds and defaults live in descriptions).
 #[must_use]
 pub fn tool_definitions() -> Vec<Value> {
     COMMANDS
@@ -995,7 +1389,6 @@ pub fn tool_definitions() -> Vec<Value> {
                     "readOnlyHint": tool.reads_only,
                     "destructiveHint": tool.destroys,
                     "idempotentHint": tool.repeatable,
-                    // Everything stays between this user's own devices.
                     "openWorldHint": false
                 }
             })
@@ -1007,15 +1400,14 @@ fn schema(p: &Param) -> Value {
     match p.accepts {
         Accepts::Switch => json!({ "type": "boolean", "description": p.help }),
         Accepts::Text => json!({ "type": "string", "description": p.help }),
-        Accepts::Count { min, max } if max == u64::from(u32::MAX) => {
-            json!({ "type": "integer", "minimum": min, "description": p.help })
-        }
-        Accepts::Count { min, max } => {
-            json!({ "type": "integer", "minimum": min, "maximum": max, "description": p.help })
-        }
+        Accepts::Count { .. } => json!({ "type": "integer", "description": p.help }),
         Accepts::Kind => {
-            json!({ "type": "string", "enum": ["text", "code", "link", "image", "file", "colour"] })
+            json!({ "type": "string", "enum": ["text", "code", "link", "image", "file", "colour"], "description": p.help })
         }
+        Accepts::Choice(options) => {
+            json!({ "type": "string", "enum": options, "description": p.help })
+        }
+        Accepts::Also => json!({ "type": "array", "description": p.help }),
     }
 }
 
@@ -1035,10 +1427,60 @@ mod tests {
     }
 
     #[test]
+    fn mcp_exposes_exactly_five_orthogonal_tools_without_stripped_schema_keywords() {
+        let defs = tool_definitions();
+        let names: Vec<&str> = defs.iter().map(|d| d["name"].as_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            [
+                "shelf_find",
+                "shelf_get",
+                "shelf_put",
+                "shelf_wait",
+                "shelf_copy"
+            ]
+        );
+        let find_props = defs[0]["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(find_props.len(), 3);
+        assert!(find_props.contains_key("query"));
+        assert!(find_props.contains_key("limit"));
+        assert!(find_props.contains_key("cursor"));
+
+        // shelf_put must never offer `copy` on MCP so destructiveHint=false stays truthful.
+        assert!(defs[2]["inputSchema"]["properties"].get("copy").is_none());
+        assert_eq!(defs[2]["annotations"]["destructiveHint"], false);
+        assert_eq!(defs[4]["annotations"]["destructiveHint"], true);
+
+        let raw = serde_json::to_string(&defs).unwrap();
+        for forbidden in [
+            "\"minimum\"",
+            "\"maximum\"",
+            "\"default\"",
+            "\"examples\"",
+            "\"pattern\"",
+        ] {
+            assert!(!raw.contains(forbidden), "unexpected {forbidden} in {raw}");
+        }
+        assert!(
+            raw.len() <= 3_800,
+            "tools/list too big: {} bytes (max 3800)",
+            raw.len()
+        );
+        assert!(tool("shelf_latest").is_none());
+        assert!(tool("shelf_list").is_none());
+        assert!(tool("shelf_search").is_none());
+        assert!(tool("shelf_save").is_none());
+        assert!(tool("shelf_delete").is_none());
+        assert!(tool("shelf_status").is_none());
+    }
+
+    #[test]
     fn mistakes_are_errors_with_a_suggestion() {
         assert!(error(&["search", "hello", "--knd", "text"]).contains("did you mean --kind?"));
         assert!(error(&["serach", "x"]).contains("did you mean search?"));
         assert!(error(&["list", "--limit", "500"]).contains("from 1 to 200"));
+        assert!(error(&["find", "--limit", "51"]).contains("from 1 to 50"));
+        assert!(error(&["wait", "--timeout-sec", "60"]).contains("from 0 to 55"));
         assert!(error(&["list", "--limit", "ten"]).contains("whole number"));
         assert!(error(&["list", "--kind", "imge"]).contains("must be text, code"));
         assert!(error(&["put", "--title", "--copy"]).contains("needs a value"));
@@ -1073,36 +1515,56 @@ mod tests {
     }
 
     #[test]
-    fn flags_and_tool_arguments_parse_to_the_same_thing() {
+    fn flags_and_tool_arguments_parse_cleanly() {
         let Ok(Invocation::Run { args, .. }) = cli(&["put", "--- a/x\n+++ b/x"]) else {
             panic!("did not parse");
         };
         assert_eq!(args.text("text"), Some("--- a/x\n+++ b/x"));
 
-        let Ok(Invocation::Run { command, args, .. }) = cli(&[
-            "search",
-            "red",
-            "-draft",
-            "--kind",
-            "color",
-            "--limit=5",
-            "--saved",
+        let Ok(Invocation::Run { args, .. }) = cli(&[
+            "put",
+            "hello",
+            "--also",
+            "text/html=<b>hello</b>",
+            "--also",
+            "application/json=@/tmp/meta.json",
         ]) else {
-            panic!("did not parse");
+            panic!("did not parse repeatable --also");
         };
-        let given = json!({"query": "red -draft", "kind": "color", "limit": 5, "saved": true});
-        let from_mcp = parse_tool(command, given.as_object().unwrap()).unwrap();
-        assert_eq!(args.0, from_mcp.0);
-        assert_eq!(args.kind(), Some(ContentKind::Colour));
+        assert_eq!(args.list("also").len(), 2);
 
         let get = tool("shelf_get").unwrap();
         for (given, expect) in [
             (json!({"idd": "x"}), "did you mean id?"),
-            (json!({"out_path": "/tmp/x"}), "it takes id, type, meta"),
-            (json!({"meta": "yes"}), "true or false"),
+            (
+                json!({"id": "abcdef123456", "out_path": "/tmp/x"}),
+                "it takes id, type, meta",
+            ),
+            (
+                json!({"id": "abcdef123456", "meta": "yes"}),
+                "true or false",
+            ),
         ] {
             let err = parse_tool(get, given.as_object().unwrap()).unwrap_err();
             assert!(err.message.contains(expect), "{}", err.message);
         }
+
+        let put = tool("shelf_put").unwrap();
+        let parsed = parse_tool(
+            put,
+            json!({
+                "text": "hello",
+                "also": [
+                    "text/html=<b>hello</b>",
+                    {"type": "text/markdown", "text": "**hello**"}
+                ],
+                "idempotency_key": "req-1"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed.list("also").len(), 2);
+        assert_eq!(parsed.text("idempotency_key"), Some("req-1"));
     }
 }

@@ -3250,3 +3250,29 @@ fn preview_object_shadow_reveal_chars_and_reply_link_preserve_bytes() {
     let stored = rig.rt.state.preview_full_text.as_deref().unwrap();
     assert_eq!(stored, payload);
 }
+
+#[test]
+fn p2_active_waiter_line_and_aggregated_agent_reads_render_without_toasts() {
+    use shelf_cli::ipc::ActiveWaiter;
+
+    let mut s = ShelfState::headless_base();
+    s.now_ms = 1_766_586_012_000;
+    s.agent_reads_1h = 3;
+    assert!(s.active_waiter_line().is_none());
+    assert!(s.notice.is_none());
+
+    s.active_waiters.push(ActiveWaiter {
+        id: 1,
+        agent: Some("Codex".to_owned()),
+        label: Some("claimed".to_owned()),
+        kind_filter: Some("trigger".to_owned()),
+        connected_at_ms: 1_766_586_000_000,
+    });
+    assert_eq!(
+        s.active_waiter_line().as_deref(),
+        Some("Codex (claimed) waiting")
+    );
+    s.active_waiters.clear();
+    assert!(s.active_waiter_line().is_none());
+    assert!(s.notice.is_none());
+}

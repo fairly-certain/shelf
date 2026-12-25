@@ -18,8 +18,9 @@ use rune_highlights::Highlighter;
 use shelf_cli::content::{NotReady, for_clipboard, plain_text_of};
 use shelf_cli::files::sweep_exports;
 use shelf_cli::ipc::{
-    IpcListener, IpcThread, SOCKET_ERR_FALLBACK_TOO_LARGE, ShelfNotifyEvent, SocketCopyPayload,
-    SocketQuery, SocketRep, SocketReply,
+    ActiveWaiter, EventBroadcaster, IpcListener, IpcThread, PushEvent, ReplayResult,
+    SOCKET_ERR_FALLBACK_TOO_LARGE, ShelfNotifyEvent, SocketCopyPayload, SocketQuery, SocketRep,
+    SocketReply,
 };
 use shelf_cli::ops::{
     ItemSummary, ListResult, PutResult, RepSummary, UNDO_TIME_MS, id_digits, is_latest,
@@ -37,10 +38,10 @@ use shelf_protocol::{
     ItemDetails, ItemId, ItemPresence, SourceContext,
 };
 use shelf_store::{
-    IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation,
-    SOURCE_URL_UTI, SearchCursor, ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord,
-    Unfinished, Wait, WallTime, copied_from, dots_of, ingest_clipboard_items,
-    ingest_clipboard_items_with_provenance,
+    DurableEvent, EVENT_KIND_COPIED_OUT, IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp,
+    MemIndex, RawRepresentation, SOURCE_URL_UTI, SearchCursor, ShelfStore, SiteIcon, StoreConfig,
+    StoreError, SyncPeerRecord, Unfinished, Wait, WallTime, copied_from, dots_of,
+    ingest_clipboard_items, ingest_clipboard_items_with_provenance,
 };
 
 use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
@@ -246,6 +247,19 @@ pub(crate) enum WorkerCommand {
         query: SocketQuery,
         reply: Sender<SocketReply>,
     },
+    /// Durable replay lookup requested by a push subscriber older than the in-memory ring.
+    ReplayEvents {
+        after_seq: i64,
+        limit: usize,
+        reply: shelf_cli::ipc::ReplayReply,
+    },
+    /// Authorises a push subscriber against `AgentPolicy.allow_read` and per-client revocation.
+    CheckSubscribeAuth {
+        agent: Option<String>,
+        reply: shelf_cli::ipc::AuthReply,
+    },
+    /// Active push subscribers connected or disconnected.
+    WaitersChanged,
     /// Remote sync mutated the store; rebuild `MemIndex` and notify the UI.
     RemoteMutated,
     /// Retry rebuilding `MemIndex` after a transient store error.
@@ -392,7 +406,11 @@ pub(crate) enum WorkerEvent {
         sync_active: bool,
         show_site_icons: bool,
         pairing: Vec<PairingRequest>,
+        agent_reads_1h: u64,
+        active_waiters: Vec<ActiveWaiter>,
     },
+    /// Live push subscriber list changed.
+    WaitersUpdated(Vec<ActiveWaiter>),
     /// Progress or outcome of pulling a large clip from another device.
     FetchUpdate {
         id: ItemId,
@@ -582,6 +600,11 @@ struct Worker {
     inbox: Sender<WorkerCommand>,
     /// Hands socket events to the inbox. `None` when `shelf watch` owns the socket.
     socket: Option<IpcThread>,
+    /// Non-blocking fan-out handle for push subscribers on `shelf.sock`.
+    broadcaster: Option<EventBroadcaster>,
+    /// Highest durable `clip_events.seq` already fanned out to `broadcaster` so live pushes stay
+    /// strictly in SQLite commit order and never duplicate or re-order across CLI + desktop writes.
+    last_broadcast_seq: i64,
     sync: Option<SyncBridge>,
     site_icons: SiteIcons,
     show_site_icons: bool,
@@ -615,7 +638,7 @@ impl Worker {
         let mut config = StoreConfig::new(data_dir.clone());
         config.sqlite_cache_kib = DESKTOP_SQLITE_CACHE_KIB;
         config.mmap_bytes = DESKTOP_MMAP_BYTES;
-        let store = match ShelfStore::open(&config, device_id.clone()) {
+        let mut store = match ShelfStore::open(&config, device_id.clone()) {
             Ok(store) => store,
             Err(err) => {
                 out.send(WorkerEvent::FatalError(format!(
@@ -624,6 +647,7 @@ impl Worker {
                 return None;
             }
         };
+        store.set_emit_stored_events(true);
         let now_ms = clock.now_unix_ms();
         let local_utc_offset_secs = store
             .local_time(now_ms)
@@ -665,6 +689,7 @@ impl Worker {
                 SocketQuery::Latest { .. }
                 | SocketQuery::List { .. }
                 | SocketQuery::Search { .. }
+                | SocketQuery::Find { .. }
                 | SocketQuery::Get { .. } => SOCKET_QUERY_WAIT,
             };
             let (reply_tx, reply_rx) = mpsc::channel();
@@ -687,15 +712,36 @@ impl Worker {
                     code: 1,
                 })
         };
-        let socket = match IpcListener::bind(&data_dir)
-            .and_then(|l| l.spawn_with_queries(to_inbox, on_query))
+        let initial_event_seq = store.latest_event_seq().unwrap_or(0);
+        let bc = EventBroadcaster::new(store.boot_epoch(), initial_event_seq);
+        let waiter_inbox = inbox.clone();
+        bc.set_on_waiter_change(move || {
+            drop(waiter_inbox.send(WorkerCommand::WaitersChanged));
+        });
+        let replay_inbox = inbox.clone();
+        bc.set_replay_provider_std(move |after_seq, limit, reply| {
+            drop(replay_inbox.send(WorkerCommand::ReplayEvents {
+                after_seq,
+                limit,
+                reply,
+            }));
+        });
+        let auth_inbox = inbox.clone();
+        bc.set_auth_checker_std(move |agent, reply| {
+            drop(auth_inbox.send(WorkerCommand::CheckSubscribeAuth { agent, reply }));
+        });
+        let (socket, broadcaster) = match IpcListener::bind(&data_dir)
+            .and_then(|l| l.spawn_with_broadcaster(to_inbox, on_query, bc))
         {
-            Ok(thread) => Some(thread),
+            Ok(thread) => {
+                let bc = thread.broadcaster();
+                (Some(thread), Some(bc))
+            }
             Err(err) => {
                 eprintln!(
                     "shelf-desktop: IPC socket already owned ({err}); falling back to DB watch"
                 );
-                None
+                (None, None)
             }
         };
         let mut worker = Self {
@@ -719,6 +765,8 @@ impl Worker {
             out,
             inbox,
             socket,
+            broadcaster,
+            last_broadcast_seq: initial_event_seq,
             sync: None,
             highlighter: Highlighter::new(),
             timers: Vec::new(),
@@ -879,6 +927,20 @@ impl Worker {
             }
             ShelfNotifyEvent::ClipboardCopied { .. } => {
                 return;
+            }
+            ShelfNotifyEvent::Trigger { .. } => {
+                self.drain_and_broadcast_events();
+                return;
+            }
+            ShelfNotifyEvent::EventsCleared { boot_epoch } => {
+                if let Some(ref bc) = self.broadcaster {
+                    bc.set_boot_epoch(boot_epoch);
+                }
+                self.last_broadcast_seq = self.store.latest_event_seq().unwrap_or(0);
+                return;
+            }
+            ShelfNotifyEvent::ItemStored { .. } => {
+                self.drain_and_broadcast_events();
             }
             ShelfNotifyEvent::SyncUpdated => {
                 self.reconcile_sync();
@@ -1118,6 +1180,24 @@ impl Worker {
                 drop(shelf_store::durable::write_atomic(&file, text.as_bytes()));
             }
             WorkerCommand::FromSocket(event) => self.on_socket_event(event),
+            WorkerCommand::WaitersChanged => {
+                let waiters = self
+                    .broadcaster
+                    .as_ref()
+                    .map_or_else(Vec::new, EventBroadcaster::active_waiters);
+                self.out.send(WorkerEvent::WaitersUpdated(waiters));
+            }
+            WorkerCommand::ReplayEvents {
+                after_seq,
+                limit,
+                reply,
+            } => {
+                reply.send(self.replay_events(after_seq, limit));
+            }
+            WorkerCommand::CheckSubscribeAuth { agent, reply } => {
+                let verdict = self.check_subscribe_auth(agent.as_deref());
+                reply.send(verdict);
+            }
             WorkerCommand::HandleSocketQuery { query, reply } => {
                 let answer = self.handle_socket_query(query);
                 drop(reply.send(answer));
@@ -1640,18 +1720,8 @@ impl Worker {
                 if let Some(ref ctx) = ctx {
                     drop(self.store.set_item_context(item.id, ctx));
                 }
-                drop(self.store.record_event(&ClipEvent {
-                    at_ms: self.clock.now_unix_ms(),
-                    item_id: Some(item.id),
-                    kind: if deduplicated {
-                        ClipEventKind::CopiedAgain
-                    } else {
-                        ClipEventKind::Copied
-                    },
-                    app_bundle_id: copied.source_app.as_ref().map(|a| a.bundle_id.clone()),
-                    app_name: copied.source_app.as_ref().map(|a| a.name.clone()),
-                    detail: None,
-                }));
+                let _ = deduplicated;
+                self.drain_and_broadcast_events();
                 self.upsert_mem_index(&item, ctx.as_ref());
                 if matches!(
                     &item.details,
@@ -1786,6 +1856,7 @@ impl Worker {
             SocketQuery::Latest { agent, .. }
             | SocketQuery::List { agent, .. }
             | SocketQuery::Search { agent, .. }
+            | SocketQuery::Find { agent, .. }
             | SocketQuery::Get { agent, .. }
             | SocketQuery::Put { agent, .. }
             | SocketQuery::Copy { agent, .. } => agent.as_deref().unwrap_or("cli"),
@@ -1881,6 +1952,67 @@ impl Worker {
                     items,
                 }))
             }
+            SocketQuery::Find {
+                text,
+                limit,
+                cursor,
+                agent,
+                all_history,
+            } => {
+                if !policy.allow_read {
+                    return read_denied();
+                }
+                let now_ms = self.clock.now_unix_ms();
+                let mut parsed = match self.store.parse_query(&text, self.clock.as_ref()) {
+                    Ok(p) => p,
+                    Err(err) => return err_reply(err.to_string(), 1),
+                };
+                if !all_history
+                    && !parsed.saved_only
+                    && parsed.after_ms.is_none()
+                    && parsed.before_ms.is_none()
+                {
+                    parsed.recent_or_saved_after_ms = Some(now_ms.saturating_sub(86_400_000));
+                }
+                let decoded_cursor = match cursor.as_deref() {
+                    Some(token) => match shelf_store::SearchCursor::decode(token) {
+                        Some(c) => Some(c),
+                        None => {
+                            return err_reply(
+                                "invalid pagination cursor; pass the exact next_cursor returned by the previous call"
+                                    .to_owned(),
+                                2,
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let clamped_limit = limit.clamp(1, 50);
+                let page = match self.store.search_for_agent_after(
+                    &parsed,
+                    &policy,
+                    clamped_limit,
+                    decoded_cursor,
+                ) {
+                    Ok(p) => p,
+                    Err(err) => return err_reply(err.to_string(), 1),
+                };
+                let items: Vec<ItemSummary> = page
+                    .items
+                    .iter()
+                    .filter_map(|item| self.item_summary(item, false).ok())
+                    .collect();
+                let next_cursor = page.next.map(|c| c.encode());
+                let has_more = next_cursor.is_some();
+                let found = format!("{} results", items.len());
+                self.record_socket_audit(agent, AgentAction::Search, None, Some(&found));
+                ok_json(serde_json::to_string(&serde_json::json!({
+                    "count": items.len(),
+                    "items": items,
+                    "has_more": has_more,
+                    "next_cursor": next_cursor,
+                })))
+            }
             SocketQuery::Get { id, agent } => {
                 if !policy.allow_read {
                     return read_denied();
@@ -1896,7 +2028,29 @@ impl Worker {
                 }
                 self.record_socket_audit(agent, AgentAction::Get, Some(id), Some("meta"));
                 match self.item_summary(&item, true) {
-                    Ok(summary) => ok_json(serde_json::to_string(&summary)),
+                    Ok(summary) => {
+                        let Ok(mut val) = serde_json::to_value(&summary) else {
+                            return err_reply("failed to serialise clip metadata".to_owned(), 1);
+                        };
+                        if let Ok((actor, provenance)) = self.store.item_provenance(id) {
+                            if let Some(actor) = actor
+                                && let Ok(v) = serde_json::to_value(&actor)
+                            {
+                                val["actor"] = v;
+                            }
+                            if let Some(prov) = provenance {
+                                if let Some(sref) = &prov.source_ref {
+                                    let verdict =
+                                        shelf_cli::provenance::verify_source_ref(sref, None);
+                                    val["staleness_verdict"] = serde_json::json!(verdict);
+                                }
+                                if let Ok(v) = serde_json::to_value(&prov) {
+                                    val["provenance"] = v;
+                                }
+                            }
+                        }
+                        ok_json(serde_json::to_string(&val))
+                    }
                     Err(msg) => err_reply(msg, 1),
                 }
             }
@@ -1982,6 +2136,7 @@ impl Worker {
                 }
                 self.sync_soon();
                 self.out.send(WorkerEvent::StoreMutated);
+                self.drain_and_broadcast_events();
                 self.record_socket_audit(
                     Some(agent_name),
                     AgentAction::Put,
@@ -2021,17 +2176,19 @@ impl Worker {
                         4,
                     );
                 }
-                let item = if is_latest(&target) {
-                    let Some(item) = self.latest_allowed_item(&policy, None) else {
-                        return err_reply("the shelf is empty".to_owned(), 3);
-                    };
-                    item
-                } else {
+                if is_latest(&target) {
+                    return err_reply(
+                        "copy rejects 'latest'; pass an explicit clip ID from shelf find/list or put"
+                            .to_owned(),
+                        2,
+                    );
+                }
+                let item = {
                     let trimmed = target.trim();
                     let Some(digits) = id_digits(trimmed) else {
                         return err_reply(
                             format!(
-                                "{trimmed} is not a clip ID; use one from shelf list, at least its first 6 characters, or latest"
+                                "{trimmed} is not a clip ID; use one from shelf find/list, at least its first 6 characters"
                             ),
                             2,
                         );
@@ -2108,6 +2265,20 @@ impl Worker {
                             .collect()
                     })
                     .collect();
+                let actor_copy = agent.clone();
+                if self
+                    .store
+                    .record_kind_event(
+                        self.clock.now_unix_ms(),
+                        Some(item.id),
+                        EVENT_KIND_COPIED_OUT,
+                        Some("agent"),
+                        actor_copy.as_deref(),
+                    )
+                    .is_ok()
+                {
+                    self.drain_and_broadcast_events();
+                }
                 self.record_socket_audit(
                     agent,
                     AgentAction::CopyToClipboard,
@@ -2295,7 +2466,98 @@ impl Worker {
         }
     }
 
+    /// Drains newly committed durable `clip_events` strictly in ascending `seq` order and fans
+    /// each row out to push subscribers exactly once, preventing out-of-order or duplicate pushes.
+    fn drain_and_broadcast_events(&mut self) {
+        let Some(ref bc) = self.broadcaster else {
+            return;
+        };
+        let boot_epoch = bc.boot_epoch();
+        loop {
+            let Ok(rows) = self.store.events_after(self.last_broadcast_seq, 128) else {
+                break;
+            };
+            if rows.is_empty() {
+                break;
+            }
+            for ev in rows {
+                self.last_broadcast_seq = ev.seq;
+                bc.broadcast(PushEvent {
+                    seq: ev.seq,
+                    boot_epoch,
+                    event_id: ev.event_id,
+                    kind: ev.kind,
+                    item_id: ev.item_id,
+                    source: ev.source,
+                    device: Some(ev.device_id),
+                    actor_name: ev.actor_name,
+                    at_ms: ev.at_ms,
+                });
+            }
+        }
+    }
+
+    fn check_subscribe_auth(&self, agent: Option<&str>) -> Result<(), String> {
+        let caller = agent.unwrap_or("cli");
+        self.store.check_agent_client_allowed(caller)?;
+        let policy = self
+            .store
+            .load_agent_policy()
+            .map_err(|err| err.to_string())?;
+        if !policy.allow_read {
+            return Err("agents may not read clips (Shelf settings)".to_owned());
+        }
+        Ok(())
+    }
+
+    fn replay_events(&self, after_seq: i64, limit: usize) -> ReplayResult {
+        let boot_epoch = self
+            .broadcaster
+            .as_ref()
+            .map_or_else(|| self.store.boot_epoch(), EventBroadcaster::boot_epoch);
+        let purged_before = self.store.purged_before_seq().unwrap_or(0);
+        if after_seq > 0 && purged_before > 0 && after_seq < purged_before {
+            let earliest = self
+                .store
+                .earliest_event_seq()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| self.store.latest_event_seq().unwrap_or(0));
+            return ReplayResult::Lagged {
+                earliest_seq: earliest,
+            };
+        }
+        let rows = self
+            .store
+            .events_after(after_seq, limit)
+            .unwrap_or_default();
+        ReplayResult::Events(
+            rows.into_iter()
+                .map(|ev: DurableEvent| PushEvent {
+                    seq: ev.seq,
+                    boot_epoch,
+                    event_id: ev.event_id,
+                    kind: ev.kind,
+                    item_id: ev.item_id,
+                    source: ev.source,
+                    device: Some(ev.device_id),
+                    actor_name: ev.actor_name,
+                    at_ms: ev.at_ms,
+                })
+                .collect(),
+        )
+    }
+
     fn emit_status(&self) {
+        let since_ms = self.clock.now_unix_ms().saturating_sub(3_600_000);
+        let agent_reads_1h = self
+            .store
+            .agent_reads_summary(since_ms)
+            .map_or(0, |s| s.total_reads);
+        let active_waiters = self
+            .broadcaster
+            .as_ref()
+            .map_or_else(Vec::new, EventBroadcaster::active_waiters);
         self.out.send(WorkerEvent::StatusUpdated {
             agent_policy: self.store.load_agent_policy().unwrap_or_default(),
             accessibility_granted: check_accessibility(),
@@ -2311,6 +2573,8 @@ impl Worker {
             sync_active: self.sync.is_some(),
             show_site_icons: self.show_site_icons,
             pairing: pending_pairings(&self.store, &self.data_dir).unwrap_or_default(),
+            agent_reads_1h,
+            active_waiters,
         });
     }
 }
@@ -2869,6 +3133,15 @@ mod tests {
         assert_eq!(audits[0].action, "copy_to_clipboard");
         assert_eq!(audits[0].detail.as_deref(), Some("plain"));
 
+        // Copy rejects `latest` with code 2 when allow_live_clipboard_write is enabled.
+        let latest_err = worker.handle_socket_query(SocketQuery::Copy {
+            target: "latest".to_owned(),
+            plain_only: false,
+            agent: Some("copier".to_owned()),
+            max_bytes: 1024,
+        });
+        assert!(matches!(latest_err, SocketReply::Err { code: 2, .. }));
+
         // allow_live_clipboard_write = false -> code 4.
         policy.allow_live_clipboard_write = false;
         worker.store.save_agent_policy(&policy).unwrap();
@@ -3026,5 +3299,126 @@ mod tests {
             "copy median {copy_med:?}"
         );
         worker.shutdown();
+    }
+
+    #[test]
+    fn p2_socket_find_trigger_broadcast_and_waiter_tracking() {
+        use shelf_cli::ipc::{PushFrame, SubscribeOutcome, SubscribeRequest, subscribe_events};
+
+        let (dir, clock, mut worker, events) = test_worker();
+
+        // Store one clip via SocketQuery::Put -> broadcasts stored event.
+        let put_reply = worker.handle_socket_query(SocketQuery::Put {
+            reps: vec![SocketRep::from_raw(
+                "public.utf8-plain-text".to_owned(),
+                b"handover alpha needle",
+            )],
+            title: Some("alpha".to_owned()),
+            save: false,
+            copy: false,
+            agent: Some("codex".to_owned()),
+            actor: None,
+            provenance: None,
+        });
+        assert!(matches!(put_reply, SocketReply::Ok { .. }));
+
+        // SocketQuery::Find returns matching item and aggregates read audit without toasts.
+        let find_reply = worker.handle_socket_query(SocketQuery::Find {
+            text: "alpha".to_owned(),
+            limit: 10,
+            cursor: None,
+            agent: Some("codex".to_owned()),
+            all_history: false,
+        });
+        let SocketReply::Ok { payload_json } = find_reply else {
+            panic!("expected Ok from Find, got {find_reply:?}");
+        };
+        let v: serde_json::Value = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["has_more"], false);
+
+        // Drain initial StatusUpdated emitted by Worker::open.
+        while events.try_recv().is_ok() {}
+        // Emit status: aggregated 1h read count = 1, no NotKept/Notice spam.
+        worker.emit_status();
+        let mut saw_reads = false;
+        while let Ok(ev) = events.try_recv() {
+            if let WorkerEvent::StatusUpdated { agent_reads_1h, .. } = ev {
+                assert_eq!(agent_reads_1h, 1);
+                saw_reads = true;
+            }
+        }
+        assert!(saw_reads);
+
+        // Subscribe on shelf.sock and verify Trigger event pushes live (and auth checks run).
+        let bc = worker.broadcaster.clone().unwrap();
+        bc.set_auth_checker_std(|agent, reply| {
+            if agent.as_deref() == Some("revoked-bot") {
+                reply.send(Err("revoked".to_owned()));
+            } else {
+                reply.send(Ok(()));
+            }
+        });
+        // Revoked subscriber is rejected before Ready.
+        let denied_out = subscribe_events(
+            dir.path(),
+            &SubscribeRequest {
+                agent: Some("revoked-bot".to_owned()),
+                ..Default::default()
+            },
+            Duration::from_millis(500),
+            |_| true,
+        );
+        assert_eq!(denied_out, SubscribeOutcome::Unavailable);
+
+        let dir_path = dir.path().to_path_buf();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): test joins subscriber thread"
+        )]
+        let sub = std::thread::spawn(move || {
+            let mut got = None;
+            let out = subscribe_events(
+                &dir_path,
+                &SubscribeRequest {
+                    kind: Some("trigger".to_owned()),
+                    agent: Some("Codex".to_owned()),
+                    label: Some("claimed".to_owned()),
+                    ..Default::default()
+                },
+                Duration::from_secs(2),
+                |frame| match frame {
+                    PushFrame::Ready { .. } => {
+                        ready_tx.send(()).unwrap();
+                        true
+                    }
+                    PushFrame::Item(ev) => {
+                        got = Some(ev);
+                        false
+                    }
+                    PushFrame::Lagged { .. } => false,
+                },
+            );
+            (out, got)
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(bc.active_waiters().len(), 1);
+        let trig = worker
+            .store
+            .record_trigger_event("popclip", None, Some("codex"), clock.as_ref())
+            .unwrap();
+        worker.on_socket_event(ShelfNotifyEvent::Trigger {
+            source: "popclip".to_owned(),
+            item_id: None,
+            seq: trig.seq,
+            event_id: trig.event_id.clone(),
+        });
+        let (out, got) = sub.join().unwrap();
+        assert_eq!(out, SubscribeOutcome::Stopped);
+        let ev = got.unwrap();
+        assert_eq!(ev.kind, "trigger");
+        assert_eq!(ev.event_id, trig.event_id);
+        assert_eq!(ev.source.as_deref(), Some("popclip"));
     }
 }

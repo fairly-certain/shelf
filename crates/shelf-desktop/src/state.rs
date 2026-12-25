@@ -764,6 +764,8 @@ pub(crate) struct ShelfState {
     pub(crate) view_mode: ViewMode,
     pub(crate) settings_open: bool,
     pub(crate) agent_policy: AgentPolicy,
+    pub(crate) agent_reads_1h: u64,
+    pub(crate) active_waiters: Vec<shelf_cli::ipc::ActiveWaiter>,
     pub(crate) accessibility_granted: bool,
     pub(crate) login_item_enabled: bool,
     pub(crate) peers: Vec<Peer>,
@@ -912,6 +914,8 @@ impl ShelfState {
             view_mode: ViewMode::default(),
             settings_open: false,
             agent_policy: AgentPolicy::default(),
+            agent_reads_1h: 0,
+            active_waiters: Vec::new(),
             accessibility_granted: true,
             login_item_enabled: false,
             peers: Vec::new(),
@@ -1332,6 +1336,8 @@ impl ShelfState {
                 sync_active,
                 show_site_icons,
                 pairing,
+                agent_reads_1h,
+                active_waiters,
             } => {
                 self.agent_policy = agent_policy;
                 self.accessibility_granted = accessibility_granted;
@@ -1340,6 +1346,13 @@ impl ShelfState {
                 self.sync_active = sync_active;
                 self.show_site_icons = show_site_icons;
                 self.pairing = pairing;
+                self.agent_reads_1h = agent_reads_1h;
+                self.active_waiters = active_waiters;
+                true
+            }
+            WorkerEvent::WaitersUpdated(waiters) => {
+                self.now_ms = self.clock.now_unix_ms();
+                self.active_waiters = waiters;
                 true
             }
             WorkerEvent::FetchUpdate { id, state } => {
@@ -3649,6 +3662,29 @@ impl ShelfState {
             now_ms: self.clock.now_unix_ms(),
             after_ms,
         });
+    }
+
+    /// Formats the static 1-line status cue for the first active `shelf wait` subscriber.
+    /// Avoids a stale frozen elapsed counter when the panel is idle (zero timer ticks).
+    #[must_use]
+    pub(crate) fn active_waiter_line(&self) -> Option<String> {
+        let first = self.active_waiters.first()?;
+        let raw_agent = first.agent.as_deref().unwrap_or("Agent");
+        let agent = crate::model::sanitize_label(raw_agent);
+        let label = first
+            .label
+            .as_deref()
+            .map(crate::model::sanitize_label)
+            .filter(|l| !l.is_empty());
+        let who = match label {
+            Some(l) => format!("{agent} ({l})"),
+            None => agent,
+        };
+        if self.active_waiters.len() > 1 {
+            Some(format!("{who} +{} waiting", self.active_waiters.len() - 1))
+        } else {
+            Some(format!("{who} waiting"))
+        }
     }
 
     pub(crate) fn update_agent_policy(&mut self, edit: impl FnOnce(&mut AgentPolicy)) {

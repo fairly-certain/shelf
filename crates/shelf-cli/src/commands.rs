@@ -10,22 +10,26 @@ use shelf_core::page::site_filter;
 use shelf_core::{AgentAction, ParsedQuery, WireErrorCode, format_utc_timestamp};
 use shelf_platform::ClipboardRepresentation;
 use shelf_protocol::{CodeLanguage, ContentKind, ItemId};
+use shelf_store::{RawRepresentation, SearchCursor, ShelfStore, StoreConfig};
 
-use crate::args::{Args, Command, Surface};
+use crate::args::{Args, Command, MAX_WAIT_SECS, Surface};
 use crate::content::{representations, resolve_type, type_name};
 use crate::files;
 use crate::ipc::{
-    MAX_SOCKET_COPY_RAW_BYTES, MAX_SOCKET_PUT_RAW_BYTES, MUTATE_WAIT,
-    SOCKET_ERR_FALLBACK_TOO_LARGE, SocketCallOutcome, SocketCopyPayload, SocketQuery, SocketRep,
-    SocketReply, query_listener, query_listener_with_timeout,
+    MAX_SOCKET_PUT_RAW_BYTES, MUTATE_WAIT, PushEvent, PushFrame, SOCKET_ERR_FALLBACK_TOO_LARGE,
+    SocketCallOutcome, SocketQuery, SocketRep, SocketReply, SubscribeOutcome, SubscribeRequest,
+    query_listener, query_listener_with_timeout, subscribe_events_cancellable,
 };
 use crate::ops::{
-    AppStatus, AuditRow, CmdError, CopyResult, EventRow, ItemSummary, ListResult, Offer, PathCheck,
+    AppStatus, AuditRow, CmdError, ItemSummary, ListResult, Offer, PagedListResult, PathCheck,
     PutResult, ShelfOps, StalenessStatus, StatusResult, WhyResult,
 };
 
 const DEFAULT_LIMIT: u64 = 20;
-const PREVIEW_CHARS: usize = 80;
+const DEFAULT_FIND_LIMIT: u64 = 10;
+const DEFAULT_WAIT_SECS: u64 = 45;
+const PREVIEW_CHARS: usize = 60;
+const WAIT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// The outcome of a command.
 #[derive(Debug)]
@@ -77,11 +81,43 @@ pub fn try_socket_query(
 ) -> Option<Result<Reply, CmdError>> {
     let fake_platform = std::env::args_os().any(|a| a == "--fake-platform");
     let agent = agent.map(ToOwned::to_owned);
+    let count =
+        |name, default| usize::try_from(args.count(name).unwrap_or(default)).unwrap_or(usize::MAX);
     match command.name {
         "put" if !fake_platform => {
             return try_socket_put(data_dir, args, agent);
         }
-        "copy" if !fake_platform => return try_socket_copy(data_dir, args, agent),
+        "find"
+            if args.kind().is_none()
+                && args.text("app").is_none()
+                && args.text("site").is_none()
+                && args.text("lang").is_none()
+                && args.text("device").is_none()
+                && !args.switch("saved")
+                && !args.switch("from-agent")
+                && !args.switch("has-page")
+                && !args.switch("away") =>
+        {
+            let raw_words = args.text("query").unwrap_or_default();
+            let (cleaned_words, _, saved_token) = strip_find_tokens(raw_words);
+            if saved_token || mistyped_filter(&cleaned_words).is_some() {
+                return None;
+            }
+            let query = SocketQuery::Find {
+                text: cleaned_words,
+                limit: count("limit", DEFAULT_FIND_LIMIT),
+                cursor: args.text("cursor").map(str::to_owned),
+                agent,
+                all_history: true,
+            };
+            return match query_listener(data_dir, &query)? {
+                SocketReply::Ok { payload_json } => {
+                    let found: PagedListResult = serde_json::from_str(&payload_json).ok()?;
+                    Some(format_paged_find_reply(&found, now))
+                }
+                SocketReply::Err { message, code } => Some(Err(wire_error(code, message)?)),
+            };
+        }
         "get"
             if args.switch("meta")
                 && !args.switch("raw")
@@ -93,13 +129,15 @@ pub fn try_socket_query(
             let query = SocketQuery::Get { id, agent };
             return match query_listener(data_dir, &query)? {
                 SocketReply::Ok { payload_json } => {
-                    let item: ItemSummary = serde_json::from_str(&payload_json).ok()?;
-                    let mut reply = match Reply::new(&item, String::new()) {
-                        Ok(r) => r,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    reply.body = Some(format!("{}\n", reply.json));
-                    Some(Ok(reply))
+                    let value: Value = serde_json::from_str(&payload_json).ok()?;
+                    let body = format!("{value}\n");
+                    Some(Ok(Reply {
+                        json: value,
+                        text: String::new(),
+                        body: Some(body),
+                        notes: Vec::new(),
+                        exit_code: 0,
+                    }))
                 }
                 SocketReply::Err { message, code } => Some(Err(wire_error(code, message)?)),
             };
@@ -107,8 +145,6 @@ pub fn try_socket_query(
         _ => {}
     }
 
-    let count =
-        |name, default| usize::try_from(args.count(name).unwrap_or(default)).unwrap_or(usize::MAX);
     let (query, is_latest) = match command.name {
         "latest" if !args.switch("live") => (
             SocketQuery::Latest {
@@ -122,6 +158,7 @@ pub fn try_socket_query(
                 && args.text("site").is_none()
                 && args.text("lang").is_none()
                 && args.text("device").is_none()
+                && args.text("cursor").is_none()
                 && !args.switch("saved")
                 && !args.switch("from-agent")
                 && !args.switch("has-page")
@@ -142,6 +179,7 @@ pub fn try_socket_query(
                 && args.text("site").is_none()
                 && args.text("lang").is_none()
                 && args.text("device").is_none()
+                && args.text("cursor").is_none()
                 && !args.switch("saved")
                 && !args.switch("from-agent")
                 && !args.switch("has-page")
@@ -181,7 +219,7 @@ pub fn try_socket_query(
             };
             if found.items.is_empty() {
                 reply.notes.push("nothing found".to_owned());
-                reply.exit_code = 3;
+                reply.exit_code = 0;
             }
             Some(Ok(reply))
         }
@@ -230,7 +268,13 @@ fn try_socket_put(
     args: &Args,
     agent: Option<String>,
 ) -> Option<Result<Reply, CmdError>> {
-    if args.text("path").is_some() || args.text("base64").is_some() {
+    if args.text("path").is_some()
+        || args.text("base64").is_some()
+        || !args.list("also").is_empty()
+        || args
+            .any_text("idempotency-key", "idempotency_key")
+            .is_some()
+    {
         return None;
     }
     let (bytes, file_name, source_path, hint_path) = match (args.text("text"), args.text("file")) {
@@ -354,11 +398,12 @@ fn try_socket_put(
                     .notes
                     .push("already on the shelf; moved to the top".to_owned());
             }
+            reply.json["copied_live"] = serde_json::json!(done.copied_to_clipboard);
             if let Some(why) = &done.copy_error {
                 reply.notes.push(format!(
                     "stored, but not copied: no clipboard here ({why}). Do not put it again"
                 ));
-                reply.exit_code = 5;
+                reply.exit_code = 0;
             }
             if let Some(hint_text) = hint_path {
                 reply.notes.push(format!(
@@ -366,63 +411,6 @@ fn try_socket_put(
                 ));
             }
             Some(Ok(reply))
-        }
-    }
-}
-
-fn try_socket_copy(
-    data_dir: &Path,
-    args: &Args,
-    agent: Option<String>,
-) -> Option<Result<Reply, CmdError>> {
-    let query = SocketQuery::Copy {
-        target: args.text("id").unwrap_or("latest").to_owned(),
-        plain_only: args.switch("plain"),
-        agent,
-        max_bytes: MAX_SOCKET_COPY_RAW_BYTES,
-    };
-    match query_listener_with_timeout(data_dir, &query, MUTATE_WAIT) {
-        SocketCallOutcome::Unavailable => None,
-        SocketCallOutcome::TimedOut => Some(Err(CmdError::new(
-            WireErrorCode::Internal,
-            "timed out waiting for Shelf.app to copy clip",
-        ))),
-        SocketCallOutcome::Reply(SocketReply::Err { code, .. })
-            if code == i32::from(SOCKET_ERR_FALLBACK_TOO_LARGE) =>
-        {
-            None
-        }
-        SocketCallOutcome::Reply(SocketReply::Err { code, message }) => {
-            Some(Err(wire_error_or_internal(code, message)))
-        }
-        SocketCallOutcome::Reply(SocketReply::Ok { payload_json }) => {
-            let payload: SocketCopyPayload = serde_json::from_str(&payload_json).ok()?;
-            let mut items = Vec::with_capacity(payload.items.len());
-            for pb_item in payload.items {
-                let mut reps = Vec::with_capacity(pb_item.len());
-                for rep in pb_item {
-                    let (uti, bytes) = rep.into_raw().ok()?;
-                    reps.push(ClipboardRepresentation { uti, bytes });
-                }
-                items.push(reps);
-            }
-            let representations_written = items.iter().map(Vec::len).sum();
-            let change_count = match native_clipboard().write_items(&items, true) {
-                Ok(cc) => cc,
-                Err(err) => {
-                    return Some(Err(CmdError::new(
-                        WireErrorCode::ClipboardUnavailable,
-                        err.to_string(),
-                    )));
-                }
-            };
-            let done = CopyResult {
-                item_id: payload.item_id,
-                plain_only: payload.plain_only,
-                representations_written,
-                change_count,
-            };
-            Some(Reply::new(&done, format!("copied {}\n", done.item_id)))
         }
     }
 }
@@ -448,8 +436,9 @@ pub fn run(
                 "nothing captured: the clipboard is empty, marked private, or was filled by Shelf",
             )),
         },
-        "list" => find(ops, args, AgentAction::List, asked_by, now),
-        "search" => find(ops, args, AgentAction::Search, asked_by, now),
+        "find" => find(ops, args, AgentAction::Search, asked_by, now, true),
+        "list" => find(ops, args, AgentAction::List, asked_by, now, false),
+        "search" => find(ops, args, AgentAction::Search, asked_by, now, false),
         "get" if args.switch("meta") => {
             let item = ops.describe(id)?;
             let mut reply = Reply::new(&item, String::new())?;
@@ -477,9 +466,33 @@ pub fn run(
         "get" => get(ops, args, id),
         "put" => put(ops, args, asked_by),
         "copy" => {
-            let done = ops.copy(id, args.switch("plain"))?;
+            let mode = args
+                .text("as")
+                .or_else(|| args.switch("plain").then_some("plain"));
+            let done = ops.copy_as(id, mode)?;
             Reply::new(&done, format!("copied {}\n", done.item_id))
         }
+        "undo-copy" => {
+            let done = ops.undo_copy()?;
+            let text = if done.restored {
+                format!(
+                    "restored {}\n",
+                    done.restored_item_id.as_deref().unwrap_or("-")
+                )
+            } else {
+                format!(
+                    "not restored: {}\n",
+                    done.reason.as_deref().unwrap_or("nothing to undo")
+                )
+            };
+            Reply::new(&done, text)
+        }
+        "trigger" => {
+            let source = args.text("source").unwrap_or_default();
+            let done = ops.trigger(source, args.text("item"), args.text("detail"))?;
+            Reply::new(&done, format!("event {}\n", done.seq))
+        }
+        "wait" => wait_cmd(ops, args, asked_by),
         "save" | "unsave" => {
             let saved = command.name == "save" && args.switch_or("saved", true);
             let item = ops.set_saved(id, saved)?;
@@ -521,10 +534,63 @@ pub fn run(
                 "cleared local clip events\n".to_owned(),
             )
         }
+        "events" if args.switch("follow") => follow_events_cmd(ops, args),
+        "events" if args.count("after-seq").is_some() => {
+            let after_seq = i64::try_from(args.count("after-seq").unwrap_or(0)).unwrap_or(0);
+            let limit = usize::try_from(args.count("limit").unwrap_or(50)).unwrap_or(50);
+            let boot_epoch = ops.store.boot_epoch();
+            let entries = ops.store.events_after(after_seq, limit)?;
+            let rows: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|ev| local_event_json(ev, boot_epoch))
+                .collect();
+            let body: String = entries
+                .iter()
+                .map(|ev| {
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}\n",
+                        ev.seq,
+                        ev.kind,
+                        ev.item_id.map_or_else(|| "-".to_owned(), |i| i.to_string()),
+                        one_line(ev.source.as_deref().unwrap_or("-")),
+                        one_line(
+                            ev.detail
+                                .as_deref()
+                                .or(ev.actor_name.as_deref())
+                                .unwrap_or("")
+                        ),
+                    )
+                })
+                .collect();
+            Reply::about_clips(&rows, body)
+        }
         "events" => {
-            let limit = args.count("limit").unwrap_or(50);
-            let rows = ops.events(usize::try_from(limit).unwrap_or(usize::MAX))?;
-            Reply::about_clips(&rows, rows.iter().map(|row| event_line(row, now)).collect())
+            let limit = usize::try_from(args.count("limit").unwrap_or(50)).unwrap_or(usize::MAX);
+            let boot_epoch = ops.store.boot_epoch();
+            let entries = ops.store.recent_durable_events(limit)?;
+            let rows: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|ev| local_event_json(ev, boot_epoch))
+                .collect();
+            let body: String = entries
+                .iter()
+                .map(|ev| {
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}\n",
+                        age(ev.at_ms, now),
+                        ev.kind,
+                        ev.item_id.map_or_else(|| "-".to_owned(), |i| i.to_string()),
+                        one_line(ev.source.as_deref().unwrap_or("-")),
+                        one_line(
+                            ev.detail
+                                .as_deref()
+                                .or(ev.actor_name.as_deref())
+                                .unwrap_or("")
+                        ),
+                    )
+                })
+                .collect();
+            Reply::about_clips(&rows, body)
         }
         "audit" => {
             let limit = args.count("limit").unwrap_or(50);
@@ -547,10 +613,12 @@ fn find(
     action: AgentAction,
     asked_by: Surface,
     now: u64,
+    is_find_cmd: bool,
 ) -> Result<Reply, CmdError> {
-    let words = args.text("query").unwrap_or_default();
-    let mut query = ops.store.parse_query(words, ops.clock)?;
-    if let Some(slip) = mistyped_filter(words) {
+    let raw_words = args.text("query").unwrap_or_default();
+    let (cleaned_words, all_history_token, saved_token) = strip_find_tokens(raw_words);
+    let mut query = ops.store.parse_query(&cleaned_words, ops.clock)?;
+    if let Some(slip) = mistyped_filter(&cleaned_words) {
         return Err(CmdError::new(WireErrorCode::InvalidArgument, slip));
     }
     query.kind = args.kind().or(query.kind);
@@ -569,11 +637,11 @@ fn find(
     let site = args.text("site").map(site_filter);
     query.site = site.filter(|site| !site.is_empty()).or(query.site);
     query.device = args.text("device").map(str::to_lowercase).or(query.device);
-    query.saved_only |= args.switch("saved");
+    query.saved_only |= args.switch("saved") || saved_token;
     query.agent_only |= args.switch("from-agent");
     query.has_page |= args.switch("has-page");
     query.away_only |= args.switch("away");
-    if action == AgentAction::Search && query == ParsedQuery::default() {
+    if !is_find_cmd && action == AgentAction::Search && query == ParsedQuery::default() {
         return Err(CmdError::new(
             WireErrorCode::InvalidArgument,
             "search needs a word or a filter; list shows everything",
@@ -583,29 +651,74 @@ fn find(
     // history or supplies an explicit date/saved scope.
     if asked_by == Surface::Mcp
         && !args.switch("all-history")
+        && !all_history_token
         && !query.saved_only
         && query.after_ms.is_none()
         && query.before_ms.is_none()
     {
         query.recent_or_saved_after_ms = Some(now.saturating_sub(AGENT_DEFAULT_WINDOW_MS));
     }
-    let count =
-        |name, default| usize::try_from(args.count(name).unwrap_or(default)).unwrap_or(usize::MAX);
-    let found = ops.search(
-        &query,
-        count("limit", DEFAULT_LIMIT),
-        count("offset", 0),
-        action,
-    )?;
-    let mut reply = Reply::about_clips(
-        &found,
-        found.items.iter().map(|item| line(item, now)).collect(),
-    )?;
-    if found.items.is_empty() {
-        reply.notes.push("nothing found".to_owned());
-        reply.exit_code = 3;
+    let default_limit = if is_find_cmd {
+        DEFAULT_FIND_LIMIT
+    } else {
+        DEFAULT_LIMIT
+    };
+    let limit = usize::try_from(args.count("limit").unwrap_or(default_limit)).unwrap_or(usize::MAX);
+    let cursor = match args.text("cursor") {
+        Some(token) => Some(SearchCursor::decode(token).ok_or_else(|| {
+            CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "invalid pagination cursor; pass the exact next_cursor returned by the previous call",
+            )
+        })?),
+        None => None,
+    };
+    let mut reply = if cursor.is_some() || is_find_cmd {
+        let found = ops.search_paged(&query, limit, cursor, action)?;
+        format_paged_find_reply(&found, now)?
+    } else {
+        let offset = usize::try_from(args.count("offset").unwrap_or(0)).unwrap_or(usize::MAX);
+        let found = ops.search(&query, limit, offset, action)?;
+        let mut reply = Reply::about_clips(
+            &found,
+            found.items.iter().map(|item| line(item, now)).collect(),
+        )?;
+        if found.items.is_empty() {
+            reply.notes.push("nothing found".to_owned());
+            reply.exit_code = 0;
+        }
+        reply
+    };
+    if asked_by == Surface::Mcp {
+        reply.notes.clear();
     }
     Ok(reply)
+}
+
+/// Extracts standalone `all-history` / `all:history` and `saved` tokens without breaking phrases.
+fn strip_find_tokens(input: &str) -> (String, bool, bool) {
+    let mut kept = Vec::new();
+    let mut all_history = false;
+    let mut saved = false;
+    let mut in_quotes = false;
+    for tok in input.split_whitespace() {
+        let quotes = tok.bytes().filter(|&b| b == b'"').count();
+        if !in_quotes {
+            if tok.eq_ignore_ascii_case("all-history") || tok.eq_ignore_ascii_case("all:history") {
+                all_history = true;
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("saved") {
+                saved = true;
+                continue;
+            }
+        }
+        kept.push(tok);
+        if quotes % 2 == 1 {
+            in_quotes = !in_quotes;
+        }
+    }
+    (kept.join(" "), all_history, saved)
 }
 
 /// `type:imge` or `lang:rsut` would otherwise be searched for as a word and quietly find nothing.
@@ -635,27 +748,56 @@ fn mistyped_filter(words: &str) -> Option<String> {
 }
 
 fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError> {
-    let got = ops.get(id, args.text("type"))?;
-    let size = size(got.byte_size);
-    let mut reply = Reply::new(&got, String::new())?;
-    if let Some(path) = &got.path {
-        let path = path.display();
-        if got.truncated {
-            reply.notes.push(format!(
-                "this is only the beginning; all {size} are in {path}"
-            ));
-        } else {
-            reply.text = format!("{path}\n");
-            reply.notes.push(format!(
-                "{size} of {}, kept there for a day",
-                type_name(&got.mime)
-            ));
-        }
+    let line_offset = args.count("offset").and_then(|n| usize::try_from(n).ok());
+    let line_limit = args.count("limit").and_then(|n| usize::try_from(n).ok());
+    let max_bytes = args
+        .any_count("max-bytes", "max_bytes")
+        .and_then(|n| usize::try_from(n).ok());
+    let got = ops.get_with_options(id, args.text("type"), line_offset, line_limit, max_bytes)?;
+    let now = ops.clock.now_unix_ms();
+    let actor = got
+        .actor
+        .as_ref()
+        .and_then(|a| a.name.as_deref())
+        .or(got.item.source_app.as_deref())
+        .unwrap_or("-");
+    let actor = actor.strip_prefix("Agent · ").unwrap_or(actor);
+    let mut header = format!(
+        "id={} kind={} age={} actor={}",
+        got.item.short_id,
+        got.item.kind,
+        age(got.item.updated_at_ms, now),
+        one_line(actor)
+    );
+    if let Some(ref act) = got.actor {
+        header.push_str(&format!(" ({})", act.attestation.as_str()));
     }
-    for warning in
-        crate::provenance::scan_secret_warnings(got.text.as_deref(), got.item.source_url.as_deref())
-    {
-        reply.notes.push(warning);
+    if let Some(verdict) = got.staleness_verdict {
+        header.push_str(&format!(" freshness={verdict}"));
+    }
+    if let (Some((start, end)), Some(total)) = (got.line_range, got.total_lines) {
+        header.push_str(&format!(" lines={start}..{end}/{total}"));
+    }
+    let size = size(got.byte_size);
+    if got.spilled {
+        header.push_str(&format!(
+            " spilled={} ({size}, {})",
+            type_name(&got.mime),
+            got.sha256.as_deref().map_or("-", |s| &s[..s.len().min(12)])
+        ));
+    }
+    header.push('\n');
+
+    let mut reply = Reply::new(&got, header)?;
+    if let Some(path) = &got.path {
+        let path_str = path.display();
+        reply.notes.push(format!(
+            "{size} of {} saved in {path_str} (24h)",
+            type_name(&got.mime)
+        ));
+    }
+    for warning in &got.warnings {
+        reply.notes.push(warning.clone());
     }
     reply.body = got.text;
     Ok(reply)
@@ -709,8 +851,21 @@ fn put_bytes_with_surface(
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned());
     let declared = args.text("type").map(resolve_type).transpose()?;
+    let mut reps = representations(bytes, declared, file_name.as_deref())?;
+    let extras = parse_also_reps(args, ops, asked_by)?;
+    let mut seen_utis: std::collections::BTreeSet<String> =
+        reps.iter().map(|r| r.uti.clone()).collect();
+    for extra in extras {
+        if !seen_utis.insert(extra.uti.clone()) {
+            return Err(CmdError::new(
+                WireErrorCode::InvalidArgument,
+                format!("duplicate representation type in also: {}", extra.uti),
+            ));
+        }
+        reps.push(extra);
+    }
     let in_reply_to = args
-        .text("in-reply-to")
+        .any_text("in-reply-to", "in_reply_to")
         .map(|raw| {
             ItemId::from_str(raw.trim()).map_err(|_| {
                 CmdError::new(
@@ -720,19 +875,25 @@ fn put_bytes_with_surface(
             })
         })
         .transpose()?;
+    let idempotency_key = args
+        .any_text("idempotency-key", "idempotency_key")
+        .map(str::to_owned);
     let explicit_agent = args.text("agent").is_some()
         || std::env::var("SHELF_AGENT").is_ok_and(|v| !v.trim().is_empty());
+    let copy_requested = asked_by == Surface::Cli && args.switch("copy");
     let done = ops.put(Offer {
-        representations: representations(bytes, declared, file_name.as_deref())?,
+        representations: reps,
         title: args.text("title").map(str::to_owned).or(file_name),
         save: args.switch("save"),
-        copy: args.switch("copy"),
+        copy: copy_requested,
         source_path: path.map(Path::to_path_buf),
         in_reply_to,
         explicit_agent,
         is_mcp: asked_by == Surface::Mcp,
+        idempotency_key,
     })?;
     let mut reply = Reply::new(&done, format!("{}\n", done.item.id))?;
+    reply.json["copied_live"] = serde_json::json!(done.copied_to_clipboard);
     if done.deduplicated {
         reply
             .notes
@@ -742,9 +903,76 @@ fn put_bytes_with_surface(
         reply.notes.push(format!(
             "stored, but not copied: no clipboard here ({why}). Do not put it again"
         ));
-        reply.exit_code = 5;
+        reply.exit_code = 0;
     }
     Ok(reply)
+}
+
+fn parse_also_reps(
+    args: &Args,
+    ops: &ShelfOps<'_>,
+    asked_by: Surface,
+) -> Result<Vec<RawRepresentation>, CmdError> {
+    let bad = |msg: String| CmdError::new(WireErrorCode::InvalidArgument, msg);
+    let mut out = Vec::new();
+    let home = std::env::home_dir();
+    for entry in args.list("also") {
+        let (type_str, payload) = match entry {
+            Value::String(spec) => {
+                let (ty, val) = spec.split_once('=').ok_or_else(|| {
+                    bad(format!(
+                        "also entry must be TYPE=LITERAL or TYPE=@PATH; got {spec}"
+                    ))
+                })?;
+                let bytes = if let Some(path_str) = val.strip_prefix('@') {
+                    let path = Path::new(path_str);
+                    if asked_by == Surface::Mcp {
+                        files::read_offered(path, &ops.data_dir, home.as_deref())?
+                    } else {
+                        files::read(path)?
+                    }
+                } else {
+                    val.as_bytes().to_vec()
+                };
+                (ty.trim().to_owned(), bytes)
+            }
+            Value::Object(obj) => {
+                let ty = obj
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| bad("also object needs type".to_owned()))?;
+                let bytes = match (obj.get("text"), obj.get("path")) {
+                    (Some(Value::String(t)), None | Some(Value::Null)) => t.as_bytes().to_vec(),
+                    (None | Some(Value::Null), Some(Value::String(p))) => {
+                        let path = Path::new(p);
+                        if asked_by == Surface::Mcp {
+                            files::read_offered(path, &ops.data_dir, home.as_deref())?
+                        } else {
+                            files::read(path)?
+                        }
+                    }
+                    _ => {
+                        return Err(bad(
+                            "also object needs exactly one of text or path".to_owned()
+                        ));
+                    }
+                };
+                (ty.to_owned(), bytes)
+            }
+            _ => return Err(bad("invalid also entry".to_owned())),
+        };
+        if payload.is_empty() {
+            return Err(bad(format!("empty payload for also type {type_str}")));
+        }
+        let uti = resolve_type(&type_str)?.to_owned();
+        out.push(RawRepresentation {
+            uti,
+            bytes: payload,
+        });
+    }
+    Ok(out)
 }
 
 fn decode_base64(text: &str) -> Result<Vec<u8>, CmdError> {
@@ -933,6 +1161,20 @@ fn status_text(status: &StatusResult) -> String {
     )
 }
 
+fn format_paged_find_reply(found: &PagedListResult, now: u64) -> Result<Reply, CmdError> {
+    let mut body: String = found.items.iter().map(|item| line(item, now)).collect();
+    if let Some(ref next) = found.next_cursor {
+        body.push_str(&format!("…more cursor={next}\n"));
+    }
+    let mut reply = Reply::about_clips(found, body)?;
+    if found.items.is_empty() {
+        reply.text = "0 matches\n".to_owned();
+        reply.body = None;
+        reply.exit_code = 0;
+    }
+    Ok(reply)
+}
+
 fn audit_line(row: &AuditRow, now: u64) -> String {
     format!(
         "{}\t{}\t{}\t{}\t{}\n",
@@ -940,17 +1182,6 @@ fn audit_line(row: &AuditRow, now: u64) -> String {
         one_line(&row.agent_name),
         row.action,
         row.item_id.as_deref().unwrap_or("-"),
-        one_line(row.detail.as_deref().unwrap_or("")),
-    )
-}
-
-fn event_line(row: &EventRow, now: u64) -> String {
-    format!(
-        "{}\t{}\t{}\t{}\t{}\n",
-        age(row.at_ms, now),
-        row.kind,
-        row.item_id.as_deref().unwrap_or("-"),
-        one_line(row.app_name.as_deref().unwrap_or("-")),
         one_line(row.detail.as_deref().unwrap_or("")),
     )
 }
@@ -1122,6 +1353,524 @@ fn staleness_line(check: &PathCheck) -> String {
     format!(
         "{label} {} ({state}{branch_note})\n",
         clean_field(&check.path)
+    )
+}
+
+/// Parameters for [`wait_for_event`], shared by CLI `shelf wait` and non-blocking MCP `shelf_wait`.
+#[derive(Debug, Clone)]
+pub struct WaitSpec {
+    pub after_seq: i64,
+    pub kind: Option<String>,
+    pub gesture: Option<String>,
+    pub device: Option<String>,
+    pub agent: Option<String>,
+    pub label: Option<String>,
+    pub timeout_sec: u64,
+}
+
+impl WaitSpec {
+    #[must_use]
+    pub fn from_args(args: &Args, default_after_seq: i64) -> Self {
+        let after_seq = args
+            .any_count("after-seq", "after_seq")
+            .and_then(|n| i64::try_from(n).ok())
+            .unwrap_or(default_after_seq);
+        let timeout_sec = args
+            .any_count("timeout-sec", "timeout_sec")
+            .unwrap_or(DEFAULT_WAIT_SECS)
+            .min(MAX_WAIT_SECS);
+        Self {
+            after_seq,
+            kind: args.text("kind").map(|s| s.trim().to_ascii_lowercase()),
+            gesture: args.text("gesture").map(|s| s.trim().to_ascii_lowercase()),
+            device: args.text("device").map(|s| s.trim().to_ascii_lowercase()),
+            agent: None,
+            label: None,
+            timeout_sec,
+        }
+    }
+}
+
+/// Checks whether a [`shelf_store::DurableEvent`] matches `spec`'s optional filters.
+#[must_use]
+pub fn durable_event_matches(
+    store: &ShelfStore,
+    spec: &WaitSpec,
+    event: &shelf_store::DurableEvent,
+) -> bool {
+    if let Some(ref want_kind) = spec.kind
+        && !event.kind.eq_ignore_ascii_case(want_kind)
+    {
+        return false;
+    }
+    if let Some(ref want_gesture) = spec.gesture {
+        let source_ok = event
+            .source
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(want_gesture.as_str()));
+        let actor_ok = event
+            .actor_name
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains(want_gesture.as_str()));
+        if !source_ok && !actor_ok {
+            return false;
+        }
+    }
+    if let Some(ref want_device) = spec.device {
+        let dev_ok = event
+            .device_id
+            .to_ascii_lowercase()
+            .contains(want_device.as_str());
+        let item_dev_ok = event.item_id.is_some_and(|id| {
+            store.get_item(id).ok().flatten().is_some_and(|item| {
+                item.origin_device
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains(want_device.as_str())
+            })
+        });
+        if !dev_ok && !item_dev_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn push_event_matches(store: &ShelfStore, spec: &WaitSpec, ev: &PushEvent) -> bool {
+    if let Some(ref want_kind) = spec.kind
+        && !ev.kind.eq_ignore_ascii_case(want_kind)
+    {
+        return false;
+    }
+    if let Some(ref want_gesture) = spec.gesture {
+        let source_ok = ev
+            .source
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(want_gesture.as_str()));
+        let actor_ok = ev
+            .actor_name
+            .as_deref()
+            .is_some_and(|a| a.to_ascii_lowercase().contains(want_gesture.as_str()));
+        if !source_ok && !actor_ok {
+            return false;
+        }
+    }
+    if let Some(ref want_device) = spec.device {
+        let dev_ok = ev
+            .device
+            .as_deref()
+            .is_some_and(|d| d.to_ascii_lowercase().contains(want_device.as_str()));
+        let item_dev_ok = ev.item_id.is_some_and(|id| {
+            store.get_item(id).ok().flatten().is_some_and(|item| {
+                item.origin_device
+                    .as_str()
+                    .to_ascii_lowercase()
+                    .contains(want_device.as_str())
+            })
+        });
+        if !dev_ok && !item_dev_ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn local_event_json(ev: &shelf_store::DurableEvent, boot_epoch: u64) -> serde_json::Value {
+    serde_json::json!({
+        "seq": ev.seq,
+        "boot_epoch": boot_epoch,
+        "event_id": ev.event_id,
+        "at_ms": ev.at_ms,
+        "kind": ev.kind,
+        "item_id": ev.item_id.map(|i| i.to_string()),
+        "source": ev.source,
+        "app_name": ev.source,
+        "device": ev.device_id,
+        "actor_name": ev.actor_name,
+        "detail": ev.detail,
+    })
+}
+
+fn durable_event_json(ev: &shelf_store::DurableEvent, boot_epoch: u64) -> serde_json::Value {
+    serde_json::json!({
+        "seq": ev.seq,
+        "boot_epoch": boot_epoch,
+        "event_id": ev.event_id,
+        "at_ms": ev.at_ms,
+        "kind": ev.kind,
+        "item_id": ev.item_id.map(|i| i.to_string()),
+        "source": ev.source,
+        "device": ev.device_id,
+        "actor_name": ev.actor_name,
+    })
+}
+
+fn push_event_json(ev: &PushEvent) -> serde_json::Value {
+    serde_json::json!({
+        "seq": ev.seq,
+        "boot_epoch": ev.boot_epoch,
+        "event_id": ev.event_id,
+        "at_ms": ev.at_ms,
+        "kind": ev.kind,
+        "item_id": ev.item_id.map(|i| i.to_string()),
+        "source": ev.source,
+        "device": ev.device,
+        "actor_name": ev.actor_name,
+    })
+}
+
+/// Waits for the first matching event strictly after `spec.after_seq`.
+///
+/// Checks durable SQLite history first, then subscribes to warm `shelf.sock` push frames for
+/// `< 10 ms` wakeups (also registering the live waiter in `Shelf.app`), and falls back seamlessly
+/// to `PRAGMA data_version` polling via `cancel_rx.recv_timeout(WAIT_POLL_INTERVAL)` when closed.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): bounded wait deadline for shelf_wait / shelf wait"
+)]
+pub fn wait_for_event(
+    store: &ShelfStore,
+    data_dir: &Path,
+    spec: &WaitSpec,
+    cancel_rx: Option<&std::sync::mpsc::Receiver<()>>,
+    mut on_progress: impl FnMut(u64),
+) -> Result<serde_json::Value, CmdError> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(spec.timeout_sec);
+    let mut last_seq = spec.after_seq;
+    let boot_epoch = store.boot_epoch();
+
+    // 1. Check durable events already committed strictly after `after_seq`.
+    for ev in store.events_after(last_seq, 64)? {
+        last_seq = ev.seq;
+        if durable_event_matches(store, spec, &ev) {
+            return Ok(serde_json::json!({
+                "timed_out": false,
+                "cursor_seq": ev.seq,
+                "boot_epoch": boot_epoch,
+                "transport": "durable",
+                "event": durable_event_json(&ev, boot_epoch),
+            }));
+        }
+    }
+
+    // 2. Prefer warm `shelf.sock` push subscription when available.
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if !remaining.is_zero() {
+        let sub_req = SubscribeRequest {
+            after_seq: Some(last_seq),
+            boot_epoch: None,
+            kind: spec.kind.clone(),
+            source: spec.gesture.clone(),
+            device: spec.device.clone(),
+            agent: spec.agent.clone(),
+            label: spec.label.clone(),
+        };
+        let mut matched: Option<serde_json::Value> = None;
+        let outcome = subscribe_events_cancellable(
+            data_dir,
+            &sub_req,
+            remaining,
+            cancel_rx,
+            &mut on_progress,
+            |frame| match frame {
+                PushFrame::Ready { .. } => true,
+                PushFrame::Lagged {
+                    earliest_seq,
+                    boot_epoch: srv_epoch,
+                } => {
+                    matched = Some(serde_json::json!({
+                        "timed_out": false,
+                        "lagged": true,
+                        "earliest_seq": earliest_seq,
+                        "cursor_seq": last_seq,
+                        "boot_epoch": srv_epoch,
+                        "transport": "push",
+                        "event": null,
+                    }));
+                    false
+                }
+                PushFrame::Item(ev) => {
+                    if ev.seq > last_seq {
+                        last_seq = ev.seq;
+                        if push_event_matches(store, spec, &ev) {
+                            matched = Some(serde_json::json!({
+                                "timed_out": false,
+                                "cursor_seq": ev.seq,
+                                "boot_epoch": ev.boot_epoch,
+                                "transport": "push",
+                                "event": push_event_json(&ev),
+                            }));
+                            return false;
+                        }
+                    }
+                    true
+                }
+            },
+        );
+        if let Some(payload) = matched {
+            return Ok(payload);
+        }
+        if outcome == SubscribeOutcome::TimedOut {
+            return Ok(serde_json::json!({
+                "timed_out": true,
+                "cursor_seq": last_seq,
+                "boot_epoch": boot_epoch,
+                "transport": "push",
+                "event": null,
+            }));
+        }
+        if outcome == SubscribeOutcome::Stopped {
+            return Ok(serde_json::json!({
+                "timed_out": true,
+                "cancelled": true,
+                "cursor_seq": last_seq,
+                "boot_epoch": boot_epoch,
+                "transport": "push",
+                "event": null,
+            }));
+        }
+    }
+
+    // 3. Fallback: SQLite `PRAGMA data_version` polling when `Shelf.app` is closed.
+    let mut last_data_version = store.data_version().unwrap_or(0);
+    let mut next_progress = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let current_dv = store.data_version().unwrap_or(last_data_version);
+        if current_dv != last_data_version {
+            last_data_version = current_dv;
+            for ev in store.events_after(last_seq, 64)? {
+                last_seq = ev.seq;
+                if durable_event_matches(store, spec, &ev) {
+                    return Ok(serde_json::json!({
+                        "timed_out": false,
+                        "cursor_seq": ev.seq,
+                        "boot_epoch": boot_epoch,
+                        "transport": "poll",
+                        "event": durable_event_json(&ev, boot_epoch),
+                    }));
+                }
+            }
+        }
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Ok(serde_json::json!({
+                "timed_out": true,
+                "cursor_seq": last_seq,
+                "boot_epoch": boot_epoch,
+                "transport": "poll",
+                "event": null,
+            }));
+        }
+        if now >= next_progress {
+            let elapsed = spec
+                .timeout_sec
+                .saturating_sub(deadline.saturating_duration_since(now).as_secs());
+            on_progress(elapsed);
+            next_progress = now + std::time::Duration::from_secs(15);
+        }
+        let step = WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now));
+        if let Some(rx) = cancel_rx {
+            match rx.recv_timeout(step) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Ok(serde_json::json!({
+                        "timed_out": true,
+                        "cancelled": true,
+                        "cursor_seq": last_seq,
+                        "boot_epoch": boot_epoch,
+                        "transport": "poll",
+                        "event": null,
+                    }));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        } else {
+            std::thread::park_timeout(step);
+        }
+    }
+}
+
+fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Reply, CmdError> {
+    ops.store
+        .check_agent_client_allowed(&ops.agent_name)
+        .map_err(|why| CmdError::new(WireErrorCode::PolicyDenied, why))?;
+    let policy = ops.store.load_agent_policy()?;
+    if !policy.allow_read {
+        return Err(CmdError::new(
+            WireErrorCode::PolicyDenied,
+            "agents may not read clips (Shelf settings)",
+        ));
+    }
+    let default_after = ops.store.latest_event_seq().unwrap_or(0);
+    let mut spec = WaitSpec::from_args(args, default_after);
+    spec.agent = Some(ops.agent_name.clone());
+    spec.label = Some("claimed".to_owned());
+    if asked_by == Surface::Cli {
+        // Print starting cursor to stderr immediately so harness kills can resume without losing events.
+        eprintln!("shelf: cursor_seq={}", spec.after_seq);
+    }
+    let result = wait_for_event(ops.store, &ops.data_dir, &spec, None, |_| {})?;
+    let timed_out = result["timed_out"].as_bool().unwrap_or(true);
+    let cursor = result["cursor_seq"].as_i64().unwrap_or(spec.after_seq);
+    let text = if timed_out {
+        format!("timed_out cursor_seq={cursor}\n")
+    } else if result["lagged"].as_bool() == Some(true) {
+        format!(
+            "lagged earliest_seq={}\n",
+            result["earliest_seq"].as_i64().unwrap_or(0)
+        )
+    } else {
+        format!(
+            "event seq={cursor} kind={}\n",
+            result["event"]["kind"].as_str().unwrap_or("-")
+        )
+    };
+    let mut reply = Reply {
+        json: result,
+        text,
+        body: None,
+        notes: Vec::new(),
+        exit_code: 0,
+    };
+    if timed_out {
+        reply.notes.push("wait timed out".to_owned());
+    }
+    Ok(reply)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): bounded follow deadline for shelf events --follow"
+)]
+fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
+    use std::io::Write;
+    let start_seq = args
+        .count("after-seq")
+        .and_then(|n| i64::try_from(n).ok())
+        .unwrap_or_else(|| ops.store.latest_event_seq().unwrap_or(0));
+    let timeout_sec = args
+        .count("timeout-sec")
+        .unwrap_or(DEFAULT_WAIT_SECS)
+        .min(MAX_WAIT_SECS);
+    let stream_live = !args.switch("json");
+    let boot_epoch = ops.store.boot_epoch();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
+    let mut last_seq = start_seq;
+    let mut collected = Vec::new();
+    let mut emit_row = |row: serde_json::Value| {
+        if stream_live {
+            let mut out = std::io::stdout().lock();
+            drop(writeln!(out, "{row}"));
+            drop(out.flush());
+        }
+        collected.push(row);
+    };
+
+    for ev in ops.store.events_after(last_seq, 64)? {
+        last_seq = ev.seq;
+        emit_row(durable_event_json(&ev, boot_epoch));
+    }
+
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    let sub_req = SubscribeRequest {
+        after_seq: Some(last_seq),
+        boot_epoch: None,
+        kind: None,
+        source: None,
+        device: None,
+        agent: Some(ops.agent_name.clone()),
+        label: Some("follow".to_owned()),
+    };
+    let push_outcome = if remaining.is_zero() {
+        SubscribeOutcome::TimedOut
+    } else {
+        subscribe_events_cancellable(
+            &ops.data_dir,
+            &sub_req,
+            remaining,
+            None,
+            |_| {},
+            |frame| match frame {
+                PushFrame::Ready { .. } => true,
+                PushFrame::Lagged {
+                    earliest_seq,
+                    boot_epoch: srv_epoch,
+                } => {
+                    emit_row(serde_json::json!({
+                        "event": "lagged",
+                        "earliest_seq": earliest_seq,
+                        "boot_epoch": srv_epoch,
+                    }));
+                    false
+                }
+                PushFrame::Item(ev) => {
+                    if ev.seq > last_seq {
+                        last_seq = ev.seq;
+                        emit_row(push_event_json(&ev));
+                    }
+                    true
+                }
+            },
+        )
+    };
+
+    if matches!(
+        push_outcome,
+        SubscribeOutcome::Unavailable | SubscribeOutcome::Disconnected
+    ) {
+        loop {
+            for ev in ops.store.events_after(last_seq, 64)? {
+                last_seq = ev.seq;
+                emit_row(durable_event_json(&ev, boot_epoch));
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            std::thread::park_timeout(
+                WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
+            );
+        }
+    }
+    let payload = serde_json::json!({
+        "cursor_seq": last_seq,
+        "boot_epoch": boot_epoch,
+        "timed_out": collected.is_empty(),
+        "events": collected,
+    });
+    Ok(Reply {
+        json: payload,
+        text: String::new(),
+        body: None,
+        notes: vec![format!("cursor_seq={start_seq}")],
+        exit_code: 0,
+    })
+}
+
+/// Opens a fresh read-only-intent `ShelfStore` handle for a background `shelf_wait` thread.
+pub fn open_wait_store(
+    data_dir: &Path,
+    device_id: shelf_protocol::DeviceId,
+) -> Result<ShelfStore, CmdError> {
+    Ok(ShelfStore::open(
+        &StoreConfig::new(data_dir.to_path_buf()),
+        device_id,
+    )?)
+}
+
+/// Matches an event kind string safely (for tests and CLI validation).
+#[must_use]
+pub fn is_valid_event_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "stored"
+            | "trigger"
+            | "copied"
+            | "copied_again"
+            | "pasted"
+            | "copied_out"
+            | "agent_read"
+            | "search_miss"
+            | "erased"
     )
 }
 

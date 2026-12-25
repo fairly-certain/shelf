@@ -1,0 +1,777 @@
+//! Transaction-sequenced durable event log, neutral trigger ingress, local-only before-image
+//! handback storage, and aggregated agent-read counts built over `clip_events` and `agent_audit`.
+//!
+//! `clip_events` remains a standard rowid table (never `WITHOUT ROWID`) and stays strictly local
+//! (never synced, never holding clip bodies or private `item_context`).
+
+use std::collections::BTreeMap;
+use std::str::FromStr;
+use std::sync::atomic::Ordering;
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use shelf_core::Clock;
+use shelf_protocol::{ClipEvent, ItemId};
+
+use crate::StoreError;
+use crate::db::{ShelfStore, lossy_text, to_i64};
+
+/// Stored capture event recorded inside `insert_capture`'s commit transaction.
+pub const EVENT_KIND_STORED: &str = "stored";
+/// Neutral write-side trigger event (`shelf trigger`); executes nothing inside Shelf.
+pub const EVENT_KIND_TRIGGER: &str = "trigger";
+/// Local-only before-image record written ahead of a Shelf clipboard copy (`shelf undo-copy`).
+pub const EVENT_KIND_BEFORE_IMAGE: &str = "before_image";
+/// Clip pasted into a target app.
+pub const EVENT_KIND_PASTED: &str = "pasted";
+/// Clip copied out to the live clipboard.
+pub const EVENT_KIND_COPIED_OUT: &str = "copied_out";
+/// Clip copied fresh (legacy/desktop lifecycle kind).
+pub const EVENT_KIND_COPIED: &str = "copied";
+/// Clip copied again (legacy/desktop lifecycle kind).
+pub const EVENT_KIND_COPIED_AGAIN: &str = "copied_again";
+/// Clip erased locally.
+pub const EVENT_KIND_ERASED: &str = "erased";
+
+/// Metadata-only durable event row exposed to push subscribers and `shelf wait` / `shelf events`.
+///
+/// Never carries clip body text or private `item_context`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableEvent {
+    pub seq: i64,
+    pub event_id: String,
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<ItemId>,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    pub device_id: String,
+}
+
+/// Local-only before-image record enabling safe `shelf undo-copy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeImageRecord {
+    pub seq: i64,
+    pub before_item_id: ItemId,
+    pub after_item_id: ItemId,
+    pub os_generation: u64,
+    pub recorded_at_ms: u64,
+}
+
+/// Aggregated agent read counts within a time window (for non-nagging Settings visibility).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentReadsSummary {
+    pub since_ms: u64,
+    pub total_reads: u64,
+    pub per_agent: Vec<(String, u64)>,
+}
+
+/// Settings key persisting the store's event stream boot epoch across process restarts.
+const SETTING_EVENT_BOOT_EPOCH: &str = "event_boot_epoch";
+/// Settings key tracking the highest event `seq` purged by `clear_events` (zero when never cleared).
+const SETTING_EVENT_PURGED_SEQ: &str = "event_purged_before_seq";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TriggerDetail {
+    event_id: String,
+    source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    detail: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct BeforeImageDetail {
+    before_item_id: String,
+    after_item_id: String,
+    os_generation: u64,
+}
+
+/// Generates a non-zero random 64-bit boot epoch using SQLite's `randomblob(8)`.
+pub(crate) fn next_boot_epoch(conn: &Connection) -> Result<u64, StoreError> {
+    let bytes: Vec<u8> = conn.query_row("SELECT randomblob(8)", [], |r| r.get(0))?;
+    let mut raw = [0u8; 8];
+    if bytes.len() == 8 {
+        raw.copy_from_slice(&bytes);
+    }
+    let val = u64::from_le_bytes(raw);
+    Ok(if val == 0 { 1 } else { val })
+}
+
+/// Loads the persisted boot epoch from `settings`, initialising and storing one if absent so
+/// separate short-lived CLI processes and `Shelf.app` agree on the same epoch.
+pub(crate) fn load_or_init_boot_epoch(conn: &Connection) -> Result<u64, StoreError> {
+    let stored: Option<String> = conn
+        .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
+        .query_row(params![SETTING_EVENT_BOOT_EPOCH], |r| r.get(0))
+        .optional()?;
+    if let Some(raw) = stored
+        && let Ok(val) = serde_json::from_str::<u64>(&raw)
+        && val != 0
+    {
+        return Ok(val);
+    }
+    let fresh = next_boot_epoch(conn)?;
+    drop(conn.execute(
+        "INSERT OR IGNORE INTO settings (key, value_json) VALUES (?1, ?2)",
+        params![SETTING_EVENT_BOOT_EPOCH, serde_json::to_string(&fresh)?],
+    ));
+    let final_val: Option<String> = conn
+        .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
+        .query_row(params![SETTING_EVENT_BOOT_EPOCH], |r| r.get(0))
+        .optional()?;
+    if let Some(raw) = final_val
+        && let Ok(val) = serde_json::from_str::<u64>(&raw)
+        && val != 0
+    {
+        return Ok(val);
+    }
+    Ok(fresh)
+}
+
+/// Persists a rotated boot epoch and purged-seq watermark (called inside `clear_events`).
+pub(crate) fn persist_cleared_epoch(
+    conn: &Connection,
+    prev_epoch: u64,
+    purged_seq: i64,
+) -> Result<u64, StoreError> {
+    let candidate = next_boot_epoch(conn)?;
+    let next = if candidate == prev_epoch {
+        candidate.wrapping_add(1).max(1)
+    } else {
+        candidate
+    };
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
+        params![SETTING_EVENT_BOOT_EPOCH, serde_json::to_string(&next)?],
+    )?;
+    conn.execute(
+        "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
+        params![
+            SETTING_EVENT_PURGED_SEQ,
+            serde_json::to_string(&purged_seq)?
+        ],
+    )?;
+    Ok(next)
+}
+
+/// Generates a compact random event identifier (`ev-<16 hex chars>`) using SQLite `randomblob(8)`.
+fn next_event_id(conn: &Connection) -> Result<String, StoreError> {
+    let bytes: Vec<u8> = conn.query_row("SELECT randomblob(8)", [], |r| r.get(0))?;
+    let mut out = String::with_capacity(19);
+    out.push_str("ev-");
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for b in bytes {
+        out.push(HEX[usize::from(b >> 4)] as char);
+        out.push(HEX[usize::from(b & 0x0f)] as char);
+    }
+    Ok(out)
+}
+
+/// Appends one row to `clip_events` inside an active transaction or connection and returns its
+/// transaction-assigned monotonic `seq`.
+pub(crate) fn record_event_in_tx(
+    conn: &Connection,
+    at_ms: u64,
+    item_id_str: Option<&str>,
+    kind: &str,
+    app_bundle_id: Option<&str>,
+    app_name: Option<&str>,
+    detail: Option<&str>,
+) -> Result<i64, StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO clip_events (at_ms, item_id, kind, app_bundle_id, app_name, detail)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![
+        to_i64(at_ms),
+        item_id_str,
+        kind,
+        app_bundle_id,
+        app_name,
+        detail,
+    ])?;
+    Ok(conn.last_insert_rowid())
+}
+
+fn row_to_durable_event(
+    row: &rusqlite::Row<'_>,
+    device_id: &str,
+) -> rusqlite::Result<DurableEvent> {
+    let seq: i64 = row.get(0)?;
+    let at_ms = u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0);
+    let item_str: Option<String> = row.get(2)?;
+    let item_id = item_str.as_deref().and_then(|s| ItemId::from_str(s).ok());
+    let kind = lossy_text(row, 3)?;
+    let app_bundle_id: Option<String> = row.get(4)?;
+    let app_name: Option<String> = row.get(5)?;
+    let detail: Option<String> = row.get(6)?;
+
+    let (event_id, source, actor_name, clean_detail) = if kind == EVENT_KIND_TRIGGER {
+        let parsed = detail
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<TriggerDetail>(s).ok());
+        match parsed {
+            Some(td) => (td.event_id, Some(td.source), app_bundle_id, td.detail),
+            None => (format!("ev-{seq}"), app_name, app_bundle_id, detail),
+        }
+    } else {
+        let actor = if kind == EVENT_KIND_STORED || kind == EVENT_KIND_COPIED_OUT {
+            app_bundle_id
+        } else {
+            None
+        };
+        (format!("ev-{seq}"), app_name, actor, detail)
+    };
+
+    Ok(DurableEvent {
+        seq,
+        event_id,
+        at_ms,
+        item_id,
+        kind,
+        source,
+        actor_name,
+        detail: clean_detail,
+        device_id: device_id.to_owned(),
+    })
+}
+
+impl ShelfStore {
+    /// Returns the random non-zero boot epoch for this store handle (regenerated on reopen or
+    /// [`Self::clear_events`]).
+    #[must_use]
+    pub fn boot_epoch(&self) -> u64 {
+        self.boot_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Enables or disables recording transaction-sequenced `stored` rows inside
+    /// `insert_capture`. Live daemons (`shelf-desktop`) enable this so commit order and push
+    /// event sequence numbers can never diverge.
+    pub const fn set_emit_stored_events(&mut self, enabled: bool) {
+        self.emit_stored_events = enabled;
+    }
+
+    /// Returns the monotonic `seq` assigned inside the most recent [`Self::insert_capture`] call
+    /// on this handle, if any.
+    #[must_use]
+    pub const fn last_capture_seq(&self) -> Option<i64> {
+        self.last_capture_seq
+    }
+
+    /// Reads SQLite's `PRAGMA data_version`, which changes whenever another connection commits.
+    pub fn data_version(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("PRAGMA data_version")?
+            .query_row([], |r| r.get(0))?)
+    }
+
+    /// Appends a [`ClipEvent`] to `clip_events` and returns its transaction-assigned monotonic
+    /// `seq`.
+    pub fn record_event_returning_seq(&self, event: &ClipEvent) -> Result<i64, StoreError> {
+        let id_str = event.item_id.map(|id| id.to_string());
+        record_event_in_tx(
+            &self.conn,
+            event.at_ms,
+            id_str.as_deref(),
+            event.kind.as_str(),
+            event.app_bundle_id.as_deref(),
+            event.app_name.as_deref(),
+            event.detail.as_deref(),
+        )
+    }
+
+    /// Appends a typed metadata event (such as `"erased"` or `"copied_out"`) and returns its
+    /// transaction-assigned monotonic `seq`.
+    pub fn record_kind_event(
+        &self,
+        at_ms: u64,
+        item_id: Option<ItemId>,
+        kind: &str,
+        source: Option<&str>,
+        actor_name: Option<&str>,
+    ) -> Result<i64, StoreError> {
+        let id_str = item_id.map(|id| id.to_string());
+        record_event_in_tx(
+            &self.conn,
+            at_ms,
+            id_str.as_deref(),
+            kind,
+            actor_name,
+            source,
+            None,
+        )
+    }
+
+    /// Returns the highest `seq` currently in `clip_events` (excluding nothing), or `0` if empty.
+    pub fn latest_event_seq(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT coalesce(max(seq), 0) FROM clip_events")?
+            .query_row([], |r| r.get(0))?)
+    }
+
+    /// Returns the lowest `seq` of subscriber-visible events in `clip_events`, or `None` if empty.
+    pub fn earliest_event_seq(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT min(seq) FROM clip_events WHERE kind != ?1")?
+            .query_row(params![EVENT_KIND_BEFORE_IMAGE], |r| r.get(0))?)
+    }
+
+    /// Returns the highest event `seq` explicitly purged by [`Self::clear_events`] (`0` if never
+    /// purged). Used to distinguish true event-log truncation from harmless per-item deletions or
+    /// internal `before_image` rows.
+    pub fn purged_before_seq(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .get_setting::<i64>(SETTING_EVENT_PURGED_SEQ)?
+            .unwrap_or(0))
+    }
+
+    /// Returns up to `limit` newest metadata-only durable events (descending `seq`), excluding
+    /// internal `before_image` rows.
+    pub fn recent_durable_events(&self, limit: usize) -> Result<Vec<DurableEvent>, StoreError> {
+        let device = self.device_id.as_str();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             WHERE kind != ?1
+             ORDER BY seq DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![EVENT_KIND_BEFORE_IMAGE, i64::try_from(limit).unwrap_or(50),],
+            |r| row_to_durable_event(r, device),
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Returns up to `limit` metadata-only durable events with `seq > after_seq`, in ascending
+    /// transaction commit order. Excludes internal `before_image` rows and never returns clip
+    /// bodies or private `item_context`.
+    pub fn events_after(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<DurableEvent>, StoreError> {
+        let device = self.device_id.as_str();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             WHERE seq > ?1 AND kind != ?2
+             ORDER BY seq ASC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                after_seq,
+                EVENT_KIND_BEFORE_IMAGE,
+                i64::try_from(limit).unwrap_or(256),
+            ],
+            |r| row_to_durable_event(r, device),
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Appends one neutral trigger event (`kind = "trigger"`) with a unique `event_id`.
+    /// Shelf executes nothing for triggers.
+    pub fn record_trigger_event(
+        &self,
+        source: &str,
+        item_id: Option<ItemId>,
+        actor: Option<&str>,
+        clock: &dyn Clock,
+    ) -> Result<DurableEvent, StoreError> {
+        self.record_trigger_event_with_detail(source, item_id, actor, None, clock)
+    }
+
+    /// Like [`Self::record_trigger_event`], preserving an optional short operator `detail` note.
+    pub fn record_trigger_event_with_detail(
+        &self,
+        source: &str,
+        item_id: Option<ItemId>,
+        actor: Option<&str>,
+        detail_note: Option<&str>,
+        clock: &dyn Clock,
+    ) -> Result<DurableEvent, StoreError> {
+        let at_ms = clock.now_unix_ms();
+        let event_id = next_event_id(&self.conn)?;
+        let clean_detail = detail_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().filter(|c| !c.is_control()).take(160).collect());
+        let detail = serde_json::to_string(&TriggerDetail {
+            event_id: event_id.clone(),
+            source: source.to_owned(),
+            detail: clean_detail.clone(),
+        })?;
+        let id_str = item_id.map(|id| id.to_string());
+        let seq = record_event_in_tx(
+            &self.conn,
+            at_ms,
+            id_str.as_deref(),
+            EVENT_KIND_TRIGGER,
+            actor,
+            Some(source),
+            Some(&detail),
+        )?;
+        Ok(DurableEvent {
+            seq,
+            event_id,
+            at_ms,
+            item_id,
+            kind: EVENT_KIND_TRIGGER.to_owned(),
+            source: Some(source.to_owned()),
+            actor_name: actor.map(ToOwned::to_owned),
+            detail: clean_detail,
+            device_id: self.device_id.as_str().to_owned(),
+        })
+    }
+
+    /// Stores a local-only before-image record in `clip_events` ahead of a Shelf live clipboard
+    /// write. Callers must never pass concealed or transient before-images.
+    pub fn record_copy_before_image(
+        &self,
+        before_item_id: ItemId,
+        after_item_id: ItemId,
+        os_generation: u64,
+        clock: &dyn Clock,
+    ) -> Result<i64, StoreError> {
+        let at_ms = clock.now_unix_ms();
+        let after_str = after_item_id.to_string();
+        let detail = serde_json::to_string(&BeforeImageDetail {
+            before_item_id: before_item_id.to_string(),
+            after_item_id: after_str.clone(),
+            os_generation,
+        })?;
+        record_event_in_tx(
+            &self.conn,
+            at_ms,
+            Some(&after_str),
+            EVENT_KIND_BEFORE_IMAGE,
+            None,
+            None,
+            Some(&detail),
+        )
+    }
+
+    /// Returns the most recent un-cleared before-image record, if one exists.
+    pub fn latest_copy_before_image(&self) -> Result<Option<BeforeImageRecord>, StoreError> {
+        let row: Option<(i64, i64, Option<String>)> = self
+            .conn
+            .prepare_cached(
+                "SELECT seq, at_ms, detail
+                 FROM clip_events
+                 WHERE kind = ?1
+                 ORDER BY seq DESC
+                 LIMIT 1",
+            )?
+            .query_row(params![EVENT_KIND_BEFORE_IMAGE], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((seq, at_ms_raw, Some(detail_json))) = row else {
+            return Ok(None);
+        };
+        let Ok(detail) = serde_json::from_str::<BeforeImageDetail>(&detail_json) else {
+            return Ok(None);
+        };
+        let (Ok(before_item_id), Ok(after_item_id)) = (
+            ItemId::from_str(&detail.before_item_id),
+            ItemId::from_str(&detail.after_item_id),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(BeforeImageRecord {
+            seq,
+            before_item_id,
+            after_item_id,
+            os_generation: detail.os_generation,
+            recorded_at_ms: u64::try_from(at_ms_raw).unwrap_or(0),
+        }))
+    }
+
+    /// Clears the before-image record matching `(after_item_id, os_generation)`.
+    pub fn clear_copy_before_image(
+        &self,
+        after_item_id: ItemId,
+        os_generation: u64,
+    ) -> Result<(), StoreError> {
+        let after_str = after_item_id.to_string();
+        let rows: Vec<(i64, Option<String>)> = self
+            .conn
+            .prepare_cached("SELECT seq, detail FROM clip_events WHERE kind = ?1 AND item_id = ?2")?
+            .query_map(params![EVENT_KIND_BEFORE_IMAGE, after_str], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        let mut del = self
+            .conn
+            .prepare_cached("DELETE FROM clip_events WHERE seq = ?1")?;
+        for (seq, detail_opt) in rows {
+            if let Some(detail_json) = detail_opt
+                && let Ok(detail) = serde_json::from_str::<BeforeImageDetail>(&detail_json)
+                && detail.os_generation == os_generation
+            {
+                del.execute(params![seq])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Aggregates routine agent read operations from `agent_audit` at or after `since_ms`.
+    pub fn agent_reads_summary(&self, since_ms: u64) -> Result<AgentReadsSummary, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT agent_name, count(*)
+             FROM agent_audit
+             WHERE timestamp_ms >= ?1
+               AND action IN ('read_latest', 'list', 'search', 'get')
+             GROUP BY agent_name",
+        )?;
+        let rows = stmt.query_map(params![to_i64(since_ms)], |r| {
+            Ok((
+                lossy_text(r, 0)?,
+                u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })?;
+        let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+        let mut total_reads = 0u64;
+        for row in rows {
+            let (agent, count) = row?;
+            total_reads = total_reads.saturating_add(count);
+            *counts.entry(agent).or_insert(0) += count;
+        }
+        let mut per_agent: Vec<(String, u64)> = counts.into_iter().collect();
+        per_agent.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(AgentReadsSummary {
+            since_ms,
+            total_reads,
+            per_agent,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StoreConfig;
+    use shelf_core::FakeClock;
+    use shelf_protocol::{ClipEventKind, DeviceId};
+
+    fn open_store(dir: &std::path::Path) -> ShelfStore {
+        ShelfStore::open(
+            &StoreConfig::new(dir.to_path_buf()),
+            DeviceId::new("local:test"),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn durable_events_assign_monotonic_seq_and_exclude_before_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let store = open_store(dir.path());
+        assert_ne!(store.boot_epoch(), 0);
+        assert_eq!(store.latest_event_seq().unwrap(), 0);
+        assert_eq!(store.earliest_event_seq().unwrap(), None);
+
+        let id_a = ItemId::from_unix_ms(1_766_586_000_001, [1; 10]);
+        let id_b = ItemId::from_unix_ms(1_766_586_000_002, [2; 10]);
+
+        let s1 = store
+            .record_event_returning_seq(&ClipEvent {
+                at_ms: clock.now_unix_ms(),
+                item_id: Some(id_a),
+                kind: ClipEventKind::Copied,
+                app_bundle_id: Some("dev.zed.Zed".to_owned()),
+                app_name: Some("Zed".to_owned()),
+                detail: None,
+            })
+            .unwrap();
+        let trig = store
+            .record_trigger_event("popclip", Some(id_a), Some("codex"), &clock)
+            .unwrap();
+        let _bi = store
+            .record_copy_before_image(id_a, id_b, 42, &clock)
+            .unwrap();
+        let s3 = store
+            .record_kind_event(
+                clock.advance(10),
+                Some(id_b),
+                EVENT_KIND_COPIED_OUT,
+                Some("agent"),
+                Some("codex"),
+            )
+            .unwrap();
+
+        assert!(s1 < trig.seq && trig.seq < s3);
+        let events = store.events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].seq, s1);
+        assert_eq!(events[1].kind, EVENT_KIND_TRIGGER);
+        assert_eq!(events[1].source.as_deref(), Some("popclip"));
+        assert_eq!(events[1].actor_name.as_deref(), Some("codex"));
+        assert_eq!(events[1].event_id, trig.event_id);
+        assert_eq!(events[2].seq, s3);
+
+        // Before-image is stored and cleared cleanly.
+        let rec = store.latest_copy_before_image().unwrap().unwrap();
+        assert_eq!(rec.before_item_id, id_a);
+        assert_eq!(rec.after_item_id, id_b);
+        assert_eq!(rec.os_generation, 42);
+        store.clear_copy_before_image(id_b, 41).unwrap();
+        assert!(store.latest_copy_before_image().unwrap().is_some());
+        store.clear_copy_before_image(id_b, 42).unwrap();
+        assert!(store.latest_copy_before_image().unwrap().is_none());
+    }
+
+    #[test]
+    fn agent_reads_summary_counts_only_read_actions_in_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(10_000);
+        let store = open_store(dir.path());
+        store
+            .record_agent_audit("codex", shelf_core::AgentAction::Search, None, None, &clock)
+            .unwrap();
+        clock.advance(1_000);
+        store
+            .record_agent_audit("codex", shelf_core::AgentAction::Get, None, None, &clock)
+            .unwrap();
+        store
+            .record_agent_audit("claude", shelf_core::AgentAction::List, None, None, &clock)
+            .unwrap();
+        // Put is a write, not a read.
+        store
+            .record_agent_audit("claude", shelf_core::AgentAction::Put, None, None, &clock)
+            .unwrap();
+        let summary = store.agent_reads_summary(10_500).unwrap();
+        assert_eq!(summary.total_reads, 2);
+        assert_eq!(
+            summary.per_agent,
+            vec![("claude".to_owned(), 1), ("codex".to_owned(), 1)]
+        );
+        let all = store.agent_reads_summary(0).unwrap();
+        assert_eq!(all.total_reads, 3);
+        assert_eq!(all.per_agent[0], ("codex".to_owned(), 2));
+    }
+
+    #[test]
+    fn clear_events_rotates_boot_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(10_000);
+        let store = open_store(dir.path());
+        let before = store.boot_epoch();
+        store
+            .record_trigger_event("shortcut", None, None, &clock)
+            .unwrap();
+        store.clear_events().unwrap();
+        assert_ne!(store.boot_epoch(), before);
+        assert_eq!(store.earliest_event_seq().unwrap(), None);
+    }
+
+    #[test]
+    fn insert_capture_assigns_monotonic_stored_event_seq_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let mut store = open_store(dir.path());
+        store.set_emit_stored_events(true);
+
+        let items1 = [vec![crate::RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"atomic event one".to_vec(),
+        }]];
+        let crate::IngestOutcome::Stored { item: item1, .. } = crate::ingest_clipboard_items(
+            &mut store,
+            &items1,
+            None,
+            &shelf_core::PrivacyPolicy::default(),
+            &DeviceId::new("local:test"),
+            &clock,
+            &crate::IngestOptions::default(),
+        )
+        .unwrap() else {
+            panic!("expected Stored");
+        };
+        let s1 = store.last_capture_seq().unwrap();
+
+        clock.advance(100);
+        let items2 = [vec![crate::RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"atomic event two".to_vec(),
+        }]];
+        let crate::IngestOutcome::Stored { item: item2, .. } = crate::ingest_clipboard_items(
+            &mut store,
+            &items2,
+            None,
+            &shelf_core::PrivacyPolicy::default(),
+            &DeviceId::new("local:test"),
+            &clock,
+            &crate::IngestOptions::default(),
+        )
+        .unwrap() else {
+            panic!("expected Stored");
+        };
+        let s2 = store.last_capture_seq().unwrap();
+        assert!(s1 < s2);
+
+        let events = store.events_after(0, 10).unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].seq, s1);
+        assert_eq!(events[0].kind, EVENT_KIND_STORED);
+        assert_eq!(events[0].item_id, Some(item1.id));
+        assert_eq!(events[1].seq, s2);
+        assert_eq!(events[1].item_id, Some(item2.id));
+    }
+
+    #[test]
+    fn boot_epoch_persists_across_reopen_and_erase_clears_before_image_ref() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let mut store = open_store(dir.path());
+        let epoch1 = store.boot_epoch();
+
+        // Store two clips and record clip1 as before-image for clip2.
+        let mut ingest = |text: &[u8]| {
+            clock.advance(100);
+            let crate::IngestOutcome::Stored { item, .. } = crate::ingest_clipboard_items(
+                &mut store,
+                &[vec![crate::RawRepresentation {
+                    uti: "public.utf8-plain-text".to_owned(),
+                    bytes: text.to_vec(),
+                }]],
+                None,
+                &shelf_core::PrivacyPolicy::default(),
+                &DeviceId::new("local:test"),
+                &clock,
+                &crate::IngestOptions::default(),
+            )
+            .unwrap() else {
+                panic!("expected Stored");
+            };
+            *item
+        };
+        let clip1 = ingest(b"secret-before-clip");
+        let clip2 = ingest(b"after-clip");
+        store
+            .record_copy_before_image(clip1.id, clip2.id, 77, &clock)
+            .unwrap();
+        assert!(store.latest_copy_before_image().unwrap().is_some());
+
+        // Reopening must preserve the persisted boot_epoch.
+        drop(store);
+        let mut reopened = open_store(dir.path());
+        assert_eq!(reopened.boot_epoch(), epoch1);
+
+        // Erasing clip1 must remove the before_image row referencing clip1 in detail JSON.
+        let report = reopened.erase_item(clip1.id, &clock).unwrap();
+        assert_eq!(report.erased, 1);
+        assert_eq!(reopened.latest_copy_before_image().unwrap(), None);
+    }
+}

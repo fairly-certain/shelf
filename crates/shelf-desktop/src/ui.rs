@@ -539,6 +539,14 @@ fn scope_bar(s: &ShelfState, look: &Look) -> El {
                 .center_y()
                 .child(scopes),
         );
+    if let Some(waiter_line) = s.active_waiter_line() {
+        row_el = row_el.child(
+            words(waiter_line, look.detail(), p.tertiary)
+                .key("active-waiter")
+                .shrink()
+                .truncate(),
+        );
+    }
     if f.is_narrowed() {
         row_el = row_el.child(
             row()
