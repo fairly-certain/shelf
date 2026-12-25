@@ -725,6 +725,8 @@ impl Worker {
         worker.reconcile_sync();
         worker.emit_status();
         worker.read_key_repeat();
+        drop(worker.store.trim_memory());
+        shelf_platform::memory::release_unused_heap();
         Some(worker)
     }
 
@@ -876,11 +878,16 @@ impl Worker {
 
     fn rebuild_mem_index(&self) -> Result<(), StoreError> {
         let fresh = self.store.build_mem_index()?;
-        let mut guard = self
-            .mem_index
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = fresh;
+        let old = {
+            let mut guard = self
+                .mem_index
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *guard, fresh)
+        };
+        drop(old);
+        drop(self.store.trim_memory());
+        shelf_platform::memory::release_unused_heap();
         Ok(())
     }
 
@@ -1022,7 +1029,12 @@ impl Worker {
             }
             WorkerCommand::MakeThumbnail { id, raw_image } => {
                 if let Ok(Some(_hash)) = self.store.attach_thumbnail(id, &raw_image) {
+                    if let Ok(Some(item)) = self.store.get_item(id) {
+                        let ctx = self.store.get_item_context(id).ok().flatten();
+                        self.upsert_mem_index(&item, ctx.as_ref());
+                    }
                     self.out.send(WorkerEvent::StoreMutated);
+                    self.sync_soon();
                 }
             }
             WorkerCommand::Copied { id } => self.write(Write::Used(id)),

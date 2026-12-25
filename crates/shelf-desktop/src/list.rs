@@ -241,6 +241,10 @@ impl ResultList {
                 Some(mut slot) => {
                     if row.recency_ms > slot.recency_ms {
                         slot.recency_ms = row.recency_ms;
+                        // Recency advanced (clip was re-copied): drop stale cached card copy so
+                        // `settle_window()` reloads its updated timestamp/copied summary.
+                        slot.card = None;
+                        slot.spans = None;
                     }
                     if let Some(card) = row.card {
                         slot.adopt(*card);

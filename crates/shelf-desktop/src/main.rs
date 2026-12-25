@@ -146,12 +146,23 @@ fn main() {
     let width = state::active_bounds(SHELF_HEIGHT).map_or(DEFAULT_WIDTH, |b| b.width);
     spec.size = (width, SHELF_HEIGHT);
 
-    let opts = WindowOptions::launcher_panel()
+    // Matches Rune's LAUNCHER_PANEL_COLLECTION_BEHAVIOR (MoveToActiveSpace | Stationary |
+    // IgnoresCycle | FullScreenAuxiliary | CanJoinAllApplications) while keeping `launcher = false`
+    // so Rune shrinks CAMetalLayer.drawableSize to 1x1 on hide (reclaiming ~14.7 MB IOSurface),
+    // runs `rest_unseen()` on hide, and skips hidden background redraws while closed.
+    const LAUNCHER_PANEL_COLLECTION_BEHAVIOR: usize = 0x40152;
+    let opts = WindowOptions::default()
         .visible(!start_hidden)
+        .borderless(true)
+        .transparent(true)
+        .resizable(false)
+        .min_size((0.0, 0.0))
         .always_on_top(true)
         .linux(|l| l.skip_taskbar(true))
         .macos(|m| {
-            m.level(3)
+            m.nonactivating_panel(true)
+                .collection_behavior(LAUNCHER_PANEL_COLLECTION_BEHAVIOR)
+                .level(3)
                 .corner_radius(PANEL_RADIUS)
                 .shadow(true)
                 .accepts_first_mouse(true)

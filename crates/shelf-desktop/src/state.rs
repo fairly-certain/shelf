@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use rune::{
-    AppHandle, DisplayTarget, GpuBudget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
+    AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
     OverlayPlacement, PopupAnchor, PopupMenuRequest, Span, TextEdit, Tx, WakeKey, Waker,
 };
 use shelf_core::{AgentPolicy, Clock, LocalTime, SystemClock};
@@ -843,8 +843,6 @@ pub(crate) struct ShelfState {
     pending_reset: bool,
     /// Unix ms timestamp when idle caches should be evicted while hidden.
     idle_evict_at_ms: Option<u64>,
-    /// Saved Rune GPU image budget while throttled to zero during hide-idle eviction.
-    saved_gpu_budget: Option<GpuBudget>,
     /// Next offset when paginating directly from `MemIndex`.
     mem_next_offset: Option<usize>,
 }
@@ -959,7 +957,6 @@ impl ShelfState {
             prefetch_in_flight: HashSet::new(),
             pending_reset: false,
             idle_evict_at_ms: None,
-            saved_gpu_budget: None,
             mem_next_offset: None,
         }
     }
@@ -1512,7 +1509,8 @@ impl ShelfState {
                 },
             );
             drop(guard);
-            let (rows, cached, missing) = self.build_mem_rows(&res.ids, how_many == PAGE);
+            let (rows, cached, missing) =
+                self.build_mem_rows(&res.ids, &res.recencies_ms, how_many == PAGE);
             self.list.append(rows, None);
             if !cached.is_empty() {
                 self.list.adopt_shared_cards(cached);
@@ -1562,6 +1560,7 @@ impl ShelfState {
     fn build_mem_rows(
         &mut self,
         ids: &[ItemId],
+        recencies_ms: &[u64],
         load_cards: bool,
     ) -> (Vec<Row>, Vec<Rc<CardItem>>, Vec<ItemId>) {
         let default_width = CardWidth {
@@ -1571,11 +1570,19 @@ impl ShelfState {
         let mut rows = Vec::with_capacity(ids.len());
         let mut cached = Vec::new();
         let mut missing = Vec::new();
-        for &id in ids {
-            if let Some(card) = self.card_cache.get(id) {
+        for (idx, &id) in ids.iter().enumerate() {
+            let recency_ms = recencies_ms
+                .get(idx)
+                .copied()
+                .unwrap_or_else(|| id.timestamp_ms());
+            if let Some(card) = self
+                .card_cache
+                .get(id)
+                .filter(|card| card.recency_ms == recency_ms)
+            {
                 rows.push(Row {
                     id,
-                    recency_ms: card.recency_ms,
+                    recency_ms,
                     width: card.width,
                     card: None,
                 });
@@ -1583,7 +1590,7 @@ impl ShelfState {
             } else {
                 rows.push(Row {
                     id,
-                    recency_ms: id.timestamp_ms(),
+                    recency_ms,
                     width: default_width,
                     card: None,
                 });
@@ -1645,7 +1652,8 @@ impl ShelfState {
                 if search.0.text.is_empty() && !search.0.is_narrowed() {
                     self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
                 }
-                let (rows, cached, missing) = self.build_mem_rows(&res.ids, true);
+                let (rows, cached, _missing) =
+                    self.build_mem_rows(&res.ids, &res.recencies_ms, false);
                 let ringed = self.list.selected();
                 self.now_ms = self.clock.now_unix_ms();
                 self.list.replace(rows, None);
@@ -1675,9 +1683,8 @@ impl ShelfState {
                         self.send(WorkerCommand::LoadFullPreview { id });
                     }
                 }
-                if !missing.is_empty() {
-                    self.send(WorkerCommand::LoadCards { ids: missing });
-                }
+                // `settle_window()` loads only the visible window cards missing from `self.list`
+                // after `list.replace` preserved surviving cards, avoiding duplicate `LoadCards`.
                 self.settle_window();
                 self.maybe_prefetch_selected();
                 self.load_what_waits();
@@ -2925,9 +2932,6 @@ impl ShelfState {
         self.idle_evict_at_ms = None;
         tx.cancel_wake(IDLE_EVICT_WAKE_KEY);
         self.cancel_hold_settle(tx);
-        if let Some(budget) = self.saved_gpu_budget.take() {
-            ImageCache::set_gpu_budget(Some(budget));
-        }
         let now_ms = self.clock.now_unix_ms();
         trace_lifecycle(&format!(
             "show_shelf (has_token={})",
@@ -2962,10 +2966,6 @@ impl ShelfState {
         if let Some(ref handle) = self.app_handle {
             match activation_token.filter(|token| !token.is_empty()) {
                 Some(token) => handle.activate(token),
-                None if cfg!(target_os = "macos") => {
-                    handle.show();
-                    handle.focus();
-                }
                 None => handle.open(),
             }
         }
@@ -3099,8 +3099,13 @@ impl ShelfState {
                 self.dirty_while_hidden = true;
             }
         }
-        self.thumbs.keep_only(&HashSet::new());
-        self.icons.keep_only(&HashSet::new());
+        // Keep FIRST_SCREEN pictures warm so reopening after idle does not stall on cold disk
+        // WebP reads + decode (`launcher = false` already shrinks the swapchain IOSurface to 1x1
+        // and demotes budgeted GPU image heads via Rune's `rest_unseen()`).
+        let first = FIRST_SCREEN.max(self.on_screen.len());
+        let (thumbs, icons) = self.pictures_in(0..first);
+        self.thumbs.keep_only(&thumbs);
+        self.icons.keep_only(&icons);
         self.preview_image = None;
         self.clear_and_shrink_derived_caches();
         self.reset_preview_payload();
@@ -3121,15 +3126,6 @@ impl ShelfState {
         self.highlight_terms.shrink_to_fit();
         if self.shown.is_some() {
             self.dirty_while_hidden = true;
-        }
-        if self.saved_gpu_budget.is_none()
-            && let Some(budget) = ImageCache::gpu_budget()
-        {
-            self.saved_gpu_budget = Some(budget);
-            ImageCache::set_gpu_budget(Some(GpuBudget {
-                resident: 0,
-                volatile: 0,
-            }));
         }
         if let Some(idx) = &self.mem_index
             && let Ok(guard) = idx.try_read()
