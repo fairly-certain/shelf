@@ -2337,11 +2337,9 @@ fn scope_pills_union_spaced_apps_and_esc_unwind_interactively() {
         Some("Brave Browser")
     );
 
-    // 1. Clicking Today, Web, Agents, Other device selects all four simultaneously as OR union,
-    //    without mutating search_edit.text.
+    // 1. Source pills (`Web`, `Other device`) compose via OR union without mutating text.
     rig.rt.click("scope-today");
     rig.rt.click("scope-web");
-    rig.rt.click("scope-agents");
     rig.rt.click("scope-other-device");
     rig.settle();
     assert_eq!(rig.rt.state.search_edit.text, "");
@@ -2358,20 +2356,31 @@ fn scope_pills_union_spaced_apps_and_esc_unwind_interactively() {
             .state
             .filters
             .sources
-            .contains(crate::filters::SourceBit::Agents)
-    );
-    assert!(
-        rig.rt
-            .state
-            .filters
-            .sources
             .contains(crate::filters::SourceBit::OtherDevice)
     );
     let shown = rig.order();
     assert!(shown.contains(&web_id), "{shown:?}");
-    assert!(shown.contains(&agent_id), "{shown:?}");
     assert!(shown.contains(&remote_id), "{shown:?}");
+    assert!(!shown.contains(&agent_id), "{shown:?}");
     assert!(!shown.contains(&local_text), "{shown:?}");
+
+    // ActorScope (`Me` / `Agents`) is mutually exclusive and ANDs with `SourceMask`.
+    rig.rt.click("scope-web"); // turn off Web; keep Other device
+    rig.rt.click("scope-me");
+    rig.settle();
+    assert_eq!(rig.rt.state.filters.actor, crate::filters::ActorScope::Me);
+    assert_eq!(rig.order(), vec![remote_id]);
+
+    // Switching to Agents replaces Me cleanly -> Agents AND Other device = none here.
+    rig.rt.click("scope-agents");
+    rig.settle();
+    assert_eq!(rig.rt.state.filters.actor, crate::filters::ActorScope::Agent);
+    assert!(rig.order().is_empty(), "{:?}", rig.order());
+
+    // Turning off Other device leaves all local agent clips.
+    rig.rt.click("scope-other-device");
+    rig.settle();
+    assert_eq!(rig.order(), vec![agent_id]);
 
     // Reset clears everything cleanly.
     rig.rt.click("scope-reset");

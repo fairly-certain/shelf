@@ -15,7 +15,7 @@ use shelf_store::WallTime;
 use shelf_sync::PairingRequest;
 
 use crate::away::{Away, Whereabouts};
-use crate::filters::{SourceBit, TimeScope};
+use crate::filters::{ActorScope, SourceBit, TimeScope};
 use crate::menu::{Action, CardMenu};
 use crate::model::{CardItem, Row, card_width};
 use crate::notice::Notice;
@@ -198,8 +198,8 @@ fn scene_in_order(order: [usize; 7]) -> ShelfState {
 fn scene_filtered() -> ShelfState {
     let mut state = scene_default();
     state.filters.time = TimeScope::Today;
+    state.filters.actor = ActorScope::Agent;
     state.filters.sources.toggle(SourceBit::Web);
-    state.filters.sources.toggle(SourceBit::Agents);
     state.filters.app = Some("Zed".to_owned());
     state.filters.text = "search".to_owned();
     state.search_edit = rune::TextEdit::new("search");
