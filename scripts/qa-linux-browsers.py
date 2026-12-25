@@ -33,9 +33,10 @@ SPEC.loader.exec_module(smoke)
 
 KEY_CTRL, KEY_A, KEY_C = 29, 30, 46
 HOST = "docs.shelf-qa.example"
+# Every visit reads differently, because copying the same words again is not a new clip.
 # The words to find again are far enough down that a page opened at the top does not show them.
 HTML = """<!doctype html><title>loading</title><body style="margin:0">
-<p id=words>Fish &amp; chips, well-known since 1860</p><div style="height:9000px"></div>
+<p id=words>Fish &amp; chips, well-known since 1860. Order VISIT</p><div style="height:9000px"></div>
 <p>The last paragraph is about vinegar</p>
 <script>
 addEventListener("load", () => document.title = "ready");
@@ -52,7 +53,7 @@ class Site(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("content-type", "text/html; charset=utf-8")
         self.end_headers()
-        self.wfile.write(HTML.encode())
+        self.wfile.write(HTML.replace("VISIT", str(len(self.heard))).encode())
 
     def log_message(self, *_: Any) -> None:
         pass
@@ -77,7 +78,7 @@ def browser(gnome: Any, command: list[str], env: dict[str, str]) -> Iterator[Non
         app = subprocess.Popen(command, env=gnome.env | env, stdout=log, stderr=log)
     try:
         if not smoke.wait_until(lambda: len(Site.heard) > before, 40):
-            raise RuntimeError(f"no page: {(gnome.tmp / 'browser.log').read_text()[-3000:]}")
+            raise RuntimeError(f"{command[0]} opened no page: {(gnome.tmp / 'browser.log').read_text()[-3000:]}")
         time.sleep(4)
         yield
     finally:
@@ -111,7 +112,8 @@ def chrome(binary: str, profile: Path, url: str, *more: str) -> list[str]:
     return [
         binary,
         f"--user-data-dir={profile}",
-        f"--host-resolver-rules=MAP * 127.0.0.1, EXCLUDE {HOST}, MAP {HOST} 127.0.0.1",
+        # Every name leads back here, so the page loads and nothing gets out.
+        "--host-resolver-rules=MAP * 127.0.0.1",
         "--no-first-run",
         "--no-default-browser-check",
         "--password-store=basic",
