@@ -17,9 +17,7 @@ pub(crate) const MIME_GNOME_FILES: &str = "x-special/gnome-copied-files";
 pub(crate) const UTI_TEXT: &str = "public.utf8-plain-text";
 pub(crate) const UTI_FILE: &str = "public.file-url";
 pub(crate) const UTI_URL: &str = "public.url";
-/// The page something was copied from. Chromium's own name for it on macOS.
-pub(crate) const UTI_SOURCE_URL: &str = "org.chromium.source-url";
-/// The same on Linux: from Chromium (`ui/base/clipboard/clipboard_constants.h`), and from Firefox
+/// What browsers call [`SOURCE_URL_UTI`](crate::SOURCE_URL_UTI) on Linux. From Chromium (`ui/base/clipboard/clipboard_constants.h`), and from Firefox
 /// (`kURLPrivateMime`), which names the site and leaves the page out.
 const SOURCE_URLS: [&str; 2] = ["chromium/x-source-url", "text/x-moz-url-priv"];
 

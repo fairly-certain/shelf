@@ -22,7 +22,7 @@ pub use traits::{
     ActiveAppBackend, ActiveAppInfo, CONCEALED_UTIS, ClipboardBackend, ClipboardRepresentation,
     ClipboardSnapshot, DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo,
     MAX_REPRESENTATION_BYTES, MissingReason, MissingRepresentation, PasteInjectorBackend,
-    PasteOutcome, SHELF_INTERNAL_UTI, ShelfBounds, is_concealed_uti,
+    PasteOutcome, SHELF_INTERNAL_UTI, SOURCE_URL_UTI, ShelfBounds, is_concealed_uti,
 };
 
 /// Turns this process into the clipboard helper and exits, if it was started as one.

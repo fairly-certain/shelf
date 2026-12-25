@@ -16,12 +16,13 @@ use crate::linux::holder;
 use crate::linux::marks::{self, Arrival, Marks, Verdict};
 use crate::linux::mime::{
     CONCEALED_UTI, MIME_GNOME_FILES, MIME_TEXT, MIME_URI_LIST, SHELF_INTERNAL_MIME, UTI_FILE,
-    UTI_SOURCE_URL, UTI_TEXT, UTI_URL, decode_source_url, formats_to_read, is_concealed,
-    is_internal, mime_for_uti, parse_uri_list, path_from_file_url, source_url_type,
+    UTI_TEXT, UTI_URL, decode_source_url, formats_to_read, is_concealed, is_internal, mime_for_uti,
+    parse_uri_list, path_from_file_url, source_url_type,
 };
 use crate::linux::workspace::LinuxWorkspace;
 use crate::{
     ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot, PlatformError,
+    SOURCE_URL_UTI,
 };
 
 /// How often a read is tried when nothing arrives.
@@ -297,7 +298,7 @@ fn read_board(
         let hashes = formats.iter().map(|&(_, hash)| hash);
         let verdict = board.marks().judge(arrival, &types, hashes);
         if let Some(page) = &page {
-            formats.push((UTI_SOURCE_URL, blake3::keyed_hash(&key, page.as_bytes())));
+            formats.push((SOURCE_URL_UTI, blake3::keyed_hash(&key, page.as_bytes())));
         }
         match verdict {
             Verdict::Ordinary => {}
@@ -319,7 +320,7 @@ fn read_board(
             return Ok((Read::default(), revision));
         }
         *last = formats;
-        read.extend(page.map(|page| (UTI_SOURCE_URL, page.into_bytes())));
+        read.extend(page.map(|page| (SOURCE_URL_UTI, page.into_bytes())));
         let read = Read {
             items: into_items(read),
             ..Read::default()
@@ -760,11 +761,11 @@ mod tests {
             let items = desk.read_with(&mut last).items;
             assert_eq!(
                 items,
-                [[rep(UTI_TEXT, b"x"), rep(UTI_SOURCE_URL, page.as_bytes())]]
+                [[rep(UTI_TEXT, b"x"), rep(SOURCE_URL_UTI, page.as_bytes())]]
             );
             // Another app is not told where its user has been.
             assert!(written(&items, "chromium/x-source-url").is_none());
-            assert!(written(&items, UTI_SOURCE_URL).is_none());
+            assert!(written(&items, SOURCE_URL_UTI).is_none());
             // Closing the browser leaves the words behind, which is not another copy.
             desk.copy(GnomeAfterX11App, &[("text/plain", b"x")]);
             assert_eq!(desk.read_with(&mut last), Read::default());

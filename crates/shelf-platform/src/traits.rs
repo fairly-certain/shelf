@@ -10,6 +10,10 @@ use crate::PlatformError;
 /// clipboard so the live watcher never re-ingests its own writes as duplicates.
 pub const SHELF_INTERNAL_UTI: &str = "dev.fairlycertain.shelf.internal";
 
+/// Under this a Chromium browser says which page something was copied on, and every backend reports
+/// it, whatever it is called there. Never written: another app is not told where its user has been.
+pub const SOURCE_URL_UTI: &str = "org.chromium.source-url";
+
 /// Markers an app puts beside a secret or throwaway copy so clipboard tools leave it alone: the
 /// `nspasteboard.org` concealed and transient types and their older equivalents.
 ///

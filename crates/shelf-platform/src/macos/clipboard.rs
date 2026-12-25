@@ -16,7 +16,7 @@ use crate::macos::icon::app_icon_png;
 use crate::macos::snapshot::{self, Budget};
 use crate::traits::{
     ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot, SHELF_INTERNAL_UTI,
-    split_repeated_types,
+    SOURCE_URL_UTI, split_repeated_types,
 };
 
 #[link(name = "AppKit", kind = "framework")]
@@ -102,7 +102,12 @@ impl MacClipboard {
         autoreleasepool(|| {
             // Build everything first, so a failure leaves the old contents alone and other
             // clipboard tools see an empty board for as short a time as possible.
-            let split = split_repeated_types(items);
+            let mut split = split_repeated_types(items);
+            // Clips from before Shelf kept the address beside a clip still have it as a format.
+            for reps in &mut split {
+                reps.retain(|rep| rep.uti != SOURCE_URL_UTI);
+            }
+            split.retain(|reps| !reps.is_empty());
             let arr = NSMutableArray::with_capacity(split.len());
             let marker = ClipboardRepresentation {
                 uti: SHELF_INTERNAL_UTI.to_owned(),

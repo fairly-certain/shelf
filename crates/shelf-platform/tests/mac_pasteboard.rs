@@ -34,7 +34,7 @@ mod mac {
     use shelf_platform::{
         ActiveAppBackend, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
         FilePreviewBackend, MAX_REPRESENTATION_BYTES, MacClipboard, MacWorkspace, MissingReason,
-        MissingRepresentation, SHELF_INTERNAL_UTI,
+        MissingRepresentation, SHELF_INTERNAL_UTI, SOURCE_URL_UTI,
     };
 
     const TEXT: &str = "public.utf8-plain-text";
@@ -54,6 +54,7 @@ mod mac {
         let cases: &[(&str, fn())] = &[
             ("several_files_stay_several", several_files_stay_several),
             ("type_order_is_kept", type_order_is_kept),
+            ("no_app_is_told_the_page", no_app_is_told_the_page),
             ("flattened_files_are_split", flattened_files_are_split),
             ("stuck_app_costs_one_type", stuck_app_costs_one_type),
             ("newer_copy_ends_a_stuck_read", newer_copy_ends_a_stuck_read),
@@ -255,6 +256,21 @@ mod mac {
         assert_eq!(snap.items, [vec![rep(TEXT, "late")]]);
     }
 
+    /// The address says where the person was, and can hold a token.
+    fn no_app_is_told_the_page() {
+        let board = MacClipboard::unique().unwrap();
+        let page = rep(SOURCE_URL_UTI, "https://a.ie/?token=1");
+        let items = [vec![rep(TEXT, "x"), page.clone()], vec![page.clone()]];
+        board.write_items(&items, true).unwrap();
+        let pb = open(&board);
+        let written = pb.string_for_type(&NSString::from_str(SOURCE_URL_UTI));
+        assert!(written.is_none());
+        let text = pb.string_for_type(&NSString::from_str(TEXT));
+        assert_eq!(text.unwrap().to_string(), "x");
+        // Nothing but an address is nothing to write.
+        assert!(board.write_items(&[vec![page]], true).is_err());
+    }
+
     /// The source app reports every request for data. A marked copy must cause none.
     fn marked_copies_are_never_asked() {
         for (mode, concealed) in [("lazy-concealed", true), ("lazy-internal", false)] {
@@ -277,7 +293,7 @@ mod mac {
 
     /// What Chromium's `ClipboardMac` does for an Incognito window: no marker, only a time to live.
     fn a_private_window_gives_nothing_away() {
-        const PAGE: &str = "org.chromium.source-url";
+        const PAGE: &str = SOURCE_URL_UTI;
         for is_private in [false, true] {
             let board = MacClipboard::unique().unwrap();
             let pb = open(&board);
