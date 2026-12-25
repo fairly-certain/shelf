@@ -112,9 +112,15 @@ impl Partial {
         let mut missing = Vec::new();
         for (item_index, names) in self.board.layout.into_iter().enumerate() {
             let mut reps = Vec::with_capacity(names.len());
+            let mut has_non_empty_png = false;
             for uti in names {
                 match slots.next().flatten() {
-                    Some(Ok(bytes)) => reps.push(ClipboardRepresentation { uti, bytes }),
+                    Some(Ok(bytes)) => {
+                        if uti == "public.png" && !bytes.is_empty() {
+                            has_non_empty_png = true;
+                        }
+                        reps.push(ClipboardRepresentation { uti, bytes });
+                    }
                     Some(Err(reason)) => missing.push(MissingRepresentation {
                         item_index,
                         uti,
@@ -126,6 +132,9 @@ impl Partial {
                         reason: MissingReason::TimedOut,
                     }),
                 }
+            }
+            if has_non_empty_png {
+                reps.retain(|rep| rep.uti != "public.tiff");
             }
             items.push(reps);
         }
@@ -279,7 +288,7 @@ impl Helper {
             std::thread::Builder::new()
                 .name("shelf-clipboard-read".into())
                 .spawn(move || {
-                    let mut pipe = BufReader::new(stdout);
+                    let mut pipe = BufReader::with_capacity(64 * 1024, stdout);
                     while let Ok(frame) = read_frame(&mut pipe) {
                         if tx.send(frame).is_err() {
                             break;
@@ -374,5 +383,60 @@ mod tests {
         let app = read.into_snapshot().source_app.expect("no source app");
         assert_eq!(app.pid, front);
         assert!(!app.bundle_id.is_empty());
+    }
+
+    #[test]
+    fn drops_redundant_tiff_only_when_same_item_has_non_empty_png() {
+        let board = Board {
+            layout: vec![
+                vec!["public.tiff".into(), "public.png".into()],
+                vec!["public.png".into(), "public.tiff".into()],
+                vec!["public.png".into(), "public.tiff".into()],
+                vec!["public.tiff".into()],
+            ],
+            ..Board::default()
+        };
+        let partial = Partial {
+            board,
+            source_app: None,
+            window_context: None,
+            slots: vec![
+                // Item 0: TIFF before non-empty PNG -> TIFF dropped.
+                Some(Ok(b"tiff-0".to_vec())),
+                Some(Ok(b"png-0".to_vec())),
+                // Item 1: empty PNG + TIFF -> TIFF kept.
+                Some(Ok(Vec::new())),
+                Some(Ok(b"tiff-1".to_vec())),
+                // Item 2: failed PNG + TIFF -> TIFF kept and MissingReason preserved.
+                Some(Err(MissingReason::TimedOut)),
+                Some(Ok(b"tiff-2".to_vec())),
+                // Item 3: TIFF only -> TIFF kept.
+                Some(Ok(b"tiff-3".to_vec())),
+            ],
+            current: None,
+        };
+        let snap = partial.into_snapshot();
+        let names: Vec<Vec<&str>> = snap
+            .items
+            .iter()
+            .map(|item| item.iter().map(|r| r.uti.as_str()).collect())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                vec!["public.png"],
+                vec!["public.png", "public.tiff"],
+                vec!["public.tiff"],
+                vec!["public.tiff"],
+            ]
+        );
+        assert_eq!(
+            snap.missing,
+            vec![MissingRepresentation {
+                item_index: 2,
+                uti: "public.png".into(),
+                reason: MissingReason::TimedOut,
+            }]
+        );
     }
 }
