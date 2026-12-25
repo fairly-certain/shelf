@@ -108,6 +108,9 @@ pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)>
     wanted
 }
 
+/// How much of a text GNOME keeps after its app has closed. It cuts off the rest.
+pub(crate) const KEPT_TEXT_BYTES: usize = 4 * 1024 * 1024;
+
 /// The type GNOME asks for, to keep after the app that `offered` it has closed. It keeps one: text if
 /// there is any, or else a picture.
 pub(crate) fn kept_type(offered: &[String]) -> Option<&String> {

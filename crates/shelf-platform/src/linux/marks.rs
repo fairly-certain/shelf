@@ -18,11 +18,12 @@ use rune_x11::Event;
 use rune_x11::xfixes::SelectionEventMask;
 use rune_x11::xproto::{AtomEnum, ClientMessageEvent, EventMask, PropMode, Property};
 
-use crate::linux::mime::{MIME_TEXT, is_concealed, is_plain_text, kept_type};
+use crate::linux::mime::{KEPT_TEXT_BYTES, MIME_TEXT, is_concealed, is_plain_text, kept_type};
 use crate::linux::x11::X11;
 
-/// How soon after an app closes GNOME puts back what it kept. It takes about a millisecond.
-const PUT_BACK_WITHIN: Duration = Duration::from_secs(1);
+/// How soon after an app closes GNOME puts back what it kept. It takes about a millisecond, unless
+/// the machine is so busy that GNOME itself stands still.
+const PUT_BACK_WITHIN: Duration = Duration::from_secs(10);
 /// How long to wait for the watching thread, which answers in well under a millisecond.
 const CATCH_UP: Duration = Duration::from_millis(500);
 /// Owned by the Shelf that shows what it knows, and the property it shows it in.
@@ -38,7 +39,7 @@ pub(crate) struct Arrival {
     /// GNOME holds it: a Wayland app's copy, or what it kept of an app that has closed.
     by_gnome: bool,
     /// GNOME put it there because an X11 app had just closed.
-    is_put_back: bool,
+    pub(crate) is_put_back: bool,
     /// It may be what is left of a copy whose app closed before it said what types it offered, and
     /// so before anyone could see a marker.
     may_be_unheard: bool,
@@ -52,7 +53,8 @@ impl Arrival {
     }
 
     /// Whether this, offering `types`, is what GNOME kept of `earlier`, which offered `offered` and
-    /// came just before it. A Wayland app that copies the same thing as one type looks the same.
+    /// came just before it. After a Wayland app, another one that copies a single type looks the
+    /// same, so there the content has to be compared as well.
     pub(crate) fn is_left_of(self, earlier: Self, types: &[String], offered: &[String]) -> bool {
         self.serial == earlier.serial + 1
             && self.may_replace(earlier)
@@ -66,7 +68,7 @@ struct Secret {
     /// Serial 0 when it is from before this process was watching.
     arrival: Arrival,
     types: Vec<String>,
-    /// `None` until its app hands it over, which may be never.
+    /// See [`hash_of_start`]. `None` until its app hands it over, which may be never.
     hash: Option<Hash>,
     /// The first copy after it that is known to have no marker.
     followed_by: Option<u64>,
@@ -207,7 +209,8 @@ impl Marks {
     }
 
     /// Whether the unmarked copy `arrival` is what is left of a marked one. If it is not, the
-    /// marked one is over: the same text copied later is a copy like any other.
+    /// marked one is over: the same text copied later is a copy like any other. `hashes` are
+    /// [`hash_of_start`] of its formats.
     pub(crate) fn judge(
         &mut self,
         arrival: Arrival,
@@ -527,7 +530,7 @@ impl Watcher {
                 question.pieces = Some(hasher);
                 return Some(());
             }
-            hasher.update(&answer.value);
+            add_start(&mut hasher, &answer.value);
             forget(&mut answer.value);
             hand_over(question.arrival, &hasher);
             return Some(());
@@ -562,7 +565,7 @@ impl Watcher {
             hand_over(question.arrival, pieces);
             question.pieces = None;
         } else {
-            pieces.update(&piece.value);
+            add_start(pieces, &piece.value);
             forget(&mut piece.value);
         }
     }
@@ -572,6 +575,20 @@ fn hand_over(arrival: Arrival, content: &Hasher) {
     let mut marks = marks();
     marks.handed_over(arrival, content);
     marks.show();
+}
+
+/// A hash that is the same for a text and for what GNOME keeps of it.
+pub(crate) fn hash_of_start(key: &[u8; 32], content: &[u8]) -> Hash {
+    let mut hasher = Hasher::new_keyed(key);
+    add_start(&mut hasher, content);
+    hasher.finalize()
+}
+
+/// Adds the next piece of some content to its [`hash_of_start`].
+fn add_start(hasher: &mut Hasher, piece: &[u8]) {
+    let added = usize::try_from(hasher.count()).unwrap_or(KEPT_TEXT_BYTES);
+    let left = KEPT_TEXT_BYTES.saturating_sub(added);
+    hasher.update(&piece[..piece.len().min(left)]);
 }
 
 /// Overwrites a password that is no longer needed.
@@ -594,7 +611,9 @@ impl Marks {
         if types.is_some_and(|types| self.offered(arrival, types))
             && let Some(content) = content
         {
-            self.handed_over(arrival, Hasher::new_keyed(&self.key).update(content));
+            let mut hasher = Hasher::new_keyed(&self.key);
+            add_start(&mut hasher, content);
+            self.handed_over(arrival, &hasher);
         }
     }
 }

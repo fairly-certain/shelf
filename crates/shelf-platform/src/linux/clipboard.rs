@@ -33,23 +33,48 @@ const MAX_INTERRUPTIONS: usize = 5;
 /// two seconds per format, twice over, so do not read on the UI thread.
 #[derive(Clone)]
 pub struct LinuxClipboard {
-    /// The last ordinary copy, as keyed hashes. Never the content itself. Held for as long as a
-    /// read takes, which nothing else may wait for.
+    /// The last copy that was no password, as keyed hashes. Never the content itself. Held for as
+    /// long as a read takes, which nothing else may wait for.
     last: Arc<Mutex<Option<Copied>>>,
     /// Rune counts copies only while something is subscribed.
     watch: Arc<Mutex<Option<ClipboardSubscription>>>,
     outlives_process: bool,
 }
 
-/// One format of a copy: its type and a hash of its bytes.
-type Format = (&'static str, Hash);
+/// One format of a copy, as hashes of its bytes.
+#[derive(Debug)]
+struct Format {
+    uti: &'static str,
+    whole: Hash,
+    /// See [`marks::hash_of_start`].
+    start: Hash,
+}
 
-/// An ordinary copy that was read.
+/// A copy that Shelf has, or had until it was deleted.
 #[derive(Debug)]
 struct Copied {
     arrival: Arrival,
     types: Vec<String>,
-    formats: Vec<Format>,
+    /// `None` for what Shelf put there itself, which is not read.
+    formats: Option<Vec<Format>>,
+}
+
+impl Copied {
+    /// Whether `arrival` is what GNOME kept of this copy when its app closed. It is no new copy, and
+    /// storing it would bring back a clip that was just deleted.
+    ///
+    /// A Wayland app that copies the same words again, as a single type and with nothing else in
+    /// between, cannot be told from that and is taken for it. Shelf had those words from the copy
+    /// before.
+    fn came_back_as(&self, arrival: Arrival, types: &[String], formats: &[Format]) -> bool {
+        let is_kept = |left: &Format| {
+            self.formats.as_ref().map_or(arrival.is_put_back, |had| {
+                had.iter()
+                    .any(|f| f.uti == left.uti && [f.whole, f.start].contains(&left.whole))
+            })
+        };
+        arrival.is_left_of(self.arrival, types, &self.types) && formats.iter().all(is_kept)
+    }
 }
 
 impl std::fmt::Debug for LinuxClipboard {
@@ -259,7 +284,11 @@ fn read_board(
         }
         if types.iter().any(|t| is_internal(t)) {
             board.marks().judge(arrival, &types, []);
-            *last = None;
+            *last = Some(Copied {
+                arrival,
+                types,
+                formats: None,
+            });
             let read = Read {
                 is_internal: true,
                 ..Read::default()
@@ -295,10 +324,14 @@ fn read_board(
         let key = board.marks().key;
         let formats: Vec<Format> = read
             .iter()
-            .map(|(uti, bytes)| (*uti, blake3::keyed_hash(&key, bytes)))
+            .map(|(uti, bytes)| Format {
+                uti,
+                whole: blake3::keyed_hash(&key, bytes),
+                start: marks::hash_of_start(&key, bytes),
+            })
             .collect();
-        let hashes = formats.iter().map(|&(_, hash)| hash);
-        let verdict = board.marks().judge(arrival, &types, hashes);
+        let starts = formats.iter().map(|format| format.start);
+        let verdict = board.marks().judge(arrival, &types, starts);
         match verdict {
             Verdict::Ordinary => {}
             Verdict::Secret => {
@@ -313,19 +346,16 @@ fn read_board(
                 ));
             }
         }
-        let is_repeat = |last: &Copied| {
-            last.formats.len() > 1
-                && arrival.is_left_of(last.arrival, &types, &last.types)
-                && formats.iter().all(|format| last.formats.contains(format))
-        };
-        if last.as_ref().is_some_and(is_repeat) {
-            // The app closed, and one format of its copy came back.
+        if last
+            .as_ref()
+            .is_some_and(|last| last.came_back_as(arrival, &types, &formats))
+        {
             return Ok((Read::default(), revision));
         }
         *last = Some(Copied {
             arrival,
             types,
-            formats,
+            formats: Some(formats),
         });
         let read = Read {
             items: into_items(read),
@@ -738,16 +768,91 @@ mod tests {
         assert_eq!(revision, desk.revision());
     }
 
+    /// Not even when the clip was deleted in the meantime.
     #[test]
     fn the_leftover_of_a_closed_app_is_not_a_second_clip() {
-        let (desk, mut last) = (Desk::new(), None);
         let rich: Copy = &[("text/html", b"<b>x</b>"), ("text/plain", b"x")];
-        desk.copy(X11App, rich);
-        assert_eq!(desk.read_with(&mut last).items[0].len(), 2);
-        desk.copy(GnomeAfterX11App, &[("text/plain", b"x")]);
-        assert_eq!(desk.read_with(&mut last), Read::default());
-        // Copying the same thing again in full is a copy.
-        desk.copy(X11App, rich);
+        let plain: Copy = &[(MIME_TEXT, b"x"), ("text/plain", b"x")];
+        let one_name: Copy = &[("UTF8_STRING", b"x")];
+        for (copy, app, left_by) in [
+            (rich, X11App, GnomeAfterX11App),
+            (plain, X11App, GnomeAfterX11App),
+            (one_name, X11App, GnomeAfterX11App),
+            (rich, Gnome, Gnome),
+            (plain, Gnome, Gnome),
+        ] {
+            let (desk, mut last) = (Desk::new(), None);
+            desk.copy(app, copy);
+            let first = desk.read_with(&mut last);
+            assert_eq!(first.items.len(), 1);
+            desk.copy(left_by, &[(MIME_TEXT, b"x"), ("UTF8_STRING", b"x")]);
+            // The desktop looks again when it finds nothing.
+            for _ in 0..3 {
+                assert_eq!(
+                    desk.read_with(&mut last),
+                    Read::default(),
+                    "{app:?} {copy:?}"
+                );
+            }
+            // Copying the same thing again is a copy.
+            desk.copy(app, copy);
+            assert_eq!(desk.read_with(&mut last), first);
+        }
+    }
+
+    /// GNOME keeps the first 4 MiB of a text.
+    #[test]
+    fn the_leftover_of_a_long_copy_is_its_beginning() {
+        static LONG: [u8; 6 << 20] = [b'x'; 6 << 20];
+        static COPIED: Copy = &[
+            ("text/html", b"<b>x</b>"),
+            (MIME_TEXT, LONG.split_at(5 << 20).0),
+        ];
+        static LEFT: Copy = &[(MIME_TEXT, LONG.split_at(4 << 20).0)];
+        static LONGER: Copy = &[(MIME_TEXT, &LONG)];
+        static MARKED: Copy = &[(MIME_TEXT, LONG.split_at(5 << 20).0), HINT];
+        for (app, left_by) in [(X11App, GnomeAfterX11App), (Gnome, Gnome)] {
+            let (desk, mut last) = (Desk::new(), None);
+            desk.copy(app, COPIED);
+            desk.read_with(&mut last);
+            desk.copy(left_by, LEFT);
+            assert_eq!(desk.read_with(&mut last), Read::default(), "{app:?}");
+
+            let desk = Desk::new();
+            desk.copy(app, MARKED);
+            desk.copy(left_by, LEFT);
+            assert_eq!(desk.read_now(), Read::concealed(), "{app:?}");
+        }
+        // One that begins the same and goes on is another text.
+        let (desk, mut last) = (Desk::new(), None);
+        desk.copy(Gnome, COPIED);
+        desk.read_with(&mut last);
+        desk.copy(Gnome, LONGER);
+        assert_eq!(desk.read_with(&mut last).items[0][0].bytes, LONG);
+    }
+
+    /// What Shelf put on the clipboard is one of its clips, or was until that was deleted.
+    #[test]
+    fn the_leftover_of_shelfs_own_copy_is_not_a_clip() {
+        let own: Copy = &[
+            ("text/html", b"<b>x</b>"),
+            (MIME_TEXT, b"x"),
+            (SHELF_INTERNAL_MIME, b"1"),
+        ];
+        let (desk, mut last) = (Desk::new(), None);
+        desk.copy(X11App, own);
+        assert!(desk.read_with(&mut last).is_internal);
+        assert_eq!(desk.reads.get(), 0);
+        desk.copy(GnomeAfterX11App, &[(MIME_TEXT, b"x")]);
+        for _ in 0..3 {
+            assert_eq!(desk.read_with(&mut last), Read::default());
+        }
+        desk.copy(X11App, &[(MIME_TEXT, b"x")]);
+        assert_eq!(desk.read_with(&mut last).items, [[rep(UTI_TEXT, b"x")]]);
+        // A small Wayland app straight after it copied something.
+        desk.copy(Gnome, own);
+        desk.read_with(&mut last);
+        desk.copy(Gnome, ORDINARY);
         assert_eq!(desk.read_with(&mut last).items.len(), 1);
     }
 
