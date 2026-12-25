@@ -90,24 +90,44 @@ impl BlobStore {
     /// Removes what older versions left when they were killed: they wrote beside the finished files
     /// and without the lock, so one that is still running may own the newest.
     pub(crate) fn clear_unfinished_by_older_versions(&self) {
-        let shards = [&self.blobs_dir, &self.thumbs_dir]
-            .into_iter()
-            .filter_map(|dir| fs::read_dir(dir).ok())
-            .flat_map(Iterator::flatten);
-        for file in shards
-            .filter_map(|shard| fs::read_dir(shard.path()).ok())
-            .flat_map(Iterator::flatten)
-        {
+        for (_, file) in self.stored_files() {
             let name = file.file_name();
             let name = name.to_string_lossy();
-            let is_old = || {
-                let modified = file.metadata().and_then(|meta| meta.modified());
-                modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() > 60))
-            };
-            if name.starts_with('.') && name.ends_with(".tmp") && is_old() {
+            if name.starts_with('.') && name.ends_with(".tmp") && is_older_than(&file, 60) {
                 drop(fs::remove_file(file.path()));
             }
         }
+    }
+
+    /// Everything in `blobs/` and `thumbs/`, with the role of its folder.
+    fn stored_files(&self) -> impl Iterator<Item = (i64, fs::DirEntry)> {
+        let entries = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten();
+        [(ROLE_BLOB, &self.blobs_dir), (ROLE_THUMB, &self.thumbs_dir)]
+            .into_iter()
+            .flat_map(move |(role, dir)| entries(dir).map(move |shard| (role, shard)))
+            .flat_map(move |(role, shard)| entries(&shard.path()).map(move |file| (role, file)))
+    }
+
+    /// The content that was already here an hour ago, by hash and role, as far as `is_wanted` says.
+    /// An older version that is still running may be about to add the clip a newer file is for.
+    pub(crate) fn settled_content(
+        &self,
+        mut is_wanted: impl FnMut(ContentHash, i64) -> Result<bool, StoreError>,
+    ) -> Result<Vec<(ContentHash, i64)>, StoreError> {
+        let mut found = Vec::new();
+        for (role, file) in self.stored_files() {
+            let name = file.path();
+            let hash = name
+                .file_stem()
+                .and_then(|stem| stem.to_str()?.parse().ok());
+            if let Some(hash) = hash
+                && is_wanted(hash, role)?
+                && is_older_than(&file, 3_600)
+            {
+                found.push((hash, role));
+            }
+        }
+        Ok(found)
     }
 
     /// Returns the sharded filesystem path for a raw compressed blob.
@@ -260,6 +280,11 @@ impl BlobStore {
         }
         Ok(Some(fs::read(self.thumb_path(hash))?))
     }
+}
+
+fn is_older_than(file: &fs::DirEntry, secs: u64) -> bool {
+    let modified = file.metadata().and_then(|meta| meta.modified());
+    modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() > secs))
 }
 
 #[cfg(test)]

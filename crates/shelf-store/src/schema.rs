@@ -14,6 +14,7 @@ use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 use crate::StoreError;
 use crate::blobs::BlobStore;
 use crate::db::{item_id_or_digest, lossy_text, migrate_schema};
+use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
@@ -151,6 +152,12 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
     )?;
     adopt_rows(tx, blobs)?;
     drop_unusable_icons(tx, blobs)?;
+    queue_files_of_no_clip(tx, blobs)?;
+    tx.execute_batch(
+        "-- All that schema 4 kept of a delete that came before its clip.
+         INSERT OR IGNORE INTO tombstones SELECT item_id, last_hlc_wall FROM item_sync_state
+             WHERE item_id NOT IN (SELECT id FROM items);",
+    )?;
     // One rebuild is much quicker than having the triggers index each row as it is adopted.
     tx.execute_batch(
         "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
@@ -334,6 +341,30 @@ fn is_a_preview(conn: &Connection, hash: ContentHash) -> Result<bool, StoreError
         params![hash.0, ROLE_THUMB],
         |r| r.get(0),
     )?)
+}
+
+/// Queues the removal of files that belong to nothing. Older versions wrote them before the clip, so
+/// a copy that then failed left its content where nobody can see it or delete it. A clip too damaged
+/// to say which files it had may have had any of them, and then all of them stay.
+fn queue_files_of_no_clip(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<(), StoreError> {
+    let is_any_damaged: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM items
+             WHERE NOT json_valid(representations_json) OR NOT json_valid(details_json))",
+        [],
+        |r| r.get(0),
+    )?;
+    if is_any_damaged {
+        return Ok(());
+    }
+    let unneeded = blobs.settled_content(|hash, role| Ok(!is_referenced(tx, hash, role)?))?;
+    for (hash, role) in unneeded {
+        let kind = if role == ROLE_BLOB { "blob" } else { "thumb" };
+        tx.execute(
+            "INSERT OR IGNORE INTO pending_erase VALUES (?1, ?2)",
+            params![kind, hash.to_hex()],
+        )?;
+    }
+    Ok(())
 }
 
 /// Finds the content digests in JSON of any shape, complete or not: 64 hex digits, or the array of 32
@@ -1215,6 +1246,69 @@ mod tests {
             let read = store.blobs().get_blob(hash).unwrap().unwrap();
             assert_eq!(read, whole.as_bytes());
         }
+    }
+
+    /// Schema 4 wrote the files first, and a busy database could then refuse the clip.
+    #[test]
+    fn files_that_no_clip_ever_had_go_after_the_upgrade() {
+        for is_damaged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            build_v4(dir.path(), 60);
+            let blobs = BlobStore::open(dir.path()).unwrap();
+            let before = crate::tests::files_under(&dir.path().join("blobs")).len();
+            let [old, new] = ["refused", "just now"].map(|body| {
+                let staged = blobs.stage_blob(body.as_bytes()).unwrap();
+                put(&staged.path, &staged.bytes);
+                staged.path
+            });
+            let thumb = blobs.thumb_path(hash_bytes(b"refused"));
+            put(&thumb, b"picture");
+            let conn = raw(dir.path());
+            if is_damaged {
+                set(&conn, 10, "representations_json", "[{");
+            }
+            // Everything but the new file is from long ago, as it will be.
+            for path in crate::tests::files_under(dir.path()) {
+                if path != new && path.extension().is_some_and(|ext| ext != "sqlite") {
+                    let file = std::fs::File::open(path).unwrap();
+                    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+                }
+            }
+            drop(conn);
+
+            let mut store = open(dir.path());
+            assert!(old.exists());
+            let report = store.erase_hidden_older_than(0, &FakeClock::new(1_000));
+            assert_eq!(report.unwrap(), crate::EraseReport::default());
+            assert_eq!([old.exists(), thumb.exists()], [is_damaged; 2]);
+            // An older Shelf may be about to add the clip for this one.
+            assert!(new.exists());
+            let left = crate::tests::files_under(&dir.path().join("blobs")).len();
+            assert_eq!(left, before + 1 + usize::from(is_damaged));
+        }
+    }
+
+    #[test]
+    fn a_delete_schema_4_heard_of_before_its_clip_still_counts() {
+        let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+        let clock = FakeClock::new(1_766_586_000_000);
+        let other = StoreConfig::new(dirs[0].path().to_path_buf());
+        let mut other = ShelfStore::open(&other, DeviceId::new(OTHER)).unwrap();
+        let clip = capture(&mut other, &[vec![text("deleted there")]], None, &clock);
+        build_v4(dirs[1].path(), 20);
+        raw(dirs[1].path())
+            .execute(
+                "INSERT INTO item_sync_state VALUES (?1, 9, 0, ?2)",
+                params![clip.id.to_string(), OTHER],
+            )
+            .unwrap();
+        let mut store = open(dirs[1].path());
+        let ops = other.sync_ops_since(0, 10).unwrap();
+        store
+            .apply_remote_sync_ops_batch(&ops, &[], &clock)
+            .unwrap();
+        assert_eq!(store.get_item(clip.id).unwrap(), None);
+        assert_eq!(store.stats().unwrap().tombstoned_items, 1);
     }
 
     #[test]
