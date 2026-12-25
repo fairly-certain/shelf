@@ -18,8 +18,8 @@ use crate::SyncError;
 use crate::budget::Limits;
 use crate::endpoint::{EndpointOptions, RelayPolicy, bind_sovereign_endpoint};
 use crate::engine::{
-    CONNECT_TIMEOUT, FetchCallback, MutationCallback, PeerSyncReport, SyncContext,
-    handle_incoming_connection, sync_with_peer,
+    CONNECT_TIMEOUT, FetchCallback, MutationCallback, PeerSyncReport, SessionPool, SyncContext,
+    SyncOutcome, handle_incoming_connection_tracked, sync_with_peer_pooled,
 };
 use crate::fetch;
 use crate::identity::{
@@ -34,6 +34,8 @@ const MAX_CONCURRENT_INBOUND_CONNECTIONS: usize = 16;
 const SYNC_SQLITE_CACHE_KIB: u32 = 512;
 /// An unfinished transfer nobody continued for this long is deleted at the next start.
 const PARTIAL_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Minimum bytes moved before a sync pass or accepted connection drops SQLite's page cache.
+const TRIM_MEMORY_THRESHOLD_BYTES: u64 = 1024 * 1024;
 
 /// Configuration for starting a live [`SyncNode`].
 #[derive(Clone)]
@@ -97,6 +99,7 @@ impl SyncNodeConfig {
 pub struct SyncNode {
     endpoint: Endpoint,
     ctx: SyncContext,
+    pool: SessionPool,
     device_name: String,
     relay_url: Option<String>,
     loopback_only: bool,
@@ -168,6 +171,7 @@ impl SyncNode {
             on_remote_mutation: config.on_remote_mutation,
             limits,
         };
+        let pool = SessionPool::new();
 
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let inbound_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_INBOUND_CONNECTIONS));
@@ -195,15 +199,20 @@ impl SyncNode {
                             // Never call `into_0rtt()` — enforce full 1-RTT PQ TLS 1.3 handshake.
                             // One that is never finished must not keep a place either.
                             if let Ok(Ok(conn)) = timeout(CONNECT_TIMEOUT, inc).await {
-                                drop(handle_incoming_connection(conn, ctx_conn.clone()).await);
-                                drop(
-                                    ctx_conn
-                                        .with_store(|store| {
-                                            drop(store.trim_memory());
-                                            Ok(())
-                                        })
-                                        .await,
-                                );
+                                let moved =
+                                    handle_incoming_connection_tracked(conn, ctx_conn.clone())
+                                        .await
+                                        .unwrap_or(0);
+                                if moved >= TRIM_MEMORY_THRESHOLD_BYTES {
+                                    drop(
+                                        ctx_conn
+                                            .with_store(|store| {
+                                                drop(store.trim_memory());
+                                                Ok(())
+                                            })
+                                            .await,
+                                    );
+                                }
                             }
                         });
                     }
@@ -214,6 +223,7 @@ impl SyncNode {
         let reconcile_task = config.sync_interval.map(|interval| {
             let ep_rec = endpoint.clone();
             let ctx_rec = ctx.clone();
+            let pool_rec = pool.clone();
             let mut rx_rec = shutdown_rx;
             tokio::spawn(async move {
                 let mut ticker = tokio::time::interval(interval);
@@ -233,7 +243,7 @@ impl SyncNode {
                                 if *rx_rec.borrow() {
                                     break;
                                 }
-                                drop(sync_and_note(&ep_rec, &peer, &ctx_rec).await);
+                                drop(sync_and_note(&ep_rec, &peer, &ctx_rec, &pool_rec).await);
                             }
                             if !*rx_rec.borrow() {
                                 drop(
@@ -254,6 +264,7 @@ impl SyncNode {
         Ok(Self {
             endpoint,
             ctx,
+            pool,
             device_name: config.device_name,
             relay_url,
             loopback_only: config.loopback_only,
@@ -269,6 +280,12 @@ impl SyncNode {
     #[cfg(test)]
     pub(crate) fn inbound_connections(&self) -> usize {
         MAX_CONCURRENT_INBOUND_CONNECTIONS - self.inbound.available_permits()
+    }
+
+    /// Stable ID of the warm pooled connection to `peer`, if one is cached.
+    #[cfg(test)]
+    pub(crate) fn pooled_conn_stable_id(&self, peer: EndpointId) -> Option<usize> {
+        self.pool.stable_id(peer)
     }
 
     /// Returns this node's authenticated Ed25519 [`EndpointId`].
@@ -347,10 +364,14 @@ impl SyncNode {
             .await?;
 
         let mut reports = Vec::with_capacity(peers.len());
+        let mut total_moved_bytes: u64 = 0;
         let mut first_err: Option<SyncError> = None;
         for peer in &peers {
-            match sync_and_note(&self.endpoint, peer, &self.ctx).await {
-                Ok(report) => reports.push(report),
+            match sync_and_note(&self.endpoint, peer, &self.ctx, &self.pool).await {
+                Ok(outcome) => {
+                    total_moved_bytes += outcome.moved_bytes;
+                    reports.push(outcome.report);
+                }
                 Err(err) => {
                     if peer_id_filter.is_some() {
                         return Err(err);
@@ -361,9 +382,7 @@ impl SyncNode {
                 }
             }
         }
-        if reports.is_empty()
-            && let Some(err) = first_err
-        {
+        if total_moved_bytes >= TRIM_MEMORY_THRESHOLD_BYTES {
             drop(
                 self.ctx
                     .with_store(|store| {
@@ -372,16 +391,12 @@ impl SyncNode {
                     })
                     .await,
             );
+        }
+        if reports.is_empty()
+            && let Some(err) = first_err
+        {
             return Err(err);
         }
-        drop(
-            self.ctx
-                .with_store(|store| {
-                    drop(store.trim_memory());
-                    Ok(())
-                })
-                .await,
-        );
         Ok(reports)
     }
 
@@ -416,6 +431,7 @@ impl SyncNode {
             handle.abort();
             drop(handle.await);
         }
+        self.pool.close_all();
         self.endpoint.close().await;
     }
 }
@@ -426,10 +442,11 @@ async fn sync_and_note(
     endpoint: &Endpoint,
     peer: &SyncPeerRecord,
     ctx: &SyncContext,
-) -> Result<PeerSyncReport, SyncError> {
-    let result = sync_with_peer(endpoint, peer, ctx).await;
+    pool: &SessionPool,
+) -> Result<SyncOutcome, SyncError> {
+    let result = sync_with_peer_pooled(endpoint, peer, ctx, pool).await;
     let note = match &result {
-        Ok(report) => report.note.clone(),
+        Ok(outcome) => outcome.report.note.clone(),
         Err(
             err @ (SyncError::VersionMismatch { .. }
             | SyncError::NotApproved { .. }
