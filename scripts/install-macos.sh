@@ -138,10 +138,16 @@ STOPPED=""
 QUITTING=""
 QUIT_BY=0
 
-# Processes running from the installed app.
+# Processes running from the installed app (desktop, CLI, or OCR helpers).
 running_from_app() {
   ps -axo pid=,comm= | DIR="$DEST_APP/Contents/MacOS/" awk '
     { pid = $1; sub(/^ *[0-9]+ +/, ""); if (index($0, ENVIRON["DIR"]) == 1) print pid }'
+}
+
+# Only the desktop app itself, so background `shelf-sense warm` never blocks reopening Shelf.app.
+running_desktop() {
+  ps -axo pid=,comm= | BIN="$DEST_APP/Contents/MacOS/$BIN_NAME" awk '
+    { pid = $1; sub(/^ *[0-9]+ +/, ""); if ($0 == ENVIRON["BIN"]) print pid }'
 }
 
 # However this ends, copies are only kept while the app runs, and what was stopped is named.
@@ -158,7 +164,7 @@ finish() {
       sleep 0.1
     done
   fi
-  if [[ "$OPEN_AFTER" -eq 1 && -d "$DEST_APP" && -z "$(running_from_app)" ]]; then
+  if [[ "$OPEN_AFTER" -eq 1 && -d "$DEST_APP" && -z "$(running_desktop)" ]]; then
     open -a "$DEST_APP" || echo "Shelf is not running and could not be opened. It keeps no copies until it is." >&2
   fi
   if [[ -n "$STOPPED" ]]; then
