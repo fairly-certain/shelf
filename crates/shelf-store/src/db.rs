@@ -851,15 +851,24 @@ impl ShelfStore {
         let (thumb, orig_w, orig_h) = self.blobs.stage_image_thumb(raw_image)?;
         let thumb_hash = thumb.hash;
         let tx = schema::begin_capture(&self.conn)?;
-        let row: Option<(i64, String, Option<String>, String)> = tx
+        let row: Option<(i64, String, Option<String>, String, bool, bool)> = tx
             .prepare_cached(
-                "SELECT seq, details_json, title, preview_text FROM items WHERE id = ?1",
+                "SELECT seq, details_json, title, preview_text, is_local_only, received
+                 FROM items WHERE id = ?1",
             )?
             .query_row(params![item_id.to_string()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
             })
             .optional()?;
-        let Some((seq, details_json, mut title, mut preview_text)) = row else {
+        let Some((seq, details_json, mut title, mut preview_text, is_local_only, received)) = row
+        else {
             return Ok(None);
         };
         let Ok(mut details) = serde_json::from_str::<ItemDetails>(&details_json) else {
@@ -891,6 +900,20 @@ impl ShelfStore {
         add_refs(&tx, seq, &[], Some(&details), |hash, role| {
             landing.brings(hash, role)
         })?;
+        if !is_local_only
+            && !received
+            && let Some(updated) = read_item(&tx, &item_id.to_string())?
+        {
+            append_sync_op(
+                &tx,
+                &self.device_id,
+                updated.updated_at_ms,
+                item_id,
+                SyncOpKind::InsertItem {
+                    item: Box::new(updated),
+                },
+            )?;
+        }
         landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
         Ok(Some(thumb_hash))

@@ -140,7 +140,7 @@ fn apply_in_tx(
         ])?;
     }
     match (row, &op.kind) {
-        (Some((seq, ..)), _) => {
+        (Some((seq, ..)), kind) => {
             if changed {
                 tx.prepare_cached("UPDATE items SET is_saved = ?1 WHERE seq = ?2")?
                     .execute(params![marks.is_saved, seq])?;
@@ -148,7 +148,49 @@ fn apply_in_tx(
             if marks.used_ms != was_used_ms {
                 set_used(tx, seq, to_i64(marks.used_ms))?;
             }
-            Ok(changed)
+            let mut thumb_backfilled = false;
+            if let SyncOpKind::InsertItem { item: sent } = kind
+                && let shelf_protocol::ItemDetails::Image(sent_img) = &sent.details
+                && let Some(thumb_hash) = sent_img.thumb_hash
+            {
+                let existing: Option<(String, Option<String>, String)> = tx
+                    .prepare_cached(
+                        "SELECT details_json, title, preview_text FROM items WHERE seq = ?1",
+                    )?
+                    .query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .optional()?;
+                if let Some((details_json, mut title, mut preview_text)) = existing
+                    && let Ok(mut details) =
+                        serde_json::from_str::<shelf_protocol::ItemDetails>(&details_json)
+                    && let shelf_protocol::ItemDetails::Image(local_img) = &mut details
+                    && local_img.thumb_hash.is_none()
+                {
+                    local_img.thumb_hash = Some(thumb_hash);
+                    if local_img.width == 0 && sent_img.width > 0 {
+                        local_img.width = sent_img.width;
+                    }
+                    if local_img.height == 0 && sent_img.height > 0 {
+                        local_img.height = sent_img.height;
+                    }
+                    if title.is_none() || title.as_deref() == Some(preview_text.as_str()) {
+                        title = sent.title.clone().or(title);
+                    }
+                    if !sent.preview_text.is_empty() {
+                        preview_text.clone_from(&sent.preview_text);
+                    }
+                    tx.prepare_cached(
+                        "UPDATE items SET details_json = ?1, title = ?2, preview_text = ?3 WHERE seq = ?4",
+                    )?
+                    .execute(params![
+                        serde_json::to_string(&details)?,
+                        title,
+                        preview_text,
+                        seq
+                    ])?;
+                    thumb_backfilled = true;
+                }
+            }
+            Ok(changed || thumb_backfilled)
         }
         (None, SyncOpKind::InsertItem { item }) => {
             let mut item = ClipItem::clone(item);

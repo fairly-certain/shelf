@@ -23,7 +23,10 @@ pub use context::{
 pub use merge::{Marks, TIME_ALLOWANCE_MS};
 pub use page::Page;
 pub use privacy::{CaptureDecision, PrivacyPolicy};
-pub use query::{LocalTime, ParsedQuery, QueryChip, QueryTerm, SourceFilter, fold_for_search};
+pub use query::{
+    LocalTime, ParsedQuery, QueryChip, QueryTerm, SourceFilter, append_folded_for_search,
+    fold_for_search,
+};
 
 /// Convenience classifier for plain UTF-8 text snippets.
 #[must_use]

@@ -7,6 +7,7 @@
 //! [`SourceContext`] text is stored in a separate arena (allocated lazily) and is never consulted
 //! when an [`AgentPolicy`] is active.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::mem::size_of;
@@ -15,7 +16,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use memchr::memmem::Finder;
-use shelf_core::{AgentPolicy, ParsedQuery, QueryTerm, fold_for_search};
+use shelf_core::{AgentPolicy, ParsedQuery, QueryTerm, append_folded_for_search, fold_for_search};
 use shelf_protocol::{ClipItem, CodeLanguage, ContentKind, ItemDetails, ItemId, SourceContext};
 
 use crate::StoreError;
@@ -167,6 +168,8 @@ pub struct MemIndexStats {
 pub struct MemSearchResult {
     /// Matching item IDs for the requested `(offset, limit)` window, newest-first.
     pub ids: Vec<ItemId>,
+    /// Matching `updated_at_ms` timestamps parallel to `ids` so callers detect re-copied clips.
+    pub recencies_ms: Vec<u64>,
     /// Total number of matching items across the whole index.
     pub total_matches: usize,
     /// Oldest `updated_at_ms` among all matches.
@@ -1276,6 +1279,7 @@ impl MemIndex {
                         skipped += 1;
                     } else {
                         out.ids.push(self.ids[i]);
+                        out.recencies_ms.push(self.updated_at_ms[i]);
                     }
                 }
             }
@@ -1764,6 +1768,7 @@ impl MemIndex {
                     skipped += 1;
                 } else {
                     out.ids.push(self.ids[i]);
+                    out.recencies_ms.push(ts);
                 }
             }
         }
@@ -2119,6 +2124,7 @@ impl ShelfStore {
 
         let mut min_day = u32::MAX;
         let mut max_day = 0u32;
+        let mut scratch_app = Vec::<u8>::with_capacity(64);
 
         let mut stmt = self.conn.prepare(
             "SELECT i.seq, i.id, i.recency, i.updated_at_ms, i.kind, i.lang, i.is_saved,
@@ -2129,62 +2135,25 @@ impl ShelfStore {
              WHERE i.deleted_at_ms IS NULL AND i.recency IS NOT NULL
              ORDER BY i.recency DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
+        let mut rows = stmt.query([])?;
+        while let Some(r) = rows.next()? {
             let seq: i64 = r.get(0)?;
-            let id_str = lossy_text(r, 1)?;
+            let id_str = borrowed_text(r, 1)?;
             let recency: i64 = r.get(2)?;
             let updated_at_ms = u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0);
-            let kind_str = lossy_text(r, 4)?;
-            let lang_str: Option<String> = r.get(5)?;
+            let kind_str = borrowed_text(r, 4)?;
+            let lang_str = borrowed_opt_text(r, 5)?;
             let is_saved: bool = r.get::<_, i64>(6)? != 0;
             let is_local_only: bool = r.get::<_, i64>(7)? != 0;
-            let bundle_id: Option<String> = r.get(8)?;
-            let app_name: Option<String> = r.get(9)?;
-            let site: Option<String> = r.get(10)?;
-            let origin_device = lossy_text(r, 11)?;
-            let title: Option<String> = r.get(12)?;
-            let search_text = lossy_text(r, 13)?;
+            let bundle_id = borrowed_opt_text(r, 8)?;
+            let app_name = borrowed_opt_text(r, 9)?;
+            let site = borrowed_opt_text(r, 10)?;
+            let origin_device = borrowed_text(r, 11)?;
+            let title = borrowed_opt_text(r, 12)?;
+            let search_text = borrowed_text(r, 13)?;
             let received: bool = r.get::<_, i64>(14)? != 0;
-            let reps_json = lossy_text(r, 15)?;
-            Ok((
-                seq,
-                id_str,
-                recency,
-                updated_at_ms,
-                kind_str,
-                lang_str,
-                is_saved,
-                is_local_only,
-                bundle_id,
-                app_name,
-                site,
-                origin_device,
-                title,
-                search_text,
-                received,
-                reps_json,
-            ))
-        })?;
+            let reps_json = borrowed_text(r, 15)?;
 
-        for row in rows {
-            let (
-                seq,
-                id_str,
-                recency,
-                updated_at_ms,
-                kind_str,
-                lang_str,
-                is_saved,
-                is_local_only,
-                bundle_id,
-                app_name,
-                site,
-                origin_device,
-                title,
-                search_text,
-                received,
-                reps_json,
-            ) = row?;
             let id = crate::db::item_id_or_digest(&id_str);
             let kind = ContentKind::from_str(&kind_str).map_or(NONE_U8, encode_kind);
             let lang = lang_str
@@ -2193,9 +2162,12 @@ impl ShelfStore {
                 .map_or(NONE_U8, encode_lang);
 
             let ref_count = blob_ref_counts.get(&seq).copied().unwrap_or(0);
-            let is_away = if received && kind_str == "file" && !fetched_files.contains(&id_str) {
+            let is_away = if received
+                && kind_str.as_ref() == "file"
+                && !fetched_files.contains(id_str.as_ref())
+            {
                 true
-            } else if reps_json != "[]" && !reps_json.is_empty() {
+            } else if reps_json.as_ref() != "[]" && !reps_json.is_empty() {
                 let rep_count = reps_json.matches("\"uti\"").count();
                 let source_url_count = reps_json.matches("\"org.chromium.source-url\"").count();
                 ref_count < rep_count.saturating_sub(source_url_count)
@@ -2208,7 +2180,7 @@ impl ShelfStore {
                 .as_deref()
                 .map_or(NONE_U16, |bundle| idx.intern_app(bundle, source_name));
             let site_id = site.as_deref().map_or(NONE_U16, |s| idx.intern_site(s));
-            let peer_name = peer_names.get(&origin_device).map(String::as_str);
+            let peer_name = peer_names.get(origin_device.as_ref()).map(String::as_str);
             let device_id = idx.intern_device(&origin_device, peer_name);
 
             let mut flags = 0u8;
@@ -2234,14 +2206,15 @@ impl ShelfStore {
                 flags |= FLAG_RECEIVED;
             }
 
-            let folded_source_name;
             let inline_source_name = if app_id != NONE_U16 && !source_name.is_empty() {
-                folded_source_name = fold_for_search(source_name);
-                if idx.app_searchable_name[usize::from(app_id)] == folded_source_name {
+                scratch_app.clear();
+                append_folded_for_search(source_name, &mut scratch_app);
+                if idx.app_searchable_name[usize::from(app_id)].as_bytes() == scratch_app.as_slice()
+                {
                     flags |= FLAG_INDEX_APP_NAME;
                     None
                 } else {
-                    Some(folded_source_name.as_str())
+                    std::str::from_utf8(&scratch_app).ok()
                 }
             } else {
                 None
@@ -2385,6 +2358,43 @@ fn fold_with_offsets(text: &str) -> (String, Vec<usize>, Vec<usize>) {
     (folded, starts, ends)
 }
 
+fn borrowed_text<'a>(row: &'a rusqlite::Row<'_>, col: usize) -> rusqlite::Result<Cow<'a, str>> {
+    match row.get_ref(col)? {
+        rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
+            Ok(String::from_utf8_lossy(bytes))
+        }
+        rusqlite::types::ValueRef::Null => Ok(Cow::Borrowed("")),
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            col,
+            other.data_type(),
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "expected text column",
+            )),
+        )),
+    }
+}
+
+fn borrowed_opt_text<'a>(
+    row: &'a rusqlite::Row<'_>,
+    col: usize,
+) -> rusqlite::Result<Option<Cow<'a, str>>> {
+    match row.get_ref(col)? {
+        rusqlite::types::ValueRef::Null => Ok(None),
+        rusqlite::types::ValueRef::Text(bytes) | rusqlite::types::ValueRef::Blob(bytes) => {
+            Ok(Some(String::from_utf8_lossy(bytes)))
+        }
+        other => Err(rusqlite::Error::FromSqlConversionFailure(
+            col,
+            other.data_type(),
+            Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "expected optional text column",
+            )),
+        )),
+    }
+}
+
 fn append_folded_parts(
     dst: &mut Vec<u8>,
     title: Option<&str>,
@@ -2394,11 +2404,11 @@ fn append_folded_parts(
     if let Some(t) = title
         && !t.is_empty()
     {
-        dst.extend_from_slice(fold_for_search(t).as_bytes());
+        append_folded_for_search(t, dst);
         dst.push(b'\n');
     }
     if !search_text.is_empty() {
-        dst.extend_from_slice(fold_for_search(search_text).as_bytes());
+        append_folded_for_search(search_text, dst);
         if inline_source_name.is_some() {
             dst.push(b'\n');
         }
@@ -2423,7 +2433,7 @@ fn append_folded_ctx(arena: &mut Vec<u8>, ctx: &SourceContext) -> (u32, u32) {
     .flatten()
     {
         if !field.is_empty() {
-            arena.extend_from_slice(fold_for_search(field).as_bytes());
+            append_folded_for_search(field, arena);
             arena.push(b'\n');
         }
     }

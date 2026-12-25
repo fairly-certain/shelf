@@ -637,6 +637,35 @@ const fn kind_chip_label(kind: ContentKind) -> &'static str {
     }
 }
 
+/// Streams ASCII and common European Latin diacritics folded to lowercase search bytes directly
+/// into `out`, matching FTS5 `unicode61 remove_diacritics 2` (plus `ł`, `ø`, `æ`, `œ`, and `ß`)
+/// with zero intermediate `String` allocation.
+pub fn append_folded_for_search(input: &str, out: &mut Vec<u8>) {
+    if input.is_ascii() {
+        out.reserve(input.len());
+        out.extend(input.bytes().map(|b| b.to_ascii_lowercase()));
+        return;
+    }
+    out.reserve(input.len());
+    let mut utf8 = [0u8; 4];
+    for ch in input.chars() {
+        if ch.is_ascii() {
+            out.push((ch as u8).to_ascii_lowercase());
+            continue;
+        }
+        if ('\u{0300}'..='\u{036f}').contains(&ch) {
+            continue;
+        }
+        if let Some(folded) = fold_latin_char(ch) {
+            out.extend_from_slice(folded.as_bytes());
+        } else {
+            for lower in ch.to_lowercase() {
+                out.extend_from_slice(lower.encode_utf8(&mut utf8).as_bytes());
+            }
+        }
+    }
+}
+
 /// Folds ASCII and common European Latin diacritics to lowercase search form matching FTS5
 /// `unicode61 remove_diacritics 2` (plus `ł`, `ø`, `æ`, `œ`, and `ß`).
 #[must_use]
@@ -644,24 +673,9 @@ pub fn fold_for_search(input: &str) -> String {
     if input.is_ascii() {
         return input.to_ascii_lowercase();
     }
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        if ch.is_ascii() {
-            out.push(ch.to_ascii_lowercase());
-            continue;
-        }
-        if ('\u{0300}'..='\u{036f}').contains(&ch) {
-            continue;
-        }
-        if let Some(folded) = fold_latin_char(ch) {
-            out.push_str(folded);
-        } else {
-            for lower in ch.to_lowercase() {
-                out.push(lower);
-            }
-        }
-    }
-    out
+    let mut bytes = Vec::with_capacity(input.len());
+    append_folded_for_search(input, &mut bytes);
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 const fn fold_latin_char(ch: char) -> Option<&'static str> {

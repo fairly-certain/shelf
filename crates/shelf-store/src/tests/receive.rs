@@ -579,3 +579,64 @@ fn grant_inline_opens_and_reads_exact_bytes() {
     assert!(truncated);
     assert_eq!(prefix, b"short");
 }
+
+#[test]
+fn deferred_thumbnail_backfills_on_peer_that_already_received_item() {
+    use crate::{IngestOptions, IngestOutcome, RawRepresentation, ingest_clipboard_items};
+    use shelf_core::PrivacyPolicy;
+
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut mac = open(dir_a.path(), "mac");
+    let mut linux = open(dir_b.path(), "linux");
+
+    let png_bytes = png(64);
+    let item = match ingest_clipboard_items(
+        &mut mac,
+        &[vec![RawRepresentation {
+            uti: "public.png".to_owned(),
+            bytes: png_bytes.clone(),
+        }]],
+        None,
+        &PrivacyPolicy::default(),
+        &DeviceId::new("mac"),
+        &clock,
+        &IngestOptions {
+            defer_thumbnail: true,
+            ..IngestOptions::default()
+        },
+    )
+    .unwrap()
+    {
+        IngestOutcome::Stored { item, .. } => *item,
+        other => panic!("expected stored image, got {other:?}"),
+    };
+    assert_eq!(item.details.thumb_hash(), None);
+
+    // Peer receives initial InsertItem before the deferred thumbnail exists.
+    let ops1 = mac.sync_ops_since(0, 10).unwrap();
+    assert_eq!(ops1.len(), 1);
+    let res1 = linux
+        .apply_remote_sync_ops_batch(&ops1, &[], &clock)
+        .unwrap();
+    assert_eq!(res1.applied, 1);
+    let on_linux_before = linux.get_item(item.id).unwrap().unwrap();
+    assert_eq!(on_linux_before.details.thumb_hash(), None);
+
+    // Deferred thumbnail finishes on Mac and emits a follow-up op with thumb_hash.
+    let thumb_hash = mac.attach_thumbnail(item.id, &png_bytes).unwrap().unwrap();
+    let thumb_bytes = mac.blobs().get_thumb(thumb_hash).unwrap().unwrap();
+    let staged_thumb = linux.blobs().stage_thumb(thumb_bytes).unwrap();
+    let ops2 = mac.sync_ops_since(ops1[0].0, 10).unwrap();
+    assert_eq!(ops2.len(), 1);
+    let res2 = linux
+        .apply_remote_sync_ops_batch(&ops2, &[staged_thumb], &clock)
+        .unwrap();
+    assert_eq!(res2.applied, 1);
+
+    let on_linux_after = linux.get_item(item.id).unwrap().unwrap();
+    assert_eq!(on_linux_after.details.thumb_hash(), Some(thumb_hash));
+    assert!(linux.has_preview(item.id, thumb_hash).unwrap());
+    assert!(linux.blobs().get_thumb(thumb_hash).unwrap().is_some());
+}
