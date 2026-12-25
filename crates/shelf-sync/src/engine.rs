@@ -606,6 +606,7 @@ async fn exchange_ops(
     };
 
     // 2. Pull missed remote ops since `last_pulled_seq` (pipelining first small PushOps when ready)
+    let mut pull_batches: u32 = 0;
     'pull: loop {
         let sent_pipelined = pipelined_turn.take();
         write_frame(
@@ -733,21 +734,36 @@ async fn exchange_ops(
                     return Err(classify_conn_error(&session.conn, &peer.name, err));
                 }
                 PartEnd::NotSaved(err) => return Err(ExchangeError::Fatal(err.into())),
-                // The other transfer may still fail, so do not move past this batch yet.
+                // The other transfer may still fail, so keep the cursor before this batch and
+                // retry on the next pass.
                 PartEnd::Busy => {
-                    return Err(ExchangeError::Fatal(SyncError::Wire(
-                        "content is already on its way".into(),
-                    )));
+                    report.note = in_parts();
+                    break 'pull;
                 }
                 PartEnd::Stored => {
                     moved_bytes += missing.byte_size.unwrap_or(0);
                 }
-                PartEnd::DeletedHere | PartEnd::No(_) | PartEnd::Failed(_) => {}
+                PartEnd::DeletedHere => {}
+                PartEnd::No(_) | PartEnd::Failed(_) => {
+                    report.note = Some(format!(
+                        "Some large text from {} could not be fetched. Open the clip to retry",
+                        peer.name
+                    ));
+                }
             }
         }
         if next_seq > pulled_cursor {
             pulled_cursor = next_seq;
             pending_pulled = Some(next_seq);
+        }
+        pull_batches += 1;
+        if pull_batches.is_multiple_of(16) {
+            ctx.with_store(|s| {
+                s.trim_memory()?;
+                Ok(())
+            })
+            .await
+            .map_err(ExchangeError::Fatal)?;
         }
 
         if !has_more {
@@ -763,6 +779,7 @@ async fn exchange_ops(
     }
 
     // 3. Push any remaining local ops since `last_pushed_seq`
+    let mut push_batches: u32 = 0;
     let mut need_push = pipelined_has_more.take().unwrap_or(true);
     while need_push {
         let out = if let Some(cached) = preloaded_push.take()
@@ -795,6 +812,7 @@ async fn exchange_ops(
             pushed_bytes += batch_bytes;
             // The other side would refuse it. The next pass goes on from here.
             if pushed_bytes > ctx.limits.pass_bytes {
+                report.note = in_parts();
                 break;
             }
             let push_count = u32::try_from(ops_json.len()).unwrap_or(0);
@@ -827,6 +845,15 @@ async fn exchange_ops(
         if next_seq > pushed_cursor {
             pushed_cursor = next_seq;
             pending_pushed = Some(next_seq);
+        }
+        push_batches += 1;
+        if push_batches.is_multiple_of(16) {
+            ctx.with_store(|s| {
+                s.trim_memory()?;
+                Ok(())
+            })
+            .await
+            .map_err(ExchangeError::Fatal)?;
         }
         if !has_more {
             need_push = false;

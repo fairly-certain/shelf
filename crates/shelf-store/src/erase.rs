@@ -460,6 +460,8 @@ pub(crate) fn erase_in_tx(
     }
     tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind <> 'tombstone_item'")?
         .execute(params![id_str])?;
+    tx.prepare_cached("DELETE FROM item_sync_state WHERE item_id = ?1")?
+        .execute(params![id_str])?;
     tx.prepare_cached("UPDATE agent_audit SET detail = NULL WHERE item_id = ?1")?
         .execute(params![id_str])?;
     remember_tombstone(tx, &id_str, now_ms)?;

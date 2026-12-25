@@ -1099,6 +1099,10 @@ pub enum SyncOpKind {
     Used {
         at_ms: u64,
     },
+    /// Rename or clear a clip's title independently of star and recency.
+    SetTitle {
+        title: Option<String>,
+    },
 }
 
 #[cfg(test)]
@@ -1175,6 +1179,16 @@ mod tests {
         let encoded = serde_json::to_string(&op).unwrap();
         let decoded: SyncOp = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, op);
+
+        for title in [Some("Quarterly notes".to_owned()), None] {
+            let title_op = SyncOp {
+                kind: SyncOpKind::SetTitle { title },
+                ..op.clone()
+            };
+            let enc = serde_json::to_string(&title_op).unwrap();
+            let dec: SyncOp = serde_json::from_str(&enc).unwrap();
+            assert_eq!(dec, title_op);
+        }
     }
 
     #[test]

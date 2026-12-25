@@ -256,6 +256,16 @@ pub struct StoreStats {
     pub db_bytes: u64,
 }
 
+/// Summary of compact history backfill into `sync_ops`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackfillReport {
+    pub eligible: u64,
+    pub queued: u64,
+    pub skipped: u64,
+    pub db_bytes_before: u64,
+    pub db_bytes_after: u64,
+}
+
 /// Local persistence facade combining SQLite WAL + FTS5 with [`BlobStore`].
 #[derive(Debug)]
 pub struct ShelfStore {
@@ -900,6 +910,189 @@ impl ShelfStore {
         Ok(changed)
     }
 
+    /// Sets or clears a clip's title independently of its star and recency, keeping FTS5 in sync
+    /// and emitting a `SetTitle` sync op (or full announcement if not yet announced) when
+    /// shareable.
+    pub fn set_title(
+        &mut self,
+        id: ItemId,
+        title: Option<String>,
+        clock: &dyn Clock,
+    ) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let is_local_only: Option<bool> = tx
+            .query_row(
+                "UPDATE items SET title = ?1 WHERE id = ?2 AND deleted_at_ms IS NULL
+                 RETURNING is_local_only",
+                params![title.as_deref(), id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if is_local_only == Some(false) {
+            let op =
+                announcement(&tx, &self.device_id, id)?.unwrap_or(SyncOpKind::SetTitle { title });
+            append_sync_op(&tx, &self.device_id, clock.now_unix_ms(), id, op)?;
+        }
+        tx.commit()?;
+        Ok(is_local_only.is_some())
+    }
+
+    /// Queues compact `backfill_item` rows (empty `payload_json`) for active, non-local-only,
+    /// locally captured items that do not yet have an `insert_item` or `backfill_item` entry in
+    /// `sync_ops`, ordered newest-first.
+    ///
+    /// Outgoing sync hydrates each `backfill_item` row from `items` on demand, avoiding duplicating
+    /// full `ClipItem` JSON inside `sync_ops`.
+    pub fn backfill_sync_ops(
+        &mut self,
+        clock: &dyn Clock,
+        limit: Option<usize>,
+        dry_run: bool,
+    ) -> Result<BackfillReport, StoreError> {
+        let db_bytes_before = std::fs::metadata(&self.db_path).map_or(0, |m| m.len());
+        let eligible_i64: i64 = self.conn.query_row(
+            "SELECT count(*)
+             FROM items i
+             WHERE i.deleted_at_ms IS NULL
+               AND i.is_local_only = 0
+               AND i.received = 0
+               AND NOT EXISTS (
+                   SELECT 1 FROM sync_ops o
+                   WHERE o.item_id = i.id
+                     AND o.op_kind IN ('insert_item', 'backfill_item')
+                     AND o.hlc_device = ?1
+               )",
+            params![self.device_id.as_str()],
+            |r| r.get(0),
+        )?;
+        let eligible = u64::try_from(eligible_i64).unwrap_or(0);
+        if dry_run || eligible == 0 || limit == Some(0) {
+            return Ok(BackfillReport {
+                eligible,
+                queued: 0,
+                skipped: eligible,
+                db_bytes_before,
+                db_bytes_after: db_bytes_before,
+            });
+        }
+
+        let candidates: Vec<(String, u64, u64)> = match limit {
+            Some(max_rows) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT i.id, max(i.updated_at_ms, 0), max(i.created_at_ms, 0)
+                     FROM items i
+                     WHERE i.deleted_at_ms IS NULL
+                       AND i.is_local_only = 0
+                       AND i.received = 0
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sync_ops o
+                           WHERE o.item_id = i.id
+                             AND o.op_kind IN ('insert_item', 'backfill_item')
+                             AND o.hlc_device = ?1
+                       )
+                     ORDER BY i.updated_at_ms DESC, i.seq DESC
+                     LIMIT ?2",
+                )?;
+                stmt.query_map(
+                    params![
+                        self.device_id.as_str(),
+                        i64::try_from(max_rows).unwrap_or(i64::MAX)
+                    ],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                            u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                        ))
+                    },
+                )?
+                .collect::<Result<Vec<_>, _>>()?
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT i.id, max(i.updated_at_ms, 0), max(i.created_at_ms, 0)
+                     FROM items i
+                     WHERE i.deleted_at_ms IS NULL
+                       AND i.is_local_only = 0
+                       AND i.received = 0
+                       AND NOT EXISTS (
+                           SELECT 1 FROM sync_ops o
+                           WHERE o.item_id = i.id
+                             AND o.op_kind IN ('insert_item', 'backfill_item')
+                             AND o.hlc_device = ?1
+                       )
+                     ORDER BY i.updated_at_ms DESC, i.seq DESC",
+                )?;
+                stmt.query_map(params![self.device_id.as_str()], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                        u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+            }
+        };
+
+        let now_ms = clock.now_unix_ms();
+        let mut queued = 0u64;
+        for chunk in candidates.chunks(500) {
+            let tx = self.conn.transaction()?;
+            {
+                let mut insert_op = tx.prepare_cached(
+                    "INSERT INTO sync_ops (
+                         op_id, hlc_wall_ms, hlc_counter, hlc_device,
+                         item_id, op_kind, payload_json, created_at_ms
+                     ) VALUES (?1, ?2, 0, ?3, ?4, 'backfill_item', '', ?5)",
+                )?;
+                let mut seed_state = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO item_sync_state (
+                         item_id, last_hlc_wall, last_hlc_counter, last_hlc_device,
+                         early_saved, early_used_ms,
+                         title_hlc_wall, title_hlc_counter, title_hlc_device,
+                         early_title, early_title_set
+                     ) VALUES (?1, ?2, 0, ?3, 0, 0, ?2, 0, ?3, NULL, 0)",
+                )?;
+                for (item_id, updated_at_ms, created_at_ms) in chunk {
+                    let raw_wall_ms = if *updated_at_ms > 0 {
+                        *updated_at_ms
+                    } else {
+                        *created_at_ms
+                    };
+                    let wall_ms = if raw_wall_ms > shelf_core::merge::LAST_WALL_MS {
+                        now_ms.min(shelf_core::merge::LAST_WALL_MS)
+                    } else {
+                        raw_wall_ms
+                    };
+                    let op_id = ItemId::from_unix_ms(now_ms, os_random_10_bytes()).to_string();
+                    insert_op.execute(params![
+                        op_id,
+                        to_i64(wall_ms),
+                        self.device_id.as_str(),
+                        item_id,
+                        to_i64(now_ms),
+                    ])?;
+                    seed_state.execute(params![
+                        item_id,
+                        to_i64(wall_ms),
+                        self.device_id.as_str()
+                    ])?;
+                    queued += 1;
+                }
+            }
+            tx.commit()?;
+        }
+
+        let db_bytes_after = std::fs::metadata(&self.db_path).map_or(0, |m| m.len());
+        Ok(BackfillReport {
+            eligible,
+            queued,
+            skipped: eligible.saturating_sub(queued),
+            db_bytes_before,
+            db_bytes_after,
+        })
+    }
+
     /// Records that a clip was just used here, which puts it on top on every device. Returns `false`
     /// when there is no such clip to list.
     pub fn mark_used(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
@@ -918,7 +1111,7 @@ impl ShelfStore {
         let at_ms = next_use(&tx, &self.device_id, now_ms)?;
         set_used(&tx, seq, to_i64(at_ms))?;
         if !is_local_only {
-            let news = news_of_use(&tx, id, at_ms)?;
+            let news = news_of_use(&tx, &self.device_id, id, at_ms)?;
             append_sync_op(&tx, &self.device_id, now_ms, id, news)?;
         }
         tx.commit()?;
@@ -936,21 +1129,45 @@ impl ShelfStore {
 
     /// Reads append-only `sync_ops` rows after `after_seq`, optionally skipping ops whose HLC
     /// device matches `exclude_device` and defensively refusing any `is_local_only` item in SQL
-    /// and Rust so `LIMIT` is never starved by local-only rows.
+    /// and Rust so `LIMIT` is never starved by local-only rows. Compact `backfill_item` rows are
+    /// hydrated from `items` on demand.
     pub fn sync_ops_for_peer_since(
         &self,
         after_seq: i64,
         exclude_device: Option<&str>,
         limit: usize,
     ) -> Result<Vec<(i64, SyncOp)>, StoreError> {
+        struct RawOpRow {
+            seq: i64,
+            op_id: String,
+            hlc_wall_ms: i64,
+            hlc_counter: u16,
+            hlc_device: String,
+            item_id: String,
+            op_kind: String,
+            payload_json: String,
+        }
         let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, payload_json
+            "SELECT seq, op_id, hlc_wall_ms, hlc_counter, hlc_device, item_id, op_kind, payload_json
              FROM sync_ops
              WHERE seq > ?1
                AND (?2 IS NULL OR hlc_device != ?2)
-               AND CASE WHEN json_valid(payload_json)
-                   THEN coalesce(json_extract(payload_json, '$.kind.item.is_local_only'), 0) = 0
-                   ELSE 0 END
+               AND (
+                   (
+                       op_kind = 'backfill_item'
+                       AND EXISTS (
+                           SELECT 1 FROM items i
+                           WHERE i.id = sync_ops.item_id
+                             AND i.deleted_at_ms IS NULL
+                             AND i.is_local_only = 0
+                       )
+                   )
+                   OR (
+                       op_kind != 'backfill_item'
+                       AND json_valid(payload_json)
+                       AND coalesce(json_extract(payload_json, '$.kind.item.is_local_only'), 0) = 0
+                   )
+               )
              ORDER BY seq ASC
              LIMIT ?3",
         )?;
@@ -960,19 +1177,66 @@ impl ShelfStore {
                 exclude_device,
                 i64::try_from(limit).unwrap_or(256)
             ],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            |r| {
+                Ok(RawOpRow {
+                    seq: r.get(0)?,
+                    op_id: r.get(1)?,
+                    hlc_wall_ms: r.get(2)?,
+                    hlc_counter: r.get(3)?,
+                    hlc_device: r.get(4)?,
+                    item_id: r.get(5)?,
+                    op_kind: r.get(6)?,
+                    payload_json: r.get(7)?,
+                })
+            },
         )?;
         let mut out = Vec::new();
+        let mut backfill_stmt = None;
         for row in rows {
-            let (seq, json) = row?;
+            let raw = row?;
+            if raw.op_kind == "backfill_item" {
+                let (Ok(op_id), Ok(item_id)) =
+                    (ItemId::from_str(&raw.op_id), ItemId::from_str(&raw.item_id))
+                else {
+                    continue;
+                };
+                let stmt = match backfill_stmt.as_mut() {
+                    Some(stmt) => stmt,
+                    None => backfill_stmt.insert(
+                        self.conn
+                            .prepare_cached(&format!("{} WHERE i.id = ?1", select_items()))?,
+                    ),
+                };
+                let Ok(Some((item, true))) =
+                    stmt.query_row(params![raw.item_id], read_row).optional()
+                else {
+                    continue;
+                };
+                if item.deleted_at_ms.is_some() || item.is_local_only {
+                    continue;
+                }
+                let wall_ms = u64::try_from(raw.hlc_wall_ms).unwrap_or(0);
+                out.push((
+                    raw.seq,
+                    SyncOp {
+                        op_id,
+                        hlc: Hlc::new(wall_ms, raw.hlc_counter, DeviceId::new(raw.hlc_device)),
+                        item_id,
+                        kind: SyncOpKind::InsertItem {
+                            item: Box::new(item),
+                        },
+                    },
+                ));
+                continue;
+            }
             // One operation that another version wrote must not hold up all the others for good.
-            let Ok(op) = serde_json::from_str::<SyncOp>(&json) else {
+            let Ok(op) = serde_json::from_str::<SyncOp>(&raw.payload_json) else {
                 continue;
             };
             if matches!(&op.kind, SyncOpKind::InsertItem { item } if item.is_local_only) {
                 continue;
             }
-            out.push((seq, op));
+            out.push((raw.seq, op));
         }
         Ok(out)
     }
@@ -1859,8 +2123,8 @@ fn insert_item_in_tx(
     let op = match placed {
         Placed::Known => None,
         _ if item.is_local_only => None,
-        Placed::New => announcement(tx, stored_id)?,
-        Placed::Bumped { at_ms } => Some(news_of_use(tx, stored_id, at_ms)?),
+        Placed::New => announcement(tx, device, stored_id)?,
+        Placed::Bumped { at_ms } => Some(news_of_use(tx, device, stored_id, at_ms)?),
     };
     if let Some(op) = op {
         append_sync_op(tx, device, now_ms, stored_id, op)?;
@@ -1869,11 +2133,16 @@ fn insert_item_in_tx(
 }
 
 /// What to tell other devices about a clip that was used here again.
-fn news_of_use(tx: &Transaction<'_>, id: ItemId, at_ms: u64) -> Result<SyncOpKind, StoreError> {
+fn news_of_use(
+    tx: &Transaction<'_>,
+    device: &DeviceId,
+    id: ItemId,
+    at_ms: u64,
+) -> Result<SyncOpKind, StoreError> {
     // Only the latest use counts, so the journal need not remember the others.
     tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind = 'used'")?
         .execute(params![id.to_string()])?;
-    Ok(announcement(tx, id)?.unwrap_or(SyncOpKind::Used { at_ms }))
+    Ok(announcement(tx, device, id)?.unwrap_or(SyncOpKind::Used { at_ms }))
 }
 
 /// The whole clip, for a clip of this device that others have not been told of: a new one, or an
@@ -1882,15 +2151,22 @@ fn news_of_use(tx: &Transaction<'_>, id: ItemId, at_ms: u64) -> Result<SyncOpKin
 /// A clip from another device is never announced here. What is in the journal counts as captured on
 /// this machine, and its files may be read. Neither is one this build can read only in part, because
 /// the others would take what is left for all there is.
-fn announcement(tx: &Transaction<'_>, id: ItemId) -> Result<Option<SyncOpKind>, StoreError> {
+fn announcement(
+    tx: &Transaction<'_>,
+    device: &DeviceId,
+    id: ItemId,
+) -> Result<Option<SyncOpKind>, StoreError> {
     let id = id.to_string();
     let untold: Option<bool> = tx
         .prepare_cached(
             "SELECT NOT received AND NOT EXISTS (
-                 SELECT 1 FROM sync_ops WHERE item_id = ?1 AND op_kind = 'insert_item')
+                 SELECT 1 FROM sync_ops o
+                 WHERE o.item_id = ?1
+                   AND o.op_kind IN ('insert_item', 'backfill_item')
+                   AND o.hlc_device = ?2)
              FROM items WHERE id = ?1",
         )?
-        .query_row(params![id], |r| r.get(0))
+        .query_row(params![id, device.as_str()], |r| r.get(0))
         .optional()?;
     if untold != Some(true) {
         return Ok(None);
@@ -1970,6 +2246,7 @@ fn insert_item_no_op_in_tx(
     if let Some(heard) = heard_so_far(tx, &id)? {
         let item = item.to_mut();
         item.is_saved = heard.star_or(item.is_saved);
+        item.title = heard.title_or(item.title.clone());
         item.updated_at_ms = item.updated_at_ms.max(heard.used_ms);
     }
     let seq = insert_item_row(tx, &item, false)?;
@@ -2100,7 +2377,7 @@ fn set_saved_in_tx(
         )
         .optional()?;
     if is_local_only == Some(false) {
-        let op = announcement(tx, id)?.unwrap_or(SyncOpKind::SetSaved { is_saved });
+        let op = announcement(tx, device, id)?.unwrap_or(SyncOpKind::SetSaved { is_saved });
         append_sync_op(tx, device, clock.now_unix_ms(), id, op)?;
     }
     Ok(is_local_only.is_some())
@@ -2135,9 +2412,9 @@ fn os_random_10_bytes() -> [u8; 10] {
 
 /// Writes one operation to the journal.
 ///
-/// Only the star needs a logical clock, and each clip has its own: an edit counts for more than
-/// every edit of that clip known here, and otherwise carries this machine's time. A time that was
-/// wrong once stays with the clips that were starred or captured then.
+/// The star and title each keep their own logical clock per clip: an edit counts for more than
+/// every edit of that field known here, and otherwise carries this machine's time. A time that was
+/// wrong once stays with the clips that were edited or captured then.
 pub(crate) fn append_sync_op(
     tx: &Transaction<'_>,
     device: &DeviceId,
@@ -2146,33 +2423,84 @@ pub(crate) fn append_sync_op(
     kind: SyncOpKind,
 ) -> Result<(), StoreError> {
     let id = item_id.to_string();
-    let (op_kind, decides_star) = match &kind {
-        SyncOpKind::InsertItem { .. } => ("insert_item", true),
-        SyncOpKind::TombstoneItem { .. } => ("tombstone_item", false),
-        SyncOpKind::SetSaved { .. } => ("set_saved", true),
-        SyncOpKind::Used { .. } => ("used", false),
+    let (op_kind, decides_star, decides_title) = match &kind {
+        SyncOpKind::InsertItem { .. } => ("insert_item", true, true),
+        SyncOpKind::TombstoneItem { .. } => ("tombstone_item", false, false),
+        SyncOpKind::SetSaved { .. } => ("set_saved", true, false),
+        SyncOpKind::SetTitle { .. } => ("set_title", false, true),
+        SyncOpKind::Used { .. } => ("used", false, false),
     };
     let mut hlc = Hlc::new(now_ms, 0, device.clone());
-    if decides_star {
-        let known: Option<(u64, u16)> = tx
+    if decides_star || decides_title {
+        let known: Option<(u64, u16, u64, u16)> = tx
             .prepare_cached(
-                "SELECT last_hlc_wall, last_hlc_counter FROM item_sync_state WHERE item_id = ?1",
+                "SELECT last_hlc_wall, last_hlc_counter, title_hlc_wall, title_hlc_counter
+                 FROM item_sync_state WHERE item_id = ?1",
             )?
-            .query_row(params![id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row(params![id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
             .optional()?;
-        if let Some((wall_ms, counter)) = known {
-            hlc = Hlc::new(wall_ms, counter, device.clone()).tick(now_ms);
+        if let Some((star_wall, star_counter, title_wall, title_counter)) = known {
+            let base = match (decides_star, decides_title) {
+                (true, true) => (star_wall, star_counter).max((title_wall, title_counter)),
+                (true, false) => (star_wall, star_counter),
+                (false, true) => (title_wall, title_counter),
+                (false, false) => (0, 0),
+            };
+            if base.0 > 0 || base.1 > 0 {
+                hlc = Hlc::new(base.0, base.1, device.clone()).tick(now_ms);
+            }
         }
-        tx.prepare_cached(
-            "INSERT INTO item_sync_state
-                 (item_id, last_hlc_wall, last_hlc_counter, last_hlc_device)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(item_id) DO UPDATE SET
-                 last_hlc_wall = excluded.last_hlc_wall,
-                 last_hlc_counter = excluded.last_hlc_counter,
-                 last_hlc_device = excluded.last_hlc_device",
-        )?
-        .execute(params![
+        let sql = match (known.is_some(), decides_star, decides_title) {
+            (false, true, true) => {
+                "INSERT INTO item_sync_state (
+                     item_id, last_hlc_wall, last_hlc_counter, last_hlc_device,
+                     title_hlc_wall, title_hlc_counter, title_hlc_device
+                 ) VALUES (?1, ?2, ?3, ?4, ?2, ?3, ?4)"
+            }
+            (true, true, true) => {
+                "UPDATE item_sync_state SET
+                     last_hlc_wall = ?2,
+                     last_hlc_counter = ?3,
+                     last_hlc_device = ?4,
+                     title_hlc_wall = ?2,
+                     title_hlc_counter = ?3,
+                     title_hlc_device = ?4,
+                     early_title = NULL,
+                     early_title_set = 0
+                 WHERE item_id = ?1"
+            }
+            (false, true, false) => {
+                "INSERT INTO item_sync_state (
+                     item_id, last_hlc_wall, last_hlc_counter, last_hlc_device
+                 ) VALUES (?1, ?2, ?3, ?4)"
+            }
+            (true, true, false) => {
+                "UPDATE item_sync_state SET
+                     last_hlc_wall = ?2,
+                     last_hlc_counter = ?3,
+                     last_hlc_device = ?4
+                 WHERE item_id = ?1"
+            }
+            (false, false, true) => {
+                "INSERT INTO item_sync_state (
+                     item_id, last_hlc_wall, last_hlc_counter, last_hlc_device,
+                     title_hlc_wall, title_hlc_counter, title_hlc_device
+                 ) VALUES (?1, 0, 0, '', ?2, ?3, ?4)"
+            }
+            (true, false, true) => {
+                "UPDATE item_sync_state SET
+                     title_hlc_wall = ?2,
+                     title_hlc_counter = ?3,
+                     title_hlc_device = ?4,
+                     early_title = NULL,
+                     early_title_set = 0
+                 WHERE item_id = ?1"
+            }
+            (_, false, false) => unreachable!("guarded by decides_star || decides_title"),
+        };
+        tx.prepare_cached(sql)?.execute(params![
             id,
             to_i64(hlc.wall_ms),
             hlc.counter,
@@ -2607,12 +2935,25 @@ mod tests {
         let ops_from_a = store_a.sync_ops_for_peer_since(0, None, 100).unwrap();
         assert_eq!(ops_from_a.len(), 1);
 
-        // Apply on B: item appears in FTS5 search AND sync_ops on B stays 0 (no echo loop).
+        // Apply on B: item appears in FTS5 search, op is relayed for C, and never echoed to A.
         let outcome = store_b
             .apply_remote_sync_op(&ops_from_a[0].1, &clock)
             .unwrap();
         assert_eq!(outcome, RemoteApplyOutcome::Applied);
-        assert_eq!(store_b.latest_sync_seq().unwrap(), 0);
+        assert_eq!(store_b.latest_sync_seq().unwrap(), 1);
+        assert!(
+            store_b
+                .sync_ops_for_peer_since(0, Some("mac-a"), 100)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            store_b
+                .sync_ops_for_peer_since(0, Some("phone-c"), 100)
+                .unwrap()
+                .len(),
+            1
+        );
         assert_eq!(
             store_b
                 .search(&ParsedQuery::parse("cross-device"), 10, 0)
@@ -2622,13 +2963,14 @@ mod tests {
             1
         );
 
-        // Re-applying identical op is idempotent (Ignored).
+        // Re-applying identical op is idempotent (Ignored, no duplicate row).
         assert_eq!(
             store_b
                 .apply_remote_sync_op(&ops_from_a[0].1, &clock)
                 .unwrap(),
             RemoteApplyOutcome::Ignored
         );
+        assert_eq!(store_b.latest_sync_seq().unwrap(), 1);
 
         // Forged local-only remote op is strictly ignored.
         let forged = SyncOp {
@@ -2704,5 +3046,109 @@ mod tests {
                 "pair_request"
             ]
         );
+    }
+
+    #[test]
+    fn backfill_sync_ops_is_compact_newest_first_idempotent_and_hydrates() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let mut store_a = ShelfStore::open(
+            &StoreConfig::new(dir_a.path().to_path_buf()),
+            DeviceId::new("mac-a"),
+        )
+        .unwrap();
+        let mut store_b = ShelfStore::open(
+            &StoreConfig::new(dir_b.path().to_path_buf()),
+            DeviceId::new("linux-b"),
+        )
+        .unwrap();
+
+        let mut imported = Vec::new();
+        for i in 0..5u64 {
+            let ts = clock.advance(1_000);
+            imported.push(make_text_item(
+                i + 1,
+                ts,
+                &format!("history entry {i} {}", "x".repeat(400)),
+                None,
+                false,
+            ));
+        }
+        let secret = make_text_item(99, clock.advance(1_000), "local secret", None, true);
+        imported.push(secret);
+        store_a
+            .insert_batch(&imported, &[], DedupeMode::PreserveHistory, &clock, false)
+            .unwrap();
+        assert_eq!(store_a.latest_sync_seq().unwrap(), 0);
+
+        let dry = store_a.backfill_sync_ops(&clock, None, true).unwrap();
+        assert_eq!(dry.eligible, 5);
+        assert_eq!(dry.queued, 0);
+        assert_eq!(store_a.latest_sync_seq().unwrap(), 0);
+
+        let first = store_a.backfill_sync_ops(&clock, Some(2), false).unwrap();
+        assert_eq!(first.eligible, 5);
+        assert_eq!(first.queued, 2);
+        assert_eq!(first.skipped, 3);
+
+        let second = store_a.backfill_sync_ops(&clock, None, false).unwrap();
+        assert_eq!(second.eligible, 3);
+        assert_eq!(second.queued, 3);
+        assert_eq!(second.skipped, 0);
+
+        let again = store_a.backfill_sync_ops(&clock, None, false).unwrap();
+        assert_eq!(again.eligible, 0);
+        assert_eq!(again.queued, 0);
+
+        // Verify compact empty payload_json in sync_ops.
+        let non_empty: i64 = store_a
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sync_ops WHERE op_kind = 'backfill_item' AND payload_json != ''",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(non_empty, 0);
+
+        // Hydrated newest-first on outgoing read.
+        let ops = store_a.sync_ops_for_peer_since(0, None, 10).unwrap();
+        assert_eq!(ops.len(), 5);
+        assert_eq!(ops[0].1.item_id, imported[4].id);
+        assert_eq!(ops[4].1.item_id, imported[0].id);
+
+        // Editing title / star on a backfilled item emits SetTitle / SetSaved, not InsertItem.
+        clock.advance(1_000);
+        assert!(
+            store_a
+                .set_title(imported[0].id, Some("Renamed".into()), &clock)
+                .unwrap()
+        );
+        assert!(store_a.set_saved(imported[0].id, true, &clock).unwrap());
+        let tail = store_a.sync_ops_for_peer_since(ops[4].0, None, 10).unwrap();
+        assert_eq!(tail.len(), 2);
+        assert_eq!(
+            tail[0].1.kind,
+            SyncOpKind::SetTitle {
+                title: Some("Renamed".into())
+            }
+        );
+        assert_eq!(tail[1].1.kind, SyncOpKind::SetSaved { is_saved: true });
+
+        // Applying on B converges cleanly and makes the new title searchable via FTS5.
+        store_b
+            .apply_remote_sync_ops_batch(&ops, &[], &clock)
+            .unwrap();
+        store_b
+            .apply_remote_sync_ops_batch(&tail, &[], &clock)
+            .unwrap();
+        let found = store_b
+            .search(&ParsedQuery::parse("Renamed"), 10, 0)
+            .unwrap();
+        assert_eq!(found.items.len(), 1);
+        assert_eq!(found.items[0].id, imported[0].id);
+        assert!(found.items[0].is_saved);
+        assert_eq!(found.items[0].title.as_deref(), Some("Renamed"));
     }
 }

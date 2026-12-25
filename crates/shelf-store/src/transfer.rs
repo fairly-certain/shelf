@@ -237,23 +237,48 @@ impl ShelfStore {
             .unwrap_or(false)
     }
 
-    /// The clip exactly as this device captured it, once other devices were told of it. Clips they
-    /// sent are never journalled, so a peer cannot forge or rewrite this.
+    /// The clip exactly as this device captured it, once other devices were told of it.
+    ///
+    /// Relayed remote ops also live in `sync_ops`, so this enforces both that the item row was
+    /// captured locally (`NOT received`) and that the journal entry carries this device's own
+    /// `hlc_device`. Backfill rows carry an empty payload and hydrate from the local item row only
+    /// under those same two guards.
     fn captured_here(&self, id: ItemId) -> Result<Option<ClipItem>, StoreError> {
-        let payload: Option<String> = self
+        let id_str = id.to_string();
+        let local: bool = self
+            .conn
+            .prepare_cached("SELECT NOT received FROM items WHERE id = ?1")?
+            .query_row(params![id_str], |r| r.get(0))
+            .optional()?
+            .unwrap_or(false);
+        if !local {
+            return Ok(None);
+        }
+        let row: Option<(String, String)> = self
             .conn
             .prepare_cached(
-                "SELECT payload_json FROM sync_ops
-                 WHERE item_id = ?1 AND op_kind = 'insert_item' ORDER BY seq DESC LIMIT 1",
+                "SELECT payload_json, op_kind FROM sync_ops
+                 WHERE item_id = ?1
+                   AND op_kind IN ('insert_item', 'backfill_item')
+                   AND hlc_device = ?2
+                 ORDER BY seq ASC LIMIT 1",
             )?
-            .query_row(params![id.to_string()], |r| r.get(0))
+            .query_row(params![id_str, self.device_id.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()?;
-        Ok(payload
-            .and_then(|json| serde_json::from_str::<SyncOp>(&json).ok())
-            .and_then(|op| match op.kind {
-                SyncOpKind::InsertItem { item } => Some(*item),
-                _ => None,
-            }))
+        match row {
+            Some((_, op_kind)) if op_kind == "backfill_item" => self.get_item(id),
+            Some((json, _)) => {
+                Ok(serde_json::from_str::<SyncOp>(&json)
+                    .ok()
+                    .and_then(|op| match op.kind {
+                        SyncOpKind::InsertItem { item } => Some(*item),
+                        _ => None,
+                    }))
+            }
+            None => Ok(None),
+        }
     }
 
     fn fetched_file(&self, id: ItemId, index: u32) -> Option<PathBuf> {

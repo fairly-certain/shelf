@@ -832,7 +832,9 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "sync",
-        words: Words::Raw("status | ticket | pair | unpair | peers | now | fetch | serve"),
+        words: Words::Raw(
+            "status | ticket | pair | unpair | peers | now | fetch | serve | backfill",
+        ),
         about: "Pair devices and sync clips between them",
         tool: None,
         params: &[],

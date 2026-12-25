@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde::Serialize;
 use shelf_core::{SystemClock, WireErrorCode};
 use shelf_protocol::{DeviceId, FetchState, ItemId};
-use shelf_store::{ShelfStore, SyncPeerRecord};
+use shelf_store::{ShelfStore, StoreConfig, SyncPeerRecord};
 use shelf_sync::{
     DEFAULT_SYNC_PORT, FetchCallback, PairingRequest, PairingTicket, PeerSyncReport, RelayPolicy,
     SyncNode, SyncNodeConfig, code_matches, default_device_label, detect_direct_addrs,
@@ -63,7 +63,7 @@ pub fn run_standalone_sync_command(
     let Some(subcmd) = args.first().map(String::as_str) else {
         return Err(CmdError::new(
             WireErrorCode::InvalidArgument,
-            "usage: shelf sync <status|ticket|pair|pending|approve|reject|unpair|peers|now|fetch|serve>",
+            "usage: shelf sync <status|ticket|pair|pending|approve|reject|unpair|peers|now|fetch|serve|backfill>",
         ));
     };
     let rest = &args[1..];
@@ -72,6 +72,7 @@ pub fn run_standalone_sync_command(
         "now" => sync_now(data_dir, device_id, rest),
         "fetch" => sync_fetch(data_dir, device_id, rest),
         "serve" => sync_serve(data_dir, device_id, rest),
+        "backfill" => sync_backfill(data_dir, device_id, rest),
         other => Err(CmdError::new(
             WireErrorCode::InvalidArgument,
             format!("sync subcommand {other} requires store access"),
@@ -89,7 +90,7 @@ pub fn run_sync_command(
     let Some(subcmd) = args.first().map(String::as_str) else {
         return Err(CmdError::new(
             WireErrorCode::InvalidArgument,
-            "usage: shelf sync <status|ticket|pair|pending|approve|reject|unpair|peers|now|fetch|serve>",
+            "usage: shelf sync <status|ticket|pair|pending|approve|reject|unpair|peers|now|fetch|serve|backfill>",
         ));
     };
     let rest = &args[1..];
@@ -113,6 +114,7 @@ pub fn run_sync_command(
         "now" => sync_now(data_dir, device_id, rest),
         "fetch" => sync_fetch(data_dir, device_id, rest),
         "serve" => sync_serve(data_dir, device_id, rest),
+        "backfill" => sync_backfill(data_dir, device_id, rest),
         other => Err(CmdError::new(
             WireErrorCode::InvalidArgument,
             format!("unknown sync subcommand: {other}"),
@@ -498,21 +500,123 @@ fn sync_now(
         .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))
 }
 
+fn sync_backfill(
+    data_dir: &Path,
+    device_id: &DeviceId,
+    args: &[String],
+) -> Result<serde_json::Value, CmdError> {
+    let mut dry_run = false;
+    let mut limit: Option<usize> = None;
+    let mut json_output = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--dry-run" => dry_run = true,
+            "--json" => json_output = true,
+            "--limit" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    CmdError::new(
+                        WireErrorCode::InvalidArgument,
+                        "--limit requires a whole number",
+                    )
+                })?;
+                let parsed = raw.parse::<usize>().map_err(|_| {
+                    CmdError::new(
+                        WireErrorCode::InvalidArgument,
+                        format!("invalid --limit: {raw}"),
+                    )
+                })?;
+                limit = Some(parsed);
+            }
+            other => {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    format!("unknown sync backfill flag: {other}"),
+                ));
+            }
+        }
+        i += 1;
+    }
+
+    let mut store = ShelfStore::open(&StoreConfig::new(data_dir.to_path_buf()), device_id.clone())?;
+    let report = store.backfill_sync_ops(&SystemClock, limit, dry_run)?;
+    if report.queued > 0 && !dry_run {
+        let _ = notify_listener(data_dir, &ShelfNotifyEvent::SyncUpdated);
+    }
+    if !json_output {
+        if dry_run {
+            let planned = limit.map_or(report.eligible, |n| report.eligible.min(n as u64));
+            eprintln!(
+                "Backfill dry run: {} eligible ({planned} would be queued), DB {} bytes",
+                report.eligible, report.db_bytes_before
+            );
+        } else {
+            let delta = i128::from(report.db_bytes_after) - i128::from(report.db_bytes_before);
+            eprintln!(
+                "Backfill queued {} of {} eligible ({} skipped), DB {} -> {} bytes ({delta:+} bytes)",
+                report.queued,
+                report.eligible,
+                report.skipped,
+                report.db_bytes_before,
+                report.db_bytes_after
+            );
+        }
+    }
+    to_json(&report)
+}
+
 fn sync_fetch(
     data_dir: &Path,
     device_id: &DeviceId,
     args: &[String],
 ) -> Result<serde_json::Value, CmdError> {
-    let id = match args.iter().filter(|a| *a != "--json").collect::<Vec<_>>()[..] {
-        [raw] => ItemId::from_str(raw)
-            .map_err(|e| CmdError::new(WireErrorCode::InvalidArgument, e.to_string()))?,
-        _ => {
-            return Err(CmdError::new(
-                WireErrorCode::InvalidArgument,
-                "usage: shelf sync fetch <item-id>",
-            ));
+    let mut item_raw: Option<&str> = None;
+    let mut wait = false;
+    let mut json_output = false;
+    let mut timeout_secs: u64 = 60;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--json" => json_output = true,
+            "--wait" => wait = true,
+            "--timeout-secs" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    CmdError::new(
+                        WireErrorCode::InvalidArgument,
+                        "--timeout-secs requires a whole number",
+                    )
+                })?;
+                timeout_secs = raw.parse::<u64>().map_err(|_| {
+                    CmdError::new(
+                        WireErrorCode::InvalidArgument,
+                        format!("invalid --timeout-secs: {raw}"),
+                    )
+                })?;
+            }
+            pos if !pos.starts_with('-') && item_raw.is_none() => {
+                item_raw = Some(pos);
+            }
+            other => {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    format!(
+                        "usage: shelf sync fetch <item-id> [--wait] [--timeout-secs N] [--json] (unexpected {other})"
+                    ),
+                ));
+            }
         }
+        i += 1;
+    }
+    let Some(raw) = item_raw else {
+        return Err(CmdError::new(
+            WireErrorCode::InvalidArgument,
+            "usage: shelf sync fetch <item-id> [--wait] [--timeout-secs N] [--json]",
+        ));
     };
+    let id = ItemId::from_str(raw)
+        .map_err(|e| CmdError::new(WireErrorCode::InvalidArgument, e.to_string()))?;
 
     let rt = build_sync_runtime()?;
     let state = rt.block_on(async {
@@ -520,8 +624,59 @@ fn sync_fetch(
         cfg.port = 0;
         cfg.sync_interval = None;
         let node = SyncNode::start(cfg).await.map_err(internal)?;
-        let ignore: FetchCallback = Arc::new(|_, _| {});
-        let state = node.fetch_item(id, &ignore).await;
+        let last_pct = Arc::new(std::sync::Mutex::new(None::<u64>));
+        let callback: FetchCallback = if json_output {
+            Arc::new(|_, _| {})
+        } else {
+            let last_pct = Arc::clone(&last_pct);
+            Arc::new(move |_, st| match st {
+                FetchState::Fetching {
+                    received_bytes,
+                    total_bytes,
+                } => {
+                    if let Some(pct) = received_bytes.saturating_mul(100).checked_div(total_bytes) {
+                        let mut guard = last_pct
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if *guard != Some(pct) {
+                            *guard = Some(pct);
+                            eprintln!("Fetching {received_bytes}/{total_bytes} bytes ({pct}%)");
+                        }
+                    } else if received_bytes > 0 {
+                        eprintln!("Fetching {received_bytes} bytes...");
+                    }
+                }
+                FetchState::Done => eprintln!("Fetch complete."),
+                FetchState::Offline => {}
+                FetchState::Gone => eprintln!("Clip is no longer available on paired devices."),
+                FetchState::Changed => eprintln!("Original file changed since it was copied."),
+                FetchState::Cancelled => eprintln!("Fetch cancelled."),
+                FetchState::Failed { ref message } => eprintln!("Fetch failed: {message}"),
+            })
+        };
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        let state = loop {
+            let attempt = node.fetch_item(id, &callback).await;
+            if attempt != FetchState::Offline || !wait {
+                break attempt;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                if !json_output {
+                    eprintln!("Still offline after {timeout_secs}s; giving up.");
+                }
+                break attempt;
+            }
+            if !json_output {
+                eprintln!("Peer offline; retrying in 5s...");
+            }
+            tokio::time::sleep(Duration::from_secs(5).min(deadline.saturating_duration_since(now)))
+                .await;
+        };
+        if state == FetchState::Offline && !wait && !json_output {
+            eprintln!("Peer offline. Retry with --wait to wait for it to come online.");
+        }
         node.shutdown().await;
         Ok::<FetchState, CmdError>(state)
     })?;
@@ -643,7 +798,6 @@ fn build_sync_runtime() -> Result<tokio::runtime::Runtime, CmdError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use shelf_store::StoreConfig;
 
     #[test]
     fn a_pairing_is_approved_only_by_typing_the_code_in_a_terminal() {

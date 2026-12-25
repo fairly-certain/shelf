@@ -114,7 +114,9 @@ pub(crate) fn send(
     cursor: &mut i64,
     clock: &dyn Clock,
 ) -> Vec<SyncOp> {
-    let ops = from.sync_ops_since(*cursor, 10_000).unwrap();
+    let ops = from
+        .sync_ops_for_peer_since(*cursor, Some(to.device_id.as_str()), 10_000)
+        .unwrap();
     *cursor = ops.last().map_or(*cursor, |(seq, _)| *seq);
     let mut content = Vec::new();
     for (_, op) in &ops {

@@ -417,11 +417,18 @@ async fn text_of_any_size_and_everything_up_to_1_mib_crosses_by_itself() {
             missing_bytes: MIB as u64 + 1
         }
     );
-    assert_eq!(
-        linux.store().latest_sync_seq().unwrap(),
-        0,
-        "received clips are not echoed"
+    assert!(
+        linux
+            .store()
+            .sync_ops_for_peer_since(0, Some(mac.device.as_str()), 100)
+            .unwrap()
+            .is_empty(),
+        "received clips are not echoed back to origin"
     );
+    let again = mac.node.sync_now(None).await.unwrap();
+    assert_eq!(again.len(), 1);
+    assert_eq!(again[0].pulled_applied, 0);
+    assert_eq!(again[0].pulled_ignored, 0);
 }
 
 /// The text is too long to come with the clip, and this machine cannot save it at first.

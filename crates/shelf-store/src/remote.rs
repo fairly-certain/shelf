@@ -83,16 +83,36 @@ fn apply_in_tx(
     op: &SyncOp,
     now_ms: u64,
 ) -> Result<bool, StoreError> {
+    if op.hlc.device_id == *own_device {
+        return Ok(false);
+    }
     let id = op.item_id.to_string();
-    let row: Option<(i64, bool, bool, u64)> = tx
+    let row: Option<(i64, bool, bool, u64, Option<String>)> = tx
         .prepare_cached(
-            "SELECT seq, is_local_only, is_saved, max(updated_at_ms, 0) FROM items WHERE id = ?1",
+            "SELECT seq, is_local_only, is_saved, max(updated_at_ms, 0), title
+             FROM items WHERE id = ?1",
         )?
         .query_row(params![id], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get::<_, Option<String>>(4).ok().flatten(),
+            ))
         })
         .optional()?;
-    if row.is_some_and(|(_, is_local_only, ..)| is_local_only) || is_erased(tx, &id)? {
+    if row
+        .as_ref()
+        .is_some_and(|(_, is_local_only, ..)| *is_local_only)
+    {
+        return Ok(false);
+    }
+    let erased_already = is_erased(tx, &id)?;
+    if erased_already {
+        if matches!(&op.kind, SyncOpKind::TombstoneItem { .. }) {
+            relay_sync_op(tx, op, now_ms)?;
+        }
         return Ok(false);
     }
     match &op.kind {
@@ -100,8 +120,15 @@ fn apply_in_tx(
             let erased = erase_in_tx(tx, op.item_id, now_ms)?.is_some();
             if !erased {
                 // The delete overtook the clip. Remember it, so the clip is refused when it comes.
+                tx.prepare_cached("DELETE FROM item_sync_state WHERE item_id = ?1")?
+                    .execute(params![id])?;
+                tx.prepare_cached(
+                    "DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind <> 'tombstone_item'",
+                )?
+                .execute(params![id])?;
                 remember_tombstone(tx, &id, now_ms)?;
             }
+            relay_sync_op(tx, op, now_ms)?;
             return Ok(erased);
         }
         // What was captured here is already here.
@@ -118,17 +145,28 @@ fn apply_in_tx(
     }
 
     let mut marks = heard_so_far(tx, &id)?.unwrap_or_default();
-    if let Some((_, _, is_saved, used_ms)) = row {
+    if let Some((_, _, is_saved, used_ms, ref title)) = row {
         marks.is_saved = is_saved;
         marks.used_ms = used_ms;
+        if !marks.title_set {
+            marks.title.clone_from(title);
+        }
     }
+    let was_saved_at = marks.saved_at.clone();
+    let was_title_at = marks.title_at.clone();
     let was_used_ms = marks.used_ms;
     let changed = marks.apply(op, now_ms);
+    let saved_changed = marks.saved_at != was_saved_at;
+    let title_changed = marks.title_at != was_title_at;
+    let used_changed = marks.used_ms != was_used_ms;
     if changed {
         tx.prepare_cached(
-            "INSERT OR REPLACE INTO item_sync_state (item_id, last_hlc_wall, last_hlc_counter,
-                 last_hlc_device, early_saved, early_used_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT OR REPLACE INTO item_sync_state (
+                 item_id, last_hlc_wall, last_hlc_counter, last_hlc_device,
+                 early_saved, early_used_ms,
+                 title_hlc_wall, title_hlc_counter, title_hlc_device,
+                 early_title, early_title_set
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )?
         .execute(params![
             id,
@@ -137,15 +175,25 @@ fn apply_in_tx(
             marks.saved_at.device_id.as_str(),
             marks.is_saved,
             to_i64(marks.used_ms),
+            to_i64(marks.title_at.wall_ms),
+            marks.title_at.counter,
+            marks.title_at.device_id.as_str(),
+            marks.title.as_deref(),
+            marks.title_set,
         ])?;
     }
+    relay_sync_op(tx, op, now_ms)?;
     match (row, &op.kind) {
         (Some((seq, ..)), kind) => {
-            if changed {
+            if saved_changed {
                 tx.prepare_cached("UPDATE items SET is_saved = ?1 WHERE seq = ?2")?
                     .execute(params![marks.is_saved, seq])?;
             }
-            if marks.used_ms != was_used_ms {
+            if title_changed {
+                tx.prepare_cached("UPDATE items SET title = ?1 WHERE seq = ?2")?
+                    .execute(params![marks.title.as_deref(), seq])?;
+            }
+            if used_changed {
                 set_used(tx, seq, to_i64(marks.used_ms))?;
             }
             let mut thumb_backfilled = false;
@@ -196,6 +244,7 @@ fn apply_in_tx(
             let mut item = ClipItem::clone(item);
             item.kind = item.details.kind();
             item.is_saved = marks.is_saved;
+            item.title = marks.title_or(item.title);
             item.updated_at_ms = marks.used_ms;
             item.created_at_ms = item.created_at_ms.min(marks.used_ms);
             item.deleted_at_ms = None;
@@ -253,12 +302,50 @@ fn apply_in_tx(
     }
 }
 
+/// Inserts a valid remote non-local-only op into `sync_ops` preserving its original `op_id` and
+/// `hlc_device` so 3-device chains (`A <-> B <-> C`) relay without echoing back to the author.
+fn relay_sync_op(tx: &Transaction<'_>, op: &SyncOp, now_ms: u64) -> Result<(), StoreError> {
+    if op.hlc.wall_ms > shelf_core::merge::LAST_WALL_MS {
+        return Ok(());
+    }
+    let op_kind = match &op.kind {
+        SyncOpKind::InsertItem { item } => {
+            if item.is_local_only {
+                return Ok(());
+            }
+            "insert_item"
+        }
+        SyncOpKind::TombstoneItem { .. } => "tombstone_item",
+        SyncOpKind::SetSaved { .. } => "set_saved",
+        SyncOpKind::SetTitle { .. } => "set_title",
+        SyncOpKind::Used { .. } => "used",
+    };
+    tx.prepare_cached(
+        "INSERT OR IGNORE INTO sync_ops (
+             op_id, hlc_wall_ms, hlc_counter, hlc_device,
+             item_id, op_kind, payload_json, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+    )?
+    .execute(params![
+        op.op_id.to_string(),
+        to_i64(op.hlc.wall_ms),
+        op.hlc.counter,
+        op.hlc.device_id.as_str(),
+        op.item_id.to_string(),
+        op_kind,
+        serde_json::to_string(op)?,
+        to_i64(now_ms),
+    ])?;
+    Ok(())
+}
+
 /// What was said about a clip so far. The clip's own row counts for more once there is one, except
-/// for which edit decided the star.
+/// for which edits decided the star and title.
 pub(crate) fn heard_so_far(conn: &Connection, id: &str) -> Result<Option<Marks>, StoreError> {
     Ok(conn
         .prepare_cached(
-            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device, early_saved, early_used_ms
+            "SELECT last_hlc_wall, last_hlc_counter, last_hlc_device, early_saved, early_used_ms,
+                    title_hlc_wall, title_hlc_counter, title_hlc_device, early_title, early_title_set
              FROM item_sync_state WHERE item_id = ?1",
         )?
         .query_row(params![id], |r| {
@@ -266,6 +353,9 @@ pub(crate) fn heard_so_far(conn: &Connection, id: &str) -> Result<Option<Marks>,
                 saved_at: Hlc::new(r.get(0)?, r.get(1)?, DeviceId::new(r.get::<_, String>(2)?)),
                 is_saved: r.get(3)?,
                 used_ms: r.get(4)?,
+                title_at: Hlc::new(r.get(5)?, r.get(6)?, DeviceId::new(r.get::<_, String>(7)?)),
+                title: r.get(8)?,
+                title_set: r.get(9)?,
             })
         })
         .optional()?)

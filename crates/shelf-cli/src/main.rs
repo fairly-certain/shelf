@@ -154,7 +154,7 @@ fn execute(
     if command.name == "sync"
         && matches!(
             raw.first().map(String::as_str),
-            Some("now" | "fetch" | "serve" | "ticket")
+            Some("now" | "fetch" | "serve" | "ticket" | "backfill")
         )
     {
         return print_json(&run_standalone_sync_command(&data_dir, &device_id, raw)?);

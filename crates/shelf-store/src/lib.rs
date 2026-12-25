@@ -24,8 +24,9 @@ use thiserror::Error;
 pub use address::{SOURCE_URL_UTI, copied_from};
 pub use blobs::{BlobStore, INLINE_BLOB_MAX_BYTES, MAX_THUMB_EDGE_PX, StagedFile};
 pub use db::{
-    AgentClientApprovals, DedupeMode, ItemDigests, RemoteApplyOutcome, RemoteBatchOutcome,
-    ShareState, ShelfStore, StoreConfig, StoreStats, SyncPeerRecord, default_data_dir,
+    AgentClientApprovals, BackfillReport, DedupeMode, ItemDigests, RemoteApplyOutcome,
+    RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig, StoreStats, SyncPeerRecord,
+    default_data_dir,
 };
 pub use erase::{EraseReport, Unfinished};
 pub use events::{

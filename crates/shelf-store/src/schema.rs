@@ -20,7 +20,7 @@ use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
-pub(crate) const SCHEMA_VERSION: i64 = 8;
+pub(crate) const SCHEMA_VERSION: i64 = 9;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
@@ -93,6 +93,9 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         }
         if found < 8 {
             apply_step_8(&tx)?;
+        }
+        if found < 9 {
+            apply_step_9(&tx)?;
         }
         tx.commit()?;
     } else if is_any_left_behind(conn)? || has_missing_filter_indexes(conn)? {
@@ -317,6 +320,51 @@ pub(crate) fn apply_step_8(tx: &Transaction<'_>) -> Result<(), StoreError> {
          CREATE INDEX IF NOT EXISTS idx_item_occurrences_item
              ON item_occurrences (item_id, at_ms DESC, seq DESC);",
     )?;
+    tx.pragma_update(None, "user_version", 8)?;
+    Ok(())
+}
+
+/// Applies schema step 9 idempotently inside `tx`: adds per-field `title` HLC clock and early-title
+/// columns to `item_sync_state`, deduplicates any duplicate `op_id` rows in `sync_ops`, and ensures
+/// a unique index on `sync_ops(op_id)` for idempotent 3-device relay.
+pub(crate) fn apply_step_9(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let existing_cols: HashSet<String> = tx
+        .prepare("SELECT name FROM pragma_table_info('item_sync_state')")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    for (col, decl) in [
+        ("title_hlc_wall", "INTEGER NOT NULL DEFAULT 0"),
+        ("title_hlc_counter", "INTEGER NOT NULL DEFAULT 0"),
+        ("title_hlc_device", "TEXT NOT NULL DEFAULT ''"),
+        ("early_title", "TEXT"),
+        ("early_title_set", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
+        if !existing_cols.contains(col) {
+            tx.execute_batch(&format!(
+                "ALTER TABLE item_sync_state ADD COLUMN {col} {decl};"
+            ))?;
+        }
+    }
+    let has_unique_op_id: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM pragma_index_list('sync_ops') il
+             WHERE il.\"unique\" = 1
+               AND (SELECT count(*) FROM pragma_index_info(il.name)) = 1
+               AND EXISTS(
+                   SELECT 1 FROM pragma_index_info(il.name) ii WHERE ii.name = 'op_id'
+               )
+         )",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_unique_op_id {
+        tx.execute_batch(
+            "DELETE FROM sync_ops
+             WHERE seq NOT IN (SELECT MIN(seq) FROM sync_ops GROUP BY op_id);
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_sync_ops_op_id ON sync_ops(op_id);",
+        )?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -1783,7 +1831,7 @@ mod tests {
         drop(conn);
 
         let store = open(dir.path());
-        assert_eq!(user_version(&store.conn).unwrap(), 8);
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
         for col in [
             "actor_kind",
             "actor_attestation",
@@ -1816,6 +1864,91 @@ mod tests {
         let mut conn = raw(dir.path());
         let tx = conn.transaction().unwrap();
         apply_step_8(&tx).unwrap();
+        tx.commit().unwrap();
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn upgrading_from_schema_8_to_9_adds_title_clock_and_op_id_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        build_v4(dir.path(), 10);
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
+        apply_step_6(&tx, &blobs).unwrap();
+        apply_step_7(&tx).unwrap();
+        apply_step_8(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 8);
+        drop(conn);
+
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        for col in [
+            "title_hlc_wall",
+            "title_hlc_counter",
+            "title_hlc_device",
+            "early_title",
+            "early_title_set",
+        ] {
+            let exists: bool = store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('item_sync_state') WHERE name = ?1)",
+                    [col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "column {col} missing");
+        }
+        store
+            .conn
+            .execute(
+                "INSERT INTO sync_ops (
+                     op_id, hlc_wall_ms, hlc_counter, hlc_device,
+                     item_id, op_kind, payload_json, created_at_ms
+                 ) VALUES ('dup-op-id', 1, 0, 'mac', 'item-1', 'set_saved', '{}', 1)",
+                [],
+            )
+            .unwrap();
+        let ignored = store
+            .conn
+            .execute(
+                "INSERT OR IGNORE INTO sync_ops (
+                     op_id, hlc_wall_ms, hlc_counter, hlc_device,
+                     item_id, op_kind, payload_json, created_at_ms
+                 ) VALUES ('dup-op-id', 2, 0, 'linux', 'item-1', 'set_saved', '{}', 2)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(ignored, 0);
+        let dup_count: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sync_ops WHERE op_id = 'dup-op-id'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dup_count, 1);
+        assert!(
+            store
+                .conn
+                .execute(
+                    "INSERT INTO sync_ops (
+                         op_id, hlc_wall_ms, hlc_counter, hlc_device,
+                         item_id, op_kind, payload_json, created_at_ms
+                     ) VALUES ('dup-op-id', 3, 0, 'phone', 'item-1', 'set_saved', '{}', 3)",
+                    [],
+                )
+                .is_err()
+        );
+
+        // Re-running step 9 directly is idempotent.
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        apply_step_9(&tx).unwrap();
         tx.commit().unwrap();
         check_index(&store.conn);
     }

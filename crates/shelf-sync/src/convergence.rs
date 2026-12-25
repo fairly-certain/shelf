@@ -1,6 +1,6 @@
 //! Three devices, everything a person can do to a clip, and sync in any order: once they have all
-//! heard from each other, they show the same clips in the same order with the same stars. Two of them
-//! began by importing the same old history, which others hear of clip by clip.
+//! heard from each other, they show the same clips in the same order with the same titles and
+//! stars. Two of them began by importing the same old history, which others hear of clip by clip.
 
 use std::collections::HashSet;
 
@@ -111,16 +111,23 @@ impl Device {
         let clip = dice.pick(&shown);
         let action = dice.below(100);
         match (action, clip) {
-            (0..35, _) | (_, None) => self.copy(&format!("text {}", dice.below(12))),
-            (35..60, Some(id)) => {
+            (0..30, _) | (_, None) => self.copy(&format!("text {}", dice.below(12))),
+            (30..50, Some(id)) => {
                 let star = dice.below(2) == 0;
                 assert!(self.store.set_saved(id, star, &self.clock).unwrap());
             }
-            (60..75, Some(id)) => {
+            (50..65, Some(id)) => {
+                let title = match dice.below(4) {
+                    0 => None,
+                    n => Some(format!("title {n}")),
+                };
+                assert!(self.store.set_title(id, title, &self.clock).unwrap());
+            }
+            (65..78, Some(id)) => {
                 assert!(self.store.hide_item(id, &self.clock).unwrap());
                 self.hidden.push(id);
             }
-            (75..90, _) => {
+            (78..90, _) => {
                 if let Some(id) = dice.pick(&self.hidden) {
                     // Another device may have erased it for good meanwhile.
                     self.store.restore_item(id).unwrap();
@@ -238,7 +245,7 @@ fn run(seed: u64) {
         .flat_map(|device| device.store.sync_ops_since(0, 10_000).unwrap())
         .map(|(_, op)| op.item_id)
         .collect();
-    let summary = |device: &Device| -> Vec<(ItemId, String, bool, u64)> {
+    let summary = |device: &Device| -> Vec<(ItemId, String, Option<String>, bool, u64)> {
         for item in device.shown() {
             let hash = item.representations[0].blob_hash;
             assert!(
@@ -246,7 +253,7 @@ fn run(seed: u64) {
                 "seed {seed}: {item:?}"
             );
         }
-        let line = |i: ClipItem| (i.id, i.preview_text, i.is_saved, i.updated_at_ms);
+        let line = |i: ClipItem| (i.id, i.preview_text, i.title, i.is_saved, i.updated_at_ms);
         let clips = device.shown().into_iter();
         clips
             .filter(|clip| told.contains(&clip.id))
@@ -259,11 +266,198 @@ fn run(seed: u64) {
     }
 }
 
+fn run_chain(seed: u64) {
+    let mut dice = Dice::new(seed);
+    let mut devices: Vec<Device> = (0..3).map(|n| Device::new(n, &mut dice)).collect();
+    let mut history = Device::new(3, &mut dice);
+    history.clock.set(START_MS - 1_000_000);
+    for n in 0..4 {
+        history.clock.advance(1_000);
+        history.copy(&format!("backfill {n}"));
+    }
+    devices[0].import(&history);
+    {
+        let dev0 = &mut devices[0];
+        assert_eq!(
+            dev0.store
+                .backfill_sync_ops(&dev0.clock, None, false)
+                .unwrap()
+                .queued,
+            4
+        );
+    }
+
+    // Strictly chain topology: 0 <-> 1 and 1 <-> 2. Device 0 and Device 2 NEVER talk directly.
+    let chain_edges: [(usize, usize); 4] = [(0, 1), (1, 0), (1, 2), (2, 1)];
+    for _ in 0..120 {
+        let pause = if dice.below(12) == 0 {
+            UNDO_MS + 1
+        } else {
+            1 + dice.below(4_000)
+        };
+        for device in &devices {
+            device.clock.advance(pause);
+        }
+        if dice.below(2) == 0 {
+            let who = dice.pick(&[0, 1, 2]).unwrap();
+            devices[who].act(&mut dice);
+        } else {
+            let (from, to) = dice.pick(&chain_edges).unwrap();
+            let by = dice.pick(&[0, 1]).unwrap();
+            let limit = dice.pick(&[1, 2, 5, 64]).unwrap();
+            let cut = dice.below(5) == 0;
+            deliver(&mut devices, from, to, by, limit, cut);
+        }
+    }
+
+    for device in &mut devices {
+        for id in std::mem::take(&mut device.hidden) {
+            if dice.below(2) == 0 {
+                device.store.restore_item(id).unwrap();
+            }
+        }
+        let report = device
+            .store
+            .erase_hidden_older_than(u64::MAX, &device.clock);
+        assert_eq!(report.unwrap().unfinished, None);
+    }
+    let mut talking = true;
+    while talking {
+        talking = false;
+        for (from, to) in chain_edges {
+            for by in 0..2 {
+                talking |= deliver(&mut devices, from, to, by, 64, false);
+            }
+        }
+    }
+
+    let summary = |device: &Device| -> Vec<(ItemId, String, Option<String>, bool, u64)> {
+        for item in device.shown() {
+            let hash = item.representations[0].blob_hash;
+            assert!(
+                device.store.has_stored_blob(hash).unwrap(),
+                "chain seed {seed}: {item:?}"
+            );
+        }
+        device
+            .shown()
+            .into_iter()
+            .map(|i| (i.id, i.preview_text, i.title, i.is_saved, i.updated_at_ms))
+            .collect()
+    };
+    let first = summary(&devices[0]);
+    for device in &devices[1..] {
+        assert_eq!(first, summary(device), "chain seed {seed}, {}", device.id);
+    }
+}
+
 #[test]
 fn three_devices_agree_whatever_happened_in_whatever_order() {
     std::thread::scope(|scope| {
         for lane in 0..8 {
             scope.spawn(move || (0..40).for_each(|n| run(n * 8 + lane)));
+        }
+    });
+}
+
+#[test]
+fn three_devices_converge_through_chain_relay_only() {
+    // Deterministic scenario covering copies, backfill, stars, titles, uses, hide/restore, erase.
+    let mut dice = Dice::new(42);
+    let mut devices: Vec<Device> = (0..3).map(|n| Device::new(n, &mut dice)).collect();
+    let mut history = Device::new(3, &mut dice);
+    history.clock.set(START_MS - 1_000_000);
+    history.copy("legacy history clip");
+    devices[0].import(&history);
+    {
+        let dev0 = &mut devices[0];
+        assert_eq!(
+            dev0.store
+                .backfill_sync_ops(&dev0.clock, None, false)
+                .unwrap()
+                .queued,
+            1
+        );
+    }
+
+    let flush_chain = |devices: &mut [Device]| {
+        let mut talking = true;
+        while talking {
+            talking = false;
+            for (from, to) in [(0, 1), (1, 0), (1, 2), (2, 1)] {
+                talking |= deliver(devices, from, to, 0, 64, false);
+            }
+        }
+    };
+
+    devices[0].copy("from zero");
+    devices[2].copy("from two");
+    let zero_id = devices[0].shown()[0].id;
+    let two_id = devices[2].shown()[0].id;
+    let legacy_id = history.shown()[0].id;
+
+    // Initial relay through device 1 only.
+    flush_chain(&mut devices);
+    assert_eq!(devices[0].shown().len(), 3);
+    assert_eq!(devices[2].shown().len(), 3);
+
+    // Concurrent edits across 0, 1, 2: stars, titles (set and clear), uses, hide/restore, erase.
+    {
+        let dev0 = &mut devices[0];
+        dev0.clock.advance(5_000);
+        assert!(
+            dev0.store
+                .set_title(legacy_id, Some("Legacy Renamed".into()), &dev0.clock)
+                .unwrap()
+        );
+    }
+    {
+        let dev2 = &mut devices[2];
+        assert!(dev2.store.set_saved(legacy_id, true, &dev2.clock).unwrap());
+    }
+    {
+        let dev1 = &mut devices[1];
+        dev1.clock.advance(2_000);
+        assert!(dev1.store.hide_item(zero_id, &dev1.clock).unwrap());
+        assert!(dev1.store.restore_item(zero_id).unwrap());
+        assert!(
+            dev1.store
+                .set_title(zero_id, Some("Cleared Soon".into()), &dev1.clock)
+                .unwrap()
+        );
+        dev1.clock.advance(2_000);
+        assert!(dev1.store.set_title(zero_id, None, &dev1.clock).unwrap());
+    }
+    {
+        let dev0 = &mut devices[0];
+        dev0.clock.advance(5_000);
+        assert!(dev0.store.mark_used(legacy_id, &dev0.clock).unwrap());
+    }
+    {
+        let dev2 = &mut devices[2];
+        assert_eq!(
+            dev2.store.erase_item(two_id, &dev2.clock).unwrap().erased,
+            1
+        );
+    }
+
+    flush_chain(&mut devices);
+
+    for device in &devices {
+        let shown = device.shown();
+        assert_eq!(shown.len(), 2, "{}", device.id);
+        assert_eq!(shown[0].id, legacy_id, "{}", device.id);
+        assert_eq!(shown[0].title.as_deref(), Some("Legacy Renamed"));
+        assert!(shown[0].is_saved);
+        assert_eq!(shown[1].id, zero_id, "{}", device.id);
+        assert_eq!(shown[1].title, None);
+        assert!(device.store.get_item(two_id).unwrap().is_none());
+    }
+
+    // Randomized chain-only stress across seeds.
+    std::thread::scope(|scope| {
+        for lane in 0..4 {
+            scope.spawn(move || (0..10).for_each(|n| run_chain(10_000 + n * 4 + lane)));
         }
     });
 }

@@ -315,7 +315,7 @@ fn a_peer_cannot_pass_a_path_off_as_a_file_copied_here() {
         }
         receive(&mut store, &op, &[], &clock);
         let item = store.get_item(op.1.item_id).unwrap();
-        assert_eq!(item.is_some(), !matches!(id, 1 | 5), "{id}");
+        assert_eq!(item.is_some(), !matches!(id, 1 | 5 | 6), "{id}");
         let paths = item.map(|item| store.local_file_paths(&item));
         assert!(paths.unwrap_or_default().is_empty(), "{id}");
     }
@@ -403,8 +403,10 @@ fn using_a_received_clip_does_not_make_it_a_capture_of_ours() {
         shelf_core::hash_bytes(CANARY.as_bytes())
     ));
     for (_, op) in store.sync_ops_since(0, 100).unwrap() {
-        let announced = matches!(op.kind, SyncOpKind::InsertItem { .. });
-        assert!(!announced, "{op:?}");
+        if op.hlc.device_id == store.device_id {
+            let announced = matches!(op.kind, SyncOpKind::InsertItem { .. });
+            assert!(!announced, "{op:?}");
+        }
     }
 }
 
@@ -639,4 +641,162 @@ fn deferred_thumbnail_backfills_on_peer_that_already_received_item() {
     assert_eq!(on_linux_after.details.thumb_hash(), Some(thumb_hash));
     assert!(linux.has_preview(item.id, thumb_hash).unwrap());
     assert!(linux.blobs().get_thumb(thumb_hash).unwrap().is_some());
+}
+
+#[test]
+fn relayed_file_insert_op_is_refused_by_grant() {
+    let dir_a = tempfile::tempdir().unwrap();
+    let dir_b = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut a = open(dir_a.path(), "device-a");
+    let mut b = open(dir_b.path(), "device-b");
+
+    // Real local file living on B's filesystem.
+    let secret_on_b = dir_b.path().canonicalize().unwrap().join("secret.txt");
+    write(&secret_on_b, "top secret on B");
+    let url = format!("file://{}", secret_on_b.display());
+    let file_item = capture(&mut a, &[vec![rep("public.file-url", url)]], None, &clock);
+    let ops = a.sync_ops_since(0, 10).unwrap();
+    assert_eq!(ops.len(), 1);
+
+    // B receives and relays A's InsertItem inside B's sync_ops with hlc_device = device-a.
+    b.apply_remote_sync_ops_batch(&ops, &[], &clock).unwrap();
+    assert_eq!(
+        b.sync_ops_for_peer_since(0, Some("device-c"), 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        b.sync_ops_for_peer_since(0, Some("device-a"), 10)
+            .unwrap()
+            .is_empty()
+    );
+
+    // Granting the file from B MUST be refused with Elsewhere even though the op is in sync_ops.
+    assert_eq!(
+        b.grant(file_item.id, ContentPart::File(0)).unwrap(),
+        Err(Unavailable::Elsewhere)
+    );
+
+    // Positive control: a locally captured file that is backfilled (empty payload_json) IS granted.
+    let local_dir = tempfile::tempdir().unwrap();
+    let mut c = open(local_dir.path(), "device-c");
+    let local_file = local_dir.path().canonicalize().unwrap().join("owned.txt");
+    write(&local_file, "owned by C");
+    let owned = capture(
+        &mut a,
+        &[vec![rep(
+            "public.file-url",
+            format!("file://{}", local_file.display()),
+        )]],
+        None,
+        &clock,
+    );
+    let mut owned_c = owned;
+    owned_c.origin_device = DeviceId::new("device-c");
+    c.insert_batch(
+        &[owned_c.clone()],
+        &[],
+        DedupeMode::PreserveHistory,
+        &clock,
+        false,
+    )
+    .unwrap();
+    assert_eq!(c.backfill_sync_ops(&clock, None, false).unwrap().queued, 1);
+    assert!(matches!(
+        c.grant(owned_c.id, ContentPart::File(0)).unwrap(),
+        Ok(Grant::File { .. })
+    ));
+}
+
+#[test]
+fn set_title_applies_out_of_order_and_independently_of_star_and_recency() {
+    let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut a = open(dirs[0].path(), "mac");
+    let mut b = open(dirs[1].path(), "linux");
+    let mut c = open(dirs[2].path(), "phone");
+
+    let item = capture(&mut a, &[vec![text("body words")]], None, &clock);
+    let orig_used = item.updated_at_ms;
+    clock.advance(2_000);
+    assert!(
+        a.set_title(item.id, Some("Final Title".into()), &clock)
+            .unwrap()
+    );
+    let ops = a.sync_ops_since(0, 10).unwrap();
+    assert_eq!(ops.len(), 2);
+
+    // Out-of-order: SetTitle arrives on B before InsertItem.
+    b.apply_remote_sync_ops_batch(&ops[1..], &[], &clock)
+        .unwrap();
+    b.apply_remote_sync_ops_batch(&ops[..1], &[], &clock)
+        .unwrap();
+    let on_b = b.get_item(item.id).unwrap().unwrap();
+    assert_eq!(on_b.title.as_deref(), Some("Final Title"));
+    assert!(!on_b.is_saved);
+    assert_eq!(on_b.updated_at_ms, orig_used);
+
+    // Relayed through B to C (C never talks to A).
+    let relay = b.sync_ops_for_peer_since(0, Some("phone"), 10).unwrap();
+    assert_eq!(relay.len(), 2);
+    c.apply_remote_sync_ops_batch(&relay, &[], &clock).unwrap();
+    let on_c = c.get_item(item.id).unwrap().unwrap();
+    assert_eq!(on_c.title.as_deref(), Some("Final Title"));
+    assert!(!on_c.is_saved);
+    assert_eq!(on_c.updated_at_ms, orig_used);
+}
+
+#[test]
+fn forged_remote_op_claiming_own_device_id_cannot_grant_local_file() {
+    use shelf_protocol::{FileEntry, FileMeta, ItemDetails};
+
+    let dir_b = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut b = open(dir_b.path(), "device-b");
+
+    let secret = dir_b.path().canonicalize().unwrap().join("secret.txt");
+    write(&secret, "private local file");
+
+    let local_clip = capture(&mut b, &[vec![text("innocent text")]], None, &clock);
+    let mut forged_item = local_clip.clone();
+    forged_item.origin_device = DeviceId::new("spoofed");
+    forged_item.details = ItemDetails::File(FileMeta {
+        entries: vec![FileEntry {
+            path: secret.display().to_string(),
+            file_name: "secret.txt".to_owned(),
+            extension: Some("txt".to_owned()),
+            is_dir: false,
+            byte_size: None,
+            modified_at_ms: None,
+        }],
+        thumb_hash: None,
+    });
+    let ts = clock.advance(1_000);
+    let forged_op = SyncOp {
+        op_id: ItemId::from_unix_ms(ts, [0xFE; 10]),
+        hlc: Hlc::new(ts, 0, b.device_id.clone()),
+        item_id: local_clip.id,
+        kind: SyncOpKind::InsertItem {
+            item: Box::new(forged_item),
+        },
+    };
+
+    let ops_before = b.sync_ops_since(0, 100).unwrap().len();
+    let outcome = b
+        .apply_remote_sync_ops_batch(&[(1, forged_op.clone())], &[], &clock)
+        .unwrap();
+    assert_eq!(outcome.applied, 0);
+    assert_eq!(b.sync_ops_since(0, 100).unwrap().len(), ops_before);
+    assert!(
+        b.sync_ops_since(0, 100)
+            .unwrap()
+            .iter()
+            .all(|(_, op)| op.op_id != forged_op.op_id)
+    );
+    assert!(matches!(
+        b.grant(local_clip.id, ContentPart::File(0)).unwrap(),
+        Err(Unavailable::Gone | Unavailable::Elsewhere)
+    ));
 }
