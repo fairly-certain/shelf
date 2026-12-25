@@ -127,11 +127,12 @@ case "$PROFILE" in
 esac
 
 echo "Building shelf-desktop and shelf CLI ($PROFILE)..."
+# Cargo looks for its config from the current folder, not from --manifest-path, so name it.
 if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-desktop -p shelf-cli "${CARGO_FLAGS[@]}"
+  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-desktop -p shelf-cli "${CARGO_FLAGS[@]}"
 else
   env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-desktop -p shelf-cli "${CARGO_FLAGS[@]}"
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-desktop -p shelf-cli "${CARGO_FLAGS[@]}"
 fi
 
 DESKTOP_BIN="$TARGET_DIR/$TARGET_SUBDIR/shelf-desktop"
