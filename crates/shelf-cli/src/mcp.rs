@@ -398,21 +398,41 @@ fn check_protocol_meta(method: &str, params: &Map<String, Value>) -> Result<(boo
     let modern = version.is_some_and(|v| MODERN_VERSIONS.contains(&v));
     if let Some(requested) = version
         && !modern
-        && !HANDSHAKE_VERSIONS.contains(&requested)
+        && (method == "server/discover" || !HANDSHAKE_VERSIONS.contains(&requested))
     {
+        if method == "server/discover" {
+            return Err(json!({
+                "code": UNSUPPORTED_VERSION,
+                "message": format!(
+                    "Unsupported protocol version '{requested}' for server/discover; supported modern versions: {}",
+                    MODERN_VERSIONS.join(", ")
+                ),
+                "data": { "supported": MODERN_VERSIONS, "requested": requested }
+            }));
+        }
         return Err(json!({
             "code": UNSUPPORTED_VERSION,
-            "message": "Unsupported protocol version",
+            "message": format!(
+                "Unsupported protocol version '{requested}'; supported: {}",
+                supported_versions().join(", ")
+            ),
             "data": { "supported": supported_versions(), "requested": requested }
         }));
     }
-    if (modern || method == "server/discover")
-        && !(modern && meta("clientCapabilities").is_some_and(Value::is_object))
-    {
-        return Err(error(
-            INVALID_PARAMS,
-            "_meta must carry io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities".to_owned(),
-        ));
+    if modern || method == "server/discover" {
+        let mut missing = Vec::new();
+        if version.is_none() {
+            missing.push("io.modelcontextprotocol/protocolVersion");
+        }
+        if !meta("clientCapabilities").is_some_and(Value::is_object) {
+            missing.push("io.modelcontextprotocol/clientCapabilities");
+        }
+        if !missing.is_empty() {
+            return Err(error(
+                INVALID_PARAMS,
+                format!("_meta is missing required key(s): {}", missing.join(", ")),
+            ));
+        }
     }
     let server = json!({ "name": "shelf", "version": env!("CARGO_PKG_VERSION") });
     Ok((modern, server))
@@ -1296,6 +1316,61 @@ mod tests {
         assert_eq!(
             resp2["result"]["structuredContent"]["error"]["code"],
             "denied"
+        );
+    }
+
+    #[test]
+    fn server_discover_distinguishes_missing_meta_keys_from_unsupported_version() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops(DEFAULT_AGENT);
+        let answers = talk(
+            &mut ops,
+            &[
+                // Missing _meta entirely -> INVALID_PARAMS naming both keys.
+                json!({"jsonrpc": "2.0", "id": 1, "method": "server/discover"}),
+                // Present protocolVersion but missing clientCapabilities -> INVALID_PARAMS naming only clientCapabilities.
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": MODERN_VERSIONS[0]
+                        }
+                    }
+                }),
+                // Both keys present, handshake version sent to server/discover -> UNSUPPORTED_VERSION (-32022).
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2025-11-25",
+                            "io.modelcontextprotocol/clientCapabilities": {}
+                        }
+                    }
+                }),
+            ],
+        );
+        assert_eq!(answers[0]["error"]["code"], INVALID_PARAMS);
+        let msg0 = answers[0]["error"]["message"].as_str().unwrap();
+        assert!(msg0.contains("io.modelcontextprotocol/protocolVersion"));
+        assert!(msg0.contains("io.modelcontextprotocol/clientCapabilities"));
+
+        assert_eq!(answers[1]["error"]["code"], INVALID_PARAMS);
+        let msg1 = answers[1]["error"]["message"].as_str().unwrap();
+        assert!(!msg1.contains("protocolVersion"));
+        assert!(msg1.contains("io.modelcontextprotocol/clientCapabilities"));
+
+        assert_eq!(answers[2]["error"]["code"], UNSUPPORTED_VERSION);
+        let msg2 = answers[2]["error"]["message"].as_str().unwrap();
+        assert!(msg2.contains("2025-11-25"), "got: {msg2}");
+        assert!(msg2.contains(MODERN_VERSIONS[0]), "got: {msg2}");
+        assert_eq!(answers[2]["error"]["data"]["requested"], "2025-11-25");
+        assert_eq!(
+            answers[2]["error"]["data"]["supported"],
+            json!(MODERN_VERSIONS)
         );
     }
 }

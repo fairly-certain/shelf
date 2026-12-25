@@ -71,6 +71,10 @@ pub struct AgentReadsSummary {
     pub per_agent: Vec<(String, u64)>,
 }
 
+/// Maximum JS-safe 53-bit integer (`Number.MAX_SAFE_INTEGER = 2^53 - 1`) so `boot_epoch`
+/// survives `JSON.parse` in Node/TypeScript without silent rounding.
+pub const MAX_SAFE_BOOT_EPOCH: u64 = (1u64 << 53) - 1;
+
 /// Settings key persisting the store's event stream boot epoch across process restarts.
 const SETTING_EVENT_BOOT_EPOCH: &str = "event_boot_epoch";
 /// Settings key tracking the highest event `seq` purged by `clear_events` (zero when never cleared).
@@ -91,46 +95,123 @@ struct BeforeImageDetail {
     os_generation: u64,
 }
 
-/// Generates a non-zero random 64-bit boot epoch using SQLite's `randomblob(8)`.
+/// Lifecycle/capture event row returned for `shelf where` with its commit `seq`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ItemWhereEvent {
+    pub seq: i64,
+    pub at_ms: u64,
+    pub kind: String,
+    pub app_name: Option<String>,
+    pub app_bundle_id: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Folds any 64-bit integer deterministically into the JS-safe range `1..=MAX_SAFE_BOOT_EPOCH`.
+const fn clamp_boot_epoch(val: u64) -> u64 {
+    let masked = val & MAX_SAFE_BOOT_EPOCH;
+    if masked == 0 { 1 } else { masked }
+}
+
+/// Classifies a persisted `event_boot_epoch` JSON value:
+/// - `Some((val, false))`: already valid JS-safe non-zero epoch.
+/// - `Some((folded, true))`: legacy epoch `> MAX_SAFE_BOOT_EPOCH` needing CAS fold to `folded`.
+/// - `None`: corrupted value (e.g. `"0"` or non-integer) needing CAS repair.
+fn classify_boot_epoch(raw: &str) -> Option<(u64, bool)> {
+    let val = serde_json::from_str::<u64>(raw).ok()?;
+    if val == 0 {
+        None
+    } else if val > MAX_SAFE_BOOT_EPOCH {
+        Some((clamp_boot_epoch(val), true))
+    } else {
+        Some((val, false))
+    }
+}
+
+/// Conditionally updates `event_boot_epoch` only when the persisted value still matches
+/// `expected_raw`, avoiding clobbering a concurrent `clear_events()` rotation.
+fn cas_update_boot_epoch(
+    conn: &Connection,
+    expected_raw: &str,
+    new_val: u64,
+) -> Result<bool, StoreError> {
+    let changed = conn.execute(
+        "UPDATE settings SET value_json = ?2 WHERE key = ?1 AND value_json = ?3",
+        params![
+            SETTING_EVENT_BOOT_EPOCH,
+            serde_json::to_string(&new_val)?,
+            expected_raw
+        ],
+    )?;
+    Ok(changed > 0)
+}
+
+fn read_boot_epoch_raw(conn: &Connection) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
+        .query_row(params![SETTING_EVENT_BOOT_EPOCH], |r| r.get(0))
+        .optional()?)
+}
+
+/// Generates a non-zero random JS-safe 53-bit boot epoch using SQLite's `randomblob(8)`.
 pub(crate) fn next_boot_epoch(conn: &Connection) -> Result<u64, StoreError> {
     let bytes: Vec<u8> = conn.query_row("SELECT randomblob(8)", [], |r| r.get(0))?;
     let mut raw = [0u8; 8];
     if bytes.len() == 8 {
         raw.copy_from_slice(&bytes);
     }
-    let val = u64::from_le_bytes(raw);
-    Ok(if val == 0 { 1 } else { val })
+    Ok(clamp_boot_epoch(u64::from_le_bytes(raw)))
 }
 
 /// Loads the persisted boot epoch from `settings`, initialising and storing one if absent so
-/// separate short-lived CLI processes and `Shelf.app` agree on the same epoch.
+/// separate short-lived CLI processes and `Shelf.app` agree on the same epoch. Legacy 64-bit
+/// epochs above [`MAX_SAFE_BOOT_EPOCH`] and corrupted `"0"`/invalid rows are updated via CAS so
+/// a concurrent `clear_events()` rotation is never overwritten.
 pub(crate) fn load_or_init_boot_epoch(conn: &Connection) -> Result<u64, StoreError> {
-    let stored: Option<String> = conn
-        .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
-        .query_row(params![SETTING_EVENT_BOOT_EPOCH], |r| r.get(0))
-        .optional()?;
-    if let Some(raw) = stored
-        && let Ok(val) = serde_json::from_str::<u64>(&raw)
-        && val != 0
-    {
-        return Ok(val);
+    let mut stored = read_boot_epoch_raw(conn)?;
+    if stored.is_none() {
+        let fresh = next_boot_epoch(conn)?;
+        drop(conn.execute(
+            "INSERT OR IGNORE INTO settings (key, value_json) VALUES (?1, ?2)",
+            params![SETTING_EVENT_BOOT_EPOCH, serde_json::to_string(&fresh)?],
+        ));
+        stored = read_boot_epoch_raw(conn)?;
+        if stored.is_none() {
+            return Ok(fresh);
+        }
     }
-    let fresh = next_boot_epoch(conn)?;
-    drop(conn.execute(
-        "INSERT OR IGNORE INTO settings (key, value_json) VALUES (?1, ?2)",
-        params![SETTING_EVENT_BOOT_EPOCH, serde_json::to_string(&fresh)?],
-    ));
-    let final_val: Option<String> = conn
-        .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
-        .query_row(params![SETTING_EVENT_BOOT_EPOCH], |r| r.get(0))
-        .optional()?;
-    if let Some(raw) = final_val
-        && let Ok(val) = serde_json::from_str::<u64>(&raw)
-        && val != 0
-    {
-        return Ok(val);
+
+    for _ in 0..3 {
+        let Some(raw) = stored else {
+            let fresh = next_boot_epoch(conn)?;
+            drop(conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![SETTING_EVENT_BOOT_EPOCH, serde_json::to_string(&fresh)?],
+            ));
+            stored = read_boot_epoch_raw(conn)?;
+            continue;
+        };
+        match classify_boot_epoch(&raw) {
+            Some((val, false)) => return Ok(val),
+            Some((folded, true)) => {
+                if cas_update_boot_epoch(conn, &raw, folded)? {
+                    return Ok(folded);
+                }
+                stored = read_boot_epoch_raw(conn)?;
+            }
+            None => {
+                let fresh = next_boot_epoch(conn)?;
+                if cas_update_boot_epoch(conn, &raw, fresh)? {
+                    return Ok(fresh);
+                }
+                stored = read_boot_epoch_raw(conn)?;
+            }
+        }
     }
-    Ok(fresh)
+
+    match stored.as_deref().and_then(classify_boot_epoch) {
+        Some((val, _)) => Ok(val),
+        None => next_boot_epoch(conn),
+    }
 }
 
 /// Persists a rotated boot epoch and purged-seq watermark (called inside `clear_events`).
@@ -141,7 +222,7 @@ pub(crate) fn persist_cleared_epoch(
 ) -> Result<u64, StoreError> {
     let candidate = next_boot_epoch(conn)?;
     let next = if candidate == prev_epoch {
-        candidate.wrapping_add(1).max(1)
+        clamp_boot_epoch(candidate.wrapping_add(1))
     } else {
         candidate
     };
@@ -375,6 +456,135 @@ impl ShelfStore {
                 i64::try_from(limit).unwrap_or(256),
             ],
             |r| row_to_durable_event(r, device),
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Returns up to `limit` lifecycle events recorded for `item_id`, newest first. Filters to
+    /// [`shelf_protocol::ClipEventKind`] values in SQL before applying `LIMIT` so high-volume
+    /// `stored` / `trigger` / `before_image` rows cannot hide `pasted` or `copied_out` events.
+    pub fn events_for_item(
+        &self,
+        item_id: ItemId,
+        limit: usize,
+    ) -> Result<Vec<ClipEvent>, StoreError> {
+        let id_str = item_id.to_string();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT at_ms, item_id, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             WHERE item_id = ?1
+               AND kind IN ('copied', 'copied_again', 'pasted', 'copied_out', 'agent_read', 'search_miss')
+             ORDER BY at_ms DESC, seq DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![id_str, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
+                let at_ms = u64::try_from(r.get::<_, i64>(0)?).unwrap_or(0);
+                let item_raw: Option<String> = r.get(1)?;
+                let parsed_id = item_raw.as_deref().and_then(|s| ItemId::from_str(s).ok());
+                let kind_str = lossy_text(r, 2)?;
+                let kind = match kind_str.as_str() {
+                    EVENT_KIND_COPIED => Some(shelf_protocol::ClipEventKind::Copied),
+                    EVENT_KIND_COPIED_AGAIN => Some(shelf_protocol::ClipEventKind::CopiedAgain),
+                    EVENT_KIND_PASTED => Some(shelf_protocol::ClipEventKind::Pasted),
+                    EVENT_KIND_COPIED_OUT => Some(shelf_protocol::ClipEventKind::CopiedOut),
+                    "agent_read" => Some(shelf_protocol::ClipEventKind::AgentRead),
+                    "search_miss" => Some(shelf_protocol::ClipEventKind::SearchMiss),
+                    _ => None,
+                };
+                let app_bundle_id: Option<String> = r.get(3)?;
+                let app_name: Option<String> = r.get(4)?;
+                let detail: Option<String> = r.get(5)?;
+                Ok(kind.map(|kind| ClipEvent {
+                    at_ms,
+                    item_id: parsed_id,
+                    kind,
+                    app_bundle_id,
+                    app_name,
+                    detail,
+                }))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(ev) = row? {
+                out.push(ev);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns up to `limit` metadata-only durable rows for `item_id`, newest first, excluding
+    /// internal `before_image` rows. Includes kinds outside [`shelf_protocol::ClipEventKind`] such
+    /// as `"stored"` and `"trigger"`.
+    pub fn durable_events_for_item(
+        &self,
+        item_id: ItemId,
+        limit: usize,
+    ) -> Result<Vec<DurableEvent>, StoreError> {
+        let device = self.device_id.as_str();
+        let id_str = item_id.to_string();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             WHERE item_id = ?1 AND kind != ?2
+             ORDER BY at_ms DESC, seq DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                id_str,
+                EVENT_KIND_BEFORE_IMAGE,
+                i64::try_from(limit).unwrap_or(i64::MAX),
+            ],
+            |r| row_to_durable_event(r, device),
+        )?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Returns up to `limit` lifecycle and `stored` events for `item_id` ordered by
+    /// `(at_ms DESC, seq DESC)` with SQL filtering before `LIMIT`. Does not map `actor_name` into
+    /// `app_bundle_id` for `"stored"` rows.
+    pub fn where_events_for_item(
+        &self,
+        item_id: ItemId,
+        limit: usize,
+    ) -> Result<Vec<ItemWhereEvent>, StoreError> {
+        let id_str = item_id.to_string();
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at_ms, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             WHERE item_id = ?1
+               AND kind IN ('copied', 'copied_again', 'pasted', 'copied_out', 'agent_read', 'search_miss', 'stored')
+             ORDER BY at_ms DESC, seq DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(
+            params![id_str, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
+                let seq: i64 = r.get(0)?;
+                let at_ms = u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+                let kind = lossy_text(r, 2)?;
+                let app_bundle_id: Option<String> = r.get(3)?;
+                let app_name: Option<String> = r.get(4)?;
+                let detail: Option<String> = r.get(5)?;
+                let bundle = if kind == EVENT_KIND_STORED {
+                    None
+                } else {
+                    app_bundle_id
+                };
+                Ok(ItemWhereEvent {
+                    seq,
+                    at_ms,
+                    kind,
+                    app_name,
+                    app_bundle_id: bundle,
+                    detail,
+                })
+            },
         )?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::from)
@@ -773,5 +983,240 @@ mod tests {
         let report = reopened.erase_item(clip1.id, &clock).unwrap();
         assert_eq!(report.erased, 1);
         assert_eq!(reopened.latest_copy_before_image().unwrap(), None);
+    }
+
+    #[test]
+    fn boot_epoch_is_js_safe_for_init_rotation_and_legacy_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        let initial = store.boot_epoch();
+        assert!((1..=MAX_SAFE_BOOT_EPOCH).contains(&initial));
+
+        // Rotating via clear_events keeps epoch in 1..=MAX_SAFE_BOOT_EPOCH and changes it.
+        store.clear_events().unwrap();
+        let rotated = store.boot_epoch();
+        assert!((1..=MAX_SAFE_BOOT_EPOCH).contains(&rotated));
+        assert_ne!(rotated, initial);
+
+        // Persisted collision at MAX_SAFE_BOOT_EPOCH wraps safely into 1..=MAX_SAFE_BOOT_EPOCH.
+        let wrapped = persist_cleared_epoch(&store.conn, MAX_SAFE_BOOT_EPOCH, 0).unwrap();
+        assert!((1..=MAX_SAFE_BOOT_EPOCH).contains(&wrapped));
+        assert_ne!(wrapped, MAX_SAFE_BOOT_EPOCH);
+
+        // Legacy 64-bit epoch (> 2^53 - 1) migrates deterministically on reopen.
+        let legacy: u64 = 14_604_667_854_627_079_126;
+        assert!(legacy > MAX_SAFE_BOOT_EPOCH);
+        let expected = (legacy & MAX_SAFE_BOOT_EPOCH).max(1);
+        store
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![
+                    SETTING_EVENT_BOOT_EPOCH,
+                    serde_json::to_string(&legacy).unwrap()
+                ],
+            )
+            .unwrap();
+        drop(store);
+
+        let migrated = open_store(dir.path());
+        assert_eq!(migrated.boot_epoch(), expected);
+        assert!((1..=MAX_SAFE_BOOT_EPOCH).contains(&migrated.boot_epoch()));
+        let persisted: String = migrated
+            .conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![SETTING_EVENT_BOOT_EPOCH],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<u64>(&persisted).unwrap(), expected);
+        drop(migrated);
+
+        let reopened = open_store(dir.path());
+        assert_eq!(reopened.boot_epoch(), expected);
+    }
+
+    #[test]
+    fn events_for_item_orders_newest_first_and_excludes_before_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(100_000);
+        let store = open_store(dir.path());
+        let id_a = ItemId::from_unix_ms(100_001, [1; 10]);
+        let id_b = ItemId::from_unix_ms(100_002, [2; 10]);
+
+        store
+            .record_event_returning_seq(&ClipEvent {
+                at_ms: 1_000,
+                item_id: Some(id_a),
+                kind: ClipEventKind::Copied,
+                app_bundle_id: Some("com.apple.Safari".to_owned()),
+                app_name: Some("Safari".to_owned()),
+                detail: None,
+            })
+            .unwrap();
+        store
+            .record_copy_before_image(id_b, id_a, 9, &clock)
+            .unwrap();
+        store
+            .record_event_returning_seq(&ClipEvent {
+                at_ms: 2_000,
+                item_id: Some(id_b),
+                kind: ClipEventKind::Pasted,
+                app_bundle_id: Some("dev.zed.Zed".to_owned()),
+                app_name: Some("Zed".to_owned()),
+                detail: Some("other".to_owned()),
+            })
+            .unwrap();
+        store
+            .record_event_returning_seq(&ClipEvent {
+                at_ms: 3_000,
+                item_id: Some(id_a),
+                kind: ClipEventKind::Pasted,
+                app_bundle_id: Some("com.apple.Terminal".to_owned()),
+                app_name: Some("Terminal".to_owned()),
+                detail: Some("pasted".to_owned()),
+            })
+            .unwrap();
+        store
+            .record_kind_event(4_000, Some(id_a), EVENT_KIND_STORED, Some("Safari"), None)
+            .unwrap();
+
+        let rows = store.events_for_item(id_a, 10).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, ClipEventKind::Pasted);
+        assert_eq!(rows[0].app_name.as_deref(), Some("Terminal"));
+        assert_eq!(rows[0].detail.as_deref(), Some("pasted"));
+        assert_eq!(rows[1].kind, ClipEventKind::Copied);
+        assert_eq!(rows[1].app_name.as_deref(), Some("Safari"));
+
+        let durable = store.durable_events_for_item(id_a, 10).unwrap();
+        assert_eq!(durable.len(), 3);
+        assert_eq!(durable[0].kind, EVENT_KIND_STORED);
+        assert_eq!(durable[1].kind, EVENT_KIND_PASTED);
+        assert_eq!(durable[2].kind, EVENT_KIND_COPIED);
+    }
+
+    #[test]
+    fn events_for_item_filters_non_lifecycle_kinds_before_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(100_000);
+        let store = open_store(dir.path());
+        let id = ItemId::from_unix_ms(100_001, [7; 10]);
+
+        store
+            .record_event_returning_seq(&ClipEvent {
+                at_ms: 1_000,
+                item_id: Some(id),
+                kind: ClipEventKind::Pasted,
+                app_bundle_id: Some("dev.zed.Zed".to_owned()),
+                app_name: Some("Zed".to_owned()),
+                detail: Some("first".to_owned()),
+            })
+            .unwrap();
+        store
+            .record_event_returning_seq(&ClipEvent {
+                at_ms: 2_000,
+                item_id: Some(id),
+                kind: ClipEventKind::Pasted,
+                app_bundle_id: Some("com.apple.Terminal".to_owned()),
+                app_name: Some("Terminal".to_owned()),
+                detail: Some("second".to_owned()),
+            })
+            .unwrap();
+
+        // Insert 5 newer trigger/stored rows that must not shadow the 2 pasted events.
+        for i in 0..3 {
+            clock.set(3_000 + i * 100);
+            store
+                .record_trigger_event("popclip", Some(id), Some("codex"), &clock)
+                .unwrap();
+        }
+        for i in 0..2 {
+            store
+                .record_kind_event(
+                    4_000 + i * 100,
+                    Some(id),
+                    EVENT_KIND_STORED,
+                    Some("Safari"),
+                    Some("com.apple.Safari"),
+                )
+                .unwrap();
+        }
+
+        let rows = store.events_for_item(id, 2).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, ClipEventKind::Pasted);
+        assert_eq!(rows[0].detail.as_deref(), Some("second"));
+        assert_eq!(rows[1].kind, ClipEventKind::Pasted);
+        assert_eq!(rows[1].detail.as_deref(), Some("first"));
+
+        // `where_events_for_item` keeps `stored` without leaking `actor_name` into `app_bundle_id`.
+        let where_rows = store.where_events_for_item(id, 4).unwrap();
+        assert_eq!(where_rows.len(), 4);
+        assert_eq!(where_rows[0].kind, EVENT_KIND_STORED);
+        assert_eq!(where_rows[0].app_bundle_id, None);
+        assert_eq!(where_rows[1].kind, EVENT_KIND_STORED);
+        assert_eq!(where_rows[1].app_bundle_id, None);
+        assert_eq!(where_rows[2].kind, EVENT_KIND_PASTED);
+        assert_eq!(
+            where_rows[2].app_bundle_id.as_deref(),
+            Some("com.apple.Terminal")
+        );
+        assert_eq!(where_rows[3].kind, EVENT_KIND_PASTED);
+        assert!(where_rows[0].seq > where_rows[1].seq);
+    }
+
+    #[test]
+    fn boot_epoch_cas_migration_and_zero_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+
+        // Simulate a concurrent clear_events() winning before a legacy CAS migration writes.
+        let legacy: u64 = 14_604_667_854_627_079_126;
+        let legacy_raw = serde_json::to_string(&legacy).unwrap();
+        let winner: u64 = 42_424_242;
+        store
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![
+                    SETTING_EVENT_BOOT_EPOCH,
+                    serde_json::to_string(&winner).unwrap()
+                ],
+            )
+            .unwrap();
+        assert!(
+            !cas_update_boot_epoch(&store.conn, &legacy_raw, clamp_boot_epoch(legacy)).unwrap(),
+            "stale CAS migration must not overwrite winning epoch"
+        );
+        assert_eq!(load_or_init_boot_epoch(&store.conn).unwrap(), winner);
+
+        // Corrupted "0" row is repaired once via CAS and persists identically across reopens.
+        store
+            .conn
+            .execute(
+                "INSERT OR REPLACE INTO settings (key, value_json) VALUES (?1, ?2)",
+                params![SETTING_EVENT_BOOT_EPOCH, "0"],
+            )
+            .unwrap();
+        drop(store);
+
+        let repaired = open_store(dir.path());
+        let epoch1 = repaired.boot_epoch();
+        assert!((1..=MAX_SAFE_BOOT_EPOCH).contains(&epoch1));
+        let raw_after: String = repaired
+            .conn
+            .query_row(
+                "SELECT value_json FROM settings WHERE key = ?1",
+                params![SETTING_EVENT_BOOT_EPOCH],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(serde_json::from_str::<u64>(&raw_after).unwrap(), epoch1);
+        drop(repaired);
+
+        let reopened = open_store(dir.path());
+        assert_eq!(reopened.boot_epoch(), epoch1);
     }
 }

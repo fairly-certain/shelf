@@ -697,6 +697,41 @@ pub const COMMANDS: &[Command] = &[
         params: &[required(ID)],
     },
     Command {
+        name: "back",
+        words: Words::Joined("target"),
+        about: "Find the source URL for a clip or snippet and optionally open it at the text fragment",
+        tool: None,
+        params: &[
+            param(
+                "target",
+                Accepts::Text,
+                Surface::Cli,
+                "clip ID, prefix, search query, or - for stdin",
+            ),
+            param(
+                "open",
+                Accepts::Switch,
+                Surface::Cli,
+                "open the URL in the default browser (http/https only)",
+            ),
+        ],
+    },
+    Command {
+        name: "where",
+        words: Words::One("id"),
+        about: "Show where a clip landed (pastes, copies out) and where it was captured",
+        tool: None,
+        params: &[
+            required(ID),
+            param(
+                "limit",
+                Accepts::Count { min: 1, max: 500 },
+                Surface::Cli,
+                "how many events (default 50, max 500)",
+            ),
+        ],
+    },
+    Command {
         name: "trigger",
         words: Words::None,
         about: "Append a neutral trigger event for external watchers (no in-app execution)",

@@ -224,6 +224,33 @@ fn execute(
         "get" if args.switch("raw") || args.text("out").is_some() || args.switch("force") => {
             return get_bytes(&mut ops, args);
         }
+        "back" => {
+            let raw_target = args.text("target").unwrap_or_default();
+            let owned_target = if raw_target.trim() == "-" {
+                let bytes = read_stdin()?;
+                String::from_utf8(bytes)
+                    .map_err(|_| usage("stdin for `shelf back -` must be valid UTF-8"))?
+            } else {
+                raw_target.to_owned()
+            };
+            let res = shelf_cli::back_where::run_back(
+                ops.store,
+                ops.clock,
+                &owned_target,
+                args.switch("open"),
+                fake_platform,
+            )?;
+            let now = ops.clock.now_unix_ms();
+            let reply = Reply {
+                json: serde_json::to_value(&res)
+                    .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?,
+                text: String::new(),
+                body: Some(shelf_cli::back_where::format_back_text(&res, now)),
+                notes: Vec::new(),
+                exit_code: 0,
+            };
+            return show(&reply, json);
+        }
         "put" => {
             let explicit_stdin = args.switch("stdin") || args.text("text") == Some("-");
             if explicit_stdin {

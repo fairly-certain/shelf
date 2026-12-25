@@ -193,6 +193,7 @@ pub struct UndoCopyOutput {
 }
 
 fn durable_to_push(ev: DurableEvent, boot_epoch: u64) -> PushEvent {
+    let app_name = ev.source.clone();
     PushEvent {
         seq: ev.seq,
         boot_epoch,
@@ -202,6 +203,8 @@ fn durable_to_push(ev: DurableEvent, boot_epoch: u64) -> PushEvent {
         source: ev.source,
         device: Some(ev.device_id),
         actor_name: ev.actor_name,
+        app_name,
+        detail: ev.detail,
         at_ms: ev.at_ms,
     }
 }
@@ -1005,12 +1008,17 @@ mod tests {
             source: Some("card".to_owned()),
             device: Some("local:test".to_owned()),
             actor_name: None,
+            app_name: Some("card".to_owned()),
+            detail: Some("live-detail".to_owned()),
             at_ms: 1_766_586_002_500,
         });
         let pushed = waiter.join().unwrap();
         let elapsed = t0.elapsed();
         assert!(!pushed.timed_out);
         assert_eq!(pushed.transport, "push");
+        let pushed_ev = pushed.event.unwrap();
+        assert_eq!(pushed_ev.app_name.as_deref(), Some("card"));
+        assert_eq!(pushed_ev.detail.as_deref(), Some("live-detail"));
         assert!(
             elapsed < Duration::from_millis(25),
             "push wake took {elapsed:?}"
@@ -1156,5 +1164,32 @@ mod tests {
         );
         let surviving = platform.read_snapshot().unwrap();
         assert_eq!(surviving.items[0][0].bytes, b"user new copy must survive");
+    }
+
+    #[test]
+    fn push_event_propagates_detail_and_app_name_and_reads_legacy_frames() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, clock) = setup(dir.path());
+        let ev = store
+            .record_trigger_event_with_detail(
+                "popclip",
+                None,
+                Some("codex"),
+                Some("translate"),
+                &clock,
+            )
+            .unwrap();
+        let push = durable_to_push(ev, store.boot_epoch());
+        assert_eq!(push.app_name.as_deref(), Some("popclip"));
+        assert_eq!(push.detail.as_deref(), Some("translate"));
+
+        // Older push frames omitting app_name and detail deserialize cleanly.
+        let legacy_json = r#"{"event":"item","seq":1,"boot_epoch":7,"event_id":"ev-1","kind":"stored","at_ms":42}"#;
+        let frame: PushFrame = serde_json::from_str(legacy_json).unwrap();
+        let PushFrame::Item(parsed) = frame else {
+            panic!("expected PushFrame::Item");
+        };
+        assert_eq!(parsed.app_name, None);
+        assert_eq!(parsed.detail, None);
     }
 }

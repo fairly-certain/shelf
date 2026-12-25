@@ -521,6 +521,23 @@ pub fn run(
             let why = ops.why(id)?;
             Reply::about_clips(&why, why_text(&why, now))
         }
+        "back" => {
+            let target = args.text("target").unwrap_or_default();
+            let fake_platform = std::env::args_os().any(|a| a == "--fake-platform");
+            let res = crate::back_where::run_back(
+                ops.store,
+                ops.clock,
+                target,
+                args.switch("open"),
+                fake_platform,
+            )?;
+            Reply::about_clips(&res, crate::back_where::format_back_text(&res, now))
+        }
+        "where" => {
+            let limit = usize::try_from(args.count("limit").unwrap_or(50)).unwrap_or(50);
+            let res = crate::back_where::run_where(ops.store, ops.clock, id, limit)?;
+            Reply::about_clips(&res, crate::back_where::format_where_text(&res, now))
+        }
         "events" if args.switch("clear") => {
             if args.count("limit").is_some() {
                 return Err(CmdError::new(
@@ -1500,8 +1517,10 @@ fn durable_event_json(ev: &shelf_store::DurableEvent, boot_epoch: u64) -> serde_
         "kind": ev.kind,
         "item_id": ev.item_id.map(|i| i.to_string()),
         "source": ev.source,
+        "app_name": ev.source,
         "device": ev.device_id,
         "actor_name": ev.actor_name,
+        "detail": ev.detail,
     })
 }
 
@@ -1514,8 +1533,10 @@ fn push_event_json(ev: &PushEvent) -> serde_json::Value {
         "kind": ev.kind,
         "item_id": ev.item_id.map(|i| i.to_string()),
         "source": ev.source,
+        "app_name": ev.app_name.as_deref().or(ev.source.as_deref()),
         "device": ev.device,
         "actor_name": ev.actor_name,
+        "detail": ev.detail,
     })
 }
 
@@ -1700,13 +1721,18 @@ fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Re
             "agents may not read clips (Shelf settings)",
         ));
     }
-    let default_after = ops.store.latest_event_seq().unwrap_or(0);
+    let default_after = ops.store.latest_event_seq()?;
     let mut spec = WaitSpec::from_args(args, default_after);
     spec.agent = Some(ops.agent_name.clone());
     spec.label = Some("claimed".to_owned());
     if asked_by == Surface::Cli {
+        use std::io::Write;
         // Print starting cursor to stderr immediately so harness kills can resume without losing events.
-        eprintln!("shelf: cursor_seq={}", spec.after_seq);
+        drop(writeln!(
+            std::io::stderr().lock(),
+            "shelf: cursor_seq={}",
+            spec.after_seq
+        ));
     }
     let result = wait_for_event(ops.store, &ops.data_dir, &spec, None, |_| {})?;
     let timed_out = result["timed_out"].as_bool().unwrap_or(true);
@@ -1743,10 +1769,20 @@ fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Re
 )]
 fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
     use std::io::Write;
-    let start_seq = args
-        .count("after-seq")
-        .and_then(|n| i64::try_from(n).ok())
-        .unwrap_or_else(|| ops.store.latest_event_seq().unwrap_or(0));
+    let start_seq = match args.count("after-seq") {
+        Some(n) => i64::try_from(n).map_err(|_| {
+            CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "--after-seq exceeds supported range",
+            )
+        })?,
+        None => ops.store.latest_event_seq()?,
+    };
+    // Print starting cursor to stderr immediately so harness kills can resume without losing events.
+    drop(writeln!(
+        std::io::stderr().lock(),
+        "shelf: cursor_seq={start_seq}"
+    ));
     let timeout_sec = args
         .count("timeout-sec")
         .unwrap_or(DEFAULT_WAIT_SECS)
@@ -1841,7 +1877,7 @@ fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdEr
         json: payload,
         text: String::new(),
         body: None,
-        notes: vec![format!("cursor_seq={start_seq}")],
+        notes: vec![format!("cursor_seq={last_seq}")],
         exit_code: 0,
     })
 }

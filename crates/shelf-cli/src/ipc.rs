@@ -272,6 +272,10 @@ pub struct PushEvent {
     pub device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
     pub at_ms: u64,
 }
 
@@ -2144,6 +2148,8 @@ mod tests {
                 source: Some("cli".to_owned()),
                 device: Some("local:test".to_owned()),
                 actor_name: None,
+                app_name: Some("cli".to_owned()),
+                detail: None,
                 at_ms: 1000 + seq as u64,
             });
         }
@@ -2248,6 +2254,8 @@ mod tests {
             source: Some("popclip".to_owned()),
             device: Some("local:test".to_owned()),
             actor_name: None,
+            app_name: Some("popclip".to_owned()),
+            detail: Some("note".to_owned()),
             at_ms: 2000,
         });
         let (out, got) = sub_thread.join().unwrap();
@@ -2345,6 +2353,8 @@ mod tests {
                 source: Some("test".to_owned()),
                 device: None,
                 actor_name: None,
+                app_name: Some("test".to_owned()),
+                detail: None,
                 at_ms: seq as u64,
             });
         }
@@ -2387,6 +2397,8 @@ mod tests {
                 source: None,
                 device: None,
                 actor_name: None,
+                app_name: None,
+                detail: None,
                 at_ms: seq as u64,
             });
         }

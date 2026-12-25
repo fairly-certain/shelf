@@ -2513,6 +2513,7 @@ impl Worker {
             }
             for ev in rows {
                 self.last_broadcast_seq = ev.seq;
+                let app_name = ev.source.clone();
                 bc.broadcast(PushEvent {
                     seq: ev.seq,
                     boot_epoch,
@@ -2522,6 +2523,8 @@ impl Worker {
                     source: ev.source,
                     device: Some(ev.device_id),
                     actor_name: ev.actor_name,
+                    app_name,
+                    detail: ev.detail,
                     at_ms: ev.at_ms,
                 });
             }
@@ -2564,16 +2567,21 @@ impl Worker {
             .unwrap_or_default();
         ReplayResult::Events(
             rows.into_iter()
-                .map(|ev: DurableEvent| PushEvent {
-                    seq: ev.seq,
-                    boot_epoch,
-                    event_id: ev.event_id,
-                    kind: ev.kind,
-                    item_id: ev.item_id,
-                    source: ev.source,
-                    device: Some(ev.device_id),
-                    actor_name: ev.actor_name,
-                    at_ms: ev.at_ms,
+                .map(|ev: DurableEvent| {
+                    let app_name = ev.source.clone();
+                    PushEvent {
+                        seq: ev.seq,
+                        boot_epoch,
+                        event_id: ev.event_id,
+                        kind: ev.kind,
+                        item_id: ev.item_id,
+                        source: ev.source,
+                        device: Some(ev.device_id),
+                        actor_name: ev.actor_name,
+                        app_name,
+                        detail: ev.detail,
+                        at_ms: ev.at_ms,
+                    }
                 })
                 .collect(),
         )

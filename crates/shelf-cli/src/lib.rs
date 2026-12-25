@@ -2,6 +2,7 @@
 //! for Shelf.
 
 pub mod args;
+pub mod back_where;
 pub mod commands;
 pub mod content;
 pub mod events_cmd;
