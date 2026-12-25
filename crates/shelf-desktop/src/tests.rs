@@ -351,14 +351,15 @@ fn paste_keys_go_at_once_when_the_app_is_in_front_and_shelf_has_left() {
 fn paste_keys_are_not_sent_to_the_wrong_app() {
     let (other, _) = abc();
     let mut rig = other.open_shelf();
-    rig.press(Key::Enter);
-    // Another app takes the front as the panel closes.
+    // Another app takes the front as the panel closes. Said before the key is pressed, because the
+    // worker can answer within the same frame.
     rig.desk.set_frontmost_app(Some(ActiveAppInfo {
         bundle_id: "com.example.other".to_owned(),
         name: "Other".to_owned(),
         pid: EDITOR + 1,
         icon_png: None,
     }));
+    rig.press(Key::Enter);
     rig.until("the clip is on the clipboard", |r| {
         r.clipboard_text() == "charlie"
     });
