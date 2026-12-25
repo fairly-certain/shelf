@@ -511,7 +511,7 @@ pub const COMMANDS: &[Command] = &[
                 "kind",
                 Accepts::Text,
                 Surface::Both,
-                "copied, copied_again, pasted",
+                "stored, trigger, copied, copied_again, pasted, copied_out, erased",
             ),
             param(
                 "gesture",

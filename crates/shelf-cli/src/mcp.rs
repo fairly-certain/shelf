@@ -98,11 +98,11 @@ pub fn serve_stdio<R: BufRead, W: Write + Send>(
 }
 
 fn write_json_line<W: Write>(writer: &Arc<Mutex<W>>, message: &Value) -> std::io::Result<()> {
-    if let Ok(mut w) = writer.lock() {
-        writeln!(w, "{message}")?;
-        w.flush()?;
-    }
-    Ok(())
+    let mut w = writer
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    writeln!(w, "{message}")?;
+    w.flush()
 }
 
 /// Discards up to the next line break without holding it in memory. Returns whether there was
@@ -264,13 +264,44 @@ fn spawn_wait<'scope, 'env, W: Write + Send + 'env>(
             return Some(json!({ "jsonrpc": "2.0", "id": req.id, "result": result }));
         }
     };
-    if let Err(why) = ops.store.check_agent_client_allowed(&ops.agent_name) {
+    let effective_agent = if ops.agent_name == DEFAULT_AGENT {
+        req.params
+            .get("_meta")
+            .and_then(|m| m.get("io.modelcontextprotocol/clientInfo"))
+            .and_then(|v| client_name(Some(v)))
+            .unwrap_or_else(|| ops.agent_name.clone())
+    } else {
+        ops.agent_name.clone()
+    };
+    if let Err(why) = ops.store.check_agent_client_allowed(&effective_agent) {
         let mut result = error_tool_result(&CmdError::new(WireErrorCode::PolicyDenied, why));
         if modern {
             result["resultType"] = json!("complete");
             result["_meta"] = json!({ "io.modelcontextprotocol/serverInfo": server });
         }
         return Some(json!({ "jsonrpc": "2.0", "id": req.id, "result": result }));
+    }
+    match ops.store.load_agent_policy() {
+        Ok(policy) if policy.allow_read => {}
+        Ok(_) => {
+            let mut result = error_tool_result(&CmdError::new(
+                WireErrorCode::PolicyDenied,
+                "agents may not read clips (Shelf settings)",
+            ));
+            if modern {
+                result["resultType"] = json!("complete");
+                result["_meta"] = json!({ "io.modelcontextprotocol/serverInfo": server });
+            }
+            return Some(json!({ "jsonrpc": "2.0", "id": req.id, "result": result }));
+        }
+        Err(err) => {
+            let mut result = error_tool_result(&CmdError::from(err));
+            if modern {
+                result["resultType"] = json!("complete");
+                result["_meta"] = json!({ "io.modelcontextprotocol/serverInfo": server });
+            }
+            return Some(json!({ "jsonrpc": "2.0", "id": req.id, "result": result }));
+        }
     }
     if active_waits.len() >= MAX_ACTIVE_WAITS {
         let mut result = error_tool_result(&CmdError::new(
@@ -286,7 +317,7 @@ fn spawn_wait<'scope, 'env, W: Write + Send + 'env>(
 
     let default_after = ops.store.latest_event_seq().unwrap_or(0);
     let mut spec = WaitSpec::from_args(&args, default_after);
-    spec.agent = Some(ops.agent_name.clone());
+    spec.agent = Some(effective_agent);
     spec.label = Some("claimed".to_owned());
     let progress_token = req
         .params
@@ -302,6 +333,7 @@ fn spawn_wait<'scope, 'env, W: Write + Send + 'env>(
         _cancel: cancel_tx,
         done,
     });
+    let req_id_err = req.id.clone();
     let req_id = req.id;
 
     let spawned = std::thread::Builder::new()
@@ -340,7 +372,7 @@ fn spawn_wait<'scope, 'env, W: Write + Send + 'env>(
         let _ = active_waits.pop();
         return Some(json!({
             "jsonrpc": "2.0",
-            "id": Value::Null,
+            "id": req_id_err,
             "error": error(-32603, format!("failed to spawn shelf_wait worker: {err}"))
         }));
     }
@@ -500,6 +532,9 @@ fn wait_tool_result(payload: &Value) -> Value {
     let cursor = payload["cursor_seq"].as_i64().unwrap_or(0);
     let summary = if timed_out {
         format!("timed_out cursor_seq={cursor}")
+    } else if payload["lagged"].as_bool() == Some(true) {
+        let earliest = payload["earliest_seq"].as_i64().unwrap_or(0);
+        format!("lagged earliest_seq={earliest}")
     } else {
         let kind = payload["event"]["kind"].as_str().unwrap_or("-");
         format!("event seq={cursor} kind={kind}")
@@ -1139,5 +1174,71 @@ mod tests {
             serve_stdio(&mut ops, &mut reader, writer).unwrap();
             client.join().unwrap();
         });
+    }
+
+    #[test]
+    fn shelf_wait_enforces_allow_read_and_stateless_client_revocation() {
+        let mut bench = Bench::new();
+        {
+            let ops = bench.ops(DEFAULT_AGENT);
+            ops.store
+                .revoke_agent_client("revoked-stateless", ops.clock)
+                .unwrap();
+        }
+
+        // 1. Stateless 2026-07-28 shelf_wait with revoked clientInfo must be denied.
+        let mut ops = bench.ops(DEFAULT_AGENT);
+        let stateless_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "_meta": {
+                        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                        "io.modelcontextprotocol/clientCapabilities": {},
+                        "io.modelcontextprotocol/clientInfo": { "name": "revoked-stateless" }
+                    },
+                    "name": "shelf_wait",
+                    "arguments": { "timeout_sec": 1 }
+                }
+            })
+        );
+        let mut out = Vec::new();
+        serve_stdio(&mut ops, stateless_req.as_bytes(), &mut out).unwrap();
+        let resp: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            resp["result"]["structuredContent"]["error"]["code"],
+            "denied"
+        );
+
+        // 2. When allow_read = false, even an allowed agent's shelf_wait is denied.
+        let mut policy = ops.store.load_agent_policy().unwrap();
+        policy.allow_read = false;
+        ops.store.save_agent_policy(&policy).unwrap();
+        drop(ops);
+        let mut ops2 = bench.ops("allowed-agent");
+        let wait_req = format!(
+            "{}\n",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "shelf_wait",
+                    "arguments": { "timeout_sec": 1 }
+                }
+            })
+        );
+        let mut out2 = Vec::new();
+        serve_stdio(&mut ops2, wait_req.as_bytes(), &mut out2).unwrap();
+        let resp2: Value = serde_json::from_slice(&out2).unwrap();
+        assert_eq!(resp2["result"]["isError"], true);
+        assert_eq!(
+            resp2["result"]["structuredContent"]["error"]["code"],
+            "denied"
+        );
     }
 }

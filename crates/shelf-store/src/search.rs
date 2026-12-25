@@ -177,86 +177,6 @@ impl ShelfStore {
         self.search_from(query, Some(policy), limit, &start)
     }
 
-    /// Appends a local-only lifecycle event to `clip_events` and returns its committed `seq`.
-    pub fn record_event_with_seq(
-        &self,
-        event: &shelf_protocol::ClipEvent,
-    ) -> Result<i64, StoreError> {
-        let id_str = event.item_id.map(|id| id.to_string());
-        self.conn
-            .prepare_cached(
-                "INSERT INTO clip_events (at_ms, item_id, kind, app_bundle_id, app_name, detail)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            )?
-            .execute(params![
-                to_i64(event.at_ms),
-                id_str,
-                event.kind.as_str(),
-                event.app_bundle_id,
-                event.app_name,
-                event.detail
-            ])?;
-        Ok(self.conn.last_insert_rowid())
-    }
-
-    /// Reads up to `limit` local-only lifecycle events with `seq > after_seq` in ascending order.
-    pub fn events_after_seq(
-        &self,
-        after_seq: i64,
-        limit: usize,
-    ) -> Result<Vec<(i64, shelf_protocol::ClipEvent)>, StoreError> {
-        use std::str::FromStr;
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
-             FROM clip_events
-             WHERE seq > ?1
-             ORDER BY seq ASC
-             LIMIT ?2",
-        )?;
-        let cap = i64::try_from(limit).unwrap_or(50);
-        let rows = stmt.query_map(params![after_seq, cap], |r| {
-            let seq: i64 = r.get(0)?;
-            let at_ms = u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
-            let item_str: Option<String> = r.get(2)?;
-            let item_id = item_str
-                .as_deref()
-                .and_then(|s| shelf_protocol::ItemId::from_str(s).ok());
-            let kind_str: String = r.get(3)?;
-            let kind = match kind_str.as_str() {
-                "copied" => Some(shelf_protocol::ClipEventKind::Copied),
-                "copied_again" => Some(shelf_protocol::ClipEventKind::CopiedAgain),
-                "pasted" => Some(shelf_protocol::ClipEventKind::Pasted),
-                "copied_out" => Some(shelf_protocol::ClipEventKind::CopiedOut),
-                "agent_read" => Some(shelf_protocol::ClipEventKind::AgentRead),
-                "search_miss" => Some(shelf_protocol::ClipEventKind::SearchMiss),
-                _ => None,
-            };
-            let app_bundle_id: Option<String> = r.get(4)?;
-            let app_name: Option<String> = r.get(5)?;
-            let detail: Option<String> = r.get(6)?;
-            Ok(kind.map(|kind| {
-                (
-                    seq,
-                    shelf_protocol::ClipEvent {
-                        at_ms,
-                        item_id,
-                        kind,
-                        app_bundle_id,
-                        app_name,
-                        detail,
-                    },
-                )
-            }))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            if let Some(entry) = row? {
-                out.push(entry);
-            }
-        }
-        Ok(out)
-    }
-
     /// Runs [`Self::search`] and says what it cost. For the work budgets in `shelf-climb`.
     pub fn search_work(
         &self,
@@ -1037,7 +957,7 @@ mod tests {
         assert!(store.data_version().is_ok());
 
         let seq1 = store
-            .record_event_with_seq(&ClipEvent {
+            .record_event_returning_seq(&ClipEvent {
                 at_ms: 1_000,
                 item_id: None,
                 kind: ClipEventKind::CopiedAgain,
@@ -1047,7 +967,7 @@ mod tests {
             })
             .unwrap();
         let seq2 = store
-            .record_event_with_seq(&ClipEvent {
+            .record_event_returning_seq(&ClipEvent {
                 at_ms: 2_000,
                 item_id: None,
                 kind: ClipEventKind::Copied,
@@ -1058,9 +978,9 @@ mod tests {
             .unwrap();
         assert!(seq2 > seq1);
         assert_eq!(store.latest_event_seq().unwrap(), seq2);
-        let after1 = store.events_after_seq(seq1, 10).unwrap();
+        let after1 = store.events_after(seq1, 10).unwrap();
         assert_eq!(after1.len(), 1);
-        assert_eq!(after1[0].0, seq2);
-        assert_eq!(after1[0].1.kind, ClipEventKind::Copied);
+        assert_eq!(after1[0].seq, seq2);
+        assert_eq!(after1[0].kind, "copied");
     }
 }

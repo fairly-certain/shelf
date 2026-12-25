@@ -3270,7 +3270,7 @@ fn p2_active_waiter_line_and_aggregated_agent_reads_render_without_toasts() {
     });
     assert_eq!(
         s.active_waiter_line().as_deref(),
-        Some("Codex (claimed) waiting · 0:12")
+        Some("Codex (claimed) waiting")
     );
     s.active_waiters.clear();
     assert!(s.active_waiter_line().is_none());

@@ -323,7 +323,7 @@ impl ShelfStore {
             drop(blobs.clear_unfinished(&lock));
         }
 
-        let boot_epoch = AtomicU64::new(events::next_boot_epoch(&conn)?);
+        let boot_epoch = AtomicU64::new(events::load_or_init_boot_epoch(&conn)?);
         Ok(Self {
             conn,
             blobs,
@@ -1504,19 +1504,14 @@ impl ShelfStore {
         Ok(out)
     }
 
-    /// Clears all rows from the local `clip_events` table.
+    /// Clears all rows from the local `clip_events` table, rotates the persisted `boot_epoch`,
+    /// and advances the `purged_before_seq` watermark.
     pub fn clear_events(&self) -> Result<(), StoreError> {
+        let purged_seq = self.latest_event_seq().unwrap_or(0);
         self.conn.execute("DELETE FROM clip_events", [])?;
-        if let Ok(next) = events::next_boot_epoch(&self.conn) {
-            let prev = self.boot_epoch.load(Ordering::Relaxed);
-            self.boot_epoch.store(
-                if next == prev {
-                    next.wrapping_add(1).max(1)
-                } else {
-                    next
-                },
-                Ordering::Relaxed,
-            );
+        let prev = self.boot_epoch.load(Ordering::Relaxed);
+        if let Ok(next) = events::persist_cleared_epoch(&self.conn, prev, purged_seq) {
+            self.boot_epoch.store(next, Ordering::Relaxed);
         }
         Ok(())
     }

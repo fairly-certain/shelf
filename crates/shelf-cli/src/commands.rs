@@ -16,14 +16,13 @@ use crate::args::{Args, Command, MAX_WAIT_SECS, Surface};
 use crate::content::{representations, resolve_type, type_name};
 use crate::files;
 use crate::ipc::{
-    MAX_SOCKET_COPY_RAW_BYTES, MAX_SOCKET_PUT_RAW_BYTES, MUTATE_WAIT, PushEvent, PushFrame,
-    SOCKET_ERR_FALLBACK_TOO_LARGE, SocketCallOutcome, SocketCopyPayload, SocketQuery, SocketRep,
-    SocketReply, SubscribeOutcome, SubscribeRequest, query_listener, query_listener_with_timeout,
-    subscribe_events_cancellable,
+    MAX_SOCKET_PUT_RAW_BYTES, MUTATE_WAIT, PushEvent, PushFrame, SOCKET_ERR_FALLBACK_TOO_LARGE,
+    SocketCallOutcome, SocketQuery, SocketRep, SocketReply, SubscribeOutcome, SubscribeRequest,
+    query_listener, query_listener_with_timeout, subscribe_events_cancellable,
 };
 use crate::ops::{
-    AppStatus, AuditRow, CmdError, CopyResult, EventRow, ItemSummary, ListResult, Offer,
-    PagedListResult, PathCheck, PutResult, ShelfOps, StalenessStatus, StatusResult, WhyResult,
+    AppStatus, AuditRow, CmdError, ItemSummary, ListResult, Offer, PagedListResult, PathCheck,
+    PutResult, ShelfOps, StalenessStatus, StatusResult, WhyResult,
 };
 
 const DEFAULT_LIMIT: u64 = 20;
@@ -88,11 +87,20 @@ pub fn try_socket_query(
         "put" if !fake_platform => {
             return try_socket_put(data_dir, args, agent);
         }
-        "copy" if !fake_platform => return try_socket_copy(data_dir, args, agent),
-        "find" => {
+        "find"
+            if args.kind().is_none()
+                && args.text("app").is_none()
+                && args.text("site").is_none()
+                && args.text("lang").is_none()
+                && args.text("device").is_none()
+                && !args.switch("saved")
+                && !args.switch("from-agent")
+                && !args.switch("has-page")
+                && !args.switch("away") =>
+        {
             let raw_words = args.text("query").unwrap_or_default();
-            let (cleaned_words, _, _) = strip_find_tokens(raw_words);
-            if mistyped_filter(&cleaned_words).is_some() {
+            let (cleaned_words, _, saved_token) = strip_find_tokens(raw_words);
+            if saved_token || mistyped_filter(&cleaned_words).is_some() {
                 return None;
             }
             let query = SocketQuery::Find {
@@ -105,19 +113,7 @@ pub fn try_socket_query(
             return match query_listener(data_dir, &query)? {
                 SocketReply::Ok { payload_json } => {
                     let found: PagedListResult = serde_json::from_str(&payload_json).ok()?;
-                    let mut body: String = found.items.iter().map(|item| line(item, now)).collect();
-                    if let Some(ref next) = found.next_cursor {
-                        body.push_str(&format!("-- more: cursor={next}\n"));
-                    }
-                    let mut reply = match Reply::about_clips(&found, body) {
-                        Ok(r) => r,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    if found.items.is_empty() {
-                        reply.notes.push("nothing found".to_owned());
-                        reply.exit_code = 0;
-                    }
-                    Some(Ok(reply))
+                    Some(format_paged_find_reply(&found, now))
                 }
                 SocketReply::Err { message, code } => Some(Err(wire_error(code, message)?)),
             };
@@ -133,13 +129,15 @@ pub fn try_socket_query(
             let query = SocketQuery::Get { id, agent };
             return match query_listener(data_dir, &query)? {
                 SocketReply::Ok { payload_json } => {
-                    let item: ItemSummary = serde_json::from_str(&payload_json).ok()?;
-                    let mut reply = match Reply::new(&item, String::new()) {
-                        Ok(r) => r,
-                        Err(e) => return Some(Err(e)),
-                    };
-                    reply.body = Some(format!("{}\n", reply.json));
-                    Some(Ok(reply))
+                    let value: Value = serde_json::from_str(&payload_json).ok()?;
+                    let body = format!("{value}\n");
+                    Some(Ok(Reply {
+                        json: value,
+                        text: String::new(),
+                        body: Some(body),
+                        notes: Vec::new(),
+                        exit_code: 0,
+                    }))
                 }
                 SocketReply::Err { message, code } => Some(Err(wire_error(code, message)?)),
             };
@@ -147,8 +145,6 @@ pub fn try_socket_query(
         _ => {}
     }
 
-    let count =
-        |name, default| usize::try_from(args.count(name).unwrap_or(default)).unwrap_or(usize::MAX);
     let (query, is_latest) = match command.name {
         "latest" if !args.switch("live") => (
             SocketQuery::Latest {
@@ -162,6 +158,7 @@ pub fn try_socket_query(
                 && args.text("site").is_none()
                 && args.text("lang").is_none()
                 && args.text("device").is_none()
+                && args.text("cursor").is_none()
                 && !args.switch("saved")
                 && !args.switch("from-agent")
                 && !args.switch("has-page")
@@ -182,6 +179,7 @@ pub fn try_socket_query(
                 && args.text("site").is_none()
                 && args.text("lang").is_none()
                 && args.text("device").is_none()
+                && args.text("cursor").is_none()
                 && !args.switch("saved")
                 && !args.switch("from-agent")
                 && !args.switch("has-page")
@@ -417,67 +415,6 @@ fn try_socket_put(
     }
 }
 
-fn try_socket_copy(
-    data_dir: &Path,
-    args: &Args,
-    agent: Option<String>,
-) -> Option<Result<Reply, CmdError>> {
-    let mode = args.text("as");
-    if matches!(mode, Some("html" | "raw")) {
-        return None;
-    }
-    let query = SocketQuery::Copy {
-        target: args.text("id").unwrap_or("latest").to_owned(),
-        plain_only: args.switch("plain") || mode == Some("plain"),
-        agent,
-        max_bytes: MAX_SOCKET_COPY_RAW_BYTES,
-    };
-    match query_listener_with_timeout(data_dir, &query, MUTATE_WAIT) {
-        SocketCallOutcome::Unavailable => None,
-        SocketCallOutcome::TimedOut => Some(Err(CmdError::new(
-            WireErrorCode::Internal,
-            "timed out waiting for Shelf.app to copy clip",
-        ))),
-        SocketCallOutcome::Reply(SocketReply::Err { code, .. })
-            if code == i32::from(SOCKET_ERR_FALLBACK_TOO_LARGE) =>
-        {
-            None
-        }
-        SocketCallOutcome::Reply(SocketReply::Err { code, message }) => {
-            Some(Err(wire_error_or_internal(code, message)))
-        }
-        SocketCallOutcome::Reply(SocketReply::Ok { payload_json }) => {
-            let payload: SocketCopyPayload = serde_json::from_str(&payload_json).ok()?;
-            let mut items = Vec::with_capacity(payload.items.len());
-            for pb_item in payload.items {
-                let mut reps = Vec::with_capacity(pb_item.len());
-                for rep in pb_item {
-                    let (uti, bytes) = rep.into_raw().ok()?;
-                    reps.push(ClipboardRepresentation { uti, bytes });
-                }
-                items.push(reps);
-            }
-            let representations_written = items.iter().map(Vec::len).sum();
-            let change_count = match native_clipboard().write_items(&items, true) {
-                Ok(cc) => cc,
-                Err(err) => {
-                    return Some(Err(CmdError::new(
-                        WireErrorCode::ClipboardUnavailable,
-                        err.to_string(),
-                    )));
-                }
-            };
-            let done = CopyResult {
-                item_id: payload.item_id,
-                plain_only: payload.plain_only,
-                representations_written,
-                change_count,
-            };
-            Some(Reply::new(&done, format!("copied {}\n", done.item_id)))
-        }
-    }
-}
-
 /// Runs any command that needs only a store and a clipboard. `asked_by` is where it came from.
 pub fn run(
     ops: &mut ShelfOps<'_>,
@@ -601,38 +538,59 @@ pub fn run(
         "events" if args.count("after-seq").is_some() => {
             let after_seq = i64::try_from(args.count("after-seq").unwrap_or(0)).unwrap_or(0);
             let limit = usize::try_from(args.count("limit").unwrap_or(50)).unwrap_or(50);
-            let entries = ops.store.events_after_seq(after_seq, limit)?;
+            let boot_epoch = ops.store.boot_epoch();
+            let entries = ops.store.events_after(after_seq, limit)?;
             let rows: Vec<serde_json::Value> = entries
                 .iter()
-                .map(|(seq, ev)| {
-                    serde_json::json!({
-                        "seq": seq,
-                        "at_ms": ev.at_ms,
-                        "kind": ev.kind,
-                        "item_id": ev.item_id.map(|i| i.to_string()),
-                        "app_name": ev.app_name,
-                        "detail": ev.detail,
-                    })
-                })
+                .map(|ev| local_event_json(ev, boot_epoch))
                 .collect();
             let body: String = entries
                 .iter()
-                .map(|(seq, ev)| {
+                .map(|ev| {
                     format!(
-                        "{seq}\t{}\t{}\t{}\t{}\n",
+                        "{}\t{}\t{}\t{}\t{}\n",
+                        ev.seq,
                         ev.kind,
                         ev.item_id.map_or_else(|| "-".to_owned(), |i| i.to_string()),
-                        one_line(ev.app_name.as_deref().unwrap_or("-")),
-                        one_line(ev.detail.as_deref().unwrap_or("")),
+                        one_line(ev.source.as_deref().unwrap_or("-")),
+                        one_line(
+                            ev.detail
+                                .as_deref()
+                                .or(ev.actor_name.as_deref())
+                                .unwrap_or("")
+                        ),
                     )
                 })
                 .collect();
             Reply::about_clips(&rows, body)
         }
         "events" => {
-            let limit = args.count("limit").unwrap_or(50);
-            let rows = ops.events(usize::try_from(limit).unwrap_or(usize::MAX))?;
-            Reply::about_clips(&rows, rows.iter().map(|row| event_line(row, now)).collect())
+            let limit = usize::try_from(args.count("limit").unwrap_or(50)).unwrap_or(usize::MAX);
+            let boot_epoch = ops.store.boot_epoch();
+            let entries = ops.store.recent_durable_events(limit)?;
+            let rows: Vec<serde_json::Value> = entries
+                .iter()
+                .map(|ev| local_event_json(ev, boot_epoch))
+                .collect();
+            let body: String = entries
+                .iter()
+                .map(|ev| {
+                    format!(
+                        "{}\t{}\t{}\t{}\t{}\n",
+                        age(ev.at_ms, now),
+                        ev.kind,
+                        ev.item_id.map_or_else(|| "-".to_owned(), |i| i.to_string()),
+                        one_line(ev.source.as_deref().unwrap_or("-")),
+                        one_line(
+                            ev.detail
+                                .as_deref()
+                                .or(ev.actor_name.as_deref())
+                                .unwrap_or("")
+                        ),
+                    )
+                })
+                .collect();
+            Reply::about_clips(&rows, body)
         }
         "audit" => {
             let limit = args.count("limit").unwrap_or(50);
@@ -717,17 +675,7 @@ fn find(
     };
     let mut reply = if cursor.is_some() || is_find_cmd {
         let found = ops.search_paged(&query, limit, cursor, action)?;
-        let mut body: String = found.items.iter().map(|item| line(item, now)).collect();
-        if let Some(ref next) = found.next_cursor {
-            body.push_str(&format!("…more cursor={next}\n"));
-        }
-        let mut reply = Reply::about_clips(&found, body)?;
-        if found.items.is_empty() {
-            reply.text = "0 matches\n".to_owned();
-            reply.body = None;
-            reply.exit_code = 0;
-        }
-        reply
+        format_paged_find_reply(&found, now)?
     } else {
         let offset = usize::try_from(args.count("offset").unwrap_or(0)).unwrap_or(usize::MAX);
         let found = ops.search(&query, limit, offset, action)?;
@@ -996,8 +944,8 @@ fn parse_also_reps(
                     .filter(|s| !s.is_empty())
                     .ok_or_else(|| bad("also object needs type".to_owned()))?;
                 let bytes = match (obj.get("text"), obj.get("path")) {
-                    (Some(Value::String(t)), None) => t.as_bytes().to_vec(),
-                    (None, Some(Value::String(p))) => {
+                    (Some(Value::String(t)), None | Some(Value::Null)) => t.as_bytes().to_vec(),
+                    (None | Some(Value::Null), Some(Value::String(p))) => {
                         let path = Path::new(p);
                         if asked_by == Surface::Mcp {
                             files::read_offered(path, &ops.data_dir, home.as_deref())?
@@ -1213,6 +1161,20 @@ fn status_text(status: &StatusResult) -> String {
     )
 }
 
+fn format_paged_find_reply(found: &PagedListResult, now: u64) -> Result<Reply, CmdError> {
+    let mut body: String = found.items.iter().map(|item| line(item, now)).collect();
+    if let Some(ref next) = found.next_cursor {
+        body.push_str(&format!("…more cursor={next}\n"));
+    }
+    let mut reply = Reply::about_clips(found, body)?;
+    if found.items.is_empty() {
+        reply.text = "0 matches\n".to_owned();
+        reply.body = None;
+        reply.exit_code = 0;
+    }
+    Ok(reply)
+}
+
 fn audit_line(row: &AuditRow, now: u64) -> String {
     format!(
         "{}\t{}\t{}\t{}\t{}\n",
@@ -1220,17 +1182,6 @@ fn audit_line(row: &AuditRow, now: u64) -> String {
         one_line(&row.agent_name),
         row.action,
         row.item_id.as_deref().unwrap_or("-"),
-        one_line(row.detail.as_deref().unwrap_or("")),
-    )
-}
-
-fn event_line(row: &EventRow, now: u64) -> String {
-    format!(
-        "{}\t{}\t{}\t{}\t{}\n",
-        age(row.at_ms, now),
-        row.kind,
-        row.item_id.as_deref().unwrap_or("-"),
-        one_line(row.app_name.as_deref().unwrap_or("-")),
         one_line(row.detail.as_deref().unwrap_or("")),
     )
 }
@@ -1524,6 +1475,22 @@ fn push_event_matches(store: &ShelfStore, spec: &WaitSpec, ev: &PushEvent) -> bo
     true
 }
 
+fn local_event_json(ev: &shelf_store::DurableEvent, boot_epoch: u64) -> serde_json::Value {
+    serde_json::json!({
+        "seq": ev.seq,
+        "boot_epoch": boot_epoch,
+        "event_id": ev.event_id,
+        "at_ms": ev.at_ms,
+        "kind": ev.kind,
+        "item_id": ev.item_id.map(|i| i.to_string()),
+        "source": ev.source,
+        "app_name": ev.source,
+        "device": ev.device_id,
+        "actor_name": ev.actor_name,
+        "detail": ev.detail,
+    })
+}
+
 fn durable_event_json(ev: &shelf_store::DurableEvent, boot_epoch: u64) -> serde_json::Value {
     serde_json::json!({
         "seq": ev.seq,
@@ -1723,6 +1690,16 @@ pub fn wait_for_event(
 }
 
 fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Reply, CmdError> {
+    ops.store
+        .check_agent_client_allowed(&ops.agent_name)
+        .map_err(|why| CmdError::new(WireErrorCode::PolicyDenied, why))?;
+    let policy = ops.store.load_agent_policy()?;
+    if !policy.allow_read {
+        return Err(CmdError::new(
+            WireErrorCode::PolicyDenied,
+            "agents may not read clips (Shelf settings)",
+        ));
+    }
     let default_after = ops.store.latest_event_seq().unwrap_or(0);
     let mut spec = WaitSpec::from_args(args, default_after);
     spec.agent = Some(ops.agent_name.clone());
@@ -1765,6 +1742,7 @@ fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Re
     reason = "home(time): bounded follow deadline for shelf events --follow"
 )]
 fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
+    use std::io::Write;
     let start_seq = args
         .count("after-seq")
         .and_then(|n| i64::try_from(n).ok())
@@ -1773,17 +1751,23 @@ fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdEr
         .count("timeout-sec")
         .unwrap_or(DEFAULT_WAIT_SECS)
         .min(MAX_WAIT_SECS);
+    let stream_live = !args.switch("json");
     let boot_epoch = ops.store.boot_epoch();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
     let mut last_seq = start_seq;
     let mut collected = Vec::new();
-    let mut body = String::new();
+    let mut emit_row = |row: serde_json::Value| {
+        if stream_live {
+            let mut out = std::io::stdout().lock();
+            drop(writeln!(out, "{row}"));
+            drop(out.flush());
+        }
+        collected.push(row);
+    };
 
     for ev in ops.store.events_after(last_seq, 64)? {
         last_seq = ev.seq;
-        let row = durable_event_json(&ev, boot_epoch);
-        body.push_str(&format!("{row}\n"));
-        collected.push(row);
+        emit_row(durable_event_json(&ev, boot_epoch));
     }
 
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1811,21 +1795,17 @@ fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdEr
                     earliest_seq,
                     boot_epoch: srv_epoch,
                 } => {
-                    let row = serde_json::json!({
+                    emit_row(serde_json::json!({
                         "event": "lagged",
                         "earliest_seq": earliest_seq,
                         "boot_epoch": srv_epoch,
-                    });
-                    body.push_str(&format!("{row}\n"));
-                    collected.push(row);
+                    }));
                     false
                 }
                 PushFrame::Item(ev) => {
                     if ev.seq > last_seq {
                         last_seq = ev.seq;
-                        let row = push_event_json(&ev);
-                        body.push_str(&format!("{row}\n"));
-                        collected.push(row);
+                        emit_row(push_event_json(&ev));
                     }
                     true
                 }
@@ -1840,9 +1820,7 @@ fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdEr
         loop {
             for ev in ops.store.events_after(last_seq, 64)? {
                 last_seq = ev.seq;
-                let row = durable_event_json(&ev, boot_epoch);
-                body.push_str(&format!("{row}\n"));
-                collected.push(row);
+                emit_row(durable_event_json(&ev, boot_epoch));
             }
             let now = std::time::Instant::now();
             if now >= deadline {
@@ -1862,7 +1840,7 @@ fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdEr
     Ok(Reply {
         json: payload,
         text: String::new(),
-        body: (!body.is_empty()).then_some(body),
+        body: None,
         notes: vec![format!("cursor_seq={start_seq}")],
         exit_code: 0,
     })

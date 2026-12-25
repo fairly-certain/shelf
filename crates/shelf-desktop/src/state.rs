@@ -1351,6 +1351,7 @@ impl ShelfState {
                 true
             }
             WorkerEvent::WaitersUpdated(waiters) => {
+                self.now_ms = self.clock.now_unix_ms();
                 self.active_waiters = waiters;
                 true
             }
@@ -3664,6 +3665,7 @@ impl ShelfState {
     }
 
     /// Formats the static 1-line status cue for the first active `shelf wait` subscriber.
+    /// Avoids a stale frozen elapsed counter when the panel is idle (zero timer ticks).
     #[must_use]
     pub(crate) fn active_waiter_line(&self) -> Option<String> {
         let first = self.active_waiters.first()?;
@@ -3674,20 +3676,14 @@ impl ShelfState {
             .as_deref()
             .map(crate::model::sanitize_label)
             .filter(|l| !l.is_empty());
-        let elapsed_secs = self.now_ms.saturating_sub(first.connected_at_ms) / 1_000;
-        let mins = elapsed_secs / 60;
-        let secs = elapsed_secs % 60;
         let who = match label {
             Some(l) => format!("{agent} ({l})"),
             None => agent,
         };
         if self.active_waiters.len() > 1 {
-            Some(format!(
-                "{who} +{} waiting · {mins}:{secs:02}",
-                self.active_waiters.len() - 1
-            ))
+            Some(format!("{who} +{} waiting", self.active_waiters.len() - 1))
         } else {
-            Some(format!("{who} waiting · {mins}:{secs:02}"))
+            Some(format!("{who} waiting"))
         }
     }
 

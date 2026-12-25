@@ -102,6 +102,9 @@ pub enum ShelfNotifyEvent {
         seq: i64,
         event_id: String,
     },
+    EventsCleared {
+        boot_epoch: u64,
+    },
     SyncUpdated,
     ToggleShelf {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -311,6 +314,19 @@ impl ReplayReply {
 
 type ReplayFn = Arc<dyn Fn(i64, usize) -> oneshot::Receiver<ReplayResult> + Send + Sync>;
 type WaiterChangeFn = Arc<dyn Fn() + Send + Sync>;
+type SubscribeAuthFn =
+    Arc<dyn Fn(Option<&str>) -> oneshot::Receiver<Result<(), String>> + Send + Sync>;
+
+/// Std-channel reply handle for [`EventBroadcaster::set_auth_checker_std`].
+#[derive(Debug)]
+pub struct AuthReply(oneshot::Sender<Result<(), String>>);
+
+impl AuthReply {
+    /// Sends the authorisation verdict back to the subscriber handshake.
+    pub fn send(self, result: Result<(), String>) {
+        drop(self.0.send(result));
+    }
+}
 
 struct SubscriberEntry {
     tx: mpsc::Sender<PushFrame>,
@@ -326,6 +342,7 @@ struct EventHubInner {
     next_sub_id: u64,
     replay_fn: Option<ReplayFn>,
     on_waiter_change: Option<WaiterChangeFn>,
+    auth_fn: Option<SubscribeAuthFn>,
 }
 
 /// Cloneable non-blocking push event fan-out handle shared between [`IpcListener`] and `Worker`.
@@ -368,17 +385,23 @@ impl EventBroadcaster {
                 next_sub_id: 1,
                 replay_fn: None,
                 on_waiter_change: None,
+                auth_fn: None,
             })),
         }
     }
 
-    /// Updates the store boot epoch announced in `Ready` / `Lagged` frames.
+    /// Updates the store boot epoch announced in `Ready` / `Lagged` frames and clears the stale
+    /// in-memory replay ring when the epoch changed.
     pub fn set_boot_epoch(&self, epoch: u64) {
         let mut g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        g.boot_epoch = if epoch == 0 { 1 } else { epoch };
+        let next = if epoch == 0 { 1 } else { epoch };
+        if g.boot_epoch != next {
+            g.boot_epoch = next;
+            g.replay.clear();
+        }
     }
 
     /// Advances the tracked `current_seq` floor.
@@ -427,6 +450,38 @@ impl EventBroadcaster {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.on_waiter_change = Some(Arc::new(cb));
+    }
+
+    /// Installs an authorisation check invoked before accepting a push subscriber (so revoked
+    /// clients or `allow_read = false` are denied before replaying any event metadata).
+    pub fn set_auth_checker_std(
+        &self,
+        checker: impl Fn(Option<String>, AuthReply) + Send + Sync + 'static,
+    ) {
+        let checker = Arc::new(checker);
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.auth_fn = Some(Arc::new(move |agent: Option<&str>| {
+            let (tx, rx) = oneshot::channel();
+            checker(agent.map(ToOwned::to_owned), AuthReply(tx));
+            rx
+        }));
+    }
+
+    fn check_subscribe_auth(
+        &self,
+        agent: Option<&str>,
+    ) -> Option<oneshot::Receiver<Result<(), String>>> {
+        let checker = {
+            let g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            g.auth_fn.clone()
+        };
+        checker.map(|f| f(agent))
     }
 
     /// Returns the current boot epoch.
@@ -582,31 +637,63 @@ impl EventBroadcaster {
         req: &SubscribeRequest,
         connected_at_ms: u64,
         durable: Vec<PushEvent>,
-    ) -> (
-        u64,
-        mpsc::Receiver<PushFrame>,
-        i64,
-        u64,
-        Vec<PushEvent>,
-        Option<WaiterChangeFn>,
-    ) {
+    ) -> FinishRegisterOutcome {
         let mut g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let boot_epoch = g.boot_epoch;
+        let current_seq = g.current_seq;
+        if let Some(wanted_epoch) = req.boot_epoch
+            && wanted_epoch != boot_epoch
+        {
+            let earliest_seq = g.replay.front().map_or(current_seq, |e| e.seq);
+            return FinishRegisterOutcome::Lagged {
+                earliest_seq,
+                boot_epoch,
+            };
+        }
         let max_durable = durable.last().map_or(0, |e| e.seq);
         let after_seq = req.after_seq.unwrap_or(0).max(max_durable);
+        if let Some(front) = g.replay.front()
+            && front.seq > after_seq.saturating_add(1)
+        {
+            return FinishRegisterOutcome::Lagged {
+                earliest_seq: front.seq,
+                boot_epoch,
+            };
+        }
         let mut replayed: Vec<PushEvent> = durable.into_iter().filter(|e| req.matches(e)).collect();
         for ev in &g.replay {
             if ev.seq > after_seq && req.matches(ev) {
                 replayed.push(ev.clone());
             }
         }
-        let current_seq = g.current_seq;
-        let boot_epoch = g.boot_epoch;
         let (sub_id, rx, cb) = insert_subscriber(&mut g, req, connected_at_ms);
-        (sub_id, rx, current_seq, boot_epoch, replayed, cb)
+        FinishRegisterOutcome::Ready {
+            sub_id,
+            rx,
+            current_seq,
+            boot_epoch,
+            replayed,
+            on_change: cb,
+        }
     }
+}
+
+enum FinishRegisterOutcome {
+    Lagged {
+        earliest_seq: i64,
+        boot_epoch: u64,
+    },
+    Ready {
+        sub_id: u64,
+        rx: mpsc::Receiver<PushFrame>,
+        current_seq: i64,
+        boot_epoch: u64,
+        replayed: Vec<PushEvent>,
+        on_change: Option<WaiterChangeFn>,
+    },
 }
 
 fn insert_subscriber(
@@ -1192,6 +1279,12 @@ async fn serve_subscriber(
     mut guard: SubSlotGuard,
 ) {
     let (mut from, mut to) = client.split();
+    if let Some(auth_rx) = broadcaster.check_subscribe_auth(req.agent.as_deref()) {
+        match timeout(Duration::from_millis(500), auth_rx).await {
+            Ok(Ok(Ok(()))) => {}
+            _ => return,
+        }
+    }
     let now_ms = unix_now_ms();
     let (sub_id, mut rx, current_seq, boot_epoch, replayed, on_change) =
         match broadcaster.prepare_register(&req, now_ms) {
@@ -1216,7 +1309,30 @@ async fn serve_subscriber(
                 ..
             } => match timeout(Duration::from_millis(500), rx).await {
                 Ok(Ok(ReplayResult::Events(events))) => {
-                    broadcaster.finish_register(&req, now_ms, events)
+                    match broadcaster.finish_register(&req, now_ms, events) {
+                        FinishRegisterOutcome::Ready {
+                            sub_id,
+                            rx,
+                            current_seq,
+                            boot_epoch,
+                            replayed,
+                            on_change,
+                        } => (sub_id, rx, current_seq, boot_epoch, replayed, on_change),
+                        FinishRegisterOutcome::Lagged {
+                            earliest_seq,
+                            boot_epoch,
+                        } => {
+                            let _ = write_push_frame(
+                                &mut to,
+                                &PushFrame::Lagged {
+                                    earliest_seq,
+                                    boot_epoch,
+                                },
+                            )
+                            .await;
+                            return;
+                        }
+                    }
                 }
                 Ok(Ok(ReplayResult::Lagged { earliest_seq })) => {
                     let _ = write_push_frame(
