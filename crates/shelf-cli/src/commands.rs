@@ -8,15 +8,20 @@ use serde::Serialize;
 use serde_json::Value;
 use shelf_core::page::site_filter;
 use shelf_core::{AgentAction, ParsedQuery, WireErrorCode, format_utc_timestamp};
-use shelf_protocol::{CodeLanguage, ContentKind};
+use shelf_platform::ClipboardRepresentation;
+use shelf_protocol::{CodeLanguage, ContentKind, ItemId};
 
 use crate::args::{Args, Command, Surface};
 use crate::content::{representations, resolve_type, type_name};
 use crate::files;
-use crate::ipc::{SocketQuery, SocketReply, query_listener};
+use crate::ipc::{
+    MAX_SOCKET_COPY_RAW_BYTES, MAX_SOCKET_PUT_RAW_BYTES, MUTATE_WAIT,
+    SOCKET_ERR_FALLBACK_TOO_LARGE, SocketCallOutcome, SocketCopyPayload, SocketQuery, SocketRep,
+    SocketReply, query_listener, query_listener_with_timeout,
+};
 use crate::ops::{
-    AppStatus, AuditRow, CmdError, EventRow, ItemSummary, ListResult, Offer, PathCheck, ShelfOps,
-    StalenessStatus, StatusResult, WhyResult,
+    AppStatus, AuditRow, CmdError, CopyResult, EventRow, ItemSummary, ListResult, Offer, PathCheck,
+    PutResult, ShelfOps, StalenessStatus, StatusResult, WhyResult,
 };
 
 const DEFAULT_LIMIT: u64 = 20;
@@ -58,9 +63,10 @@ impl Reply {
     }
 }
 
-/// Attempts a read-only fast path over `shelf.sock` so `shelf latest`, `shelf list`, and
-/// `shelf search` skip opening SQLite when `Shelf.app` is warm. Returns `None` whenever the
-/// socket is unavailable, the listener predates query RPC, or flags require local SQL parsing.
+/// Attempts a fast path over `shelf.sock` so warm `Shelf.app` handles `latest`, `list`, `search`,
+/// `get --meta`, `put`, and `copy` without opening SQLite. Returns `None` whenever the socket is
+/// unavailable, the listener predates the query RPC, `--fake-platform` is active for mutating
+/// commands, or arguments/sizes require the local SQLite path.
 #[must_use]
 pub fn try_socket_query(
     data_dir: &Path,
@@ -69,7 +75,36 @@ pub fn try_socket_query(
     agent: Option<&str>,
     now: u64,
 ) -> Option<Result<Reply, CmdError>> {
+    let fake_platform = std::env::args_os().any(|a| a == "--fake-platform");
     let agent = agent.map(ToOwned::to_owned);
+    match command.name {
+        "put" if !fake_platform => return try_socket_put(data_dir, args, agent),
+        "copy" if !fake_platform => return try_socket_copy(data_dir, args, agent),
+        "get"
+            if args.switch("meta")
+                && !args.switch("raw")
+                && args.text("out").is_none()
+                && !args.switch("force")
+                && args.text("type").is_none() =>
+        {
+            let id = ItemId::from_str(args.text("id").unwrap_or("latest")).ok()?;
+            let query = SocketQuery::Get { id, agent };
+            return match query_listener(data_dir, &query)? {
+                SocketReply::Ok { payload_json } => {
+                    let item: ItemSummary = serde_json::from_str(&payload_json).ok()?;
+                    let mut reply = match Reply::new(&item, String::new()) {
+                        Ok(r) => r,
+                        Err(e) => return Some(Err(e)),
+                    };
+                    reply.body = Some(format!("{}\n", reply.json));
+                    Some(Ok(reply))
+                }
+                SocketReply::Err { message, code } => Some(Err(wire_error(code, message)?)),
+            };
+        }
+        _ => {}
+    }
+
     let count =
         |name, default| usize::try_from(args.count(name).unwrap_or(default)).unwrap_or(usize::MAX);
     let (query, is_latest) = match command.name {
@@ -148,15 +183,210 @@ pub fn try_socket_query(
             }
             Some(Ok(reply))
         }
-        SocketReply::Err { message, code } => {
-            let wire_code = match code {
-                2 => WireErrorCode::InvalidArgument,
-                3 => WireErrorCode::NotFound,
-                4 => WireErrorCode::PolicyDenied,
-                5 => WireErrorCode::ClipboardUnavailable,
-                _ => return None,
+        SocketReply::Err { message, code } => Some(Err(wire_error(code, message)?)),
+    }
+}
+
+fn wire_error_code(code: i32) -> Option<WireErrorCode> {
+    match code {
+        2 => Some(WireErrorCode::InvalidArgument),
+        3 => Some(WireErrorCode::NotFound),
+        4 => Some(WireErrorCode::PolicyDenied),
+        5 => Some(WireErrorCode::ClipboardUnavailable),
+        _ => None,
+    }
+}
+
+fn wire_error(code: i32, message: String) -> Option<CmdError> {
+    Some(CmdError::new(wire_error_code(code)?, message))
+}
+
+fn wire_error_or_internal(code: i32, message: String) -> CmdError {
+    CmdError::new(
+        wire_error_code(code).unwrap_or(WireErrorCode::Internal),
+        message,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn native_clipboard() -> Box<dyn shelf_platform::ClipboardBackend> {
+    Box::new(shelf_platform::MacClipboard::general())
+}
+
+#[cfg(target_os = "linux")]
+fn native_clipboard() -> Box<dyn shelf_platform::ClipboardBackend> {
+    Box::new(shelf_platform::LinuxClipboard::outliving_process())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn native_clipboard() -> Box<dyn shelf_platform::ClipboardBackend> {
+    Box::new(shelf_platform::FakePlatform::new())
+}
+
+fn try_socket_put(
+    data_dir: &Path,
+    args: &Args,
+    agent: Option<String>,
+) -> Option<Result<Reply, CmdError>> {
+    if args.text("path").is_some() || args.text("base64").is_some() {
+        return None;
+    }
+    let (bytes, file_name, hint_path) = match (args.text("text"), args.text("file")) {
+        (None, Some(file_arg)) => {
+            let path = Path::new(file_arg);
+            let meta = std::fs::metadata(path).ok()?;
+            if !meta.is_file() || meta.len() > MAX_SOCKET_PUT_RAW_BYTES as u64 {
+                return None;
+            }
+            let bytes = files::read(path).ok()?;
+            let file_name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            (bytes, file_name, None)
+        }
+        (Some(text), None) if text != "-" => {
+            if text.len() > MAX_SOCKET_PUT_RAW_BYTES {
+                return None;
+            }
+            let hint_path = (!text.contains('\n') && Path::new(text).is_file()).then_some(text);
+            (text.as_bytes().to_vec(), None, hint_path)
+        }
+        // Leave stdin unconsumed and conflicting args to the SQLite path.
+        _ => return None,
+    };
+    let declared = match args.text("type").map(resolve_type).transpose() {
+        Ok(d) => d,
+        Err(e) => return Some(Err(e)),
+    };
+    let raw_reps = match representations(bytes, declared, file_name.as_deref()) {
+        Ok(r) => r,
+        Err(e) => return Some(Err(e)),
+    };
+    let total_raw = raw_reps
+        .iter()
+        .map(|rep| rep.bytes.len())
+        .fold(0usize, usize::saturating_add);
+    if total_raw > MAX_SOCKET_PUT_RAW_BYTES {
+        return None;
+    }
+    let copy = args.switch("copy");
+    let query = SocketQuery::Put {
+        reps: raw_reps
+            .iter()
+            .map(|rep| SocketRep::from_raw(rep.uti.clone(), &rep.bytes))
+            .collect(),
+        title: args.text("title").map(str::to_owned).or(file_name),
+        save: args.switch("save"),
+        copy,
+        agent,
+    };
+    match query_listener_with_timeout(data_dir, &query, MUTATE_WAIT) {
+        SocketCallOutcome::Unavailable => None,
+        SocketCallOutcome::TimedOut => Some(Err(CmdError::new(
+            WireErrorCode::Internal,
+            "timed out waiting for Shelf.app to store clip",
+        ))),
+        SocketCallOutcome::Reply(SocketReply::Err { code, message }) => {
+            if code == i32::from(SOCKET_ERR_FALLBACK_TOO_LARGE) {
+                return None;
+            }
+            Some(Err(wire_error_or_internal(code, message)))
+        }
+        SocketCallOutcome::Reply(SocketReply::Ok { payload_json }) => {
+            let mut done: PutResult = serde_json::from_str(&payload_json).ok()?;
+            if copy {
+                let live: Vec<ClipboardRepresentation> = raw_reps
+                    .into_iter()
+                    .map(|rep| ClipboardRepresentation {
+                        uti: rep.uti,
+                        bytes: rep.bytes,
+                    })
+                    .collect();
+                let copy_err = native_clipboard()
+                    .write_representations(&live, true)
+                    .err()
+                    .map(|e| e.to_string());
+                done.copied_to_clipboard = copy_err.is_none();
+                done.copy_error = copy_err;
+            }
+            let mut reply = match Reply::new(&done, format!("{}\n", done.item.id)) {
+                Ok(r) => r,
+                Err(e) => return Some(Err(e)),
             };
-            Some(Err(CmdError::new(wire_code, message)))
+            if done.deduplicated {
+                reply
+                    .notes
+                    .push("already on the shelf; moved to the top".to_owned());
+            }
+            if let Some(why) = &done.copy_error {
+                reply.notes.push(format!(
+                    "stored, but not copied: no clipboard here ({why}). Do not put it again"
+                ));
+                reply.exit_code = 5;
+            }
+            if let Some(hint_text) = hint_path {
+                reply.notes.push(format!(
+                    "stored the words {hint_text}, not the file; use --file for that"
+                ));
+            }
+            Some(Ok(reply))
+        }
+    }
+}
+
+fn try_socket_copy(
+    data_dir: &Path,
+    args: &Args,
+    agent: Option<String>,
+) -> Option<Result<Reply, CmdError>> {
+    let query = SocketQuery::Copy {
+        target: args.text("id").unwrap_or("latest").to_owned(),
+        plain_only: args.switch("plain"),
+        agent,
+        max_bytes: MAX_SOCKET_COPY_RAW_BYTES,
+    };
+    match query_listener_with_timeout(data_dir, &query, MUTATE_WAIT) {
+        SocketCallOutcome::Unavailable => None,
+        SocketCallOutcome::TimedOut => Some(Err(CmdError::new(
+            WireErrorCode::Internal,
+            "timed out waiting for Shelf.app to copy clip",
+        ))),
+        SocketCallOutcome::Reply(SocketReply::Err { code, .. })
+            if code == i32::from(SOCKET_ERR_FALLBACK_TOO_LARGE) =>
+        {
+            None
+        }
+        SocketCallOutcome::Reply(SocketReply::Err { code, message }) => {
+            Some(Err(wire_error_or_internal(code, message)))
+        }
+        SocketCallOutcome::Reply(SocketReply::Ok { payload_json }) => {
+            let payload: SocketCopyPayload = serde_json::from_str(&payload_json).ok()?;
+            let mut items = Vec::with_capacity(payload.items.len());
+            for pb_item in payload.items {
+                let mut reps = Vec::with_capacity(pb_item.len());
+                for rep in pb_item {
+                    let (uti, bytes) = rep.into_raw().ok()?;
+                    reps.push(ClipboardRepresentation { uti, bytes });
+                }
+                items.push(reps);
+            }
+            let representations_written = items.iter().map(Vec::len).sum();
+            let change_count = match native_clipboard().write_items(&items, true) {
+                Ok(cc) => cc,
+                Err(err) => {
+                    return Some(Err(CmdError::new(
+                        WireErrorCode::ClipboardUnavailable,
+                        err.to_string(),
+                    )));
+                }
+            };
+            let done = CopyResult {
+                item_id: payload.item_id,
+                plain_only: payload.plain_only,
+                representations_written,
+                change_count,
+            };
+            Some(Reply::new(&done, format!("copied {}\n", done.item_id)))
         }
     }
 }

@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -16,9 +17,16 @@ use rune::Waker;
 use rune_highlights::Highlighter;
 use shelf_cli::content::{NotReady, for_clipboard, plain_text_of};
 use shelf_cli::files::sweep_exports;
-use shelf_cli::ipc::{IpcListener, IpcThread, ShelfNotifyEvent, SocketQuery, SocketReply};
-use shelf_cli::ops::{ItemSummary, ListResult, RepSummary, UNDO_TIME_MS};
-use shelf_core::{AgentAction, AgentPolicy, Clock, LocalTime, Page, ParsedQuery};
+use shelf_cli::ipc::{
+    IpcListener, IpcThread, SOCKET_ERR_FALLBACK_TOO_LARGE, ShelfNotifyEvent, SocketCopyPayload,
+    SocketQuery, SocketRep, SocketReply,
+};
+use shelf_cli::ops::{
+    ItemSummary, ListResult, PutResult, RepSummary, UNDO_TIME_MS, id_digits, is_latest,
+};
+use shelf_core::{
+    AgentAction, AgentPolicy, Clock, LocalTime, Page, ParsedQuery, PrivacyPolicy, agent_source_app,
+};
 use shelf_platform::{
     ClipboardRepresentation, ClipboardSnapshot, MissingReason, PasteInjectorBackend, WindowContext,
     resolve_git_context,
@@ -77,6 +85,9 @@ const DESKTOP_SQLITE_CACHE_KIB: u32 = 1_024;
 const DESKTOP_MMAP_BYTES: u64 = 4 * 1024 * 1024;
 /// How long the `shelf-ipc-queries` thread waits for the worker to answer a socket read query.
 const SOCKET_QUERY_WAIT: Duration = Duration::from_millis(200);
+/// How long the `shelf-ipc-queries` thread waits for mutating `Put`/`Copy` socket RPCs.
+/// Strictly larger than client `MUTATE_WAIT` (500 ms).
+const SOCKET_MUTATE_WAIT: Duration = Duration::from_millis(600);
 /// Digits shown for `short_id` in `shelf.sock` query replies (matches `shelf_cli::ops`).
 const SHORT_ID_DIGITS: usize = 12;
 /// Slack allowed between file mtime and `updated_at_ms` when reporting staleness.
@@ -633,6 +644,13 @@ impl Worker {
         let to_inbox = move |event| drop(event_inbox.send(WorkerCommand::FromSocket(event)));
         let query_inbox = inbox.clone();
         let on_query = move |query: SocketQuery| {
+            let wait = match &query {
+                SocketQuery::Put { .. } | SocketQuery::Copy { .. } => SOCKET_MUTATE_WAIT,
+                SocketQuery::Latest { .. }
+                | SocketQuery::List { .. }
+                | SocketQuery::Search { .. }
+                | SocketQuery::Get { .. } => SOCKET_QUERY_WAIT,
+            };
             let (reply_tx, reply_rx) = mpsc::channel();
             if query_inbox
                 .send(WorkerCommand::HandleSocketQuery {
@@ -647,7 +665,7 @@ impl Worker {
                 };
             }
             reply_rx
-                .recv_timeout(SOCKET_QUERY_WAIT)
+                .recv_timeout(wait)
                 .unwrap_or_else(|_| SocketReply::Err {
                     message: "query timed out".to_owned(),
                     code: 1,
@@ -839,6 +857,9 @@ impl Worker {
                     activation_token,
                     pressed_at_ms,
                 });
+                return;
+            }
+            ShelfNotifyEvent::ClipboardCopied { .. } => {
                 return;
             }
             ShelfNotifyEvent::SyncUpdated => {
@@ -1661,23 +1682,17 @@ impl Worker {
         self.highlighter.shrink_idle();
     }
 
-    fn handle_socket_query(&self, query: SocketQuery) -> SocketReply {
-        let policy = match self.store.load_agent_policy() {
-            Ok(p) if p.allow_read => p,
-            Ok(_) => {
-                return SocketReply::Err {
-                    message: "agents may not read clips (Shelf settings)".to_owned(),
-                    code: 4,
-                };
-            }
-            Err(err) => {
-                return SocketReply::Err {
-                    message: err.to_string(),
-                    code: 1,
-                };
-            }
-        };
+    fn handle_socket_query(&mut self, query: SocketQuery) -> SocketReply {
         let err_reply = |message: String, code: i32| SocketReply::Err { message, code };
+        let policy = match self.store.load_agent_policy() {
+            Ok(p) => p,
+            Err(err) => return err_reply(err.to_string(), 1),
+        };
+        let can_read = |item: &ClipItem| {
+            let bundle = item.source_app.as_ref().map(|a| a.bundle_id.as_str());
+            policy.can_read_item(item.is_local_only, bundle)
+        };
+        let read_denied = || err_reply("agents may not read clips (Shelf settings)".to_owned(), 4);
         let ok_json = |serialized: Result<String, serde_json::Error>| match serialized {
             Ok(payload_json) => SocketReply::Ok { payload_json },
             Err(err) => SocketReply::Err {
@@ -1685,37 +1700,18 @@ impl Worker {
                 code: 1,
             },
         };
-        let record = |agent: Option<String>,
-                      action: AgentAction,
-                      id: Option<ItemId>,
-                      detail: Option<&str>| {
-            let name = agent.unwrap_or_else(|| "cli".to_owned());
-            drop(
-                self.store
-                    .record_agent_audit(&name, action, id, detail, self.clock.as_ref()),
-            );
-        };
         match query {
             SocketQuery::Latest { kind, agent } => {
-                let parsed = ParsedQuery {
-                    kind,
-                    ..Default::default()
-                };
-                let hit = self
-                    .mem_index
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .search(&parsed, Some(&policy), 1, 0);
-                let Some(&id) = hit.ids.first() else {
+                if !policy.allow_read {
+                    return read_denied();
+                }
+                let Some(item) = self.latest_allowed_item(&policy, kind) else {
                     return err_reply("no matching clips".to_owned(), 3);
                 };
-                let Ok(Some(item)) = self.store.get_item(id) else {
-                    return err_reply("no matching clips".to_owned(), 3);
-                };
-                record(
+                self.record_socket_audit(
                     agent,
                     AgentAction::ReadLatest,
-                    Some(id),
+                    Some(item.id),
                     kind.map(ContentKind::as_str),
                 );
                 match self.item_summary(&item, false) {
@@ -1729,6 +1725,9 @@ impl Worker {
                 kind,
                 agent,
             } => {
+                if !policy.allow_read {
+                    return read_denied();
+                }
                 let parsed = ParsedQuery {
                     kind,
                     ..Default::default()
@@ -1738,9 +1737,9 @@ impl Worker {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .search(&parsed, Some(&policy), limit, offset);
-                let items = self.summaries_for_ids(&hit.ids);
+                let items = self.summaries_for_ids(&hit.ids, &policy);
                 let found = format!("{} results", items.len());
-                record(agent, AgentAction::List, None, Some(&found));
+                self.record_socket_audit(agent, AgentAction::List, None, Some(&found));
                 ok_json(serde_json::to_string(&ListResult {
                     count: items.len(),
                     items,
@@ -1752,6 +1751,9 @@ impl Worker {
                 offset,
                 agent,
             } => {
+                if !policy.allow_read {
+                    return read_denied();
+                }
                 let parsed = parse_query_with_offset(
                     &text,
                     self.clock.now_unix_ms(),
@@ -1762,35 +1764,312 @@ impl Worker {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .search(&parsed, Some(&policy), limit, offset);
-                let items = self.summaries_for_ids(&hit.ids);
+                let items = self.summaries_for_ids(&hit.ids, &policy);
                 let found = format!("{} results", items.len());
-                record(agent, AgentAction::Search, None, Some(&found));
+                self.record_socket_audit(agent, AgentAction::Search, None, Some(&found));
                 ok_json(serde_json::to_string(&ListResult {
                     count: items.len(),
                     items,
                 }))
             }
             SocketQuery::Get { id, agent } => {
+                if !policy.allow_read {
+                    return read_denied();
+                }
                 let Ok(Some(item)) = self.store.get_item(id) else {
                     return err_reply(format!("no clip {id}"), 3);
                 };
-                if item.deleted_at_ms.is_some() || !policy_allows_item(&policy, &item) {
+                if item.deleted_at_ms.is_some() {
                     return err_reply(format!("no clip {id}"), 3);
                 }
-                record(agent, AgentAction::Get, Some(id), Some("meta"));
+                if !can_read(&item) {
+                    return err_reply("that clip is hidden from agents".to_owned(), 4);
+                }
+                self.record_socket_audit(agent, AgentAction::Get, Some(id), Some("meta"));
                 match self.item_summary(&item, true) {
                     Ok(summary) => ok_json(serde_json::to_string(&summary)),
                     Err(msg) => err_reply(msg, 1),
                 }
             }
+            SocketQuery::Put {
+                reps,
+                title,
+                save,
+                copy,
+                agent,
+            } => {
+                if !policy.allow_put {
+                    return err_reply("agents may not add clips (Shelf settings)".to_owned(), 4);
+                }
+                if copy && !policy.allow_live_clipboard_write {
+                    return err_reply(
+                        "agents may not write the clipboard (Shelf settings)".to_owned(),
+                        4,
+                    );
+                }
+                let mut raw_reps = Vec::with_capacity(reps.len());
+                for rep in reps {
+                    match rep.into_raw() {
+                        Ok((uti, bytes)) => raw_reps.push(RawRepresentation { uti, bytes }),
+                        Err(err) => return err_reply(format!("bad base64: {err}"), 2),
+                    }
+                }
+                let agent_name = agent.unwrap_or_else(|| "cli".to_owned());
+                let provenance = agent_source_app(&agent_name);
+                let source = IngestSourceApp {
+                    bundle_id: provenance.bundle_id,
+                    name: provenance.name,
+                    accent_argb: provenance.accent_argb,
+                    icon_png: None,
+                };
+                let pasteboard_items = [raw_reps];
+                let outcome = match ingest_clipboard_items(
+                    &mut self.store,
+                    &pasteboard_items,
+                    Some(&source),
+                    &PrivacyPolicy::default(),
+                    &self.device_id,
+                    self.clock.as_ref(),
+                    &IngestOptions {
+                        title_override: title.clone(),
+                        mark_saved: save,
+                        force_local_only: false,
+                        bypass_privacy_policy: true,
+                        defer_thumbnail: true,
+                    },
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(err) => return err_reply(err.to_string(), 1),
+                };
+                let IngestOutcome::Stored {
+                    item, deduplicated, ..
+                } = outcome
+                else {
+                    return err_reply(
+                        "that content is marked private, so it was not stored".to_owned(),
+                        2,
+                    );
+                };
+                self.upsert_mem_index(&item, None);
+                if matches!(
+                    &item.details,
+                    ItemDetails::Image(ImageMeta {
+                        thumb_hash: None,
+                        ..
+                    })
+                ) && let Some(raw_image) = extract_raw_image(&pasteboard_items)
+                {
+                    drop(self.inbox.send(WorkerCommand::MakeThumbnail {
+                        id: item.id,
+                        raw_image,
+                    }));
+                }
+                self.sync_soon();
+                self.out.send(WorkerEvent::StoreMutated);
+                self.record_socket_audit(
+                    Some(agent_name),
+                    AgentAction::Put,
+                    Some(item.id),
+                    Some(if copy { "copy=true" } else { "copy=false" }),
+                );
+                let mut summary = match self.item_summary(&item, false) {
+                    Ok(s) => s,
+                    Err(msg) => return err_reply(msg, 1),
+                };
+                let first_source_app = summary.source_app.replace(source.name).filter(|_| {
+                    summary.source_bundle_id.as_deref() != Some(source.bundle_id.as_str())
+                });
+                summary.source_bundle_id = Some(source.bundle_id);
+                if title.is_some() {
+                    summary.title = title;
+                }
+                let result = PutResult {
+                    item: summary,
+                    deduplicated,
+                    first_source_app,
+                    copied_to_clipboard: false,
+                    copy_error: None,
+                    listener_notified: true,
+                };
+                ok_json(serde_json::to_string(&result))
+            }
+            SocketQuery::Copy {
+                target,
+                plain_only,
+                agent,
+                max_bytes,
+            } => {
+                if !policy.allow_read || !policy.allow_live_clipboard_write {
+                    return err_reply(
+                        "agents may not write the clipboard (Shelf settings)".to_owned(),
+                        4,
+                    );
+                }
+                let item = if is_latest(&target) {
+                    let Some(item) = self.latest_allowed_item(&policy, None) else {
+                        return err_reply("the shelf is empty".to_owned(), 3);
+                    };
+                    item
+                } else {
+                    let trimmed = target.trim();
+                    let Some(digits) = id_digits(trimmed) else {
+                        return err_reply(
+                            format!(
+                                "{trimmed} is not a clip ID; use one from shelf list, at least its first 6 characters, or latest"
+                            ),
+                            2,
+                        );
+                    };
+                    let id = if let Ok(id) = ItemId::from_str(&digits) {
+                        id
+                    } else {
+                        let found = match self.store.ids_starting_with(&digits, 5) {
+                            Ok(ids) => ids,
+                            Err(err) => return err_reply(err.to_string(), 1),
+                        };
+                        match found.as_slice() {
+                            [] => return err_reply(format!("no clip {trimmed}"), 3),
+                            [id] => *id,
+                            several => {
+                                let ids: Vec<String> =
+                                    several.iter().map(ToString::to_string).collect();
+                                return err_reply(
+                                    format!(
+                                        "{trimmed} matches more than one clip: {}",
+                                        ids.join(", ")
+                                    ),
+                                    2,
+                                );
+                            }
+                        }
+                    };
+                    let item = match self.store.get_item(id) {
+                        Ok(Some(item)) => item,
+                        Ok(None) => return err_reply(format!("no clip {id}"), 3),
+                        Err(err) => return err_reply(err.to_string(), 1),
+                    };
+                    if !can_read(&item) {
+                        return err_reply("that clip is hidden from agents".to_owned(), 4);
+                    }
+                    if item.deleted_at_ms.is_some() {
+                        return err_reply(format!("no clip {id}"), 3);
+                    }
+                    item
+                };
+                let raw_items = match for_clipboard(&self.store, &item, plain_only) {
+                    Ok(items) => items,
+                    Err(NotReady::NotHere) => {
+                        return err_reply(
+                            format!(
+                                "that clip's content is not on this device; `shelf sync fetch {}` asks the others for it",
+                                item.id
+                            ),
+                            3,
+                        );
+                    }
+                    Err(NotReady::NoPlainText) => {
+                        return err_reply(format!("clip {} has no plain text", item.id), 3);
+                    }
+                    Err(NotReady::Store(err)) => return err_reply(err.to_string(), 1),
+                };
+                let total_bytes = raw_items
+                    .iter()
+                    .flat_map(|pb_item| pb_item.iter())
+                    .map(|rep| rep.bytes.len())
+                    .fold(0usize, usize::saturating_add);
+                if total_bytes > max_bytes {
+                    return err_reply(
+                        "payload too large for socket".to_owned(),
+                        i32::from(SOCKET_ERR_FALLBACK_TOO_LARGE),
+                    );
+                }
+                let items: Vec<Vec<SocketRep>> = raw_items
+                    .into_iter()
+                    .map(|pb_item| {
+                        pb_item
+                            .into_iter()
+                            .map(|rep| SocketRep::from_raw(rep.uti, &rep.bytes))
+                            .collect()
+                    })
+                    .collect();
+                self.record_socket_audit(
+                    agent,
+                    AgentAction::CopyToClipboard,
+                    Some(item.id),
+                    Some(if plain_only { "plain" } else { "rich" }),
+                );
+                let payload = SocketCopyPayload {
+                    item_id: item.id.to_string(),
+                    plain_only,
+                    items,
+                };
+                ok_json(serde_json::to_string(&payload))
+            }
         }
     }
 
-    fn summaries_for_ids(&self, ids: &[ItemId]) -> Vec<ItemSummary> {
+    fn record_socket_audit(
+        &self,
+        agent: Option<String>,
+        action: AgentAction,
+        id: Option<ItemId>,
+        detail: Option<&str>,
+    ) {
+        let name = agent.unwrap_or_else(|| "cli".to_owned());
+        drop(
+            self.store
+                .record_agent_audit(&name, action, id, detail, self.clock.as_ref()),
+        );
+    }
+
+    fn latest_allowed_item(
+        &self,
+        policy: &AgentPolicy,
+        kind: Option<ContentKind>,
+    ) -> Option<ClipItem> {
+        let parsed = ParsedQuery {
+            kind,
+            ..Default::default()
+        };
+        let mut offset = 0;
+        let batch = 16;
+        loop {
+            let hit = self
+                .mem_index
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .search(&parsed, Some(policy), batch, offset);
+            if hit.ids.is_empty() {
+                return None;
+            }
+            for &id in &hit.ids {
+                if let Ok(Some(item)) = self.store.get_item(id)
+                    && item.deleted_at_ms.is_none()
+                    && policy.can_read_item(
+                        item.is_local_only,
+                        item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
+                    )
+                {
+                    return Some(item);
+                }
+            }
+            if hit.ids.len() < batch {
+                return None;
+            }
+            offset += hit.ids.len();
+        }
+    }
+
+    fn summaries_for_ids(&self, ids: &[ItemId], policy: &AgentPolicy) -> Vec<ItemSummary> {
         ids.iter()
             .filter_map(|&id| {
                 let item = self.store.get_item(id).ok()??;
-                if item.deleted_at_ms.is_some() {
+                if item.deleted_at_ms.is_some()
+                    || !policy.can_read_item(
+                        item.is_local_only,
+                        item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
+                    )
+                {
                     return None;
                 }
                 self.item_summary(&item, false).ok()
@@ -1964,23 +2243,6 @@ fn extract_raw_image(items: &[Vec<RawRepresentation>]) -> Option<Vec<u8>> {
     best.map(|(_, rep)| rep.bytes.clone())
 }
 
-fn policy_allows_item(policy: &AgentPolicy, item: &ClipItem) -> bool {
-    if !policy.allow_read || item.is_local_only {
-        return false;
-    }
-    if let Some(app) = &item.source_app {
-        let lower = app.bundle_id.to_ascii_lowercase();
-        if policy
-            .blocked_bundles
-            .iter()
-            .any(|b| b.to_ascii_lowercase() == lower)
-        {
-            return false;
-        }
-    }
-    true
-}
-
 fn compute_staleness(item: &ClipItem, ctx: Option<&SourceContext>) -> Option<String> {
     let path_str = match &item.details {
         ItemDetails::File(meta) => meta.entries.first().map(|e| e.path.as_str()),
@@ -2095,5 +2357,502 @@ mod tests {
         assert!(shelf_cli::ipc::notify_listener(dir.path(), &event));
         let woken = commands.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(woken, WorkerCommand::FromSocket(_)), "{woken:?}");
+    }
+
+    fn test_worker() -> (
+        tempfile::TempDir,
+        Arc<FakeClock>,
+        Worker,
+        Receiver<WorkerEvent>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_766_586_000_000));
+        let (tx, events) = mpsc::channel();
+        let (inbox, _commands) = mpsc::channel();
+        let out = Outbox {
+            tx,
+            waker: Arc::default(),
+        };
+        let worker = Worker::open(
+            dir.path().into(),
+            DeviceId::new("local:test"),
+            clock.clone(),
+            out,
+            inbox,
+            Net::real(),
+        )
+        .unwrap();
+        (dir, clock, worker, events)
+    }
+
+    #[test]
+    fn socket_put_updates_mem_index_enforces_policy_and_records_audit() {
+        let (_dir, clock, mut worker, events) = test_worker();
+
+        // Small put updates MemIndex immediately and is visible via Latest and Search.
+        let put_reply = worker.handle_socket_query(SocketQuery::Put {
+            reps: vec![SocketRep::from_raw(
+                "public.utf8-plain-text".to_owned(),
+                b"socket fast needle",
+            )],
+            title: Some("first".to_owned()),
+            save: false,
+            copy: false,
+            agent: Some("codex".to_owned()),
+        });
+        let SocketReply::Ok { payload_json } = put_reply else {
+            panic!("expected Ok, got {put_reply:?}");
+        };
+        let first: PutResult = serde_json::from_str(&payload_json).unwrap();
+        assert!(!first.deduplicated);
+        assert!(first.listener_notified);
+        assert!(first.first_source_app.is_none());
+        assert_eq!(first.item.title.as_deref(), Some("first"));
+        assert!(
+            events
+                .try_iter()
+                .any(|e| matches!(e, WorkerEvent::StoreMutated))
+        );
+
+        let latest = worker.handle_socket_query(SocketQuery::Latest {
+            kind: None,
+            agent: Some("reader".to_owned()),
+        });
+        let SocketReply::Ok { payload_json } = latest else {
+            panic!("expected Latest Ok, got {latest:?}");
+        };
+        let latest_item: ItemSummary = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(latest_item.id, first.item.id);
+
+        let search = worker.handle_socket_query(SocketQuery::Search {
+            text: "needle".to_owned(),
+            limit: 10,
+            offset: 0,
+            agent: Some("reader".to_owned()),
+        });
+        let SocketReply::Ok { payload_json } = search else {
+            panic!("expected Search Ok, got {search:?}");
+        };
+        let found: ListResult = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(found.count, 1);
+        assert_eq!(found.items[0].id, first.item.id);
+
+        // Dedup parity: keeps first_source_app and returns new title/source.
+        clock.advance(1_000);
+        let dedup_reply = worker.handle_socket_query(SocketQuery::Put {
+            reps: vec![SocketRep::from_raw(
+                "public.utf8-plain-text".to_owned(),
+                b"socket fast needle",
+            )],
+            title: Some("second".to_owned()),
+            save: true,
+            copy: false,
+            agent: Some("claude-code".to_owned()),
+        });
+        let SocketReply::Ok { payload_json } = dedup_reply else {
+            panic!("expected dedup Ok, got {dedup_reply:?}");
+        };
+        let second: PutResult = serde_json::from_str(&payload_json).unwrap();
+        assert!(second.deduplicated);
+        assert_eq!(second.item.id, first.item.id);
+        assert_eq!(second.item.title.as_deref(), Some("second"));
+        assert_eq!(second.first_source_app.as_deref(), Some("Agent · codex"));
+        assert_eq!(
+            second.item.source_bundle_id.as_deref(),
+            Some("agent.claude-code")
+        );
+
+        // Concealed UTI is rejected with code 2.
+        let concealed = worker.handle_socket_query(SocketQuery::Put {
+            reps: vec![SocketRep::from_raw(
+                "org.nspasteboard.ConcealedType".to_owned(),
+                b"secret",
+            )],
+            title: None,
+            save: false,
+            copy: false,
+            agent: Some("codex".to_owned()),
+        });
+        assert!(matches!(concealed, SocketReply::Err { code: 2, .. }));
+
+        // allow_put = false -> code 4.
+        worker
+            .store
+            .save_agent_policy(&AgentPolicy {
+                allow_put: false,
+                ..AgentPolicy::default()
+            })
+            .unwrap();
+        let denied_put = worker.handle_socket_query(SocketQuery::Put {
+            reps: vec![SocketRep::from_raw(
+                "public.utf8-plain-text".to_owned(),
+                b"blocked",
+            )],
+            title: None,
+            save: false,
+            copy: false,
+            agent: Some("codex".to_owned()),
+        });
+        assert!(matches!(denied_put, SocketReply::Err { code: 4, .. }));
+
+        // allow_read = false && allow_put = true still permits Put (but denies Latest).
+        worker
+            .store
+            .save_agent_policy(&AgentPolicy {
+                allow_read: false,
+                allow_put: true,
+                allow_live_clipboard_write: false,
+                ..AgentPolicy::default()
+            })
+            .unwrap();
+        let write_only = worker.handle_socket_query(SocketQuery::Put {
+            reps: vec![SocketRep::from_raw(
+                "public.utf8-plain-text".to_owned(),
+                b"write only allowed",
+            )],
+            title: None,
+            save: false,
+            copy: false,
+            agent: Some("writer".to_owned()),
+        });
+        assert!(matches!(write_only, SocketReply::Ok { .. }));
+        let copy_denied = worker.handle_socket_query(SocketQuery::Put {
+            reps: vec![SocketRep::from_raw(
+                "public.utf8-plain-text".to_owned(),
+                b"copy denied",
+            )],
+            title: None,
+            save: false,
+            copy: true,
+            agent: Some("writer".to_owned()),
+        });
+        assert!(matches!(copy_denied, SocketReply::Err { code: 4, .. }));
+        let read_denied = worker.handle_socket_query(SocketQuery::Latest {
+            kind: None,
+            agent: Some("writer".to_owned()),
+        });
+        assert!(matches!(read_denied, SocketReply::Err { code: 4, .. }));
+
+        let audits = worker.store.recent_agent_audit(20).unwrap();
+        assert!(
+            audits
+                .iter()
+                .any(|a| a.action == "put" && a.agent_name == "writer")
+        );
+    }
+
+    #[test]
+    fn socket_copy_resolves_enforces_privacy_and_handles_too_large() {
+        let (_dir, clock, mut worker, events) = test_worker();
+
+        // Two items sharing the same millisecond prefix -> ambiguous prefix check.
+        let one = match ingest_clipboard_items(
+            &mut worker.store,
+            &[vec![RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"alpha item".to_vec(),
+            }]],
+            None,
+            &PrivacyPolicy::default(),
+            &worker.device_id,
+            clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => *item,
+            other => panic!("{other:?}"),
+        };
+        let two = match ingest_clipboard_items(
+            &mut worker.store,
+            &[vec![RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"beta item".to_vec(),
+            }]],
+            None,
+            &PrivacyPolicy::default(),
+            &worker.device_id,
+            clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => *item,
+            other => panic!("{other:?}"),
+        };
+        worker.upsert_mem_index(&one, None);
+        worker.upsert_mem_index(&two, None);
+
+        // Local-only item -> code 4.
+        clock.advance(1_000);
+        let local_only = match ingest_clipboard_items(
+            &mut worker.store,
+            &[vec![RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"local secret".to_vec(),
+            }]],
+            None,
+            &PrivacyPolicy::default(),
+            &worker.device_id,
+            clock.as_ref(),
+            &IngestOptions {
+                force_local_only: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => *item,
+            other => panic!("{other:?}"),
+        };
+
+        // Blocked-bundle item -> code 4.
+        let bank_source = IngestSourceApp {
+            bundle_id: "com.bank.App".to_owned(),
+            name: "Bank".to_owned(),
+            accent_argb: None,
+            icon_png: None,
+        };
+        let blocked = match ingest_clipboard_items(
+            &mut worker.store,
+            &[vec![RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"bank code".to_vec(),
+            }]],
+            Some(&bank_source),
+            &PrivacyPolicy::default(),
+            &worker.device_id,
+            clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => *item,
+            other => panic!("{other:?}"),
+        };
+        let mut policy = AgentPolicy::default();
+        policy.blocked_bundles.insert("com.bank.app".to_owned());
+        worker.store.save_agent_policy(&policy).unwrap();
+
+        // Ambiguous prefix -> code 2.
+        let shared_prefix = one.id.to_string().replace('-', "")[..12].to_owned();
+        let ambig = worker.handle_socket_query(SocketQuery::Copy {
+            target: shared_prefix,
+            plain_only: false,
+            agent: Some("copier".to_owned()),
+            max_bytes: 1024,
+        });
+        assert!(matches!(ambig, SocketReply::Err { code: 2, .. }));
+
+        // Missing -> code 3.
+        let missing = worker.handle_socket_query(SocketQuery::Copy {
+            target: "ffffffffffff".to_owned(),
+            plain_only: false,
+            agent: Some("copier".to_owned()),
+            max_bytes: 1024,
+        });
+        assert!(matches!(missing, SocketReply::Err { code: 3, .. }));
+
+        // Local-only and blocked bundles -> code 4.
+        for private_id in [local_only.id, blocked.id] {
+            let denied = worker.handle_socket_query(SocketQuery::Copy {
+                target: private_id.to_string(),
+                plain_only: false,
+                agent: Some("copier".to_owned()),
+                max_bytes: 1024,
+            });
+            assert!(matches!(denied, SocketReply::Err { code: 4, .. }));
+        }
+
+        // Too large -> SOCKET_ERR_FALLBACK_TOO_LARGE with zero audit rows written.
+        let too_large = worker.handle_socket_query(SocketQuery::Copy {
+            target: one.id.to_string(),
+            plain_only: false,
+            agent: Some("copier".to_owned()),
+            max_bytes: 3,
+        });
+        assert!(matches!(
+            too_large,
+            SocketReply::Err { code, .. } if code == i32::from(SOCKET_ERR_FALLBACK_TOO_LARGE)
+        ));
+        assert!(worker.store.recent_agent_audit(10).unwrap().is_empty());
+
+        // Valid full UUID copy succeeds and records audit.
+        let ok = worker.handle_socket_query(SocketQuery::Copy {
+            target: one.id.to_string(),
+            plain_only: true,
+            agent: Some("copier".to_owned()),
+            max_bytes: 1024,
+        });
+        let SocketReply::Ok { payload_json } = ok else {
+            panic!("expected Copy Ok, got {ok:?}");
+        };
+        let payload: SocketCopyPayload = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(payload.item_id, one.id.to_string());
+        assert!(payload.plain_only);
+        assert_eq!(
+            payload.items[0][0].clone().into_raw().unwrap().1,
+            b"alpha item"
+        );
+        let audits = worker.store.recent_agent_audit(10).unwrap();
+        assert_eq!(audits.len(), 1);
+        assert_eq!(audits[0].action, "copy_to_clipboard");
+        assert_eq!(audits[0].detail.as_deref(), Some("plain"));
+
+        // allow_live_clipboard_write = false -> code 4.
+        policy.allow_live_clipboard_write = false;
+        worker.store.save_agent_policy(&policy).unwrap();
+        let no_write = worker.handle_socket_query(SocketQuery::Copy {
+            target: "latest".to_owned(),
+            plain_only: false,
+            agent: Some("copier".to_owned()),
+            max_bytes: 1024,
+        });
+        assert!(matches!(no_write, SocketReply::Err { code: 4, .. }));
+
+        // ClipboardCopied socket event must not emit StoreMutated.
+        while events.try_recv().is_ok() {}
+        worker.on_socket_event(ShelfNotifyEvent::ClipboardCopied { item_id: one.id });
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn socket_latest_skips_deleted_and_blocked_items() {
+        let (_dir, clock, mut worker, _events) = test_worker();
+        let insert = |worker: &mut Worker, clock: &FakeClock, text: &str, bundle: &str| {
+            clock.advance(1_000);
+            let source = IngestSourceApp {
+                bundle_id: bundle.to_owned(),
+                name: bundle.to_owned(),
+                accent_argb: None,
+                icon_png: None,
+            };
+            let item = match ingest_clipboard_items(
+                &mut worker.store,
+                &[vec![RawRepresentation {
+                    uti: "public.utf8-plain-text".to_owned(),
+                    bytes: text.as_bytes().to_vec(),
+                }]],
+                Some(&source),
+                &PrivacyPolicy::default(),
+                &worker.device_id,
+                clock,
+                &IngestOptions::default(),
+            )
+            .unwrap()
+            {
+                IngestOutcome::Stored { item, .. } => *item,
+                other => panic!("{other:?}"),
+            };
+            worker.upsert_mem_index(&item, None);
+            item
+        };
+
+        let allowed = insert(&mut worker, &clock, "allowed oldest", "dev.zed.Zed");
+        let deleted = insert(&mut worker, &clock, "deleted middle", "dev.zed.Zed");
+        let _blocked = insert(&mut worker, &clock, "blocked newest", "com.bank.App");
+
+        // Leave stale entries in MemIndex to verify handle_socket_query skips them cleanly.
+        worker.store.hide_item(deleted.id, clock.as_ref()).unwrap();
+        let mut policy = AgentPolicy::default();
+        policy.blocked_bundles.insert("com.bank.app".to_owned());
+        worker.store.save_agent_policy(&policy).unwrap();
+
+        let latest = worker.handle_socket_query(SocketQuery::Latest {
+            kind: None,
+            agent: Some("reader".to_owned()),
+        });
+        let SocketReply::Ok { payload_json } = latest else {
+            panic!("expected Latest Ok, got {latest:?}");
+        };
+        let item: ItemSummary = serde_json::from_str(&payload_json).unwrap();
+        assert_eq!(item.id, allowed.id.to_string());
+    }
+
+    #[test]
+    fn socket_warm_put_and_copy_latency_under_5ms() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_766_586_000_000));
+        let mut worker = ShelfWorker::spawn(
+            dir.path().into(),
+            DeviceId::new("local:test"),
+            clock,
+            Net::real(),
+        )
+        .unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        worker.send(WorkerCommand::SayWhenDone(done_tx));
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        let mut put_samples = Vec::new();
+        let mut copy_samples = Vec::new();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(time): latency test measures real socket round-trip time"
+        )]
+        let now = std::time::Instant::now;
+        for i in 0..25 {
+            let text = format!("warm latency sample {i}");
+            let t0 = now();
+            let put_res = shelf_cli::ipc::query_listener_with_timeout(
+                dir.path(),
+                &SocketQuery::Put {
+                    reps: vec![SocketRep::from_raw(
+                        "public.utf8-plain-text".to_owned(),
+                        text.as_bytes(),
+                    )],
+                    title: None,
+                    save: false,
+                    copy: false,
+                    agent: Some("bench".to_owned()),
+                },
+                shelf_cli::ipc::MUTATE_WAIT,
+            );
+            put_samples.push(t0.elapsed());
+            let shelf_cli::ipc::SocketCallOutcome::Reply(SocketReply::Ok { payload_json }) =
+                put_res
+            else {
+                panic!("expected Put Ok, got {put_res:?}");
+            };
+            let put: PutResult = serde_json::from_str(&payload_json).unwrap();
+
+            let t1 = now();
+            let copy_res = shelf_cli::ipc::query_listener_with_timeout(
+                dir.path(),
+                &SocketQuery::Copy {
+                    target: put.item.id,
+                    plain_only: false,
+                    agent: Some("bench".to_owned()),
+                    max_bytes: shelf_cli::ipc::MAX_SOCKET_COPY_RAW_BYTES,
+                },
+                shelf_cli::ipc::MUTATE_WAIT,
+            );
+            copy_samples.push(t1.elapsed());
+            assert!(matches!(
+                copy_res,
+                shelf_cli::ipc::SocketCallOutcome::Reply(SocketReply::Ok { .. })
+            ));
+        }
+
+        put_samples.sort();
+        copy_samples.sort();
+        let put_med = put_samples[put_samples.len() / 2];
+        let copy_med = copy_samples[copy_samples.len() / 2];
+        eprintln!(
+            "socket warm median: put={:.2}ms copy={:.2}ms",
+            put_med.as_secs_f64() * 1000.0,
+            copy_med.as_secs_f64() * 1000.0
+        );
+        // Generous ceiling for loaded CI runners while catching any accidental rebuild/fsync stall.
+        assert!(
+            put_med < Duration::from_millis(25),
+            "put median {put_med:?}"
+        );
+        assert!(
+            copy_med < Duration::from_millis(25),
+            "copy median {copy_med:?}"
+        );
+        worker.shutdown();
     }
 }

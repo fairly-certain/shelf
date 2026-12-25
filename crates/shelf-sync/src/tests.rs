@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 
 use crate::budget::Limits;
 use crate::endpoint::{EndpointOptions, bind_sovereign_endpoint};
-use crate::engine::{apply_received_batch, collect_outgoing_batch};
+use crate::engine::{apply_received_batch, collect_outgoing_batch, decode_ops_json};
 use crate::wire::{
     EAGER_TEXT_MAX_BYTES, FETCH_CHUNK_BYTES, FetchAnswer, FetchRequest, InlineBlob,
     MAX_FRAME_BYTES, SyncFrame, read_frame, write_frame,
@@ -547,6 +547,7 @@ async fn cancelling_stops_the_sender_and_keeps_the_bytes() {
     write_file(&path, &noise(160 * MIB, 3));
     let id = mac.copy_file(&path);
     linux.sync().await;
+    let baseline_conns = mac.node.inbound_connections();
 
     let (watch, _, at) = watcher(0.2);
     tokio::select! {
@@ -554,7 +555,7 @@ async fn cancelling_stops_the_sender_and_keeps_the_bytes() {
         () = at.notified() => {}
     }
     let cancelled = tokio::time::Instant::now();
-    while mac.node.inbound_connections() > 0 {
+    while mac.node.inbound_connections() > baseline_conns {
         assert!(
             cancelled.elapsed() < Duration::from_secs(1),
             "still sending"
@@ -803,7 +804,7 @@ fn a_preview_is_sent_only_with_a_clip_that_has_it() {
     assert!(item.details.thumb_hash().is_some());
     let sent = |store: &ShelfStore| {
         let batch = collect_outgoing_batch(store, 0, None, 10).unwrap();
-        (batch.ops.len(), batch.inline_thumbs.len())
+        (batch.ops_json.len(), batch.inline_thumbs.len())
     };
     assert_eq!(sent(&lost), (1, 1));
     // The same clip on a store that lost its files.
@@ -846,21 +847,22 @@ fn a_picture_that_is_not_one_is_left_out_and_its_clip_still_comes() {
     .unwrap();
 
     let mut batch = collect_outgoing_batch(&mac, 0, None, 10).unwrap();
+    let mut ops = decode_ops_json(&batch.ops_json).unwrap();
     let junk = noise(MIB, 1);
     let hash = hash_bytes(&junk);
-    if let SyncOpKind::InsertItem { item } = &mut batch.ops[0].1.kind {
+    if let SyncOpKind::InsertItem { item } = &mut ops[0].1.kind {
         item.source_app.as_mut().unwrap().icon_hash = Some(hash);
     }
     batch.inline_thumbs = vec![InlineBlob { hash, bytes: junk }];
     apply_received_batch(
         &mut linux,
-        &batch.ops,
+        &ops,
         &batch.inline_blobs,
         &batch.inline_thumbs,
         &SystemClock,
     )
     .unwrap();
-    let item = linux.get_item(batch.ops[0].1.item_id).unwrap().unwrap();
+    let item = linux.get_item(ops[0].1.item_id).unwrap().unwrap();
     assert_eq!(linux.item_presence(&item), ItemPresence::Here);
     assert_eq!(item.source_app.unwrap().icon_hash, None);
     assert_eq!(linux.blobs().get_thumb(hash).unwrap(), None);
@@ -1114,4 +1116,162 @@ async fn a_peer_on_another_version_is_told_so_at_once() {
         panic!("expected an explanation, got {reply:?}");
     };
     assert!(message.contains("Update Shelf on both machines"));
+}
+
+#[tokio::test]
+async fn warm_connection_reuses_single_quic_session_and_syncs_inline_text_fast() {
+    let (mac, linux) = paired().await;
+    let first = linux.copy_text("warm up clip");
+    let reports = linux.node.sync_now(None).await.unwrap();
+    assert_eq!(reports[0].pushed_ops, 1);
+    assert_eq!(mac.item(first).preview_text, "warm up clip");
+
+    let conn_id = linux
+        .node
+        .pooled_conn_stable_id(mac.node.endpoint_id())
+        .expect("pool should retain the warm connection");
+
+    // Multiple small bidirectional syncs reuse the exact same QUIC connection with zero extra
+    // handshakes and deliver inline text without a separate fetch.
+    let mut from_linux = Vec::new();
+    let mut from_mac = Vec::new();
+    for i in 0..5 {
+        let l_id = linux.copy_text(&format!("linux inline clip {i}"));
+        let m_id = mac.copy_text(&format!("mac inline clip {i}"));
+        let reports = linux.node.sync_now(None).await.unwrap();
+        assert_eq!(reports[0].pushed_ops, 1);
+        assert_eq!(reports[0].pulled_applied, 1);
+        assert_eq!(reports[0].inline_blobs_received, 1);
+        assert_eq!(
+            linux.node.pooled_conn_stable_id(mac.node.endpoint_id()),
+            Some(conn_id),
+            "sync {i} should reuse the warm QUIC connection"
+        );
+        from_linux.push(l_id);
+        from_mac.push(m_id);
+    }
+
+    for id in from_linux {
+        assert_eq!(mac.store().item_presence(&mac.item(id)), ItemPresence::Here);
+    }
+    for id in from_mac {
+        assert_eq!(
+            linux.store().item_presence(&linux.item(id)),
+            ItemPresence::Here
+        );
+    }
+}
+
+#[tokio::test]
+async fn warm_connection_recovers_after_peer_restart() {
+    let (mac, linux) = paired().await;
+    let first = linux.copy_text("before restart");
+    linux.sync().await;
+    assert_eq!(mac.item(first).preview_text, "before restart");
+
+    let old_conn_id = linux
+        .node
+        .pooled_conn_stable_id(mac.node.endpoint_id())
+        .expect("pool should cache the initial connection");
+
+    // Restart mac on the same data directory (binds a new ephemeral loopback port).
+    let Machine { dir, device, node } = mac;
+    node.shutdown().await;
+    let node = Machine::node(dir.path(), &device, "mac").await;
+    let mac = Machine { dir, device, node };
+    linux.request(&mac);
+
+    let from_linux = linux.copy_text("after restart from linux");
+    let from_mac = mac.copy_text("after restart from mac");
+    let reports = linux.node.sync_now(None).await.unwrap();
+    assert_eq!(reports[0].pushed_ops, 1);
+    assert_eq!(reports[0].pulled_applied, 1);
+    assert_eq!(
+        mac.item(from_linux).preview_text,
+        "after restart from linux"
+    );
+    assert_eq!(linux.item(from_mac).preview_text, "after restart from mac");
+
+    let new_conn_id = linux
+        .node
+        .pooled_conn_stable_id(mac.node.endpoint_id())
+        .expect("pool should cache the replacement connection");
+    assert_ne!(new_conn_id, old_conn_id);
+}
+
+#[tokio::test]
+async fn revoking_peer_rejects_warm_pooled_connection() {
+    let (mac, linux) = paired().await;
+    linux.copy_text("initial allowed clip");
+    linux.sync().await;
+    assert!(
+        linux
+            .node
+            .pooled_conn_stable_id(mac.node.endpoint_id())
+            .is_some()
+    );
+
+    mac.store()
+        .revoke_sync_peer(&linux.id(), "cli", &SystemClock)
+        .unwrap();
+
+    linux.copy_text("should be rejected");
+    let err = linux.node.sync_now(None).await.unwrap_err();
+    assert!(matches!(err, SyncError::NotApproved { .. }), "{err:?}");
+    assert_eq!(
+        linux.node.pooled_conn_stable_id(mac.node.endpoint_id()),
+        None,
+        "revoked warm connection must be evicted"
+    );
+}
+
+#[tokio::test]
+async fn progressive_thumbnail_first_sync_for_large_image() {
+    let (mac, linux) = paired().await;
+    let (width, height) = (1024, 768);
+    let pixels = noise((width * height * 3) as usize, 42);
+    let mut tiff = Cursor::new(Vec::new());
+    image::RgbImage::from_raw(width, height, pixels)
+        .unwrap()
+        .write_to(&mut tiff, image::ImageFormat::Tiff)
+        .unwrap();
+    let tiff = tiff.into_inner();
+    assert!(tiff.len() as u64 > EAGER_MAX_BYTES);
+
+    let id = mac.capture(&[("public.tiff", &tiff)], None);
+    let reports = linux.node.sync_now(None).await.unwrap();
+    assert_eq!(reports[0].pulled_applied, 1);
+    assert!(
+        reports[0].inline_thumbs_received >= 1,
+        "expected compact thumbnail inline in first pass: {reports:?}"
+    );
+    assert_eq!(
+        reports[0].inline_blobs_received, 0,
+        "full >1 MiB image blob must remain lazy-fetched: {reports:?}"
+    );
+
+    let item = linux.item(id);
+    assert_eq!(
+        linux.store().item_presence(&item),
+        ItemPresence::Remote {
+            missing_bytes: tiff.len() as u64
+        }
+    );
+    let ItemDetails::Image(meta) = &item.details else {
+        panic!("not an image");
+    };
+    let thumb_hash = meta.thumb_hash.expect("image should carry a thumb_hash");
+    assert!(
+        linux
+            .store()
+            .blobs()
+            .get_thumb(thumb_hash)
+            .unwrap()
+            .is_some()
+    );
+
+    assert_eq!(linux.fetch(id).await, FetchState::Done);
+    assert_eq!(linux.store().item_presence(&item), ItemPresence::Here);
+    let hash = item.representations[0].blob_hash;
+    assert!(linux.store().content(id, hash).unwrap().unwrap() == tiff);
 }

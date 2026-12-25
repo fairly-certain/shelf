@@ -2,13 +2,13 @@
 //! version negotiation, single-transaction HLC batch reconciliation, bounded eager content, and
 //! non-blocking SQLite I/O. Content that does not fit in a batch moves through [`crate::fetch`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use iroh::Endpoint;
 use iroh::endpoint::{Connection, ConnectionError, RecvStream, SendStream, VarInt};
+use iroh::{Endpoint, EndpointId};
 use serde::{Deserialize, Serialize};
 use shelf_core::{Clock, SystemClock};
 use shelf_protocol::{DeviceId, FetchState, ItemId, RepresentationMeta, SyncOp, SyncOpKind};
@@ -31,6 +31,9 @@ use crate::wire::{
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long either side waits for the other's next frame or bytes.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum encoded `PushOps` size eligible to be pipelined immediately after `PullOps` on the
+/// same bidi stream (well below QUIC's ~1.2 MiB initial stream receive window).
+const PIPELINE_MAX_BYTES: u64 = 64 * 1024;
 
 /// Optional callback invoked when remote sync ops mutate local SQLite state (e.g. ping `shelf.sock`).
 pub type MutationCallback = Arc<dyn Fn() + Send + Sync>;
@@ -117,25 +120,178 @@ async fn require_authorized(ctx: &SyncContext, remote_id: &str) -> Result<(), Sy
     .await
 }
 
+struct PooledConn {
+    conn: Connection,
+    device_id: DeviceId,
+}
+
+/// Pool of warm, `Hello`-negotiated QUIC connections keyed by remote [`EndpointId`].
+///
+/// Used exclusively for metadata and inline sync passes. Large blob and file fetches in
+/// [`crate::fetch`] always open dedicated unpooled connections so cancellation stops the sender.
+#[derive(Clone, Default)]
+pub(crate) struct SessionPool {
+    inner: Arc<Mutex<HashMap<EndpointId, PooledConn>>>,
+}
+
+impl std::fmt::Debug for SessionPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let len = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        f.debug_struct("SessionPool")
+            .field("cached_peers", &len)
+            .finish()
+    }
+}
+
+impl SessionPool {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, endpoint_id: EndpointId) -> Option<(Connection, DeviceId)> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get(&endpoint_id)?;
+        if entry.conn.close_reason().is_some() {
+            guard.remove(&endpoint_id);
+            return None;
+        }
+        Some((entry.conn.clone(), entry.device_id.clone()))
+    }
+
+    fn insert(&self, endpoint_id: EndpointId, conn: Connection, device_id: DeviceId) {
+        let new_id = conn.stable_id();
+        let replaced = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(endpoint_id, PooledConn { conn, device_id });
+        if let Some(old) = replaced
+            && old.conn.stable_id() != new_id
+        {
+            old.conn.close(VarInt::from_u32(0), b"replaced");
+        }
+    }
+
+    fn evict_if_match(&self, endpoint_id: EndpointId, stable_id: usize) {
+        let removed = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard
+                .get(&endpoint_id)
+                .is_some_and(|entry| entry.conn.stable_id() == stable_id)
+            {
+                guard.remove(&endpoint_id)
+            } else {
+                None
+            }
+        };
+        if let Some(old) = removed {
+            old.conn.close(VarInt::from_u32(0), b"evicted");
+        }
+    }
+
+    fn evict(&self, endpoint_id: EndpointId) {
+        let removed = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&endpoint_id);
+        if let Some(old) = removed {
+            old.conn.close(VarInt::from_u32(0), b"evicted");
+        }
+    }
+
+    pub(crate) fn close_all(&self) {
+        let drained: Vec<PooledConn> = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain()
+            .map(|(_, entry)| entry)
+            .collect();
+        for entry in drained {
+            entry.conn.close(VarInt::from_u32(0), b"shutdown");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stable_id(&self, endpoint_id: EndpointId) -> Option<usize> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&endpoint_id)
+            .map(|entry| entry.conn.stable_id())
+    }
+}
+
+pub(crate) struct SyncOutcome {
+    pub(crate) report: PeerSyncReport,
+    pub(crate) moved_bytes: u64,
+}
+
+enum ExchangeError {
+    /// Transport/stream error on an existing connection (safe to evict & retry once if warm).
+    Transport(SyncError),
+    /// Explicit peer rejection (`Error` frame, unauthorized, version mismatch) or local error.
+    Fatal(SyncError),
+}
+
+impl ExchangeError {
+    fn into_sync_error(self) -> SyncError {
+        match self {
+            Self::Transport(err) | Self::Fatal(err) => err,
+        }
+    }
+}
+
 /// Handles one incoming authenticated Iroh QUIC connection from a remote peer.
 pub async fn handle_incoming_connection(
     conn: Connection,
     ctx: SyncContext,
 ) -> Result<(), SyncError> {
+    handle_incoming_connection_tracked(conn, ctx)
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn handle_incoming_connection_tracked(
+    conn: Connection,
+    ctx: SyncContext,
+) -> Result<u64, SyncError> {
     let remote_id = conn.remote_id().to_string();
     if let Err(err) = require_authorized(&ctx, &remote_id).await {
         conn.close(APP_ERR_UNAUTHORIZED, b"unauthorized peer");
         return Err(err);
     }
 
-    let mut pushed_bytes = 0;
+    // Negotiated once on the connection's first bidi stream; warm streams skip `Hello`.
+    let mut negotiated_device: Option<DeviceId> = None;
+    let mut total_moved_bytes: u64 = 0;
     while let Ok((mut send, mut recv)) = conn.accept_bi().await {
         if recv.is_0rtt() {
             conn.close(APP_ERR_ZERO_RTT_REJECTED, b"0-rtt rejected");
             return Err(SyncError::Wire("rejected 0-rtt stream".into()));
         }
         // Checked again for every frame, so revoking a peer ends sessions that are already open.
-        match handle_bidi_stream(&remote_id, &mut send, &mut recv, &ctx, &mut pushed_bytes).await {
+        match handle_bidi_stream(
+            &remote_id,
+            &mut send,
+            &mut recv,
+            &ctx,
+            &mut negotiated_device,
+            &mut total_moved_bytes,
+        )
+        .await
+        {
             Ok(()) => {
                 drop(send.finish());
             }
@@ -154,7 +310,7 @@ pub async fn handle_incoming_connection(
             }
         }
     }
-    Ok(())
+    Ok(total_moved_bytes)
 }
 
 async fn handle_bidi_stream(
@@ -162,9 +318,11 @@ async fn handle_bidi_stream(
     send: &mut SendStream,
     recv: &mut RecvStream,
     ctx: &SyncContext,
-    pushed_bytes: &mut u64,
+    negotiated_device: &mut Option<DeviceId>,
+    total_moved_bytes: &mut u64,
 ) -> Result<(), SyncError> {
-    let mut negotiated_device: Option<DeviceId> = None;
+    // Track pushed bytes per bidi stream so warm connections never trip the pass cap over time.
+    let mut pushed_bytes: u64 = 0;
 
     while let Some(frame) = tokio::time::timeout(RPC_TIMEOUT, read_frame(recv, MAX_FRAME_BYTES))
         .await
@@ -183,7 +341,7 @@ async fn handle_bidi_stream(
                          {protocol_version}. Update Shelf on both machines"
                     )));
                 }
-                negotiated_device = Some(device_id);
+                *negotiated_device = Some(device_id);
                 let latest_seq = ctx.with_store(|store| Ok(store.latest_sync_seq()?)).await?;
                 write_frame(
                     send,
@@ -198,7 +356,7 @@ async fn handle_bidi_stream(
             SyncFrame::PullOps {
                 after_seq, max_ops, ..
             } => {
-                let Some(ref peer_dev) = negotiated_device else {
+                let Some(ref peer_dev) = *negotiated_device else {
                     return Err(SyncError::Wire("Hello required before PullOps".into()));
                 };
                 let cap = max_ops.clamp(1, MAX_OPS_PER_BATCH) as usize;
@@ -206,7 +364,7 @@ async fn handle_bidi_stream(
                 // to local device_id so devices never accidentally suppress their own ops).
                 let exclude = (peer_dev != &ctx.device_id).then(|| peer_dev.as_str().to_owned());
                 let OutgoingBatch {
-                    ops,
+                    ops_json,
                     inline_blobs,
                     inline_thumbs,
                     has_more,
@@ -216,10 +374,11 @@ async fn handle_bidi_stream(
                         collect_outgoing_batch(store, after_seq, exclude.as_deref(), cap)
                     })
                     .await?;
+                *total_moved_bytes += payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
                 write_frame(
                     send,
                     &SyncFrame::OpsBatch {
-                        ops_json: encode_ops_json(&ops)?,
+                        ops_json,
                         inline_blobs,
                         inline_thumbs,
                         has_more,
@@ -243,8 +402,10 @@ async fn handle_bidi_stream(
                         MAX_OPS_PER_BATCH
                     )));
                 }
-                *pushed_bytes += payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
-                if *pushed_bytes > ctx.limits.pass_bytes {
+                let batch_bytes = payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
+                pushed_bytes += batch_bytes;
+                *total_moved_bytes += batch_bytes;
+                if pushed_bytes > ctx.limits.pass_bytes {
                     return Err(SyncError::Wire(format!(
                         "more than {} MiB pushed over one connection",
                         ctx.limits.pass_bytes / (1024 * 1024)
@@ -294,26 +455,99 @@ async fn handle_bidi_stream(
 }
 
 /// Runs a complete bidirectional sync pass (Hello -> Pull missed ops -> Push new local ops) with
-/// one paired peer.
+/// one paired peer on a dedicated connection.
 pub async fn sync_with_peer(
     endpoint: &Endpoint,
     peer: &SyncPeerRecord,
     ctx: &SyncContext,
 ) -> Result<PeerSyncReport, SyncError> {
-    // 1. Handshake
     let mut session = Session::open(endpoint, peer, &ctx.device_id).await?;
     let result = exchange_ops(&mut session, peer, ctx).await;
     if result.is_ok() {
         drop(session.send.finish());
     }
-    result.map_err(|err| session.explain(err))
+    result
+        .map(|outcome| outcome.report)
+        .map_err(|err| session.explain(err.into_sync_error()))
+}
+
+/// Runs a bidirectional sync pass reusing a warm pooled QUIC connection when available, evicting
+/// and retrying once on a fresh connection after transport/stream errors.
+pub(crate) async fn sync_with_peer_pooled(
+    endpoint: &Endpoint,
+    peer: &SyncPeerRecord,
+    ctx: &SyncContext,
+    pool: &SessionPool,
+) -> Result<SyncOutcome, SyncError> {
+    let peer_endpoint_id: EndpointId = peer
+        .endpoint_id
+        .parse()
+        .map_err(|e| SyncError::InvalidTicket(format!("invalid peer endpoint_id: {e}")))?;
+    if !peer.is_active() {
+        pool.evict(peer_endpoint_id);
+        return Err(SyncError::UnauthorizedPeer {
+            peer_id: peer.endpoint_id.clone(),
+        });
+    }
+
+    if let Some((conn, device_id)) = pool.get(peer_endpoint_id) {
+        let stable_id = conn.stable_id();
+        match Session::from_pooled(conn, device_id, peer.name.clone()).await {
+            Ok(mut session) => match exchange_ops(&mut session, peer, ctx).await {
+                Ok(outcome) => {
+                    drop(session.send.finish());
+                    return Ok(outcome);
+                }
+                Err(ExchangeError::Fatal(err)) => {
+                    pool.evict_if_match(peer_endpoint_id, stable_id);
+                    return Err(session.explain(err));
+                }
+                Err(ExchangeError::Transport(_)) => {
+                    pool.evict_if_match(peer_endpoint_id, stable_id);
+                }
+            },
+            Err(ExchangeError::Fatal(err)) => {
+                pool.evict_if_match(peer_endpoint_id, stable_id);
+                return Err(err);
+            }
+            Err(ExchangeError::Transport(_)) => {
+                pool.evict_if_match(peer_endpoint_id, stable_id);
+            }
+        }
+    }
+
+    let mut session = Session::open(endpoint, peer, &ctx.device_id).await?;
+    match exchange_ops(&mut session, peer, ctx).await {
+        Ok(outcome) => {
+            drop(session.send.finish());
+            let conn = session.keep_alive();
+            pool.insert(peer_endpoint_id, conn, session.device_id.clone());
+            Ok(outcome)
+        }
+        Err(err) => Err(session.explain(err.into_sync_error())),
+    }
+}
+
+async fn flush_peer_cursors(
+    ctx: &SyncContext,
+    peer_id: &str,
+    pulled: Option<i64>,
+    pushed: Option<i64>,
+) -> Result<(), ExchangeError> {
+    let peer_id_owned = peer_id.to_owned();
+    ctx.with_store(move |store| {
+        store.update_peer_cursors(&peer_id_owned, pulled, pushed, SystemClock.now_unix_ms())?;
+        Ok(())
+    })
+    .await
+    .map_err(ExchangeError::Fatal)
 }
 
 async fn exchange_ops(
     session: &mut Session,
     peer: &SyncPeerRecord,
     ctx: &SyncContext,
-) -> Result<PeerSyncReport, SyncError> {
+) -> Result<SyncOutcome, ExchangeError> {
     let remote_device_id = session.device_id.clone();
     let mut report = PeerSyncReport {
         endpoint_id: peer.endpoint_id.clone(),
@@ -325,10 +559,14 @@ async fn exchange_ops(
         inline_thumbs_received: 0,
         note: None,
     };
+    let mut moved_bytes: u64 = 0;
 
-    // 2. Pull missed remote ops since `last_pulled_seq`
     let distinct_device_ids = remote_device_id != ctx.device_id;
     let mut pulled_cursor = peer.last_pulled_seq;
+    let mut pushed_cursor = peer.last_pushed_seq;
+    let mut pending_pulled: Option<i64> = None;
+    let mut pending_pushed: Option<i64> = None;
+    let mut pushed_bytes: u64 = 0;
     let mut budget = Budget::new(ctx.limits);
     let in_parts = || {
         let mib = ctx.limits.pass_bytes / (1024 * 1024);
@@ -337,7 +575,39 @@ async fn exchange_ops(
             "{name} has more than {mib} MiB waiting, so it is coming in parts"
         ))
     };
+
+    // Collect the first outgoing batch before touching the wire (1 spawn_blocking call).
+    let first_exclude = distinct_device_ids.then(|| remote_device_id.as_str().to_owned());
+    let first_out = ctx
+        .with_store(move |store| {
+            collect_outgoing_batch(
+                store,
+                pushed_cursor,
+                first_exclude.as_deref(),
+                MAX_OPS_PER_BATCH as usize,
+            )
+        })
+        .await
+        .map_err(ExchangeError::Fatal)?;
+    let first_out_bytes = payload_bytes(
+        &first_out.ops_json,
+        &first_out.inline_blobs,
+        &first_out.inline_thumbs,
+    );
+    let pipelining = !first_out.ops_json.is_empty()
+        && first_out_bytes <= PIPELINE_MAX_BYTES
+        && first_out_bytes <= ctx.limits.pass_bytes;
+
+    let (mut preloaded_push, mut pipelined_turn, mut pipelined_has_more) = if pipelining {
+        let has_more = first_out.has_more;
+        (None, Some(first_out), Some(has_more))
+    } else {
+        (Some(first_out), None, None)
+    };
+
+    // 2. Pull missed remote ops since `last_pulled_seq` (pipelining first small PushOps when ready)
     'pull: loop {
+        let sent_pipelined = pipelined_turn.take();
         write_frame(
             &mut session.send,
             &SyncFrame::PullOps {
@@ -346,40 +616,95 @@ async fn exchange_ops(
                 exclude_device: distinct_device_ids.then(|| ctx.device_id.clone()),
             },
         )
-        .await?;
+        .await
+        .map_err(|err| classify_conn_error(&session.conn, &peer.name, err))?;
+
+        let pipelined_meta = if let Some(out) = sent_pipelined {
+            let count = u32::try_from(out.ops_json.len()).unwrap_or(0);
+            write_frame(
+                &mut session.send,
+                &SyncFrame::PushOps {
+                    ops_json: out.ops_json,
+                    inline_blobs: out.inline_blobs,
+                    inline_thumbs: out.inline_thumbs,
+                },
+            )
+            .await
+            .map_err(|err| classify_conn_error(&session.conn, &peer.name, err))?;
+            Some((count, out.next_seq))
+        } else {
+            None
+        };
+
         let (ops_json, inline_blobs, inline_thumbs, has_more, next_seq) =
-            match expect_frame(&mut session.recv).await? {
-                SyncFrame::OpsBatch {
+            match expect_frame(&mut session.recv).await {
+                Ok(SyncFrame::OpsBatch {
                     ops_json,
                     inline_blobs,
                     inline_thumbs,
                     has_more,
                     next_seq,
-                } => (ops_json, inline_blobs, inline_thumbs, has_more, next_seq),
-                SyncFrame::Error { message } => return Err(SyncError::Wire(message)),
-                _ => return Err(SyncError::Wire("expected OpsBatch".into())),
+                }) => (ops_json, inline_blobs, inline_thumbs, has_more, next_seq),
+                Ok(SyncFrame::Error { message }) => {
+                    return Err(ExchangeError::Fatal(SyncError::Wire(message)));
+                }
+                Ok(_) => {
+                    return Err(ExchangeError::Fatal(SyncError::Wire(
+                        "expected OpsBatch".into(),
+                    )));
+                }
+                Err(err) => return Err(classify_conn_error(&session.conn, &peer.name, err)),
             };
+
+        // Drain the pipelined PushAck before applying OpsBatch so `receive_part` never reads it.
+        if let Some((push_count, push_next_seq)) = pipelined_meta {
+            match expect_frame(&mut session.recv).await {
+                Ok(SyncFrame::PushAck { .. }) => {
+                    report.pushed_ops += push_count;
+                    pushed_bytes += first_out_bytes;
+                    moved_bytes += first_out_bytes;
+                    if push_next_seq > pushed_cursor {
+                        pushed_cursor = push_next_seq;
+                        pending_pushed = Some(push_next_seq);
+                    }
+                }
+                Ok(SyncFrame::Error { message }) => {
+                    return Err(ExchangeError::Fatal(SyncError::Wire(message)));
+                }
+                Ok(_) => {
+                    return Err(ExchangeError::Fatal(SyncError::Wire(
+                        "expected PushAck".into(),
+                    )));
+                }
+                Err(err) => return Err(classify_conn_error(&session.conn, &peer.name, err)),
+            }
+        }
 
         report.inline_blobs_received += u32::try_from(inline_blobs.len()).unwrap_or(0);
         report.inline_thumbs_received += u32::try_from(inline_thumbs.len()).unwrap_or(0);
 
         if ops_json.len() > MAX_OPS_PER_BATCH as usize {
-            return Err(SyncError::Wire(
+            return Err(ExchangeError::Fatal(SyncError::Wire(
                 "peer OpsBatch exceeded MAX_OPS_PER_BATCH".into(),
-            ));
+            )));
         }
 
         if next_seq < pulled_cursor || (has_more && next_seq == pulled_cursor) {
-            return Err(SyncError::Wire("peer returned a stuck OpsBatch".into()));
+            return Err(ExchangeError::Fatal(SyncError::Wire(
+                "peer returned a stuck OpsBatch".into(),
+            )));
         }
 
-        budget.start_batch(payload_bytes(&ops_json, &inline_blobs, &inline_thumbs));
-        let ops = decode_ops_json(&ops_json)?;
+        let batch_bytes = payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
+        moved_bytes += batch_bytes;
+        budget.start_batch(batch_bytes);
+        let ops = decode_ops_json(&ops_json).map_err(ExchangeError::Fatal)?;
         let batch = ctx
             .with_store(move |store| {
                 apply_received_batch(store, &ops, &inline_blobs, &inline_thumbs, &SystemClock)
             })
-            .await?;
+            .await
+            .map_err(ExchangeError::Fatal)?;
         report.pulled_applied += batch.applied;
         report.pulled_ignored += batch.ignored;
         if batch.applied > 0 {
@@ -404,23 +729,25 @@ async fn exchange_ops(
                 }
             }
             match receive_part(ctx, session, item_id, &missing, &mut |_, _| {}).await {
-                PartEnd::Lost(err) => return Err(err),
-                PartEnd::NotSaved(err) => return Err(err.into()),
+                PartEnd::Lost(err) => {
+                    return Err(classify_conn_error(&session.conn, &peer.name, err));
+                }
+                PartEnd::NotSaved(err) => return Err(ExchangeError::Fatal(err.into())),
                 // The other transfer may still fail, so do not move past this batch yet.
                 PartEnd::Busy => {
-                    return Err(SyncError::Wire("content is already on its way".into()));
+                    return Err(ExchangeError::Fatal(SyncError::Wire(
+                        "content is already on its way".into(),
+                    )));
                 }
-                PartEnd::Stored | PartEnd::DeletedHere | PartEnd::No(_) | PartEnd::Failed(_) => {}
+                PartEnd::Stored => {
+                    moved_bytes += missing.byte_size.unwrap_or(0);
+                }
+                PartEnd::DeletedHere | PartEnd::No(_) | PartEnd::Failed(_) => {}
             }
         }
         if next_seq > pulled_cursor {
             pulled_cursor = next_seq;
-            let peer_id = peer.endpoint_id.clone();
-            ctx.with_store(move |store| {
-                let now = SystemClock.now_unix_ms();
-                Ok(store.update_peer_cursors(&peer_id, Some(next_seq), None, now)?)
-            })
-            .await?;
+            pending_pulled = Some(next_seq);
         }
 
         if !has_more {
@@ -430,22 +757,22 @@ async fn exchange_ops(
             report.note = in_parts();
             break;
         }
+        if let Some(seq) = pending_pulled.take() {
+            flush_peer_cursors(ctx, &peer.endpoint_id, Some(seq), pending_pushed.take()).await?;
+        }
     }
 
-    // 3. Push new local ops since `last_pushed_seq`
-    let mut pushed_cursor = peer.last_pushed_seq;
-    let mut pushed_bytes = 0;
-    loop {
-        let exclude = distinct_device_ids.then(|| remote_device_id.as_str().to_owned());
-        let cursor_snap = pushed_cursor;
-        let OutgoingBatch {
-            ops,
-            inline_blobs,
-            inline_thumbs,
-            has_more,
-            next_seq,
-        } = ctx
-            .with_store(move |store| {
+    // 3. Push any remaining local ops since `last_pushed_seq`
+    let mut need_push = pipelined_has_more.take().unwrap_or(true);
+    while need_push {
+        let out = if let Some(cached) = preloaded_push.take()
+            && report.pulled_applied == 0
+        {
+            cached
+        } else {
+            let exclude = distinct_device_ids.then(|| remote_device_id.as_str().to_owned());
+            let cursor_snap = pushed_cursor;
+            ctx.with_store(move |store| {
                 collect_outgoing_batch(
                     store,
                     cursor_snap,
@@ -453,15 +780,24 @@ async fn exchange_ops(
                     MAX_OPS_PER_BATCH as usize,
                 )
             })
-            .await?;
-        if !ops.is_empty() {
-            let ops_json = encode_ops_json(&ops)?;
-            pushed_bytes += payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
+            .await
+            .map_err(ExchangeError::Fatal)?
+        };
+        let OutgoingBatch {
+            ops_json,
+            inline_blobs,
+            inline_thumbs,
+            has_more,
+            next_seq,
+        } = out;
+        if !ops_json.is_empty() {
+            let batch_bytes = payload_bytes(&ops_json, &inline_blobs, &inline_thumbs);
+            pushed_bytes += batch_bytes;
             // The other side would refuse it. The next pass goes on from here.
             if pushed_bytes > ctx.limits.pass_bytes {
                 break;
             }
-            report.pushed_ops += u32::try_from(ops.len()).unwrap_or(0);
+            let push_count = u32::try_from(ops_json.len()).unwrap_or(0);
             write_frame(
                 &mut session.send,
                 &SyncFrame::PushOps {
@@ -470,51 +806,66 @@ async fn exchange_ops(
                     inline_thumbs,
                 },
             )
-            .await?;
-            match expect_frame(&mut session.recv).await? {
-                SyncFrame::PushAck { .. } => {}
-                SyncFrame::Error { message } => return Err(SyncError::Wire(message)),
-                _ => return Err(SyncError::Wire("expected PushAck".into())),
+            .await
+            .map_err(|err| classify_conn_error(&session.conn, &peer.name, err))?;
+            match expect_frame(&mut session.recv).await {
+                Ok(SyncFrame::PushAck { .. }) => {
+                    report.pushed_ops += push_count;
+                    moved_bytes += batch_bytes;
+                }
+                Ok(SyncFrame::Error { message }) => {
+                    return Err(ExchangeError::Fatal(SyncError::Wire(message)));
+                }
+                Ok(_) => {
+                    return Err(ExchangeError::Fatal(SyncError::Wire(
+                        "expected PushAck".into(),
+                    )));
+                }
+                Err(err) => return Err(classify_conn_error(&session.conn, &peer.name, err)),
             }
         }
         if next_seq > pushed_cursor {
             pushed_cursor = next_seq;
-            let peer_id = peer.endpoint_id.clone();
-            ctx.with_store(move |store| {
-                let now = SystemClock.now_unix_ms();
-                Ok(store.update_peer_cursors(&peer_id, None, Some(next_seq), now)?)
-            })
-            .await?;
+            pending_pushed = Some(next_seq);
         }
         if !has_more {
-            break;
+            need_push = false;
+        } else {
+            flush_peer_cursors(
+                ctx,
+                &peer.endpoint_id,
+                pending_pulled.take(),
+                pending_pushed.take(),
+            )
+            .await?;
         }
     }
 
-    // Update last_seen_ms even when already fully caught up.
-    let peer_id_owned = peer.endpoint_id.clone();
-    ctx.with_store(move |store| {
-        store.update_peer_cursors(&peer_id_owned, None, None, SystemClock.now_unix_ms())?;
-        Ok(())
-    })
-    .await?;
+    // Single coalesced cursor + last_seen_ms update for a normal 1-batch pass.
+    flush_peer_cursors(ctx, &peer.endpoint_id, pending_pulled, pending_pushed).await?;
 
-    Ok(report)
+    Ok(SyncOutcome {
+        report,
+        moved_bytes,
+    })
 }
 
-/// An open, version-checked stream to one peer. Dropping it closes the connection at once, which is
-/// what stops the other side sending when a fetch is cancelled.
+/// An open, version-checked stream to one peer. For unpooled sessions (including [`crate::fetch`]),
+/// dropping it closes the connection at once so cancellation stops the sender immediately.
 pub(crate) struct Session {
     conn: Connection,
     pub(crate) send: SendStream,
     pub(crate) recv: RecvStream,
     pub(crate) device_id: DeviceId,
     peer_name: String,
+    close_on_drop: bool,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.conn.close(VarInt::from_u32(0), b"done");
+        if self.close_on_drop {
+            self.conn.close(VarInt::from_u32(0), b"done");
+        }
     }
 }
 
@@ -540,6 +891,7 @@ impl Session {
             recv,
             device_id: own_device.clone(),
             peer_name: peer.name.clone(),
+            close_on_drop: true,
         };
         let hello = SyncFrame::Hello {
             protocol_version: WIRE_PROTOCOL_VERSION,
@@ -571,6 +923,33 @@ impl Session {
         }
     }
 
+    async fn from_pooled(
+        conn: Connection,
+        device_id: DeviceId,
+        peer_name: String,
+    ) -> Result<Self, ExchangeError> {
+        let (send, recv) = conn.open_bi().await.map_err(|err| {
+            classify_conn_error(
+                &conn,
+                &peer_name,
+                SyncError::Connection(format!("open_bi failed: {err}")),
+            )
+        })?;
+        Ok(Self {
+            conn,
+            send,
+            recv,
+            device_id,
+            peer_name,
+            close_on_drop: false,
+        })
+    }
+
+    fn keep_alive(&mut self) -> Connection {
+        self.close_on_drop = false;
+        self.conn.clone()
+    }
+
     fn closed_with(&self) -> Option<VarInt> {
         close_code(&self.conn)
     }
@@ -578,6 +957,24 @@ impl Session {
     /// Replaces a broken-stream error with the reason the peer gave for closing, if it gave one.
     pub(crate) fn explain(&self, err: SyncError) -> SyncError {
         explain_close(&self.conn, &self.peer_name).unwrap_or(err)
+    }
+}
+
+fn classify_conn_error(conn: &Connection, peer_name: &str, err: SyncError) -> ExchangeError {
+    if let Some(unauth) = explain_close(conn, peer_name) {
+        return ExchangeError::Fatal(unauth);
+    }
+    if close_code(conn) == Some(APP_ERR_PROTOCOL) {
+        return ExchangeError::Fatal(err);
+    }
+    match err {
+        SyncError::UnauthorizedPeer { .. }
+        | SyncError::NotApproved { .. }
+        | SyncError::VersionMismatch { .. }
+        | SyncError::Store(_)
+        | SyncError::Io(_)
+        | SyncError::Integrity { .. } => ExchangeError::Fatal(err),
+        _ => ExchangeError::Transport(err),
     }
 }
 
@@ -623,7 +1020,7 @@ async fn expect_frame(recv: &mut RecvStream) -> Result<SyncFrame, SyncError> {
 }
 
 pub(crate) struct OutgoingBatch {
-    pub(crate) ops: Vec<(i64, SyncOp)>,
+    pub(crate) ops_json: Vec<(i64, Vec<u8>)>,
     pub(crate) inline_blobs: Vec<InlineBlob>,
     pub(crate) inline_thumbs: Vec<InlineBlob>,
     has_more: bool,
@@ -637,17 +1034,7 @@ fn payload_bytes(ops: &[(i64, Vec<u8>)], blobs: &[InlineBlob], thumbs: &[InlineB
     ops.chain(content).sum()
 }
 
-fn encode_ops_json(ops: &[(i64, SyncOp)]) -> Result<Vec<(i64, Vec<u8>)>, SyncError> {
-    let mut out = Vec::with_capacity(ops.len());
-    for (seq, op) in ops {
-        let bytes = serde_json::to_vec(op)
-            .map_err(|e| SyncError::Wire(format!("encode sync_op json failed: {e}")))?;
-        out.push((*seq, bytes));
-    }
-    Ok(out)
-}
-
-fn decode_ops_json(raw: &[(i64, Vec<u8>)]) -> Result<Vec<(i64, SyncOp)>, SyncError> {
+pub(crate) fn decode_ops_json(raw: &[(i64, Vec<u8>)]) -> Result<Vec<(i64, SyncOp)>, SyncError> {
     let mut out = Vec::with_capacity(raw.len());
     for (seq, bytes) in raw {
         let op: SyncOp = serde_json::from_slice(bytes)
@@ -672,7 +1059,7 @@ pub(crate) fn collect_outgoing_batch(
 ) -> Result<OutgoingBatch, SyncError> {
     let candidates = store.sync_ops_for_peer_since(after_seq, exclude_device, limit + 1)?;
     let mut batch = OutgoingBatch {
-        ops: Vec::with_capacity(candidates.len().min(limit)),
+        ops_json: Vec::with_capacity(candidates.len().min(limit)),
         inline_blobs: Vec::new(),
         inline_thumbs: Vec::new(),
         has_more: candidates.len() > limit,
@@ -693,8 +1080,11 @@ pub(crate) fn collect_outgoing_batch(
             }
         }
 
-        let op_len = serde_json::to_vec(&op).map_or(512, |v| v.len()) + 16;
-        if !batch.ops.is_empty() && used + op_len > MAX_BATCH_PAYLOAD_BYTES {
+        // Serialise each op once and reuse the encoded JSON bytes on the wire.
+        let op_bytes = serde_json::to_vec(&op)
+            .map_err(|e| SyncError::Wire(format!("encode sync_op json failed: {e}")))?;
+        let op_len = op_bytes.len() + 16;
+        if !batch.ops_json.is_empty() && used + op_len > MAX_BATCH_PAYLOAD_BYTES {
             batch.has_more = true;
             break;
         }
@@ -703,6 +1093,8 @@ pub(crate) fn collect_outgoing_batch(
         let mut blobs = Vec::new();
         let mut thumbs = Vec::new();
         if let SyncOpKind::InsertItem { item } = &op.kind {
+            // Attach compact thumbnails (preview first, then app icon) before any blob consumes
+            // the batch payload budget.
             let preview = match item.details.thumb_hash() {
                 Some(hash) if store.has_preview(op.item_id, hash)? => Some(hash),
                 _ => None,
@@ -749,7 +1141,7 @@ pub(crate) fn collect_outgoing_batch(
         }
         // Start the next batch with this operation, unless it is too big for any batch. Then the
         // receiver fetches whatever was left out.
-        if !fits && !batch.ops.is_empty() {
+        if !fits && !batch.ops_json.is_empty() {
             batch.has_more = true;
             break;
         }
@@ -760,7 +1152,7 @@ pub(crate) fn collect_outgoing_batch(
         batch.inline_blobs.append(&mut blobs);
         batch.inline_thumbs.append(&mut thumbs);
         batch.next_seq = seq;
-        batch.ops.push((seq, op));
+        batch.ops_json.push((seq, op_bytes));
     }
     Ok(batch)
 }

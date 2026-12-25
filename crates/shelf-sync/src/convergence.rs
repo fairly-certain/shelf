@@ -11,7 +11,7 @@ use shelf_store::{
     StoreConfig, ingest_clipboard_items,
 };
 
-use crate::engine::{apply_received_batch, collect_outgoing_batch};
+use crate::engine::{apply_received_batch, collect_outgoing_batch, decode_ops_json};
 
 const DEVICES: usize = 3;
 /// Roughly how long a delete can be undone.
@@ -150,10 +150,11 @@ fn deliver(
     let after = devices[to].heard[from][by];
     let reader = devices[to].id.as_str().to_owned();
     let batch = collect_outgoing_batch(&devices[from].store, after, Some(&reader), limit).unwrap();
+    let ops = decode_ops_json(&batch.ops_json).unwrap();
     let target = &mut devices[to];
     apply_received_batch(
         &mut target.store,
-        &batch.ops,
+        &ops,
         &batch.inline_blobs,
         &batch.inline_thumbs,
         &target.clock,
