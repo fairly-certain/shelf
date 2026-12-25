@@ -1,6 +1,9 @@
 //! Reusable live clipboard and agent-put ingestion pipeline shared by `shelf-cli`, headless
 //! `shelf watch`, and `shelf-desktop`.
 
+use std::borrow::Cow;
+
+use rusqlite::{OptionalExtension, params};
 use shelf_core::{
     CaptureDecision, ClassificationInput, Clock, PrivacyPolicy, classify, hash_bytes,
 };
@@ -73,12 +76,15 @@ pub fn ingest_clipboard_items(
     clock: &dyn Clock,
     options: &IngestOptions,
 ) -> Result<IngestOutcome, StoreError> {
-    let utis: Vec<&str> = pasteboard_items
-        .iter()
-        .flat_map(|item| item.iter().map(|r| r.uti.as_str()))
-        .collect();
-    if utis.is_empty() {
+    let total_reps: usize = pasteboard_items.iter().map(Vec::len).sum();
+    if total_reps == 0 {
         return Ok(IngestOutcome::Empty);
+    }
+    let mut utis: Vec<&str> = Vec::with_capacity(total_reps);
+    for pb_item in pasteboard_items {
+        for r in pb_item {
+            utis.push(r.uti.as_str());
+        }
     }
 
     // Always honour concealed/transient pasteboard UTIs even when bundle checks are bypassed.
@@ -92,17 +98,17 @@ pub fn ingest_clipboard_items(
     }
     let is_local_only = options.force_local_only || decision == CaptureDecision::RecordLocalOnly;
 
-    let mut plain_text: Option<String> = None;
+    let mut plain_text: Option<Cow<'_, str>> = None;
     let mut explicit_url: Option<String> = None;
     let mut file_paths: Vec<String> = Vec::new();
-    let mut image_bytes: Option<Vec<u8>> = None;
-    let mut image_hint: Option<String> = None;
+    let mut image_bytes: Option<&[u8]> = None;
+    let mut image_hint: Option<&str> = None;
     let mut image_prio: u8 = 0;
-    let mut html: Option<String> = None;
-    let mut representations: Vec<RepresentationMeta> = Vec::new();
-    let mut files: Vec<StagedFile> = Vec::new();
+    let mut html_bytes: Option<&[u8]> = None;
+    let mut representations: Vec<RepresentationMeta> = Vec::with_capacity(total_reps);
+    let mut files: Vec<StagedFile> = Vec::with_capacity(total_reps);
     let mut unreadable: Vec<String> = Vec::new();
-    let mut hash_inputs: Vec<u8> = Vec::new();
+    let mut hash_inputs: Vec<u8> = Vec::with_capacity(total_reps * 32 + 32);
 
     for (item_index, pb_item) in (0u32..).zip(pasteboard_items) {
         for rep in pb_item {
@@ -125,13 +131,13 @@ pub fn ingest_clipboard_items(
                         | "public.utf16-external-plain-text"
                 )
             {
-                let decoded = decode_text(&rep.uti, &rep.bytes);
+                let decoded = decode_text_cow(&rep.uti, &rep.bytes);
                 if !decoded.is_empty() {
                     plain_text = Some(decoded);
                 }
             }
-            if html.is_none() && rep.uti == "public.html" {
-                html = Some(String::from_utf8_lossy(&rep.bytes).into_owned());
+            if html_bytes.is_none() && rep.uti == "public.html" {
+                html_bytes = Some(&rep.bytes);
             }
             if explicit_url.is_none() && rep.uti == "public.url" {
                 let u = String::from_utf8_lossy(&rep.bytes).trim().to_owned();
@@ -148,12 +154,12 @@ pub fn ingest_clipboard_items(
             }
             let prio = image_uti_priority(&rep.uti);
             if prio > image_prio {
-                image_bytes = Some(rep.bytes.clone());
-                image_hint = Some(rep.uti.clone());
+                image_bytes = Some(&rep.bytes);
+                image_hint = Some(rep.uti.as_str());
                 image_prio = prio;
             }
 
-            let staged = store.blobs().stage_blob(&rep.bytes)?;
+            let staged = store.blobs().stage_blob_for_ingest(&rep.bytes)?;
             let blob_hash = staged.hash;
             files.push(staged);
             hash_inputs.extend_from_slice(&blob_hash.0);
@@ -175,9 +181,10 @@ pub fn ingest_clipboard_items(
         });
     }
     if plain_text.as_deref().is_none_or(|t| t.trim().is_empty())
-        && let Some(html) = html
+        && let Some(bytes) = html_bytes
     {
-        plain_text = Some(html_to_text(&html));
+        let html = String::from_utf8_lossy(bytes);
+        plain_text = Some(Cow::Owned(html_to_text(&html)));
     }
 
     let mut cls = classify(&ClassificationInput {
@@ -185,28 +192,13 @@ pub fn ingest_clipboard_items(
         explicit_url: explicit_url.as_deref(),
         url_title: None,
         file_paths: &file_paths,
-        image_bytes: image_bytes.as_deref(),
-        image_hint: image_hint.as_deref(),
+        image_bytes,
+        image_hint,
     });
-
-    // What each file looked like when it was copied, so a later fetch can tell an edited one.
-    if let ItemDetails::File(meta) = &mut cls.details {
-        for entry in &mut meta.entries {
-            if let Ok(found) = std::fs::metadata(&entry.path) {
-                entry.is_dir = found.is_dir();
-                entry.byte_size = found.is_file().then_some(found.len());
-                entry.modified_at_ms = found
-                    .modified()
-                    .ok()
-                    .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
-                    .and_then(|since| u64::try_from(since.as_millis()).ok());
-            }
-        }
-    }
 
     if !options.defer_thumbnail
         && cls.kind == ContentKind::Image
-        && let Some(raw_img) = image_bytes.as_deref()
+        && let Some(raw_img) = image_bytes
         && let Ok((thumb, orig_w, orig_h)) = store.blobs().stage_image_thumb(raw_img)
         && let ItemDetails::Image(meta) = &mut cls.details
     {
@@ -223,8 +215,26 @@ pub fn ingest_clipboard_items(
             cls.title = Some(label.clone());
             cls.preview_text = label;
         }
+    } else if cls.kind == ContentKind::Image
+        && let Some(raw_img) = image_bytes
+        && let ItemDetails::Image(meta) = &mut cls.details
+        && (meta.width == 0 || meta.height == 0)
+        && let Some((w, h)) = crate::blobs::image_header::parse_image_dimensions(raw_img)
+    {
+        if meta.width == 0 {
+            meta.width = w;
+        }
+        if meta.height == 0 {
+            meta.height = h;
+        }
+        if meta.width > 0 && meta.height > 0 {
+            let label = format!("{} · {}×{}", meta.format.label(), meta.width, meta.height);
+            cls.title = Some(label.clone());
+            cls.preview_text = label;
+        }
     }
 
+    // What each file looked like when it was copied, so a later fetch can tell an edited one.
     if let ItemDetails::File(meta) = &mut cls.details {
         for entry in &mut meta.entries {
             record_file_version(entry);
@@ -258,7 +268,7 @@ pub fn ingest_clipboard_items(
     let now_ms = clock.now_unix_ms();
     let content_hash = hash_bytes(&hash_inputs);
 
-    let candidate = ClipItem {
+    let mut candidate = ClipItem {
         id: capture_id(content_hash, now_ms),
         created_at_ms: now_ms,
         updated_at_ms: now_ms,
@@ -277,8 +287,66 @@ pub fn ingest_clipboard_items(
         deleted_at_ms: None,
     };
 
+    // Keep the hot capture + search statements resident instead of thrashing rusqlite's 16-slot
+    // default LRU statement cache across back-to-back captures.
+    store.conn.set_prepared_statement_cache_capacity(32);
     let (stored_id, deduplicated) = store.insert_capture(&candidate, &files, clock)?;
-    let stored = store.get_item(stored_id)?.unwrap_or(candidate);
+    let stored = if !deduplicated && stored_id == candidate.id {
+        let id_str = candidate.id.to_string();
+        if let Some(app) = &mut candidate.source_app {
+            struct StoredAppRow {
+                updated_at_ms: i64,
+                is_saved: i64,
+                name: Option<String>,
+                accent: Option<i64>,
+                icon_hash: Option<String>,
+            }
+            let row = store
+                .conn
+                .prepare_cached(
+                    "SELECT i.updated_at_ms, i.is_saved, a.name, a.accent_argb, a.icon_hash \
+                     FROM items i LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id \
+                     WHERE i.id = ?1",
+                )?
+                .query_row(params![id_str], |r| {
+                    Ok(StoredAppRow {
+                        updated_at_ms: r.get(0)?,
+                        is_saved: r.get(1)?,
+                        name: r.get(2)?,
+                        accent: r.get(3)?,
+                        icon_hash: r.get(4)?,
+                    })
+                })
+                .optional()?;
+            if let Some(row) = row {
+                candidate.updated_at_ms = u64::try_from(row.updated_at_ms).unwrap_or(0);
+                candidate.is_saved = row.is_saved != 0;
+                if let Some(name) = row.name {
+                    app.name = name;
+                    app.accent_argb = row.accent.and_then(|v| u32::try_from(v).ok());
+                    app.icon_hash = row.icon_hash.and_then(|h| h.parse().ok());
+                }
+                candidate
+            } else {
+                store.get_item(stored_id)?.unwrap_or(candidate)
+            }
+        } else {
+            let row: Option<(i64, i64)> = store
+                .conn
+                .prepare_cached("SELECT updated_at_ms, is_saved FROM items WHERE id = ?1")?
+                .query_row(params![id_str], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((updated_at_ms, is_saved)) = row {
+                candidate.updated_at_ms = u64::try_from(updated_at_ms).unwrap_or(0);
+                candidate.is_saved = is_saved != 0;
+                candidate
+            } else {
+                store.get_item(stored_id)?.unwrap_or(candidate)
+            }
+        }
+    } else {
+        store.get_item(stored_id)?.unwrap_or(candidate)
+    };
 
     Ok(IngestOutcome::Stored {
         item: Box::new(stored),
@@ -290,7 +358,10 @@ pub fn ingest_clipboard_items(
 /// The ID a capture gets. Every version has made it this way and gave imported clips others, so it
 /// also tells the two apart: do not change it while stores of schema 4 may still be upgraded.
 pub(crate) fn capture_id(content_hash: ContentHash, at_ms: u64) -> ItemId {
-    let seed = hash_bytes(&[&content_hash.0[..], &at_ms.to_be_bytes()[..]].concat());
+    let mut buf = [0u8; 40];
+    buf[..32].copy_from_slice(&content_hash.0);
+    buf[32..40].copy_from_slice(&at_ms.to_be_bytes());
+    let seed = hash_bytes(&buf);
     let mut rand = [0u8; 10];
     rand.copy_from_slice(&seed.0[..10]);
     ItemId::from_unix_ms(at_ms, rand)
@@ -398,6 +469,20 @@ fn uti_to_mime(uti: &str) -> &'static str {
         "public.file-url" => "text/uri-list",
         "public.url" | "org.chromium.source-url" => "text/x-uri",
         _ => "application/octet-stream",
+    }
+}
+
+fn decode_text_cow<'a>(uti: &str, bytes: &'a [u8]) -> Cow<'a, str> {
+    if matches!(
+        uti,
+        "public.utf16-plain-text" | "public.utf16-external-plain-text"
+    ) && bytes.len() >= 2
+    {
+        return Cow::Owned(decode_text(uti, bytes));
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Cow::Borrowed(s),
+        Err(_) => Cow::Owned(String::from_utf8_lossy(bytes).into_owned()),
     }
 }
 

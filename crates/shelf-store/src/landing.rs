@@ -4,8 +4,9 @@
 //! to. Erasing removes files under the same lock, so it either sees the file or runs before the
 //! clip is looked up and nothing is written.
 
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
@@ -13,7 +14,10 @@ use crate::StoreError;
 use crate::blobs::{BlobStore, StagedFile};
 use crate::durable::write_all_atomic;
 use crate::erase::is_referenced;
+use crate::schema::ROLE_BLOB;
 use shelf_protocol::ContentHash;
+
+static THUMB_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Files on their way to disk in one transaction. Dropped before [`commit`], it takes back what it
 /// wrote. Declare it after the transaction, so that this happens while the lock is still held.
@@ -29,15 +33,26 @@ impl<'a> Landing<'a> {
     /// that refer to them: only a file that a committed row relies on is known to have reached the
     /// drive. One that has been damaged since is replaced, so copying a thing again repairs it.
     pub(crate) fn plan(conn: &Connection, files: &'a [StagedFile]) -> Result<Self, StoreError> {
+        if files.is_empty() {
+            return Ok(Self {
+                files,
+                wanted: Vec::new(),
+                written: Vec::new(),
+            });
+        }
         let mut wanted: Vec<&StagedFile> = Vec::new();
         for file in files {
             let settled = if file.inline {
                 is_referenced(conn, file.hash, file.role)?
                     && conn
                         .prepare_cached("SELECT bytes FROM inline_blobs WHERE hash = ?1")?
-                        .query_row(params![file.hash.0], |r| r.get::<_, Vec<u8>>(0))
+                        .query_row(params![file.hash.0], |r| {
+                            Ok(r.get_ref(0)?
+                                .as_bytes()
+                                .is_ok_and(|stored| stored == file.bytes.as_slice()))
+                        })
                         .optional()?
-                        .is_some_and(|stored| stored == file.bytes)
+                        .unwrap_or(false)
             } else {
                 is_referenced(conn, file.hash, file.role)?
                     && std::fs::read(&file.path).is_ok_and(|stored| stored == file.bytes)
@@ -69,7 +84,8 @@ impl<'a> Landing<'a> {
     /// `F_FULLFSYNC` calls). On-disk files reach the drive before the rows are committed, with one
     /// flush for all of them.
     pub(crate) fn write(&mut self, conn: &Connection, blobs: &BlobStore) -> Result<(), StoreError> {
-        let mut disk_files: Vec<(&Path, &[u8])> = Vec::new();
+        let mut blob_files: Vec<(&Path, &[u8])> = Vec::new();
+        let mut thumb_files: Vec<(&Path, &[u8])> = Vec::new();
         for file in &self.wanted {
             if !is_referenced(conn, file.hash, file.role)? {
                 continue;
@@ -79,16 +95,22 @@ impl<'a> Landing<'a> {
                     "INSERT OR REPLACE INTO inline_blobs (hash, bytes) VALUES (?1, ?2)",
                 )?
                 .execute(params![file.hash.0, file.bytes])?;
+            } else if file.role == ROLE_BLOB {
+                blob_files.push((&file.path, &file.bytes));
             } else {
-                disk_files.push((&file.path, &file.bytes));
+                thumb_files.push((&file.path, &file.bytes));
             }
         }
-        if disk_files.is_empty() {
-            return Ok(());
+        if !thumb_files.is_empty() {
+            let new = thumb_files.iter().filter(|(path, _)| !path.exists());
+            self.written.extend(new.map(|(path, _)| path.to_path_buf()));
+            write_thumbs_atomic(&thumb_files, blobs.unfinished_dir())?;
         }
-        let new = disk_files.iter().filter(|(path, _)| !path.exists());
-        self.written.extend(new.map(|(path, _)| path.to_path_buf()));
-        write_all_atomic(&disk_files, Some(blobs.unfinished_dir()))?;
+        if !blob_files.is_empty() {
+            let new = blob_files.iter().filter(|(path, _)| !path.exists());
+            self.written.extend(new.map(|(path, _)| path.to_path_buf()));
+            write_all_atomic(&blob_files, Some(blobs.unfinished_dir()))?;
+        }
         Ok(())
     }
 
@@ -113,6 +135,45 @@ impl Drop for Landing<'_> {
             drop(std::fs::remove_file(path));
         }
     }
+}
+
+/// Atomically writes regenerable WebP thumbnails via temp files in `temp_dir` + rename without
+/// `fsync`, because thumbnails can always be rebuilt from their source blobs.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(files): thumbnails are a regenerable cache; atomic temp-file + rename keeps them whole without fsync"
+)]
+fn write_thumbs_atomic(files: &[(&Path, &[u8])], temp_dir: &Path) -> io::Result<()> {
+    let mut temps: Vec<PathBuf> = Vec::with_capacity(files.len());
+    let pid = std::process::id();
+    let result = (|| -> io::Result<()> {
+        for (target, bytes) in files {
+            if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty())
+                && !parent.exists()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            let seq = THUMB_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let name = target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("thumb");
+            let tmp = temp_dir.join(format!(".thumb.{name}.{pid}.{seq}.tmp"));
+            let mut file = std::fs::File::create(&tmp)?;
+            temps.push(tmp);
+            file.write_all(bytes)?;
+        }
+        for ((target, _), tmp) in files.iter().zip(&temps) {
+            std::fs::rename(tmp, target)?;
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for tmp in &temps {
+            drop(std::fs::remove_file(tmp));
+        }
+    }
+    result
 }
 
 /// Commits the rows and keeps the files. If the commit fails, the files go before the lock does.
