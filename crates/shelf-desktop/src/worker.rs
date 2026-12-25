@@ -32,8 +32,9 @@ use shelf_platform::{
     resolve_git_context,
 };
 use shelf_protocol::{
-    ClipEvent, ClipEventKind, ClipItem, ClipTrailSummary, ContentHash, ContentKind, DeviceId,
-    FetchState, FileMeta, ImageMeta, ItemDetails, ItemId, ItemPresence, SourceContext,
+    ActorAttestation, ActorKind, ClipEvent, ClipEventKind, ClipItem, ClipTrailSummary, ContentHash,
+    ContentKind, DeviceId, FetchState, FileMeta, ImageMeta, ItemDetails, ItemId, ItemPresence,
+    SourceContext,
 };
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation, SOURCE_URL_UTI,
@@ -1388,6 +1389,48 @@ impl Worker {
         let is_remote = card.away.is_some() || self.store.is_received(item.id).unwrap_or(false);
         card.is_remote = is_remote;
         card.machine = self.machine(item, is_remote);
+        if let Ok((actor, provenance)) = self.store.item_provenance(item.id) {
+            if let Some(actor) = actor {
+                if actor.kind == ActorKind::Agent {
+                    card.is_agent = true;
+                    if card.source.is_empty()
+                        && let Some(name) = actor.name.as_deref().filter(|n| !n.is_empty())
+                    {
+                        card.source = name.to_owned();
+                    }
+                    card.attestation_label = Some(match actor.attestation {
+                        ActorAttestation::Observed => "observed on this machine".to_owned(),
+                        ActorAttestation::HarnessClaimed => "claimed by harness".to_owned(),
+                        ActorAttestation::SelfDeclared => "self-declared".to_owned(),
+                        ActorAttestation::PeerAsserted => format!(
+                            "reported by {}",
+                            card.machine.as_deref().unwrap_or("another device")
+                        ),
+                    });
+                }
+            }
+            if let Some(prov) = provenance {
+                if let Some(parent) = prov.in_reply_to {
+                    let b = &parent.0;
+                    card.reply_to_short = Some(format!(
+                        "{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                        b[0], b[1], b[2], b[3], b[4], b[5]
+                    ));
+                }
+                if prov.repo.is_some() || prov.branch.is_some() || prov.file_name.is_some() {
+                    let ctx = card.context.get_or_insert_with(SourceContext::default);
+                    if ctx.git_repo.is_none() {
+                        ctx.git_repo = prov.repo;
+                    }
+                    if ctx.git_branch.is_none() {
+                        ctx.git_branch = prov.branch;
+                    }
+                    if ctx.document_path.is_none() {
+                        ctx.document_path = prov.file_name;
+                    }
+                }
+            }
+        }
         card
     }
 

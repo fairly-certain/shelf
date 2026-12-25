@@ -182,7 +182,7 @@ pub const CANONICAL_FORMATS: &[CanonicalFormat] = &[
         mime: "text/uri-list",
         extension: "txt",
         is_textual: true,
-        rank: 60,
+        rank: 5,
     },
     CanonicalFormat {
         uti: "public.url",

@@ -3,7 +3,8 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use shelf_core::{ClassificationInput, FakeClock, classify, hash_bytes};
+use shelf_core::{ClassificationInput, FakeClock, Page, classify, hash_bytes};
+use shelf_protocol::formats::sort_canonical_reps;
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, ItemDetails, ItemId, RepresentationMeta,
     SourceAppMeta,
@@ -117,6 +118,19 @@ fn row(
             item_index: 0,
         });
     }
+    if representations.len() > 1 {
+        sort_canonical_reps(&mut representations, |r| r.uti.as_str());
+    }
+    let source_url = words(SOURCE_URL_UTI);
+    if found.kind == ContentKind::Text
+        && let Some(page) = source_url.as_deref().and_then(Page::parse)
+    {
+        let site = page.site();
+        if !found.search_text.contains(site) {
+            found.search_text.push(' ');
+            found.search_text.push_str(site);
+        }
+    }
     if let (ItemDetails::Image(meta), Some(png)) = (&mut found.details, picture) {
         let webp = webp(png)?;
         let thumb: ContentHash = hash_bytes(&webp);
@@ -150,7 +164,7 @@ fn row(
             accent_argb: app.accent_argb,
             icon_hash: None,
         }),
-        source_url: words(SOURCE_URL_UTI),
+        source_url,
         representations,
         is_saved: clip.starred,
         is_local_only: false,

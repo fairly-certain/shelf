@@ -1454,7 +1454,7 @@ fn command_c_copies_the_whole_clip_and_leaves_the_shelf_as_it_was() {
     rig.command('c');
     rig.until("it is copied", |r| r.clipboard_text() == "bravo");
     rig.settle();
-    assert_eq!(rig.formats(), [TEXT, RTF], "every format");
+    assert_eq!(rig.formats(), [RTF, TEXT], "every format");
     assert_eq!(rig.rt.state.notice, Some(Notice::Copied));
     assert!(rig.rt.state.is_open());
     assert_eq!(rig.desk.paste_count(), 0);
