@@ -563,40 +563,52 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
     match done {
         Ok(reply) if cmd_name == "wait" => wait_tool_result(&reply.json),
         Ok(reply) if cmd_name == "get" && reply.json["spilled"].as_bool() == Some(true) => {
+            const SPILLED_MCP_PREVIEW_BYTES: usize = 256;
             let path = reply.json["path"].as_str().unwrap_or_default();
             let mime = reply.json["mime"]
                 .as_str()
                 .unwrap_or("application/octet-stream");
+            let short_id = reply.json["item"]["short_id"].as_str().unwrap_or("-");
+            let bytes = reply.json["byte_size"].as_u64().unwrap_or(0);
             let name = std::path::Path::new(path)
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("clip");
             let uri = file_uri(path);
-            let mut content = Vec::new();
-            let header = format!("{}{}", reply.text, reply.notes.join("\n"));
-            if !header.trim().is_empty() {
-                content.push(block(header.trim_end()));
+            let mut header = format!("spilled {short_id} {bytes} B {mime} (see resource_link)");
+            if let Some(warnings) = reply.json["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(Value::as_str) {
+                    header.push('\n');
+                    header.push_str(warning);
+                }
             }
-            content.push(json!({
-                "type": "resource_link",
-                "uri": uri,
-                "name": name,
-                "mimeType": mime
-            }));
+            let mut content = vec![
+                block(&header),
+                json!({
+                    "type": "resource_link",
+                    "uri": uri,
+                    "name": name,
+                    "mimeType": mime
+                }),
+            ];
             // Keep any short head preview in its own separate block (untrusted-data separation).
             if let Some(preview) = reply.body.as_deref()
                 && !preview.is_empty()
             {
-                content.push(block(preview));
+                let mut end = preview.len().min(SPILLED_MCP_PREVIEW_BYTES);
+                while !preview.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if end > 0 {
+                    content.push(block(&preview[..end]));
+                }
             }
             let structured = json!({
                 "id": reply.json["item"]["id"],
                 "short_id": reply.json["item"]["short_id"],
                 "spilled": true,
-                "truncated": true,
                 "path": path,
-                "uri": uri,
-                "bytes": reply.json["byte_size"],
+                "bytes": bytes,
                 "sha256": reply.json["sha256"],
                 "mime": mime
             });
@@ -820,7 +832,7 @@ mod tests {
             find_resp[0]
         );
 
-        // 41 KiB clip MUST spill to exports/ with resource_link and stay <= 1,600 B inline!
+        // 41 KiB clip MUST spill to exports/ with resource_link and stay <= 1,050 B inline!
         let big = format!("HEADER_LINE\n{}", "fn x() { let y = 42; }\n".repeat(1_800));
         assert!(big.len() >= 40_000);
         let put_big = talk(&mut ops, &[call("shelf_put", &json!({"text": big}))]);
@@ -840,7 +852,7 @@ mod tests {
             .unwrap();
         assert_eq!(std::fs::read_to_string(exported).unwrap(), big);
         assert!(
-            got_bytes <= 1_600,
+            got_bytes <= 1_050,
             "spilled 41 KiB shelf_get leaked too much inline: {got_bytes} bytes"
         );
     }
@@ -1008,7 +1020,7 @@ mod tests {
         assert!(tools_json.len() <= 3_800);
         assert!(INSTRUCTIONS.len() < 1_000);
         assert!(find_bytes <= 1_100);
-        assert!(got_bytes <= 1_600);
+        assert!(got_bytes <= 1_050);
     }
 
     #[test]
