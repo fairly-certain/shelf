@@ -88,11 +88,7 @@ impl<'a> Landing<'a> {
         }
         let new = disk_files.iter().filter(|(path, _)| !path.exists());
         self.written.extend(new.map(|(path, _)| path.to_path_buf()));
-        write_all_atomic(
-            &disk_files,
-            Some(blobs.unfinished_dir()),
-            blobs.reach_drive,
-        )?;
+        write_all_atomic(&disk_files, Some(blobs.unfinished_dir()), blobs.reach_drive)?;
         Ok(())
     }
 
