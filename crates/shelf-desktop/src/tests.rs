@@ -820,12 +820,10 @@ fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
     assert!(!url.contains("/home/ana"), "{url}");
 }
 
-#[test]
-fn a_waiting_device_is_let_in_only_by_a_person() {
-    let (other, _) = abc();
-    let mut rig = other.open_shelf();
-    let peer = shelf_store::SyncPeerRecord {
-        endpoint_id: "ab".repeat(32),
+/// A device that asks to be paired, with a key made of `byte`.
+fn waiting_device(byte: &str) -> shelf_store::SyncPeerRecord {
+    shelf_store::SyncPeerRecord {
+        endpoint_id: byte.repeat(32),
         name: "MacBook".to_owned(),
         addrs: Vec::new(),
         relay_url: None,
@@ -836,7 +834,14 @@ fn a_waiting_device_is_let_in_only_by_a_person() {
         revoked: false,
         approved_at_ms: None,
         last_error: None,
-    };
+    }
+}
+
+#[test]
+fn a_waiting_device_is_let_in_only_by_a_person() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let peer = waiting_device("ab");
     let clock = rig.other.clock.clone();
     let ask = |rig: &Rig| rig.other.store.request_peer(&peer, "agent", clock.as_ref());
     ask(&rig).unwrap();

@@ -1227,11 +1227,10 @@ impl ShelfState {
         self.fetches.insert(id, state);
     }
 
-    pub(crate) fn answer_pairing(&mut self, allow: bool) {
-        if !self.pairing.is_empty() {
-            let endpoint_id = self.pairing.remove(0).endpoint_id;
-            self.send(WorkerCommand::AnswerPairing { endpoint_id, allow });
-        }
+    /// Answers the device the person was shown, which need not be the first in line any more.
+    pub(crate) fn answer_pairing(&mut self, endpoint_id: String, allow: bool) {
+        self.pairing.retain(|p| p.endpoint_id != endpoint_id);
+        self.send(WorkerCommand::AnswerPairing { endpoint_id, allow });
     }
 
     // Keeping and deleting.

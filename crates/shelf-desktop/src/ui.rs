@@ -140,9 +140,10 @@ fn notice_line(notice: &Notice, look: &Look) -> El {
 /// A device asking to share this history.
 fn pairing_line(peer: &shelf_sync::PairingRequest, look: &Look) -> El {
     let answer = |key: &str, label: &str, color, allow| {
+        let id = peer.endpoint_id.clone();
         word_button(key, label, color, look)
             .label(format!("{label} {}", peer.name))
-            .on_press(move |st: &mut ShelfState| st.answer_pairing(allow))
+            .on_press(move |st: &mut ShelfState| st.answer_pairing(id.clone(), allow))
     };
     row()
         .key("pairing")

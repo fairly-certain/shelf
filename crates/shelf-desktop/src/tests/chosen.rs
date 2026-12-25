@@ -383,3 +383,30 @@ fn other_work_gets_its_turn_on_the_way_to_the_last_clip() {
         r.rt.state.list.selected_index() == Some(6_001)
     });
 }
+
+#[test]
+fn letting_a_device_in_lets_in_the_one_on_screen() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let clock = rig.other.clock.clone();
+    for byte in ["ab", "cd"] {
+        let (store, device) = (&rig.other.store, waiting_device(byte));
+        store
+            .request_peer(&device, "agent", clock.as_ref())
+            .unwrap();
+    }
+    rig.announce_change();
+    rig.until("both ask", |r| r.rt.state.pairing.len() == 2);
+    let shown = rig.rt.state.pairing[0].endpoint_id.clone();
+    let pressed = shown.clone();
+    rig.at_once(move |s, _| {
+        // Another device got in line before the button was pressed.
+        s.pairing.reverse();
+        s.answer_pairing(pressed, false);
+    });
+    rig.until("it is answered", |r| {
+        r.other.store.list_pending_peers().unwrap().len() == 1
+    });
+    let left = &rig.other.store.list_pending_peers().unwrap()[0];
+    assert_ne!(left.endpoint_id, shown, "the other one was refused");
+}
