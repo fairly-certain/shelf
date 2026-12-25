@@ -260,7 +260,7 @@ fn expanded_row(
                 Some(merged) => body.spans(merged),
                 None => body.spans_shared(spans_for(spans, look.dark)),
             };
-            col().w_full().px(NEAR).pt(SNUG).child(body)
+            col().w_full().px(NEAR).pt(SNUG).pb(INSET).child(body)
         }
         ItemDetails::Text(meta) => {
             let is_mono = meta.token_hint.is_some();
@@ -272,7 +272,7 @@ fn expanded_row(
             {
                 body = body.spans(merged);
             }
-            col().w_full().px(NEAR).pt(SNUG).child(body)
+            col().w_full().px(NEAR).pt(SNUG).pb(INSET).child(body)
         }
     };
     let origin = match item.context_label() {
@@ -325,15 +325,20 @@ fn expanded_row(
                 .w_full()
                 .clip_rounded(CARD_RADIUS)
                 .a11y_hidden()
-                .child(el().w_full().h(CARD_GLOW_HEIGHT).fill(glow))
                 .child(
                     col()
                         .w_full()
                         .max_h(look.with_text(STACK_EXPANDED_MAX_HEIGHT))
                         .scroll(ScrollSpec::default())
+                        .scroll_edge_fade(TEXT_FADE)
                         .child(preview),
                 )
-                .child(footer),
+                .child(footer)
+                .child(
+                    el().h(CARD_GLOW_HEIGHT)
+                        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+                        .fill(glow),
+                ),
         )
 }
 

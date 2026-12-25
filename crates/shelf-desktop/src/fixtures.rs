@@ -15,6 +15,7 @@ use shelf_store::WallTime;
 use shelf_sync::PairingRequest;
 
 use crate::away::{Away, Whereabouts};
+use crate::filters::{SourceBit, TimeScope};
 use crate::menu::{Action, CardMenu};
 use crate::model::{CardItem, Row, card_width};
 use crate::notice::Notice;
@@ -192,15 +193,23 @@ fn scene_in_order(order: [usize; 7]) -> ShelfState {
     state
 }
 
-/// Active inline query chips, match highlighting, live match counter, and promote hint.
+/// Active orthogonal scope pills, clean typed search text, match highlighting, and live counter.
 #[must_use]
 fn scene_filtered() -> ShelfState {
     let mut state = scene_default();
-    let raw = "lang:rust search";
-    state.search_edit = rune::TextEdit::new(raw);
-    let parsed = crate::time::parse_query_with_offset(raw, FIXTURE_NOW_MS, 0);
+    state.filters.time = TimeScope::Today;
+    state.filters.sources.toggle(SourceBit::Web);
+    state.filters.sources.toggle(SourceBit::Agents);
+    state.filters.app = Some("Zed".to_owned());
+    state.filters.text = "search".to_owned();
+    state.search_edit = rune::TextEdit::new("search");
+    let offset = |_unix_s: i64| 0i64;
+    let local = shelf_core::LocalTime {
+        now_ms: FIXTURE_NOW_MS,
+        utc_offset_at: &offset,
+    };
+    let parsed = state.filters.compile(&local);
     state.highlight_terms = parsed.highlight_terms();
-    state.active_chips = parsed.chips;
     state.match_count = Some(42);
     state.match_oldest_ms = Some(FIXTURE_NOW_MS - 3 * 86_400_000);
     state.match_newest_ms = Some(FIXTURE_NOW_MS - 35_000);

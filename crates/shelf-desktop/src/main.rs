@@ -11,6 +11,7 @@ mod aim;
 mod away;
 mod capture;
 mod desktop;
+mod filters;
 mod fixtures;
 mod list;
 mod menu;

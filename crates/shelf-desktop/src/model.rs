@@ -18,8 +18,9 @@ use crate::theme::{
 };
 
 /// Top-bar filter chips.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum FilterTab {
+    #[default]
     All,
     Saved,
     Code,

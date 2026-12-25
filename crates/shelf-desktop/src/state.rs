@@ -9,7 +9,7 @@ use rune::{
     AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
     OverlayPlacement, PopupAnchor, PopupMenuRequest, TextEdit, Tx, Waker,
 };
-use shelf_core::{AgentPolicy, Clock, QueryChip, SystemClock};
+use shelf_core::{AgentPolicy, Clock, LocalTime, SystemClock};
 use shelf_platform::{
     CaretBounds, ClipboardBackend, ClipboardRepresentation, FakePlatform, PasteOutcome,
 };
@@ -24,9 +24,10 @@ use crate::aim::{Act, Aim, Pointer, SEEN_MS, Seen};
 use crate::away::{Away, Whereabouts};
 use crate::capture::Capture;
 use crate::desktop::Desktop;
+use crate::filters::{EscStep, FilterEvent, FilterState};
 use crate::list::{PAGE, ResultList, Slot};
 use crate::menu::{Action, CardMenu};
-use crate::model::{CardItem, CodeSpans, FilterTab, Row, SharedSpans};
+use crate::model::{CardItem, CodeSpans, Row, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::press::Commands;
@@ -35,7 +36,6 @@ use crate::theme::{
     PREVIEW_HEIGHT, PREVIEW_LINE_HEIGHT, PREVIEW_LINK_HEIGHT, PREVIEW_MIN_HEIGHT,
     PREVIEW_WRAP_CHARS, SHELF_HEIGHT, STACK_HEIGHT, STACK_WIDTH,
 };
-use crate::time::parse_query_with_offset;
 use crate::timings::{Timings, Wait};
 #[cfg(debug_assertions)]
 use crate::turns::Turns;
@@ -243,7 +243,7 @@ pub(crate) struct ShelfState {
     pub(crate) panel: Panel,
     pub(crate) previous_app_pid: Option<i32>,
     pub(crate) search_edit: TextEdit,
-    pub(crate) active_filter: FilterTab,
+    pub(crate) filters: FilterState,
     pub(crate) list: ResultList,
     pub(crate) total_active: u64,
     pub(crate) now_ms: u64,
@@ -271,7 +271,8 @@ pub(crate) struct ShelfState {
     pub(crate) top_devices: Vec<(String, usize)>,
     pub(crate) day_histogram: Vec<(u32, u16)>,
     pub(crate) highlight_terms: Vec<String>,
-    pub(crate) active_chips: Vec<QueryChip>,
+    /// True when the indexed history contains at least one clip originating on another device.
+    pub(crate) has_other_device_clips: bool,
     /// Frontmost app name when Shelf opened (for the opt-in "In <App>" filter chip in Wave 3B).
     pub(crate) invoked_app_name: Option<String>,
     /// Focused text caret bounds captured on open (for Wave 3B's Caret Stack).
@@ -358,7 +359,7 @@ impl std::fmt::Debug for ShelfState {
             .field("panel", &self.panel)
             .field("clips", &self.list.len())
             .field("selected", &self.list.selected())
-            .field("active_filter", &self.active_filter)
+            .field("filters", &self.filters)
             .finish_non_exhaustive()
     }
 }
@@ -377,7 +378,7 @@ impl ShelfState {
             panel: Panel::Open,
             previous_app_pid: None,
             search_edit: TextEdit::new(""),
-            active_filter: FilterTab::All,
+            filters: FilterState::default(),
             list: ResultList::default(),
             total_active: 0,
             now_ms: 0,
@@ -402,7 +403,7 @@ impl ShelfState {
             top_devices: Vec::new(),
             day_histogram: Vec::new(),
             highlight_terms: Vec::new(),
-            active_chips: Vec::new(),
+            has_other_device_clips: false,
             invoked_app_name: None,
             last_caret_bounds: None,
             view_mode: ViewMode::default(),
@@ -966,24 +967,16 @@ impl ShelfState {
     }
 
     fn current_search(&self) -> Search {
-        Search {
-            text: self.search_edit.text.clone(),
-            filter: self.active_filter,
-        }
+        Search(self.filters.clone())
     }
 
     fn parse_local_search(&self, search: &Search) -> shelf_core::ParsedQuery {
-        let mut parsed = parse_query_with_offset(
-            &search.text,
-            self.clock.now_unix_ms(),
-            self.local_utc_offset_secs,
-        );
-        if search.filter == FilterTab::Saved {
-            parsed.saved_only = true;
-        } else if parsed.kind.is_none() {
-            parsed.kind = search.filter.content_kind();
-        }
-        parsed
+        let offset = |_unix_s: i64| self.local_utc_offset_secs;
+        let local = LocalTime {
+            now_ms: self.clock.now_unix_ms(),
+            utc_offset_at: &offset,
+        };
+        search.0.compile(&local)
     }
 
     fn build_mem_rows(
@@ -1037,10 +1030,12 @@ impl ShelfState {
             && let Some(idx) = self.mem_index.clone()
         {
             let parsed = self.parse_local_search(&search);
-            let res = idx
+            let guard = idx
                 .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .search(&parsed, None, PAGE, 0);
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.has_other_device_clips = guard.has_other_device_clips();
+            let res = guard.search(&parsed, None, PAGE, 0);
+            drop(guard);
             self.match_count = Some(res.total_matches);
             self.match_oldest_ms = res.oldest_ms;
             self.match_newest_ms = res.newest_ms;
@@ -1051,8 +1046,7 @@ impl ShelfState {
             self.top_devices = res.top_devices;
             self.day_histogram = res.day_histogram;
             self.highlight_terms = parsed.highlight_terms();
-            self.active_chips = parsed.chips;
-            if search.text.is_empty() && search.filter == FilterTab::All {
+            if search.0.text.is_empty() && !search.0.is_narrowed() {
                 self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
             }
             let (rows, cached, missing) = self.build_mem_rows(&res.ids, true);
@@ -1173,14 +1167,18 @@ impl ShelfState {
         }
     }
 
-    /// Searches again if the text or filter differs from the last search.
+    /// Searches again if the text or filter state differs from the last search.
     pub(crate) fn search_if_edited(&mut self, tx: &mut Tx) {
+        if self.search_edit.text != self.filters.text {
+            self.filters
+                .apply(FilterEvent::SyncText(self.search_edit.text.clone()));
+        }
         let edited = self
             .readings
             .searched
             .as_ref()
-            .is_some_and(|s| s.text != self.search_edit.text || s.filter != self.active_filter);
-        if edited || self.readings.searched.is_none() && !self.search_edit.text.is_empty() {
+            .is_some_and(|s| s.0 != self.filters);
+        if edited || self.readings.searched.is_none() && !self.filters.text.is_empty() {
             self.reset_preview_payload();
             tx.scroll_to_instant("strip", 0.0, 0.0);
             self.timings.start(Wait::Search);
@@ -1188,84 +1186,37 @@ impl ShelfState {
         }
     }
 
-    /// Clears the search box and returns to the latest clips.
+    /// Applies a structured [`FilterEvent`], keeps `search_edit` synced, and re-runs search when
+    /// the filter state changes.
+    pub(crate) fn dispatch_filter(&mut self, event: FilterEvent, tx: &mut Tx) -> EscStep {
+        let is_sync = matches!(event, FilterEvent::SyncText(_));
+        let scrolls_kind = matches!(
+            event,
+            FilterEvent::SetKind(_) | FilterEvent::StepKind { .. }
+        );
+        if !is_sync && self.search_edit.text != self.filters.text {
+            self.filters
+                .apply(FilterEvent::SyncText(self.search_edit.text.clone()));
+        }
+        let transition = self.filters.apply(event);
+        if self.search_edit.text != self.filters.text {
+            self.search_edit = TextEdit::new(&self.filters.text);
+        }
+        if scrolls_kind {
+            tx.scroll_into_view_in("filter-scroll", self.filters.kind.label());
+        }
+        if transition.changed {
+            self.reset_preview_payload();
+            tx.scroll_to_instant("strip", 0.0, 0.0);
+            self.timings.start(Wait::Search);
+            self.start_search();
+        }
+        transition.esc.unwrap_or(EscStep::Handled)
+    }
+
+    /// Clears the search box while keeping any active filter tabs or scope pills.
     pub(crate) fn clear_search(&mut self, tx: &mut Tx) {
-        self.search_edit = TextEdit::new("");
-        self.search_if_edited(tx);
-    }
-
-    pub(crate) fn set_filter(&mut self, tab: FilterTab, tx: &mut Tx) {
-        self.active_filter = tab;
-        tx.scroll_into_view_in("filter-scroll", tab.label());
-        self.search_if_edited(tx);
-    }
-
-    /// Removes a single inline query chip token and re-runs search immediately.
-    pub(crate) fn remove_query_chip(&mut self, raw_token: &str, tx: &mut Tx) {
-        let next = shelf_core::ParsedQuery::remove_chip(&self.search_edit.text, raw_token);
-        self.search_edit = TextEdit::new(&next);
-        self.search_if_edited(tx);
-        tx.focus("search-input", false);
-    }
-
-    /// Toggles an inline query filter token (e.g. `after:today`, `app:Zed`, `has:page`).
-    pub(crate) fn toggle_query_token(&mut self, token: &str, tx: &mut Tx) {
-        let active = self.has_query_token(token);
-        let next = if active {
-            shelf_core::ParsedQuery::remove_chip(&self.search_edit.text, token)
-        } else if self.search_edit.text.trim().is_empty() {
-            token.to_owned()
-        } else if self.search_edit.text.ends_with(char::is_whitespace) {
-            format!("{}{token}", self.search_edit.text)
-        } else {
-            format!("{} {token}", self.search_edit.text)
-        };
-        self.search_edit = TextEdit::new(&next);
-        self.search_if_edited(tx);
-        tx.focus("search-input", false);
-    }
-
-    /// Returns whether `token` is already present in the search box as an unquoted token.
-    #[must_use]
-    pub(crate) fn has_query_token(&self, token: &str) -> bool {
-        self.search_edit
-            .text
-            .split_whitespace()
-            .any(|part| part.eq_ignore_ascii_case(token))
-    }
-
-    /// Replaces the trailing query token with a promoted structured filter (`site:...` / `lang:...`).
-    pub(crate) fn replace_last_token(&mut self, replacement: &str, tx: &mut Tx) {
-        let trimmed = self.search_edit.text.trim_end();
-        let next = match trimmed.rsplit_once(char::is_whitespace) {
-            Some((prefix, _)) => format!("{prefix} {replacement}"),
-            None => replacement.to_owned(),
-        };
-        self.search_edit = TextEdit::new(&next);
-        self.search_if_edited(tx);
-        tx.focus("search-input", false);
-    }
-
-    /// Quiet Tab-to-promote suggestion when the current last token matches a top site or language.
-    #[must_use]
-    pub(crate) fn promote_suggestion(&self) -> Option<(String, String)> {
-        let last = self.search_edit.text.split_whitespace().last()?;
-        if last.len() < 2 || last.contains(':') || last.starts_with('-') || last.starts_with('"') {
-            return None;
-        }
-        let needle = last.to_ascii_lowercase();
-        for (site, _) in &self.top_sites {
-            if site.to_ascii_lowercase().contains(&needle) {
-                return Some((format!("site:{site}"), format!("site:{site}")));
-            }
-        }
-        for (lang, _) in &self.top_langs {
-            let key = lang.as_str();
-            if key.starts_with(&needle) && *lang != CodeLanguage::Generic {
-                return Some((format!("lang:{key}"), format!("lang:{key}")));
-            }
-        }
-        None
+        self.dispatch_filter(FilterEvent::ClearText, tx);
     }
 
     /// Cycles view layout mode (`Strip` -> `Stack` -> `River` -> `Strip`).
@@ -2435,11 +2386,11 @@ impl ShelfState {
     }
 
     fn reset_and_cleanup(&mut self, tx: &mut Tx) {
-        let had_query = !self.search_edit.text.is_empty() || self.active_filter != FilterTab::All;
+        let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
         let needs_reset = had_query || self.dirty_while_hidden || self.order_changed;
         self.order_changed = false;
+        self.filters.apply(FilterEvent::ResetAll);
         self.search_edit = TextEdit::new("");
-        self.active_filter = FilterTab::All;
         self.list.rewind();
         self.on_screen = 0..self.on_screen.len();
         tx.scroll_to_instant("strip", 0.0, 0.0);
@@ -2625,12 +2576,13 @@ impl ShelfState {
             Key::PageUp => self.move_selection(-page.max(1), tx),
             Key::PageDown => self.move_selection(page.max(1), tx),
             Key::Tab => {
-                let next = if ev.mods.shift {
-                    self.active_filter.prev_in(self.saved_count)
-                } else {
-                    self.active_filter.next_in(self.saved_count)
-                };
-                self.set_filter(next, tx);
+                self.dispatch_filter(
+                    FilterEvent::StepKind {
+                        forward: !ev.mods.shift,
+                        saved_count: self.saved_count,
+                    },
+                    tx,
+                );
             }
             Key::Backspace if ev.mods.cmd => {
                 // As in any text field, ⌘⌫ clears an active search. ⌘⇧⌫, or ⌘⌫ on an empty
@@ -2665,18 +2617,14 @@ impl ShelfState {
         true
     }
 
-    /// Escape undoes one thing at a time: preview, settings, search, filter, then the panel.
+    /// Escape undoes one thing at a time: preview, settings, search, scopes, kind, then the panel.
     fn step_back(&mut self, tx: &mut Tx) {
         self.waiting.retain(|(act, _)| !act.is_for_now());
         if self.preview_open {
             self.close_preview();
         } else if self.settings_open {
             self.toggle_settings(tx);
-        } else if !self.search_edit.text.is_empty() {
-            self.clear_search(tx);
-        } else if self.active_filter != FilterTab::All {
-            self.set_filter(FilterTab::All, tx);
-        } else {
+        } else if self.dispatch_filter(FilterEvent::StepBackEsc, tx) == EscStep::ClosePanel {
             self.hide_shelf(tx);
         }
     }

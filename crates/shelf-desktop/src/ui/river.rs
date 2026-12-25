@@ -6,6 +6,7 @@ use rune::{El, Tx, col, el, row};
 
 use super::card::{build_card, session_divider};
 use super::{nothing_here, words};
+use crate::filters::FilterEvent;
 use crate::state::ShelfState;
 use crate::theme::{
     CARD_GAP, EDGE, Look, MICRO_GAP, NEAR, RING, RING_GAP, RIVER_BAR_BUCKET_WIDTH,
@@ -123,13 +124,12 @@ fn sparkline(s: &ShelfState, look: &Look) -> El {
     let mut bars = row().key("sparkline-bars").gap(MICRO_GAP).center_y();
     for &(day, count) in s.day_histogram.iter().rev().take(28).rev() {
         let date = iso_day(day);
-        let token = format!("after:{date}");
-        let active = s.has_query_token(&token);
+        let active = s.filters.day.as_deref() == Some(date.as_str());
         let ratio = (u32::from(count) as f32) / (max_count as f32);
         let bar_h = (RIVER_BAR_MIN_HEIGHT + ratio * (RIVER_BAR_MAX_HEIGHT - RIVER_BAR_MIN_HEIGHT))
             .max(RIVER_BAR_MIN_HEIGHT);
         let spoken = format!(
-            "Filter from {date} ({} {})",
+            "Filter to {date} ({} {})",
             format_count(u64::from(count)),
             if count == 1 { "clip" } else { "clips" }
         );
@@ -146,7 +146,7 @@ fn sparkline(s: &ShelfState, look: &Look) -> El {
                 .press_on_return()
                 .hover_fill(p.control_hover)
                 .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
-                    st.toggle_query_token(&token, tx);
+                    st.dispatch_filter(FilterEvent::ToggleDay(date.clone()), tx);
                 })
                 .child(
                     el().w(RIVER_BAR_WIDTH)

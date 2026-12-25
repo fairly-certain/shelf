@@ -77,7 +77,7 @@ fn a_filter_just_changed_is_waited_for_too() {
     let words = other.copy_text("only words");
     let mut rig = other.open_shelf();
     rig.at_once(move |s, tx| {
-        s.set_filter(FilterTab::Links, tx);
+        s.dispatch_filter(crate::filters::FilterEvent::SetKind(FilterTab::Links), tx);
         let (key, mods) = (Key::Backspace, delete_keys());
         s.handle_key_capture(&KeyEvent { key, mods }, tx);
     });

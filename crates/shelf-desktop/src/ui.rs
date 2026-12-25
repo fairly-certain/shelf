@@ -15,14 +15,15 @@ use rune::{
     col, row, text, text_input,
 };
 
+use crate::filters::{FilterEvent, SourceBit, TimeScope, format_day_label};
 use crate::menu::CardMenu;
 use crate::model::{FilterTab, SharedSpans};
 use crate::notice::Notice;
 use crate::state::{Panel, ShelfState, ViewMode};
 use crate::theme::{
     APART, BADGE_DOT, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CHIP_HEIGHT, CHIP_PAD_X,
-    CONTROL_RADIUS, DIVIDER_HEIGHT, EDGE, HAIRLINE, Look, MICRO_GAP, NEAR, PANEL_RADIUS,
-    PREVIEW_ROOM, RING, RING_GAP, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH, SESSION_DIVIDER_WIDTH,
+    CONTROL_RADIUS, DIVIDER_HEIGHT, EDGE, HAIRLINE, Look, NEAR, PANEL_RADIUS, PREVIEW_ROOM, RING,
+    RING_GAP, SCOPE_BAR_HEIGHT, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH, SESSION_DIVIDER_WIDTH,
     SESSION_GAP_MS, SHELF_HEIGHT, SNUG, STRIP_FADE, TIGHT, format_count, format_span, pill,
 };
 
@@ -54,8 +55,8 @@ fn word_button(key: &str, label: &str, color: Color, look: &Look) -> El {
         .child(words(label, look.body(), color).a11y_hidden())
 }
 
-/// A compact pill-style quick-filter button inside the filter bar (always >= 24 pt tall).
-fn chip_button(key: &str, label: &str, active: bool, look: &Look) -> El {
+/// A compact pill-style scope toggle inside Row 2 (`scope-bar`).
+fn scope_button(key: &str, label: &str, active: bool, look: &Look) -> El {
     let p = look.p;
     let color = if active { p.accent } else { p.secondary };
     let style = if active {
@@ -66,7 +67,7 @@ fn chip_button(key: &str, label: &str, active: bool, look: &Look) -> El {
     let mut btn = row()
         .key(key)
         .label(label)
-        .h(look.with_text(CHIP_HEIGHT))
+        .h(look.with_text(SCOPE_BAR_HEIGHT))
         .px(CHIP_PAD_X)
         .radius(CONTROL_RADIUS)
         .center()
@@ -76,9 +77,18 @@ fn chip_button(key: &str, label: &str, active: bool, look: &Look) -> El {
         .press_fill(p.control)
         .child(words(label, style, color).a11y_hidden());
     if active {
-        btn = btn.fill(p.control);
+        btn = btn.fill(p.control).border(HAIRLINE, p.accent);
     }
     btn
+}
+
+fn scope_divider(look: &Look) -> El {
+    rune::el()
+        .w(HAIRLINE)
+        .h(look.with_text(DIVIDER_HEIGHT))
+        .mx(SNUG)
+        .fill(look.p.session_rule)
+        .a11y_hidden()
 }
 
 pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
@@ -134,9 +144,15 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
             .child(bar(s, &look))
             .child(preview::pane(s, card, &look).grow(1.0).pt(APART - RING))
     } else if s.view_mode == ViewMode::River {
-        shelf.child(bar(s, &look)).child(river::body(s, look))
+        shelf
+            .child(bar(s, &look))
+            .child(scope_bar(s, &look))
+            .child(river::body(s, look))
     } else {
-        shelf.child(bar(s, &look)).child(strip(s, look))
+        shelf
+            .child(bar(s, &look))
+            .child(scope_bar(s, &look))
+            .child(strip(s, look))
     };
     panel = panel.child(shelf);
     if let Some(menu) = &s.menu {
@@ -320,36 +336,8 @@ pub(super) fn search_well(s: &ShelfState, controls: &'static str, look: &Look) -
         .fill(p.search_well)
         .border(HAIRLINE, p.card_edge)
         .center_y()
-        .child(words("⌕", look.body(), p.tertiary).a11y_hidden());
-    if !s.active_chips.is_empty() {
-        let mut chips = row().gap(MICRO_GAP).center_y().shrink();
-        for chip in s.active_chips.iter().take(2) {
-            let raw = chip.raw_token.clone();
-            let key = format!("chip-{}", chip.raw_token);
-            let label = format!("Remove filter {}", chip.label);
-            chips = chips.child(
-                row()
-                    .key(key)
-                    .label(label)
-                    .h(look.with_text(CHIP_HEIGHT))
-                    .px(CHIP_PAD_X)
-                    .gap(MICRO_GAP)
-                    .radius(CONTROL_RADIUS)
-                    .fill(p.control)
-                    .center_y()
-                    .focusable(true)
-                    .press_on_return()
-                    .hover_fill(p.control_hover)
-                    .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
-                        st.remove_query_chip(&raw, tx);
-                    })
-                    .child(words(chip.label.as_str(), look.detail_strong(), p.text).a11y_hidden())
-                    .child(words("×", look.detail(), p.secondary).a11y_hidden()),
-            );
-        }
-        well = well.child(chips);
-    }
-    well = well.child(input);
+        .child(words("⌕", look.body(), p.tertiary).a11y_hidden())
+        .child(input);
     if !s.search_edit.text.is_empty() {
         well = well.child(
             row()
@@ -373,8 +361,7 @@ pub(super) fn search_well(s: &ShelfState, controls: &'static str, look: &Look) -
 }
 
 fn result_summary(s: &ShelfState) -> Option<String> {
-    let filtered = !s.search_edit.text.trim().is_empty() || s.active_filter != FilterTab::All;
-    if filtered {
+    if s.filters.is_narrowed() {
         let matched = s.match_count.unwrap_or_else(|| s.list.len()) as u64;
         let mut out = if s.total_active > 0 {
             format!(
@@ -404,80 +391,21 @@ fn filters(s: &ShelfState, look: &Look) -> El {
         .role("tablist")
         .label("Show")
         .center_y();
-    for tab in FilterTab::visible_tabs(s.saved_count, s.active_filter) {
-        let chosen = s.active_filter == tab;
+    for tab in FilterTab::visible_tabs(s.saved_count, s.filters.kind) {
+        let chosen = s.filters.kind == tab;
         let color = if chosen { p.text } else { p.secondary };
         let mut word = word_button(tab.label(), tab.label(), color, look)
             .role("tab")
             .checked(chosen)
             // Tab steps through these already.
             .tab_index(-1)
-            .on_press(move |st: &mut ShelfState, tx: &mut Tx| st.set_filter(tab, tx));
+            .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                st.dispatch_filter(FilterEvent::SetKind(tab), tx);
+            });
         if chosen {
             word = word.fill(p.control);
         }
         tabs = tabs.child(word);
-    }
-    let mut quick = row().key("quick-filters").gap(SNUG).center_y();
-    quick = quick.child(
-        rune::el()
-            .w(HAIRLINE)
-            .h(look.with_text(DIVIDER_HEIGHT))
-            .mx(SNUG)
-            .fill(p.session_rule)
-            .a11y_hidden(),
-    );
-    let today_active = s.has_query_token("after:today");
-    quick = quick.child(
-        chip_button("quick-today", "Today", today_active, look).on_press(
-            |st: &mut ShelfState, tx: &mut Tx| {
-                st.toggle_query_token("after:today", tx);
-            },
-        ),
-    );
-    if let Some(app) = s.invoked_app_name.as_deref().filter(|a| !a.is_empty()) {
-        let token = format!("app:{app}");
-        let label = format!("In {app}");
-        let active = s.has_query_token(&token);
-        quick = quick.child(chip_button("quick-app", &label, active, look).on_press(
-            move |st: &mut ShelfState, tx: &mut Tx| {
-                st.toggle_query_token(&token, tx);
-            },
-        ));
-    }
-    let web_active = s.has_query_token("has:page");
-    quick = quick.child(chip_button("quick-web", "Web", web_active, look).on_press(
-        |st: &mut ShelfState, tx: &mut Tx| {
-            st.toggle_query_token("has:page", tx);
-        },
-    ));
-    let agent_active = s.has_query_token("from:agent");
-    quick = quick.child(
-        chip_button("quick-agents", "Agents", agent_active, look).on_press(
-            |st: &mut ShelfState, tx: &mut Tx| {
-                st.toggle_query_token("from:agent", tx);
-            },
-        ),
-    );
-    if !s.peers.is_empty() || s.top_devices.len() > 1 {
-        let away_active = s.has_query_token("is:away");
-        quick = quick.child(
-            chip_button("quick-away", "Other device", away_active, look).on_press(
-                |st: &mut ShelfState, tx: &mut Tx| {
-                    st.toggle_query_token("is:away", tx);
-                },
-            ),
-        );
-    }
-    if let Some((label, replacement)) = s.promote_suggestion() {
-        let hint_label = format!("Tab: {label}");
-        quick = quick.child(
-            chip_button("quick-promote", &hint_label, false, look).on_press(
-                move |st: &mut ShelfState, tx: &mut Tx| {
-                    st.replace_last_token(&replacement, tx);
-                },
-            ),
-        );
     }
     row()
         .key("filter-scroll")
@@ -487,7 +415,152 @@ fn filters(s: &ShelfState, look: &Look) -> El {
         .scroll_edge_fade(STRIP_FADE)
         .center_y()
         .child(tabs)
-        .child(quick)
+}
+
+fn scope_bar(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let f = &s.filters;
+    let mut scopes = row().key("scope-filters").gap(SNUG).center_y();
+
+    // Time group.
+    scopes = scopes
+        .child(
+            scope_button("scope-today", "Today", f.time == TimeScope::Today, look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleTime(TimeScope::Today), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
+        )
+        .child(
+            scope_button("scope-week", "7 days", f.time == TimeScope::Week, look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleTime(TimeScope::Week), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
+        );
+
+    scopes = scopes.child(scope_divider(look));
+
+    // Source union group.
+    scopes = scopes
+        .child(
+            scope_button("scope-web", "Web", f.sources.contains(SourceBit::Web), look).on_press(
+                |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::Web), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
+        )
+        .child(
+            scope_button(
+                "scope-agents",
+                "Agents",
+                f.sources.contains(SourceBit::Agents),
+                look,
+            )
+            .on_press(|st: &mut ShelfState, tx: &mut Tx| {
+                st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::Agents), tx);
+                tx.focus("search-input", false);
+            }),
+        );
+    let show_other_device = !s.peers.is_empty()
+        || s.has_other_device_clips
+        || f.sources.contains(SourceBit::OtherDevice);
+    if show_other_device {
+        scopes = scopes.child(
+            scope_button(
+                "scope-other-device",
+                "Other device",
+                f.sources.contains(SourceBit::OtherDevice),
+                look,
+            )
+            .on_press(|st: &mut ShelfState, tx: &mut Tx| {
+                st.dispatch_filter(FilterEvent::ToggleSource(SourceBit::OtherDevice), tx);
+                tx.focus("search-input", false);
+            }),
+        );
+    }
+
+    // Current app toggle.
+    let app_name = f
+        .app
+        .as_deref()
+        .or(s.invoked_app_name.as_deref())
+        .filter(|a| !a.is_empty());
+    if let Some(app) = app_name {
+        let app_owned = app.to_owned();
+        let active = f
+            .app
+            .as_deref()
+            .is_some_and(|cur| cur.eq_ignore_ascii_case(app));
+        let label = format!("In {app}");
+        scopes = scopes.child(scope_divider(look)).child(
+            scope_button("scope-app", &label, active, look).on_press(
+                move |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleApp(app_owned.clone()), tx);
+                    tx.focus("search-input", false);
+                },
+            ),
+        );
+    }
+
+    // Active River day pill.
+    if let Some(day) = f.day.clone() {
+        let short = format_day_label(&day);
+        let text_label = format!("{short} ×");
+        let spoken = format!("Remove date filter {short}");
+        scopes = scopes.child(scope_divider(look)).child(
+            scope_button("scope-day", &text_label, true, look)
+                .label(spoken)
+                .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ToggleDay(day.clone()), tx);
+                    tx.focus("search-input", false);
+                }),
+        );
+    }
+
+    let mut row_el = row()
+        .key("scope-bar")
+        .w_full()
+        .h(look.with_text(SCOPE_BAR_HEIGHT))
+        .mt(SNUG)
+        .pl(EDGE)
+        .pr(EDGE - NEAR)
+        .gap(NEAR)
+        .center_y()
+        .child(
+            row()
+                .key("scope-scroll")
+                .grow(1.0)
+                .shrink()
+                .scroll_x()
+                .scroll_edge_fade(STRIP_FADE)
+                .center_y()
+                .child(scopes),
+        );
+    if f.is_narrowed() {
+        row_el = row_el.child(
+            row()
+                .key("scope-reset")
+                .label("Reset filters")
+                .h(look.with_text(SCOPE_BAR_HEIGHT))
+                .px(NEAR)
+                .radius(CONTROL_RADIUS)
+                .center()
+                .focusable(true)
+                .press_on_return()
+                .hover_fill(p.control_hover)
+                .press_fill(p.control)
+                .on_press(|st: &mut ShelfState, tx: &mut Tx| {
+                    st.dispatch_filter(FilterEvent::ResetAll, tx);
+                    tx.focus("search-input", false);
+                })
+                .child(words("Reset", look.detail(), p.secondary).a11y_hidden()),
+        );
+    }
+    row_el
 }
 
 fn strip(s: &ShelfState, look: Look) -> El {
@@ -550,29 +623,38 @@ fn strip(s: &ShelfState, look: Look) -> El {
 
 /// What to say when there is nothing to show, and the way back.
 fn nothing_here(s: &ShelfState, look: &Look) -> Vec<El> {
-    let filter = s.active_filter;
-    let typed = s.search_edit.text.trim();
-    let (say, way_out) = match (typed.is_empty(), filter) {
-        _ if s.is_opening() => (
+    let typed = s.filters.text.trim();
+    let labels = s.filters.summary_labels();
+    let (say, way_out) = if s.is_opening() {
+        (
             "Opening your history".to_owned(),
             "The first time after an update, this can take a minute.",
-        ),
-        (true, FilterTab::All) => (
+        )
+    } else if typed.is_empty() && labels.is_empty() {
+        (
             "Nothing copied yet".to_owned(),
             "Copy something anywhere and it shows up here.",
-        ),
-        (true, _) => (
-            format!("Nothing under {}", filter.label()),
-            "Esc shows everything.",
-        ),
-        (false, FilterTab::All) => (
+        )
+    } else if typed.is_empty() {
+        let way = if s.filters.has_scopes() {
+            "Esc clears filters."
+        } else {
+            "Esc shows everything."
+        };
+        (format!("Nothing matching {}", labels.join(" · ")), way)
+    } else if labels.is_empty() {
+        (
             format!("Nothing found for “{typed}”"),
             "Esc clears the search.",
-        ),
-        (false, _) => (
-            format!("Nothing found for “{typed}” under {}", filter.label()),
-            "Esc clears the search. Tab looks under something else.",
-        ),
+        )
+    } else {
+        (
+            format!(
+                "Nothing found for “{typed}” matching {}",
+                labels.join(" · ")
+            ),
+            "Esc clears the search.",
+        )
     };
     vec![
         words(say, look.body(), look.p.text)

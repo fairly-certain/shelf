@@ -18,7 +18,7 @@ use shelf_cli::content::{NotReady, for_clipboard, plain_text_of};
 use shelf_cli::files::sweep_exports;
 use shelf_cli::ipc::{IpcListener, IpcThread, ShelfNotifyEvent, SocketQuery, SocketReply};
 use shelf_cli::ops::{ItemSummary, ListResult, RepSummary, UNDO_TIME_MS};
-use shelf_core::{AgentAction, AgentPolicy, Clock, Page, ParsedQuery};
+use shelf_core::{AgentAction, AgentPolicy, Clock, LocalTime, Page, ParsedQuery};
 use shelf_platform::{
     ClipboardRepresentation, ClipboardSnapshot, MissingReason, PasteInjectorBackend, WindowContext,
     resolve_git_context,
@@ -36,7 +36,8 @@ use shelf_store::{
 use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
 
 use crate::away::Away;
-use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code};
+use crate::filters::FilterState;
+use crate::model::{CardItem, CodeSpans, Row, card_width, highlight_code};
 use crate::notice::UNDO_WINDOW_MS;
 use crate::site_icons::{Answer, Ask, Net, SiteIcons};
 use crate::sync_bridge::SyncBridge;
@@ -83,20 +84,31 @@ const STALE_MTIME_SLACK_MS: u64 = 1_000;
 
 /// What the person is looking for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Search {
-    pub(crate) text: String,
-    pub(crate) filter: FilterTab,
-}
+pub(crate) struct Search(pub(crate) FilterState);
 
 impl Search {
-    fn parse(&self, store: &ShelfStore, clock: &dyn Clock) -> Result<ParsedQuery, StoreError> {
-        let mut parsed = store.parse_query(&self.text, clock)?;
-        if self.filter == FilterTab::Saved {
-            parsed.saved_only = true;
-        } else if parsed.kind.is_none() {
-            parsed.kind = self.filter.content_kind();
-        }
-        Ok(parsed)
+    fn parse(
+        &self,
+        store: &ShelfStore,
+        clock: &dyn Clock,
+        fallback_offset_secs: i64,
+    ) -> ParsedQuery {
+        let offset = |unix_s: i64| -> i64 {
+            let unix_ms = u64::try_from(unix_s.max(0))
+                .unwrap_or(0)
+                .saturating_mul(1_000);
+            store
+                .local_time(unix_ms)
+                .ok()
+                .map_or(fallback_offset_secs, |wall| {
+                    offset_secs_from_wall(unix_ms, wall)
+                })
+        };
+        let local = LocalTime {
+            now_ms: clock.now_unix_ms(),
+            utc_offset_at: &offset,
+        };
+        self.0.compile(&local)
     }
 }
 
@@ -853,12 +865,13 @@ impl Worker {
 
     fn upsert_mem_index(&self, item: &ClipItem, ctx: Option<&SourceContext>) {
         let is_away = self.store.item_presence(item) != ItemPresence::Here;
+        let is_received = self.store.is_received(item.id).unwrap_or(false);
         let recency = i64::try_from(item.updated_at_ms).unwrap_or(i64::MAX);
         let mut guard = self
             .mem_index
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.upsert(item, recency, ctx, is_away);
+        guard.upsert_with_origin(item, recency, ctx, is_away, is_received);
     }
 
     fn handle(&mut self, cmd: WorkerCommand) {
@@ -887,8 +900,10 @@ impl Worker {
                         });
                     }
                 };
-                // Only an empty search box shows the number.
-                let total = (search.text.is_empty() && reading != Reading::More)
+                // Only an unfiltered query updates the total count.
+                let total = (search.0.text.is_empty()
+                    && !search.0.is_narrowed()
+                    && reading != Reading::More)
                     .then(|| self.store.count_items(None).ok())
                     .flatten();
                 self.out.send(WorkerEvent::Results {
@@ -1086,7 +1101,7 @@ impl Worker {
         count: usize,
         detail: &Range<usize>,
     ) -> Result<(Vec<Row>, Option<SearchCursor>), StoreError> {
-        let parsed = search.parse(&self.store, self.clock.as_ref())?;
+        let parsed = search.parse(&self.store, self.clock.as_ref(), self.local_utc_offset_secs);
         let now_wall = wall_time_with_offset(self.clock.now_unix_ms(), self.local_utc_offset_secs);
         let mut rows = Vec::new();
         let mut next = from;

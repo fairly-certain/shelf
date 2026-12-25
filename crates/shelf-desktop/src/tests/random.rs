@@ -166,9 +166,16 @@ impl Game {
             }
             8 => {
                 let tab = self.dice.pick(&[FilterTab::All, FilterTab::Saved]);
-                self.ask(self.typed, tab);
-                self.log.push(format!("{tab:?}"));
-                self.rig.rt.update(move |s, tx| s.set_filter(tab, tx));
+                let next = if tab != FilterTab::All && self.filter == tab {
+                    FilterTab::All
+                } else {
+                    tab
+                };
+                self.ask(self.typed, next);
+                self.log.push(format!("{tab:?} -> {next:?}"));
+                self.rig.rt.update(move |s, tx| {
+                    s.dispatch_filter(crate::filters::FilterEvent::SetKind(tab), tx);
+                });
             }
             9 | 10 => {
                 let key = self

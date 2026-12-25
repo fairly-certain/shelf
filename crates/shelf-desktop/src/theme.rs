@@ -29,7 +29,7 @@ pub(crate) const RING_GAP: f32 = 2.0;
 
 // Sizes.
 /// Height of the shelf docked at the bottom of the display.
-pub(crate) const SHELF_HEIGHT: f32 = 336.0;
+pub(crate) const SHELF_HEIGHT: f32 = 364.0;
 /// Height of the panel while a preview is open above the shelf.
 pub(crate) const PREVIEW_HEIGHT: f32 = 700.0;
 /// The least room above the shelf worth putting a preview in.
@@ -42,6 +42,7 @@ pub(crate) const DEFAULT_WIDTH: f32 = 1360.0;
 pub(crate) const NOTICE_WIDTH: f32 = 440.0;
 pub(crate) const NOTICE_HEIGHT: f32 = 52.0;
 pub(crate) const BAR_HEIGHT: f32 = 28.0;
+pub(crate) const SCOPE_BAR_HEIGHT: f32 = 24.0;
 /// Above and below the text in the search box, which makes it as tall as the bar.
 pub(crate) const SEARCH_PAD: f32 = 5.0;
 pub(crate) const SEARCH_WIDTH: f32 = 300.0;

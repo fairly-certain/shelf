@@ -28,7 +28,7 @@ mod kept;
 mod random;
 
 const TEXT: &str = "public.utf8-plain-text";
-const SIZE: (f32, f32) = (1440.0, 336.0);
+const SIZE: (f32, f32) = (1440.0, crate::theme::SHELF_HEIGHT);
 /// The app in front when [`FakePlatform`] starts.
 const EDITOR: i32 = 4242;
 
@@ -1196,7 +1196,7 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                         scene(&mut state);
                         state
                     })
-                    .headless_runtime((width, 336.0), Env::default());
+                    .headless_runtime((width, crate::theme::SHELF_HEIGHT), Env::default());
                 rt.set_system_text_scale(text_scale);
                 for _ in 0..3 {
                     rt.frame(1.0 / 60.0);
@@ -1233,14 +1233,19 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                         assert!(!machine_twice, "{case}: {:?}", e.text);
                     }
                     if e.role == "menu" {
-                        let is_in = e.rect[1] >= 0.0 && bottom <= 336.0 && right <= width;
+                        let is_in = e.rect[1] >= 0.0
+                            && bottom <= crate::theme::SHELF_HEIGHT
+                            && right <= width;
                         assert!(is_in, "{case}: the menu is at {:?}", e.rect);
                     }
                     if e.role != "button" && e.role != "switch" {
                         continue;
                     }
                     // Horizontally scrolled filter chips may sit past the viewport until scrolled.
-                    if e.path.contains("filter-scroll") || e.path.contains("river-sparkline") {
+                    if e.path.contains("filter-scroll")
+                        || e.path.contains("scope-scroll")
+                        || e.path.contains("river-sparkline")
+                    {
                         continue;
                     }
                     let (x, w, h) = (e.rect[0], e.rect[2], e.rect[3]);
@@ -1717,10 +1722,7 @@ fn timings_over_a_long_history() {
     let other = long_history(25_000);
     let worker = other.worker();
     for count in [usize::MAX / 2, crate::state::SLICE] {
-        let search = crate::worker::Search {
-            text: String::new(),
-            filter: crate::model::FilterTab::All,
-        };
+        let search = crate::worker::Search(crate::filters::FilterState::default());
         worker.send(WorkerCommand::Query {
             generation: 1,
             search,
@@ -1928,8 +1930,11 @@ fn what_is_known_about_a_clip_is_read_out_in_one_go() {
     assert!(rig.rt.find_by_role("button", "Open page").is_ok());
     // Not a second time, word by word, inside the preview passport.
     let tree = format!("{:?}", rig.rt.accessibility_json());
-    let passport_mentions = tree.matches("Brave Browser").count()
-        - usize::from(rig.rt.state.invoked_app_name.as_deref() == Some("Brave Browser"));
+    let bar_app_mentions = usize::from(
+        rig.rt.find("scope-app").is_some()
+            && rig.rt.state.invoked_app_name.as_deref() == Some("Brave Browser"),
+    );
+    let passport_mentions = tree.matches("Brave Browser").count() - bar_app_mentions;
     assert_eq!(passport_mentions, 1, "{tree}");
 }
 
@@ -2208,8 +2213,203 @@ fn mem_index_drives_instant_search_facets_and_chips() {
     });
     assert_eq!(rig.rt.state.match_count, Some(1));
     assert_eq!(rig.rt.state.highlight_terms, vec!["beta"]);
-    assert_eq!(rig.rt.state.active_chips.len(), 1);
-    assert_eq!(rig.rt.state.active_chips[0].prefix, "site");
+    assert!(rig.rt.state.filters.is_narrowed());
+}
+
+#[test]
+fn scope_pills_union_spaced_apps_and_esc_unwind_interactively() {
+    let mut other = Elsewhere::new();
+    let clock = other.clock.clone();
+    let agent_meta = shelf_core::agent_source_app("claude-code");
+    let agent_app = IngestSourceApp {
+        bundle_id: agent_meta.bundle_id,
+        name: agent_meta.name,
+        accent_argb: agent_meta.accent_argb,
+        icon_png: None,
+    };
+    let brave_app = IngestSourceApp {
+        bundle_id: "com.brave.Browser".to_owned(),
+        name: "Brave Browser".to_owned(),
+        accent_argb: None,
+        icon_png: None,
+    };
+    let local_text = other.copy_text("plain local note");
+    let agent_id = {
+        clock.advance(1_000);
+        let raw = vec![vec![RawRepresentation {
+            uti: TEXT.to_owned(),
+            bytes: b"agent output".to_vec(),
+        }]];
+        match ingest_clipboard_items(
+            &mut other.store,
+            &raw,
+            Some(&agent_app),
+            &PrivacyPolicy::default(),
+            &device(),
+            clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => item.id,
+            other => panic!("not stored: {other:?}"),
+        }
+    };
+    let web_id = {
+        clock.advance(1_000);
+        let raw = vec![vec![
+            RawRepresentation {
+                uti: TEXT.to_owned(),
+                bytes: b"web snippet".to_vec(),
+            },
+            RawRepresentation {
+                uti: PAGE.to_owned(),
+                bytes: b"https://github.com/fairly-certain/shelf".to_vec(),
+            },
+        ]];
+        match ingest_clipboard_items(
+            &mut other.store,
+            &raw,
+            Some(&brave_app),
+            &PrivacyPolicy::default(),
+            &device(),
+            clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => item.id,
+            other => panic!("not stored: {other:?}"),
+        }
+    };
+    // Insert a clip originating on another device so `Other device` pill is shown and matches.
+    let remote_id = {
+        let mut far = Elsewhere::new();
+        let id = far.copy_text("from laptop");
+        let mut item = far.item(id);
+        item.origin_device = DeviceId::new("linux:0123456789abcdef");
+        item.updated_at_ms = clock.now_unix_ms() + 2_000;
+        item.created_at_ms = item.updated_at_ms;
+        let bytes = far
+            .store
+            .content(id, item.representations[0].blob_hash)
+            .unwrap()
+            .unwrap();
+        let staged = other.store.blobs().stage_blob(&bytes).unwrap();
+        let op = shelf_protocol::SyncOp {
+            op_id: ItemId::from_unix_ms(item.updated_at_ms, [7; 10]),
+            hlc: shelf_protocol::Hlc {
+                wall_ms: item.updated_at_ms,
+                counter: 0,
+                device_id: item.origin_device.clone(),
+            },
+            item_id: id,
+            kind: shelf_protocol::SyncOpKind::InsertItem {
+                item: Box::new(item),
+            },
+        };
+        other
+            .store
+            .apply_remote_sync_ops_batch(&[(1, op)], &[staged], clock.as_ref())
+            .unwrap();
+        id
+    };
+
+    let mut rig = other.start();
+    rig.desk.set_frontmost_app(Some(ActiveAppInfo {
+        bundle_id: "com.brave.Browser".to_owned(),
+        name: "Brave Browser".to_owned(),
+        pid: EDITOR,
+        icon_png: None,
+    }));
+    rig.toggle();
+    rig.settle();
+    assert!(rig.rt.state.has_other_device_clips);
+    assert_eq!(
+        rig.rt.state.invoked_app_name.as_deref(),
+        Some("Brave Browser")
+    );
+
+    // 1. Clicking Today, Web, Agents, Other device selects all four simultaneously as OR union,
+    //    without mutating search_edit.text.
+    rig.rt.click("scope-today");
+    rig.rt.click("scope-web");
+    rig.rt.click("scope-agents");
+    rig.rt.click("scope-other-device");
+    rig.settle();
+    assert_eq!(rig.rt.state.search_edit.text, "");
+    assert_eq!(rig.rt.state.filters.time, crate::filters::TimeScope::Today);
+    assert!(
+        rig.rt
+            .state
+            .filters
+            .sources
+            .contains(crate::filters::SourceBit::Web)
+    );
+    assert!(
+        rig.rt
+            .state
+            .filters
+            .sources
+            .contains(crate::filters::SourceBit::Agents)
+    );
+    assert!(
+        rig.rt
+            .state
+            .filters
+            .sources
+            .contains(crate::filters::SourceBit::OtherDevice)
+    );
+    let shown = rig.order();
+    assert!(shown.contains(&web_id), "{shown:?}");
+    assert!(shown.contains(&agent_id), "{shown:?}");
+    assert!(shown.contains(&remote_id), "{shown:?}");
+    assert!(!shown.contains(&local_text), "{shown:?}");
+
+    // Reset clears everything cleanly.
+    rig.rt.click("scope-reset");
+    rig.settle();
+    assert!(!rig.rt.state.filters.is_narrowed());
+    assert_eq!(rig.order().len(), 4);
+
+    // 2. Clicking `In Brave Browser` toggles ON, clicking again toggles OFF, never duplicates.
+    rig.rt.click("scope-app");
+    rig.settle();
+    assert_eq!(rig.rt.state.filters.app.as_deref(), Some("Brave Browser"));
+    assert_eq!(rig.rt.state.search_edit.text, "");
+    assert_eq!(rig.order(), vec![web_id]);
+    rig.rt.click("scope-app");
+    rig.settle();
+    assert_eq!(rig.rt.state.filters.app, None);
+    assert_eq!(rig.order().len(), 4);
+
+    // 3. Pressing Esc unwinds: text -> scopes -> kind -> close.
+    rig.rt.click("Code");
+    rig.rt.click("scope-today");
+    rig.rt.click("scope-web");
+    rig.type_text("web");
+    rig.settle();
+    assert_eq!(rig.rt.state.search_edit.text, "web");
+    assert!(rig.rt.state.filters.has_scopes());
+    assert_eq!(rig.rt.state.filters.kind, crate::model::FilterTab::Code);
+
+    rig.press(Key::Escape);
+    assert_eq!(rig.rt.state.search_edit.text, "");
+    assert!(rig.rt.state.filters.has_scopes());
+    assert_eq!(rig.rt.state.filters.kind, crate::model::FilterTab::Code);
+    assert!(rig.rt.state.is_open());
+
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.filters.has_scopes());
+    assert_eq!(rig.rt.state.filters.kind, crate::model::FilterTab::Code);
+    assert!(rig.rt.state.is_open());
+
+    rig.press(Key::Escape);
+    assert_eq!(rig.rt.state.filters.kind, crate::model::FilterTab::All);
+    assert!(rig.rt.state.is_open());
+
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.is_open());
 }
 
 #[test]
