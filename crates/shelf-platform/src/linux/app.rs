@@ -138,12 +138,12 @@ pub fn become_the_app(claim: impl Fn(&str) -> bool) -> bool {
         return claim(&bus_name());
     }
     // Fails where nothing is installed. This program is then as good as any.
-    let is_installed = start().is_ok();
+    drop(start());
     let first = claim(&bus_name());
     if !first {
-        let whose = if is_installed { "installed" } else { "running" };
         eprintln!(
-            "shelf-desktop: opened the {whose} Shelf instead; set {DATA_DIR} to run this one"
+            "shelf-desktop: handed over to the Shelf that is running; \
+             with another {DATA_DIR} this one would run beside it"
         );
     }
     first
