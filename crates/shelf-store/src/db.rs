@@ -2,7 +2,7 @@
 //! `sync_ops` journal (designated `home(sqlite)` for workspace lints).
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::Duration;
@@ -16,9 +16,9 @@ use shelf_core::{
     AgentAction, AgentAuditEntry, AgentPolicy, Clock, PrivacyPolicy, TIME_ALLOWANCE_MS, hash_bytes,
 };
 use shelf_protocol::{
-    ClipEvent, ClipEventKind, ClipItem, ClipTrailSummary, ContentHash, ContentKind, DeviceId, Hlc,
-    ItemDetails, ItemId, RepresentationMeta, SourceAppMeta, SourceContext, SyncOp, SyncOpKind,
-    TextMeta,
+    ActorAttestation, ActorKind, ActorMeta, ClipEvent, ClipEventKind, ClipItem, ClipProvenance,
+    ClipTrailSummary, ContentHash, ContentKind, DeviceId, Hlc, ItemDetails, ItemId, ItemOccurrence,
+    RepresentationMeta, SourceAppMeta, SourceContext, SyncOp, SyncOpKind, TextMeta,
 };
 
 use crate::StoreError;
@@ -31,6 +31,70 @@ use crate::schema::{self, SCHEMA_VERSION, add_refs, free_recency};
 
 /// Settings key storing serialized [`AgentPolicy`].
 const SETTING_AGENT_POLICY: &str = "agent_policy";
+/// Settings key storing serialized [`AgentClientApprovals`].
+const SETTING_AGENT_CLIENT_APPROVALS: &str = "agent_client_approvals";
+
+/// Per-client approval and revocation list stored in `settings`.
+///
+/// NOTE: On a shared local UID this is an explicit **user preference** (matching `@pasteapp/mcp`),
+/// not a cryptographic security sandbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentClientApprovals {
+    /// When `true`, unseen MCP clients must be explicitly approved before their first call succeeds.
+    #[serde(default)]
+    pub require_first_call_approval: bool,
+    /// Client names approved by the user (`client_name -> approved_at_ms`).
+    #[serde(default)]
+    pub approved: BTreeMap<String, u64>,
+    /// Client names revoked by the user (`client_name -> revoked_at_ms`). Revocation always wins.
+    #[serde(default)]
+    pub revoked: BTreeMap<String, u64>,
+}
+
+impl AgentClientApprovals {
+    /// Normalises a client identifier for matching.
+    #[must_use]
+    pub fn key(client: &str) -> String {
+        client.trim().to_ascii_lowercase()
+    }
+
+    /// Returns `Ok(())` when `client` is permitted, or an error string explaining why it is blocked.
+    pub fn check(&self, client: &str) -> Result<(), String> {
+        let key = Self::key(client);
+        if self.revoked.contains_key(&key) {
+            return Err(format!(
+                "agent client '{client}' is revoked in Shelf settings"
+            ));
+        }
+        if self.require_first_call_approval && !self.approved.contains_key(&key) {
+            return Err(format!(
+                "agent client '{client}' awaits first-call approval in Shelf settings"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Approves `client`, clearing any prior revocation entry.
+    pub fn approve(&mut self, client: &str, now_ms: u64) {
+        let key = Self::key(client);
+        self.revoked.remove(&key);
+        self.approved.insert(key, now_ms);
+    }
+
+    /// Revokes `client`, removing any prior approval entry.
+    pub fn revoke(&mut self, client: &str, now_ms: u64) {
+        let key = Self::key(client);
+        self.approved.remove(&key);
+        self.revoked.insert(key, now_ms);
+    }
+}
+
+/// Optional versioned digests stored alongside an item in schema v8.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemDigests {
+    pub primary_digest: Option<String>,
+    pub rep_set_hash: Option<String>,
+}
 
 /// Resolves Shelf's canonical local data directory (`SHELF_DATA_DIR` env override, else
 /// `~/Library/Application Support/dev.fairlycertain.shelf` on macOS or `$XDG_DATA_HOME/shelf` on
@@ -297,28 +361,88 @@ impl ShelfStore {
     }
 
     /// Stores one capture, its row and its files, under one lock and with one flush.
+    ///
+    /// On a new row, writes optional `actor`, `provenance`, `primary_digest`, and `rep_set_hash`.
+    /// On a dedup hit, **never overwrites** the first actor's `items.actor_*` or `provenance_json`;
+    /// instead it appends an entry to `item_occurrences` so both actors stay preserved.
     pub(crate) fn insert_capture(
         &mut self,
         item: &ClipItem,
         files: &[StagedFile],
         clock: &dyn Clock,
+        actor: Option<&ActorMeta>,
+        provenance: Option<&ClipProvenance>,
+        primary_digest: Option<&str>,
+        rep_set_hash: Option<&str>,
     ) -> Result<(ItemId, bool), StoreError> {
         let tx = schema::begin_capture(&self.conn)?;
         let mut landing = Landing::plan(&tx, files)?;
         let mode = DedupeMode::BumpExisting;
         let (id, deduplicated) =
             insert_item_in_tx(&tx, &self.device_id, item, &landing, mode, clock)?;
+        let seq_opt = item_seq(&tx, &id.to_string())?;
         if deduplicated {
             // The clip may have come from another device without its content. Now that is here.
-            if let Some(seq) = item_seq(&tx, &id.to_string())? {
+            if let Some(seq) = seq_opt {
                 let details = Some(&item.details);
                 add_refs(&tx, seq, &item.representations, details, |hash, role| {
                     landing.brings(hash, role)
                 })?;
+                // Backfill missing versioned digests without overwriting existing ones.
+                if primary_digest.is_some() || rep_set_hash.is_some() {
+                    tx.prepare_cached(
+                        "UPDATE items SET
+                             primary_digest = coalesce(primary_digest, ?1),
+                             rep_set_hash = coalesce(rep_set_hash, ?2)
+                         WHERE seq = ?3 AND (primary_digest IS NULL OR rep_set_hash IS NULL)",
+                    )?
+                    .execute(params![primary_digest, rep_set_hash, seq])?;
+                }
             }
             if item.is_saved {
                 set_saved_in_tx(&tx, &self.device_id, id, true, clock)?;
             }
+        } else if let Some(seq) = seq_opt {
+            let prov_json = provenance
+                .filter(|p| !p.is_empty())
+                .map(serde_json::to_string)
+                .transpose()?;
+            if actor.is_some()
+                || prov_json.is_some()
+                || primary_digest.is_some()
+                || rep_set_hash.is_some()
+            {
+                tx.prepare_cached(
+                    "UPDATE items SET
+                         actor_kind = ?1,
+                         actor_attestation = ?2,
+                         actor_name = ?3,
+                         provenance_json = ?4,
+                         primary_digest = ?5,
+                         rep_set_hash = ?6
+                     WHERE seq = ?7",
+                )?
+                .execute(params![
+                    actor.map(|a| a.kind.as_str()),
+                    actor.map(|a| a.attestation.as_str()),
+                    actor.and_then(|a| a.name.as_deref()),
+                    prov_json,
+                    primary_digest,
+                    rep_set_hash,
+                    seq,
+                ])?;
+            }
+        }
+        if let (Some(seq), Some(actor)) = (seq_opt, actor) {
+            record_occurrence_in_tx(
+                &tx,
+                seq,
+                id,
+                item.updated_at_ms,
+                &item.origin_device,
+                actor,
+                provenance,
+            )?;
         }
         landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
@@ -444,6 +568,157 @@ impl ShelfStore {
     /// Persists [`AgentPolicy`] into `settings`.
     pub fn save_agent_policy(&self, policy: &AgentPolicy) -> Result<(), StoreError> {
         self.set_setting(SETTING_AGENT_POLICY, policy)
+    }
+
+    /// Loads per-client approval/revocation preferences (user preference, not a UID sandbox).
+    pub fn load_agent_client_approvals(&self) -> Result<AgentClientApprovals, StoreError> {
+        Ok(self
+            .get_setting::<AgentClientApprovals>(SETTING_AGENT_CLIENT_APPROVALS)?
+            .unwrap_or_default())
+    }
+
+    /// Persists per-client approval/revocation preferences.
+    pub fn save_agent_client_approvals(
+        &self,
+        approvals: &AgentClientApprovals,
+    ) -> Result<(), StoreError> {
+        self.set_setting(SETTING_AGENT_CLIENT_APPROVALS, approvals)
+    }
+
+    /// Records a user approval for `client`.
+    pub fn approve_agent_client(&self, client: &str, clock: &dyn Clock) -> Result<(), StoreError> {
+        let mut approvals = self.load_agent_client_approvals()?;
+        approvals.approve(client, clock.now_unix_ms());
+        self.save_agent_client_approvals(&approvals)
+    }
+
+    /// Revokes `client` so subsequent calls under that name are denied.
+    pub fn revoke_agent_client(&self, client: &str, clock: &dyn Clock) -> Result<(), StoreError> {
+        let mut approvals = self.load_agent_client_approvals()?;
+        approvals.revoke(client, clock.now_unix_ms());
+        self.save_agent_client_approvals(&approvals)
+    }
+
+    /// Checks whether `client` is allowed under current per-client approval/revocation settings.
+    pub fn check_agent_client_allowed(&self, client: &str) -> Result<(), String> {
+        match self.load_agent_client_approvals() {
+            Ok(approvals) => approvals.check(client),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    /// Appends an occurrence row for `item_id` without overwriting the item's first actor/provenance.
+    pub fn record_occurrence(
+        &self,
+        item_id: ItemId,
+        at_ms: u64,
+        origin_device: &DeviceId,
+        actor: &ActorMeta,
+        provenance: Option<&ClipProvenance>,
+    ) -> Result<bool, StoreError> {
+        let Some(seq) = item_seq(&self.conn, &item_id.to_string())? else {
+            return Ok(false);
+        };
+        record_occurrence_in_tx(&self.conn, seq, item_id, at_ms, origin_device, actor, provenance)?;
+        Ok(true)
+    }
+
+    /// Returns append-only provenance occurrences recorded for `id`, newest first.
+    pub fn item_occurrences(&self, id: ItemId) -> Result<Vec<ItemOccurrence>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, item_id, at_ms, origin_device, actor_kind, actor_attestation,
+                    actor_name, actor_bundle_id, provenance_json
+             FROM item_occurrences
+             WHERE item_id = ?1
+             ORDER BY at_ms DESC, seq DESC",
+        )?;
+        let rows = stmt.query_map(params![id.to_string()], |r| {
+            let seq: i64 = r.get(0)?;
+            let item_str = lossy_text(r, 1)?;
+            let at_ms = u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+            let origin_device = DeviceId::new(lossy_text(r, 3)?);
+            let kind = ActorKind::from_str(&lossy_text(r, 4)?).unwrap_or(ActorKind::Human);
+            let attestation = ActorAttestation::from_str(&lossy_text(r, 5)?)
+                .unwrap_or(ActorAttestation::Observed);
+            let name: Option<String> = r.get(6)?;
+            let bundle_id: Option<String> = r.get(7)?;
+            let prov_json: Option<String> = r.get(8)?;
+            let provenance = prov_json
+                .as_deref()
+                .and_then(|j| serde_json::from_str::<ClipProvenance>(j).ok())
+                .filter(|p| !p.is_empty());
+            Ok(ItemOccurrence {
+                seq: Some(seq),
+                item_id: item_id_or_digest(&item_str),
+                at_ms,
+                origin_device,
+                actor: ActorMeta {
+                    kind,
+                    attestation,
+                    name,
+                    bundle_id,
+                },
+                provenance,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::from)
+    }
+
+    /// Reads the item's first-recorded actor and sync-safe provenance (if present).
+    pub fn item_provenance(
+        &self,
+        id: ItemId,
+    ) -> Result<(Option<ActorMeta>, Option<ClipProvenance>), StoreError> {
+        let row: Option<(
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = self
+            .conn
+            .prepare_cached(
+                "SELECT actor_kind, actor_attestation, actor_name, source_bundle_id, provenance_json
+                 FROM items WHERE id = ?1",
+            )?
+            .query_row(params![id.to_string()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .optional()?;
+        let Some((kind_s, att_s, name, bundle_id, prov_json)) = row else {
+            return Ok((None, None));
+        };
+        let actor = match (kind_s, att_s) {
+            (Some(k), Some(a)) => Some(ActorMeta {
+                kind: ActorKind::from_str(&k).unwrap_or(ActorKind::Human),
+                attestation: ActorAttestation::from_str(&a).unwrap_or(ActorAttestation::Observed),
+                name,
+                bundle_id,
+            }),
+            _ => None,
+        };
+        let provenance = prov_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str::<ClipProvenance>(j).ok())
+            .filter(|p| !p.is_empty());
+        Ok((actor, provenance))
+    }
+
+    /// Reads versioned `primary_digest` and `rep_set_hash` stored for `id`.
+    pub fn item_digests(&self, id: ItemId) -> Result<ItemDigests, StoreError> {
+        let row: Option<(Option<String>, Option<String>)> = self
+            .conn
+            .prepare_cached("SELECT primary_digest, rep_set_hash FROM items WHERE id = ?1")?
+            .query_row(params![id.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        Ok(match row {
+            Some((primary_digest, rep_set_hash)) => ItemDigests {
+                primary_digest,
+                rep_set_hash,
+            },
+            None => ItemDigests::default(),
+        })
     }
 
     /// Appends an entry to the `agent_audit` log for visibility into local agent pasteboard access.
@@ -1998,6 +2273,39 @@ fn parse_event_kind(raw: &str) -> Option<ClipEventKind> {
         "search_miss" => Some(ClipEventKind::SearchMiss),
         _ => None,
     }
+}
+
+pub(crate) fn record_occurrence_in_tx(
+    conn: &Connection,
+    item_seq: i64,
+    item_id: ItemId,
+    at_ms: u64,
+    origin_device: &DeviceId,
+    actor: &ActorMeta,
+    provenance: Option<&ClipProvenance>,
+) -> Result<(), StoreError> {
+    let prov_json = provenance
+        .filter(|p| !p.is_empty())
+        .map(serde_json::to_string)
+        .transpose()?;
+    conn.prepare_cached(
+        "INSERT INTO item_occurrences (
+             item_seq, item_id, at_ms, origin_device, actor_kind, actor_attestation,
+             actor_name, actor_bundle_id, provenance_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        item_seq,
+        item_id.to_string(),
+        to_i64(at_ms),
+        origin_device.as_str(),
+        actor.kind.as_str(),
+        actor.attestation.as_str(),
+        actor.name.as_deref(),
+        actor.bundle_id.as_deref(),
+        prov_json,
+    ])?;
+    Ok(())
 }
 
 pub(crate) fn to_i64(v: u64) -> i64 {
