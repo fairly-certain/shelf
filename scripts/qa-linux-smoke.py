@@ -19,6 +19,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -465,6 +466,17 @@ class Gnome:
             app.terminate()
             app.wait(5)
 
+    def end_clipboard_holder(self) -> None:
+        """Ends the process that keeps what `shelf copy` wrote. Only the one of this private GNOME."""
+        ours = f"SHELF_DATA_DIR={self.data_dir}".encode()
+        for process in Path("/proc").glob("[0-9]*"):
+            try:
+                holds = b"--hold-clipboard" in (process / "cmdline").read_bytes().split(b"\0")
+                if holds and ours in (process / "environ").read_bytes().split(b"\0"):
+                    os.kill(int(process.name), signal.SIGKILL)
+            except OSError:
+                pass  # Someone else's, or gone already.
+
     def start_shelf(self, *args: str) -> subprocess.Popen[bytes]:
         with (self.tmp / "shelf.log").open("ab") as log:
             return subprocess.Popen(
@@ -533,6 +545,7 @@ def private_gnome(desktop_bin: Path, cli_bin: Path) -> Iterator[Gnome]:
             env["DISPLAY"] = display[1]
             env["XAUTHORITY"] = str(next((tmp / "run").glob(".mutter-Xwaylandauth.*")))
             gnome = Gnome(tmp, env, desktop_bin, cli_bin)
+            gnome.shell = started[-1]
             started.append(gnome.start_shelf("--hidden"))
             if not wait_until((tmp / "shelf/shelf.sock").exists, 20):
                 raise RuntimeError(f"Shelf did not start: {(tmp / 'shelf.log').read_text()}")
@@ -695,6 +708,54 @@ def run_gnome_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
         if clip:
             gnome.cli("get", clip["id"], "--out", str(out))
         checks["a_20_mb_picture_arrives_whole"] = out.is_file() and out.read_bytes() == picture
+
+        # GNOME puts back what it kept of a closed app. That is no new copy.
+        plain = {"text": (text, b"qa-deleted"), "other": ("text/plain", b"qa-deleted")}
+        for kind, app in (
+            ("x11", gnome.x11_app(text="qa-deleted")),
+            ("wayland", gnome.copy_app(**plain)),
+        ):
+            before = len(gnome.clips())
+            with app:
+                if clip := gnome.new_clip(before):
+                    gnome.cli("delete", clip["id"])
+            time.sleep(1.5)
+            checks[f"a_deleted_clip_stays_deleted_when_its_{kind}_app_closes"] = (
+                clip is not None
+                and clip["preview_text"] == "qa-deleted"
+                and gnome.paste() == b"qa-deleted"
+                and len(gnome.clips()) == before
+            )
+
+        before = len(gnome.clips())
+        with gnome.x11_app(text="qa-stalled", html="<b>qa-stalled</b>"):
+            gnome.new_clip(before)
+            gnome.shell.send_signal(signal.SIGSTOP)
+        time.sleep(2)
+        gnome.shell.send_signal(signal.SIGCONT)
+        time.sleep(1.5)
+        checks["what_a_stalled_gnome_puts_back_late_is_not_a_clip"] = (
+            gnome.paste() == b"qa-stalled" and len(gnome.clips()) == before + 1
+        )
+
+        before = len(gnome.clips())
+        long = b"0123456789abcdef" * 300_000
+        with gnome.copy_app(html=("text/html", b"<b>long</b>"), text=(text, long)):
+            clip = gnome.new_clip(before)
+            time.sleep(1)
+        time.sleep(1.5)
+        checks["the_part_gnome_keeps_of_a_long_text_is_not_a_clip"] = (
+            gnome.paste() == long[: 4 << 20] and len(gnome.clips()) == before + 1
+        )
+        if clip:
+            gnome.cli("copy", clip["id"])
+            gnome.cli("delete", clip["id"])
+        time.sleep(1)
+        gnome.end_clipboard_holder()
+        time.sleep(1.5)
+        checks["what_is_left_of_shelfs_own_copy_is_not_a_clip"] = (
+            gnome.paste() == long[: 4 << 20] and len(gnome.clips()) == before
+        )
 
         # Return in the shelf puts the newest clip on the clipboard, served by the app itself.
         subprocess.run(["wl-copy", "something else"], check=True, timeout=20, **quiet)
