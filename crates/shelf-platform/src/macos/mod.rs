@@ -1,6 +1,7 @@
 //! Native macOS platform backend (`AppKit`, `Foundation`, `CoreGraphics`, `ApplicationServices`).
 
 pub mod clipboard;
+mod context;
 pub mod display;
 pub(crate) mod helper;
 mod icon;
@@ -13,9 +14,9 @@ use std::path::Path;
 
 use crate::PlatformError;
 use crate::traits::{
-    ActiveAppBackend, ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
-    DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, PasteInjectorBackend, PasteOutcome,
-    ShelfBounds,
+    ActiveAppBackend, ActiveAppInfo, CaretBounds, ClipboardBackend, ClipboardRepresentation,
+    ClipboardSnapshot, DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo,
+    PasteInjectorBackend, PasteOutcome, ShelfBounds, WindowContext,
 };
 
 pub use clipboard::MacClipboard;
@@ -77,6 +78,14 @@ impl ActiveAppBackend for MacPlatform {
 
     fn activate_pid(&self, pid: i32) -> Result<(), PlatformError> {
         self.workspace.activate_pid(pid)
+    }
+
+    fn frontmost_context(&self, pid: i32) -> WindowContext {
+        self.workspace.frontmost_context(pid)
+    }
+
+    fn focused_caret_bounds(&self, pid: i32) -> Option<CaretBounds> {
+        self.workspace.focused_caret_bounds(pid)
     }
 }
 

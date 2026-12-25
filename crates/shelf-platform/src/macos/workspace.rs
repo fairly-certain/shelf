@@ -12,9 +12,12 @@ use rune_objc::retained::{Retained, autoreleasepool};
 use rune_objc::runtime::{AnyObject, BOOL, NSUInteger, from_objc_bool};
 
 use crate::PlatformError;
+use crate::macos::context;
 use crate::macos::icon::{IconOf, app_icon_png};
 use crate::macos::snapshot::drawn_icon;
-use crate::traits::{ActiveAppBackend, ActiveAppInfo, FilePreviewBackend, FileQuickInfo};
+use crate::traits::{
+    ActiveAppBackend, ActiveAppInfo, CaretBounds, FilePreviewBackend, FileQuickInfo, WindowContext,
+};
 
 /// Cooperative activation (`0`, non-deprecated on macOS 14+): brings forward the target app's
 /// active window without using the deprecated `NSApplicationActivateIgnoringOtherApps` flag.
@@ -59,6 +62,14 @@ impl ActiveAppBackend for MacWorkspace {
                 )))
             }
         })
+    }
+
+    fn frontmost_context(&self, pid: i32) -> WindowContext {
+        context::frontmost_context(pid)
+    }
+
+    fn focused_caret_bounds(&self, pid: i32) -> Option<CaretBounds> {
+        context::focused_caret_bounds(pid)
     }
 }
 

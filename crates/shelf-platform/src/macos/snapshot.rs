@@ -8,12 +8,14 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::PlatformError;
+use crate::macos::context::frontmost_context;
 use crate::macos::helper::{MAX_ATTEMPTS, can_serve, draw_args, read_args};
 use crate::macos::icon::IconOf;
 use crate::macos::wire::{Board, Frame, read_frame};
 use crate::macos::workspace::app_info_for_pid;
 use crate::traits::{
-    ActiveAppInfo, ClipboardRepresentation, ClipboardSnapshot, MissingReason, MissingRepresentation,
+    ActiveAppInfo, ClipboardRepresentation, ClipboardSnapshot, MissingReason,
+    MissingRepresentation, WindowContext,
 };
 
 /// How long to wait for a source app.
@@ -41,6 +43,8 @@ struct Partial {
     board: Board,
     /// The app in front, looked up at once because it may quit before its content has arrived.
     source_app: Option<ActiveAppInfo>,
+    /// Focused-window context captured at the same instant, skipped for internal/concealed copies.
+    window_context: Option<WindowContext>,
     /// One entry per slot, `None` until it is accounted for.
     slots: Vec<Option<Result<Vec<u8>, MissingReason>>>,
     current: Option<usize>,
@@ -60,9 +64,16 @@ impl Partial {
                 None
             }
         });
+        let window_context = if board.is_internal || board.is_concealed || board.is_denied {
+            None
+        } else {
+            let ctx = frontmost_context(front_pid);
+            (!ctx.is_empty()).then_some(ctx)
+        };
         Self {
             board,
             source_app: app_info_for_pid(front_pid),
+            window_context,
             slots,
             current: None,
         }
@@ -123,6 +134,7 @@ impl Partial {
             items,
             missing,
             source_app: self.source_app,
+            window_context: self.window_context,
             is_internal: self.board.is_internal,
             is_concealed: self.board.is_concealed,
         }

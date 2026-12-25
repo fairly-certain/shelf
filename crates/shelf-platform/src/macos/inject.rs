@@ -2,10 +2,12 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
 use crate::PlatformError;
+use crate::macos::context::cf_value_to_string;
 use crate::traits::{PasteInjectorBackend, PasteOutcome};
 
 /// Virtual key code of `V` on ANSI, ISO and JIS QWERTY keyboards.
@@ -52,6 +54,7 @@ unsafe extern "C" {
 
 #[link(name = "Carbon", kind = "framework")]
 unsafe extern "C" {
+    static kTISPropertyInputSourceID: *const c_void;
     static kTISPropertyUnicodeKeyLayoutData: *const c_void;
     fn TISCopyCurrentKeyboardLayoutInputSource() -> *mut c_void;
     fn TISCopyCurrentASCIICapableKeyboardLayoutInputSource() -> *mut c_void;
@@ -77,18 +80,25 @@ unsafe extern "C" {
     fn pthread_main_np() -> i32;
 }
 
+/// Returns `true` when macOS Accessibility permission is granted to this process.
+pub(super) fn is_ax_trusted() -> bool {
+    // SAFETY: Pure read-only macOS TCC trust check; intentionally uncached so live System
+    // Settings toggles take effect immediately.
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
 /// An owned CoreFoundation object, released on drop.
-struct Owned(NonNull<c_void>);
+pub(super) struct Owned(NonNull<c_void>);
 
 impl Owned {
     /// # Safety
     ///
     /// `raw` must be null or a CoreFoundation object whose +1 retain passes to the result.
-    unsafe fn new(raw: *mut c_void) -> Option<Self> {
+    pub(super) unsafe fn new(raw: *mut c_void) -> Option<Self> {
         NonNull::new(raw).map(Self)
     }
 
-    const fn as_ptr(&self) -> *mut c_void {
+    pub(super) const fn as_ptr(&self) -> *mut c_void {
         self.0.as_ptr()
     }
 }
@@ -106,9 +116,9 @@ pub struct MacPasteInjector;
 
 impl PasteInjectorBackend for MacPasteInjector {
     fn has_accessibility_permission(&self) -> bool {
-        // SAFETY: Pure read-only macOS TCC trust checks (both queried so live System Settings
-        // toggles take effect immediately).
-        unsafe { AXIsProcessTrusted() != 0 || CGPreflightPostEventAccess() }
+        // Both queried live so System Settings toggles take effect immediately.
+        // SAFETY: Pure read-only macOS TCC trust check.
+        is_ax_trusted() || unsafe { CGPreflightPostEventAccess() }
     }
 
     fn send_paste_shortcut(&self) -> Result<PasteOutcome, PlatformError> {
@@ -162,23 +172,66 @@ fn paste_events(key_code: u16) -> Result<(Owned, Owned), PlatformError> {
     Ok((event(true)?, event(false)?))
 }
 
+/// Cached resolved `⌘V` key code for the active keyboard input source ID and keyboard type.
+struct CachedKeyCode {
+    source_id: String,
+    keyboard_type: u32,
+    key_code: u16,
+}
+
+thread_local! {
+    static PASTE_KEY_CACHE: RefCell<Option<CachedKeyCode>> = const { RefCell::new(None) };
+}
+
 /// Key that means `⌘V` in the current keyboard layout. Main thread only: Text Input Sources
 /// aborts the process elsewhere.
 fn paste_key_code() -> u16 {
-    // SAFETY: Create Rule: each returns null or an owned input source, and callers are on the main
-    // thread.
-    let sources = unsafe {
-        [
-            Owned::new(TISCopyCurrentKeyboardLayoutInputSource()),
+    // SAFETY: Create Rule: returns null or an owned input source; callers are on the main thread.
+    let current = unsafe { Owned::new(TISCopyCurrentKeyboardLayoutInputSource()) };
+    // SAFETY: Reads a low-memory global; no arguments.
+    let keyboard_type = u32::from(unsafe { LMGetKbdType() });
+    let source_id = current.as_ref().and_then(input_source_id);
+
+    if let Some(ref id) = source_id
+        && let Some(cached) = PASTE_KEY_CACHE.with(|cell| {
+            cell.borrow()
+                .as_ref()
+                .filter(|c| c.keyboard_type == keyboard_type && c.source_id == *id)
+                .map(|c| c.key_code)
+        })
+    {
+        return cached;
+    }
+
+    let resolved = current
+        .as_ref()
+        .and_then(command_v_key)
+        .or_else(|| {
             // For layouts with no Latin letters even under Command.
-            Owned::new(TISCopyCurrentASCIICapableKeyboardLayoutInputSource()),
-        ]
-    };
-    sources
-        .iter()
-        .flatten()
-        .find_map(command_v_key)
-        .unwrap_or(KVK_ANSI_V)
+            // SAFETY: Create Rule: returns null or an owned input source on the main thread.
+            let ascii =
+                unsafe { Owned::new(TISCopyCurrentASCIICapableKeyboardLayoutInputSource()) };
+            ascii.as_ref().and_then(command_v_key)
+        })
+        .unwrap_or(KVK_ANSI_V);
+
+    if let Some(id) = source_id {
+        PASTE_KEY_CACHE.with(|cell| {
+            *cell.borrow_mut() = Some(CachedKeyCode {
+                source_id: id,
+                keyboard_type,
+                key_code: resolved,
+            });
+        });
+    }
+    resolved
+}
+
+fn input_source_id(source: &Owned) -> Option<String> {
+    // SAFETY: `source` is a live input source and the key is a constant `CFStringRef`.
+    let raw = unsafe { TISGetInputSourceProperty(source.as_ptr(), kTISPropertyInputSourceID) };
+    // SAFETY: `raw` is null or a live `CFStringRef` borrowed from `source`.
+    unsafe { cf_value_to_string(raw) }
 }
 
 /// Finds the key that types `v` while Command is held in the layout `source`. Asking with Command
@@ -240,7 +293,6 @@ mod tests {
 
     #[link(name = "Carbon", kind = "framework")]
     unsafe extern "C" {
-        static kTISPropertyInputSourceID: *const c_void;
         fn TISCreateInputSourceList(filter: *const c_void, include_all: u8) -> *mut c_void;
     }
 

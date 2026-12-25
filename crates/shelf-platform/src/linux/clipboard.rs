@@ -150,6 +150,7 @@ impl ClipboardBackend for LinuxClipboard {
             change_count: revision.map_or(0, as_count),
             items: read.items,
             source_app,
+            window_context: None,
             is_internal: read.is_internal,
             is_concealed: read.is_concealed,
             missing: Vec::new(),
