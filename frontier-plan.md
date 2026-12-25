@@ -270,4 +270,10 @@ Judged one at a time. Each stream stops alone.
 
 ## What's Next
 
-F0, with the first `make climb` baseline and the polish scenes built alongside it, so every fix after that is measured. Then the five trials and the design round.
+F0 is done and installed on both machines (25 December 2026), with the climb baselines and the picture check. Next: the five trials and the design round.
+
+Known gaps from F0:
+
+- On GNOME, Return copies and leaves the paste to the person. The way to press the keys there is the RemoteDesktop portal, which asks once.
+- Letters held for more than a second after the shortcut can still repeat into an X11 app behind the shelf.
+- A history first opened by a build between `4df0a40` and `683f10e` calls itself step 6 without having all of it, and will not open. Neither real one was.
