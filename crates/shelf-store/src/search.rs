@@ -43,6 +43,11 @@ pub struct SearchWork {
     pub sorts: i32,
 }
 
+/// Maximum number of live saved clips for which `saved_only` + FTS probes `items_fts` per saved
+/// row instead of scanning all FTS postings. Above this cap, scanning FTS with
+/// `idx_items_saved_recency` avoids repeated virtual-table setup overhead.
+const SAVED_EXISTS_MAX: usize = 256;
+
 enum Start {
     Offset(usize),
     After(SearchCursor),
@@ -134,7 +139,13 @@ impl ShelfStore {
         limit: usize,
         offset: usize,
     ) -> Result<SearchWork, StoreError> {
-        let page = page_query(query, None, limit, &Start::Offset(offset));
+        let Some(page) = self.build_page_query(query, None, limit, &Start::Offset(offset))? else {
+            return Ok(SearchWork {
+                rows: 0,
+                steps: 0,
+                sorts: 0,
+            });
+        };
         let mut stmt = self.conn.prepare(&page.sql)?;
         let rows = stmt
             .query_map(params_from_iter(page.values), row_to_clip_item)?
@@ -194,7 +205,12 @@ impl ShelfStore {
             });
         }
         if !query.away_only {
-            let page = page_query(query, policy, limit, start);
+            let Some(page) = self.build_page_query(query, policy, limit, start)? else {
+                return Ok(SearchPage {
+                    items: Vec::new(),
+                    next: None,
+                });
+            };
             let mut stmt = self.conn.prepare_cached(&page.sql)?;
             let mut rows = stmt
                 .query_map(params_from_iter(page.values), |r| {
@@ -222,7 +238,9 @@ impl ShelfStore {
         let chunk = limit.saturating_mul(2).clamp(64, 512);
         'outer: loop {
             let batch_start = cursor.map_or(Start::Offset(0), Start::After);
-            let page = page_query(query, policy, chunk, &batch_start);
+            let Some(page) = self.build_page_query(query, policy, chunk, &batch_start)? else {
+                break;
+            };
             let mut stmt = self.conn.prepare_cached(&page.sql)?;
             let mut rows = stmt
                 .query_map(params_from_iter(page.values), |r| {
@@ -257,6 +275,83 @@ impl ShelfStore {
         let next = last_recency.filter(|_| has_more).map(SearchCursor);
         Ok(SearchPage { items, next })
     }
+
+    fn resolve_app_bundles(&self, app: &str) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT bundle_id FROM apps
+             WHERE instr(lower(name) || char(10) || lower(bundle_id), ?1) > 0",
+        )?;
+        let rows = stmt
+            .query_map(params![app], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?;
+        Ok(rows)
+    }
+
+    fn saved_count_at_most(&self, max: usize) -> Result<bool, StoreError> {
+        let exceeds: bool = self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(
+                     SELECT 1 FROM items INDEXED BY idx_items_saved_recency
+                     WHERE deleted_at_ms IS NULL AND is_saved = 1
+                     LIMIT 1 OFFSET ?1
+                 )",
+            )?
+            .query_row(params![i64::try_from(max).unwrap_or(i64::MAX)], |r| {
+                r.get(0)
+            })?;
+        Ok(!exceeds)
+    }
+
+    fn build_page_query(
+        &self,
+        query: &ParsedQuery,
+        policy: Option<&AgentPolicy>,
+        limit: usize,
+        start: &Start,
+    ) -> Result<Option<Filter>, StoreError> {
+        let app_bundles = match &query.app {
+            Some(app) => {
+                let bundles = self.resolve_app_bundles(app)?;
+                if bundles.is_empty() {
+                    return Ok(None);
+                }
+                Some(bundles)
+            }
+            None => None,
+        };
+        let fts_match = query.to_fts5_match();
+        let use_saved_exists = query.saved_only
+            && fts_match.is_some()
+            && self.saved_count_at_most(SAVED_EXISTS_MAX)?;
+        Ok(Some(page_query(
+            query,
+            policy,
+            limit,
+            start,
+            fts_match,
+            app_bundles.as_deref(),
+            use_saved_exists,
+        )))
+    }
+}
+
+fn choose_index(
+    query: &ParsedQuery,
+    app_bundles: Option<&[String]>,
+    use_saved_exists: bool,
+) -> &'static str {
+    if use_saved_exists || query.saved_only {
+        "idx_items_saved_recency"
+    } else if query.lang.is_some() {
+        "idx_items_lang_recency"
+    } else if app_bundles.is_some_and(|bundles| bundles.len() == 1) {
+        "idx_items_app_recency"
+    } else if query.kind.is_some_and(|kind| kind != ContentKind::Text) {
+        "idx_items_kind_recency"
+    } else {
+        "idx_items_recency"
+    }
 }
 
 /// Builds the statement for one page plus one row, which says whether another page follows.
@@ -265,19 +360,34 @@ fn page_query(
     policy: Option<&AgentPolicy>,
     limit: usize,
     start: &Start,
+    fts_match: Option<String>,
+    app_bundles: Option<&[String]>,
+    use_saved_exists: bool,
 ) -> Filter {
     let mut filter = Filter::default();
+    let index = choose_index(query, app_bundles, use_saved_exists);
     // Either source yields rows in `recency` order, so SQLite stops as soon as the page is
-    // full. The page is picked from the index alone. Only its rows are then read in full.
-    let (source, order) = if let Some(words) = query.to_fts5_match() {
-        filter.add(" AND items_fts MATCH ?", SqlValue::Text(words));
-        (
-            "items_fts CROSS JOIN items i INDEXED BY idx_items_recency
-                     ON i.recency = items_fts.rowid",
-            "items_fts.rowid",
-        )
+    // full. Projecting `{order} AS recency` lets SQLite prove the outer `ORDER BY` is already
+    // satisfied and avoid a temporary B-tree sort. The page is picked from covering indexes alone.
+    let (source, order) = if let Some(words) = fts_match {
+        if use_saved_exists {
+            filter.add(
+                " AND EXISTS (SELECT 1 FROM items_fts WHERE items_fts MATCH ? AND rowid = i.recency)",
+                SqlValue::Text(words),
+            );
+            (format!("items i INDEXED BY {index}"), "i.recency")
+        } else {
+            filter.add(" AND items_fts MATCH ?", SqlValue::Text(words));
+            (
+                format!(
+                    "items_fts CROSS JOIN items i INDEXED BY {index}
+                     ON i.recency = items_fts.rowid"
+                ),
+                "items_fts.rowid",
+            )
+        }
     } else {
-        ("items i INDEXED BY idx_items_recency", "i.recency")
+        (format!("items i INDEXED BY {index}"), "i.recency")
     };
     if let Start::After(SearchCursor(recency)) = start {
         filter.add(&format!(" AND {order} < ?"), SqlValue::Integer(*recency));
@@ -295,10 +405,20 @@ fn page_query(
         );
     }
     if let Some(kind) = query.kind {
-        filter.add(" AND i.kind = ?", SqlValue::Text(kind.as_str().to_owned()));
+        if kind == ContentKind::Text {
+            filter.add(" AND i.kind = ?", SqlValue::Text(kind.as_str().to_owned()));
+        } else {
+            filter.add(
+                " AND i.kind = ? AND i.kind != 'text'",
+                SqlValue::Text(kind.as_str().to_owned()),
+            );
+        }
     }
     if let Some(lang) = query.lang {
-        filter.add(" AND i.lang = ?", SqlValue::Text(lang.as_str().to_owned()));
+        filter.add(
+            " AND i.lang = ? AND i.lang IS NOT NULL",
+            SqlValue::Text(lang.as_str().to_owned()),
+        );
     }
     if query.saved_only {
         filter.sql.push_str(" AND i.is_saved = 1");
@@ -339,13 +459,21 @@ fn page_query(
         filter.values.push(SqlValue::Text(device.clone()));
         filter.values.push(SqlValue::Text(device.clone()));
     }
-    if let Some(app) = &query.app {
-        filter.add(
-            " AND i.source_bundle_id IN (
-                      SELECT bundle_id FROM apps
-                      WHERE instr(lower(name) || char(10) || lower(bundle_id), ?) > 0)",
-            SqlValue::Text(app.clone()),
-        );
+    if let Some(bundles) = app_bundles {
+        if bundles.len() == 1 {
+            filter.add(
+                " AND i.source_bundle_id = ? AND i.source_bundle_id IS NOT NULL",
+                SqlValue::Text(bundles[0].clone()),
+            );
+        } else {
+            let marks = vec!["?"; bundles.len()].join(", ");
+            filter.sql.push_str(&format!(
+                " AND i.source_bundle_id IN ({marks}) AND i.source_bundle_id IS NOT NULL"
+            ));
+            filter
+                .values
+                .extend(bundles.iter().cloned().map(SqlValue::Text));
+        }
     }
     if let Some(site) = &query.site {
         filter.add(
@@ -368,7 +496,7 @@ fn page_query(
     filter.sql = format!(
         "SELECT {ITEM_COLUMNS}, i.recency
              FROM (
-                 SELECT i.recency AS recency FROM {source}
+                 SELECT {order} AS recency FROM {source}
                  WHERE i.deleted_at_ms IS NULL{}
                  ORDER BY {order} DESC LIMIT ? OFFSET ?
              ) page
@@ -470,5 +598,218 @@ mod tests {
         add(&mut store, 200..4_000);
         let many = inputs.map(|input| work(&store, input));
         assert_eq!(few, many);
+    }
+
+    #[test]
+    fn filtered_searches_use_covering_indexes_without_temp_sorts() {
+        use shelf_protocol::{
+            CodeLanguage, CodeMeta, ColourMeta, FileEntry, FileMeta, ImageFormat, ImageMeta,
+            ItemDetails, LinkMeta, SourceAppMeta,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        let mut store = ShelfStore::open(&config, DeviceId::new("mac")).unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let app = |bundle_id: &str, name: &str| SourceAppMeta {
+            bundle_id: bundle_id.to_owned(),
+            name: name.to_owned(),
+            accent_argb: None,
+            icon_hash: None,
+        };
+        let apps = [
+            app("com.example.browser", "Brave Browser"),
+            app("com.example.chat", "Slack"),
+            app("com.example.editor", "Zed"),
+            app("com.example.files", "Finder"),
+            app("com.example.design", "Figma"),
+            app("com.example.shots", "Screenshot"),
+        ];
+        let items: Vec<ClipItem> = (0..4_000u64)
+            .map(|i| {
+                let ms = clock.now_unix_ms() + i * 1_000;
+                let (kind, details, text, source_app, source_url) = match i % 1_000 {
+                    0..=138 => (
+                        ContentKind::Link,
+                        ItemDetails::Link(LinkMeta {
+                            url: format!("https://example.com/{i}"),
+                            scheme: "https".to_owned(),
+                            host: "example.com".to_owned(),
+                            path_preview: format!("/{i}"),
+                            title: None,
+                        }),
+                        format!("the link a note {i}"),
+                        apps[0].clone(),
+                        Some("https://example.com/page".to_owned()),
+                    ),
+                    139..=235 => (
+                        ContentKind::Image,
+                        ItemDetails::Image(ImageMeta {
+                            width: 10,
+                            height: 10,
+                            format: ImageFormat::Png,
+                            byte_size: 100,
+                            thumb_hash: None,
+                        }),
+                        format!("the image a {i}"),
+                        apps[5].clone(),
+                        None,
+                    ),
+                    236..=281 => (
+                        ContentKind::Code,
+                        ItemDetails::Code(CodeMeta {
+                            language: CodeLanguage::Rust,
+                            line_count: 1,
+                            char_count: 20,
+                        }),
+                        format!("fn error_{i}() {{}}"),
+                        apps[2].clone(),
+                        None,
+                    ),
+                    282..=289 => (
+                        ContentKind::File,
+                        ItemDetails::File(FileMeta {
+                            entries: vec![FileEntry {
+                                path: format!("/tmp/f{i}.pdf"),
+                                file_name: format!("f{i}.pdf"),
+                                extension: Some("pdf".to_owned()),
+                                is_dir: false,
+                                byte_size: Some(12),
+                                modified_at_ms: None,
+                            }],
+                            thumb_hash: None,
+                        }),
+                        format!("a file {i}"),
+                        apps[3].clone(),
+                        None,
+                    ),
+                    290..=292 => (
+                        ContentKind::Colour,
+                        ItemDetails::Colour(ColourMeta {
+                            r: 255,
+                            g: 0,
+                            b: 170,
+                            a: 255,
+                            original: "#FF00AA".to_owned(),
+                        }),
+                        "#FF00AA".to_owned(),
+                        apps[4].clone(),
+                        None,
+                    ),
+                    _ => {
+                        let cls = classify_text(&format!("the a ordinary text note {i}"));
+                        (
+                            cls.kind,
+                            cls.details,
+                            cls.search_text,
+                            apps[1].clone(),
+                            None,
+                        )
+                    }
+                };
+                ClipItem {
+                    id: ItemId::from_unix_ms(ms, [2; 10]),
+                    created_at_ms: ms,
+                    updated_at_ms: ms,
+                    origin_device: DeviceId::new("mac"),
+                    kind,
+                    details,
+                    title: Some(text.clone()),
+                    preview_text: text.clone(),
+                    search_text: text,
+                    content_hash: hash_bytes(&i.to_be_bytes()),
+                    source_app: Some(source_app),
+                    source_url,
+                    representations: Vec::new(),
+                    is_saved: i % 250 == 0,
+                    is_local_only: false,
+                    deleted_at_ms: None,
+                }
+            })
+            .collect();
+        store
+            .insert_batch(&items, &[], DedupeMode::PreserveHistory, &clock, false)
+            .unwrap();
+
+        let all_newest_first: Vec<ItemId> = items.iter().rev().map(|item| item.id).collect();
+        let by_id: std::collections::HashMap<ItemId, &ClipItem> =
+            items.iter().map(|item| (item.id, item)).collect();
+
+        for (input, predicate) in [
+            (
+                "type:colour",
+                (|item: &ClipItem| item.kind == ContentKind::Colour) as fn(&ClipItem) -> bool,
+            ),
+            ("type:file", |item| item.kind == ContentKind::File),
+            ("type:code", |item| item.kind == ContentKind::Code),
+            ("type:link", |item| item.kind == ContentKind::Link),
+            ("type:image", |item| item.kind == ContentKind::Image),
+            ("is:saved", |item| item.is_saved),
+            ("app:figma", |item| {
+                item.source_app
+                    .as_ref()
+                    .is_some_and(|a| a.bundle_id == "com.example.design")
+            }),
+            ("app:slack", |item| {
+                item.source_app
+                    .as_ref()
+                    .is_some_and(|a| a.bundle_id == "com.example.chat")
+            }),
+            ("lang:rust", |item| {
+                matches!(
+                    &item.details,
+                    ItemDetails::Code(meta) if meta.language == CodeLanguage::Rust
+                )
+            }),
+        ] {
+            let query = ParsedQuery::parse(input);
+            let cost = store.search_work(&query, 60, 0).unwrap();
+            assert_eq!(cost.sorts, 0, "{input:?}: unexpected sort");
+            assert!(
+                cost.steps < 4_000,
+                "{input:?}: expected < 4000 steps, got {}",
+                cost.steps
+            );
+            let page = store.search(&query, 60, 0).unwrap();
+            let got: Vec<ItemId> = page.items.iter().map(|item| item.id).collect();
+            let expected: Vec<ItemId> = all_newest_first
+                .iter()
+                .copied()
+                .filter(|id| predicate(by_id[id]))
+                .take(60)
+                .collect();
+            assert_eq!(got, expected, "{input:?}: result mismatch");
+        }
+
+        // Unknown app returns immediately with zero steps and no rows.
+        let missing = ParsedQuery::parse("app:doesnotexist");
+        let missing_cost = store.search_work(&missing, 60, 0).unwrap();
+        assert_eq!(
+            missing_cost,
+            SearchWork {
+                rows: 0,
+                steps: 0,
+                sorts: 0
+            }
+        );
+        assert!(store.search(&missing, 60, 0).unwrap().items.is_empty());
+
+        // Common word + rare saved filter avoids scanning all FTS postings and sorts.
+        let saved_word = ParsedQuery::parse("a is:saved");
+        let saved_word_cost = store.search_work(&saved_word, 60, 0).unwrap();
+        assert_eq!(saved_word_cost.sorts, 0);
+        assert!(
+            saved_word_cost.steps < 4_000,
+            "a is:saved: expected < 4000 steps, got {}",
+            saved_word_cost.steps
+        );
+
+        // Plain common word and mixed FTS + filter queries also avoid temporary sorts.
+        for input in ["the", "the type:link", "error app:zed"] {
+            let cost = store
+                .search_work(&ParsedQuery::parse(input), 60, 0)
+                .unwrap();
+            assert_eq!(cost.sorts, 0, "{input:?}: unexpected sort");
+        }
     }
 }

@@ -36,6 +36,16 @@ pub(crate) const ROLE_THUMB: i64 = 1;
 const LEFT_BEHIND: &str =
     "(recency IS NULL OR (recency < updated_at_ms AND updated_at_ms < 4611686018427387904))";
 
+/// Compact partial covering indexes for filtered searches, created idempotently for both new
+/// stores and existing schema-7 stores. Plain text clips (the majority of history and live
+/// captures) are excluded from the kind, saved, and lang indexes so capture write cost stays flat.
+const FILTER_INDEXES: &[&str] = &[
+    "idx_items_kind_recency",
+    "idx_items_saved_recency",
+    "idx_items_app_recency",
+    "idx_items_lang_recency",
+];
+
 /// Starts a write that must not be lost. While the file is about to be rewritten or is being rewritten
 /// it waits for that, and otherwise no longer than any write.
 pub(crate) fn begin_capture(conn: &Connection) -> Result<Transaction<'_>, StoreError> {
@@ -82,9 +92,12 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
             apply_step_7(&tx)?;
         }
         tx.commit()?;
-    } else if is_any_left_behind(conn)? {
+    } else if is_any_left_behind(conn)? || has_missing_filter_indexes(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        take_in_left_behind(&tx, blobs)?;
+        if is_any_left_behind(&tx)? {
+            take_in_left_behind(&tx, blobs)?;
+        }
+        ensure_filter_indexes(&tx)?;
         tx.commit()?;
     }
     conn.busy_timeout(BUSY_WAIT)?;
@@ -256,7 +269,38 @@ pub(crate) fn apply_step_7(tx: &Transaction<'_>) -> Result<(), StoreError> {
              bytes BLOB NOT NULL
          );",
     )?;
+    ensure_filter_indexes(tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+fn has_missing_filter_indexes(conn: &Connection) -> Result<bool, StoreError> {
+    let mut exists = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+    )?;
+    for name in FILTER_INDEXES {
+        if !exists.query_row(params![name], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_filter_indexes(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_items_kind_recency ON items
+             (kind, recency DESC, deleted_at_ms, is_local_only)
+             WHERE deleted_at_ms IS NULL AND kind != 'text';
+         CREATE INDEX IF NOT EXISTS idx_items_saved_recency ON items
+             (recency DESC, deleted_at_ms, is_local_only, kind, source_bundle_id, site, lang, origin_device)
+             WHERE deleted_at_ms IS NULL AND is_saved = 1;
+         CREATE INDEX IF NOT EXISTS idx_items_app_recency ON items
+             (source_bundle_id, recency DESC, deleted_at_ms, is_local_only)
+             WHERE deleted_at_ms IS NULL AND source_bundle_id IS NOT NULL;
+         CREATE INDEX IF NOT EXISTS idx_items_lang_recency ON items
+             (lang, recency DESC, deleted_at_ms, is_local_only)
+             WHERE deleted_at_ms IS NULL AND lang IS NOT NULL;",
+    )?;
     Ok(())
 }
 
@@ -1661,7 +1705,7 @@ mod tests {
         let tx = conn.transaction().unwrap();
         apply_step_7(&tx).unwrap();
         tx.commit().unwrap();
-        // New tables exist and are usable.
+        // New tables and partial filter indexes exist and are usable.
         for table in ["item_context", "clip_events", "inline_blobs"] {
             let exists: bool = store
                 .conn
@@ -1673,6 +1717,7 @@ mod tests {
                 .unwrap();
             assert!(exists, "{table} missing");
         }
+        assert!(!has_missing_filter_indexes(&store.conn).unwrap());
         check_index(&store.conn);
     }
 }
