@@ -1031,7 +1031,11 @@ impl ShelfState {
 
     fn search(&mut self) {
         let search = self.current_search();
-        if let Some(idx) = self.mem_index.clone() {
+        // A context menu opened in this same turn anchors to its card's key at the end of the
+        // frame, so let the worker answer on the next tick instead of removing the anchor now.
+        if self.menu.is_none()
+            && let Some(idx) = self.mem_index.clone()
+        {
             let parsed = self.parse_local_search(&search);
             let res = idx
                 .read()
