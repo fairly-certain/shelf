@@ -341,8 +341,8 @@ fn numbers_on_the_cards_stay_with_them_while_command_is_held() {
 fn a_menu_still_deletes_its_clip_after_a_search_that_does_not_find_it() {
     let (other, [_, _, charlie]) = abc();
     let mut rig = other.open_shelf();
+    rig.right_click(charlie);
     rig.at_once(move |s, tx| {
-        s.open_menu(charlie, charlie.to_string(), tx);
         s.search_edit = rune::TextEdit::new("bravo");
         s.search_if_edited(tx);
     });
