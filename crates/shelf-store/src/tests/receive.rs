@@ -324,6 +324,35 @@ fn a_peer_cannot_pass_a_path_off_as_a_file_copied_here() {
     assert_eq!(store.local_file_paths(&again), [private]);
 }
 
+/// Older versions kept the page's address among a clip's formats and counted it in the digest.
+#[test]
+fn a_clip_announced_by_an_older_version_is_the_same_clip_as_one_copied_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let mut old = open(elsewhere.path(), "other");
+    let mut store = open(dir.path(), "mac");
+    let words = [vec![text("git status")]];
+    let mut sent = capture(&mut old, &words, None, &clock);
+    let address = capture(&mut old, &[vec![text("https://a.example/")]], None, &clock);
+    let mut address = address.representations[0].clone();
+    address.uti = "org.chromium.source-url".into();
+    sent.representations.push(address);
+    let parts: Vec<u8> = sent
+        .representations
+        .iter()
+        .flat_map(|rep| rep.blob_hash.0)
+        .collect();
+    sent.content_hash = shelf_core::hash_bytes(&parts);
+
+    let op = announce(&sent, 1, &clock);
+    receive(&mut store, &op, &[], &clock);
+    let received = store.get_item(op.1.item_id).unwrap().unwrap();
+    assert_eq!(received.representations.len(), 1);
+    let copied = capture(&mut store, &words, None, &clock);
+    assert_eq!(copied.id, received.id);
+}
+
 /// The peer picks readings that leave as little behind as possible, and content the person is sure to
 /// copy. Nothing the person does with the clip may turn it into one captured here.
 #[test]

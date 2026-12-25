@@ -10,6 +10,7 @@ use super::{
     browser, capture, erase, files_containing, files_under, open, png, rename, rep, send, text,
     try_capture, write,
 };
+use crate::erase::REWRITE_LOCK;
 use crate::schema::BUSY_WAIT;
 use crate::{DedupeMode, EraseReport, IngestOptions, ShelfStore, Unfinished};
 use shelf_core::{AgentAction, Clock, FakeClock, ParsedQuery, SystemClock};
@@ -399,8 +400,12 @@ fn only_one_of_two_processes_rewrites_the_file() {
     let queued = "INSERT INTO pending_erase VALUES ('vacuum', '')";
     store.conn.execute(queued, []).unwrap();
     // While another is at it, this one leaves it alone and says that it is not done.
-    let other = File::open(dir.path()).unwrap();
+    write(dir.path().join(REWRITE_LOCK), "");
+    let other = File::open(dir.path().join(REWRITE_LOCK)).unwrap();
     other.try_lock().unwrap();
+    // The running app holds this one all day, and it is no reason to wait.
+    let app = File::open(dir.path()).unwrap();
+    app.try_lock().unwrap();
     let waiting = store.erase_hidden_older_than(0, &clock).unwrap();
     assert_eq!(waiting.unfinished, Some(Unfinished::InUse));
     assert_eq!(rewrites(&store), before);

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use shelf_core::WireErrorCode;
 use shelf_platform::{ClipboardRepresentation, SHELF_INTERNAL_UTI};
 use shelf_protocol::{ClipItem, ItemDetails, ItemPresence, RepresentationMeta};
-use shelf_store::{RawRepresentation, ShelfStore, StoreError, ingest::decode_text};
+use shelf_store::{RawRepresentation, SOURCE_URL_UTI, ShelfStore, StoreError, ingest::decode_text};
 
 use crate::ops::CmdError;
 
@@ -267,7 +267,9 @@ pub fn for_clipboard(
     for reps in by_item.into_values() {
         let out = reps
             .into_iter()
-            .filter(|rep| rep.uti != SHELF_INTERNAL_UTI)
+            // Older versions kept the page's address among the formats. No app is given it, and it may
+            // never have come here.
+            .filter(|rep| rep.uti != SHELF_INTERNAL_UTI && rep.uti != SOURCE_URL_UTI)
             .map(|rep| {
                 Ok(ClipboardRepresentation {
                     uti: rep.uti.clone(),
@@ -345,8 +347,43 @@ fn file_url(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use shelf_core::{FakeClock, PrivacyPolicy};
+    use shelf_protocol::DeviceId;
+    use shelf_store::{IngestOptions, IngestOutcome, StoreConfig, ingest_clipboard_items};
+
+    pub(crate) fn store(dir: &Path) -> ShelfStore {
+        ShelfStore::open(&StoreConfig::new(dir.to_owned()), DeviceId::new("mac")).unwrap()
+    }
+
+    pub(crate) fn keep(store: &mut ShelfStore, words: &str, clock: &FakeClock) -> ClipItem {
+        let copied = [vec![RawRepresentation {
+            uti: PLAIN_TEXT.to_owned(),
+            bytes: words.as_bytes().to_vec(),
+        }]];
+        let (privacy, options) = (PrivacyPolicy::default(), IngestOptions::default());
+        let mac = DeviceId::new("mac");
+        match ingest_clipboard_items(store, &copied, None, &privacy, &mac, clock, &options) {
+            Ok(IngestOutcome::Stored { item, .. }) => *item,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Older versions kept the page's address among the formats, and did not always send it.
+    #[test]
+    fn a_clip_can_be_pasted_without_the_address_an_older_version_kept_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(dir.path());
+        let mut item = keep(&mut store, "words", &FakeClock::new(1_766_586_000_000));
+        let mut address = item.representations[0].clone();
+        address.uti = SOURCE_URL_UTI.to_owned();
+        address.blob_hash = shelf_core::hash_bytes(b"never came");
+        item.representations.push(address);
+        let formats = for_clipboard(&store, &item, false).unwrap().concat();
+        assert_eq!(formats.len(), 1);
+        assert_eq!(formats[0].bytes, b"words");
+    }
 
     fn utis(bytes: &[u8], declared: Option<&str>, name: Option<&str>) -> Vec<String> {
         representations(bytes.to_vec(), declared, name)

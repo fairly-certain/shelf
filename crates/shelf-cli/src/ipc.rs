@@ -269,6 +269,21 @@ impl Drop for IpcThread {
 mod tests {
     use super::*;
 
+    /// The app listens for as long as it runs, and it is the one that erases.
+    #[test]
+    fn listening_does_not_keep_the_history_from_being_rewritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = shelf_core::FakeClock::new(1_766_586_000_000);
+        let mut store = crate::content::tests::store(dir.path());
+        let _listener = IpcListener::bind(dir.path()).unwrap();
+        for n in 0..20 {
+            let words = format!("abcdefghij{n} klmnopqrst{n} uvwxyz{n}");
+            let item = crate::content::tests::keep(&mut store, &words, &clock);
+            let done = store.erase_item(item.id, &clock).unwrap();
+            assert_eq!((done.erased, done.unfinished), (1, None), "{n}");
+        }
+    }
+
     #[test]
     fn unix_socket_listener_receives_0600_notifications() {
         let dir = tempfile::tempdir().unwrap();

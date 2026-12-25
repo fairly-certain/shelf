@@ -8,6 +8,7 @@
 use std::fmt;
 use std::fs;
 use std::io;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
@@ -22,6 +23,8 @@ use crate::db::{ShelfStore, append_sync_op, lossy_text, to_i64};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB, is_rewrite_ahead, take_in_left_behind};
 use crate::site_icons::forget_site;
 
+/// Held by whoever is rewriting the history file.
+pub(crate) const REWRITE_LOCK: &str = "rewrite.lock";
 /// How long emptying the write-ahead log waits for other connections to finish reading.
 const READERS_WAIT: Duration = Duration::from_secs(1);
 
@@ -229,11 +232,21 @@ impl ShelfStore {
 
     /// Rewrites the index, and the whole file if that was asked for, unless another process has done
     /// so since the queue was read. Returns the requests this answers. SQLite would let several wait
-    /// their turn to do it again, each holding up every copy for seconds, so this takes a lock of its
-    /// own on Shelf's folder. It goes with the process, however that ends.
+    /// their turn to do it again, each holding up every copy for seconds, so this takes a lock. It is
+    /// on a file of its own, because the app holds the folder's for as long as it runs. It goes with
+    /// the process, however that ends.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(files): an empty file that is only ever locked"
+    )]
     pub(crate) fn rewrite_file(&self) -> Result<Vec<(String, String)>, StoreError> {
-        let folder = fs::File::open(self.db_path.parent().unwrap_or_else(|| Path::new(".")))?;
-        match folder.try_lock() {
+        let turn = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.db_path.with_file_name(REWRITE_LOCK))?;
+        match turn.try_lock() {
             Ok(()) => {}
             Err(fs::TryLockError::WouldBlock) => return Err(StoreError::Busy),
             Err(fs::TryLockError::Error(err)) => return Err(err.into()),

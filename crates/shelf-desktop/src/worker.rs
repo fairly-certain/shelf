@@ -1053,8 +1053,10 @@ impl Worker {
                     HOUSEKEEP_MS
                 }
             };
-            self.erase_at
-                .push(self.clock.now_unix_ms().saturating_add(wait));
+            let again = self.clock.now_unix_ms().saturating_add(wait);
+            if self.erase_at.iter().all(|at| *at > again) {
+                self.erase_at.push(again);
+            }
         }
     }
 

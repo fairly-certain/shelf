@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use shelf_core::{Clock, Marks};
 use shelf_protocol::{ClipItem, DeviceId, Hlc, RepresentationMeta, SyncOp, SyncOpKind};
 
-use crate::address::SOURCE_URL_UTI;
+use crate::address::{SOURCE_URL_UTI, digest_without_address};
 use crate::blobs::StagedFile;
 use crate::db::{
     RemoteApplyOutcome, RemoteBatchOutcome, ShelfStore, insert_item_row, item_seq, read_item,
@@ -164,6 +164,12 @@ fn apply_in_tx(
             // The icon is not here until its bytes are.
             if let Some(app) = &mut item.source_app {
                 app.icon_hash = None;
+            }
+            // As in this device's own history, so that the same words copied here are the same clip.
+            let formats = &mut item.representations;
+            if let Some(digest) = digest_without_address(item.content_hash, formats) {
+                item.content_hash = digest;
+                formats.retain(|rep| rep.uti != SOURCE_URL_UTI);
             }
             insert_item_row(tx, &item, true)?;
             Ok(true)
