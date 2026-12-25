@@ -4,10 +4,11 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::rc::Rc;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use rune::{
-    AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
-    OverlayPlacement, PopupAnchor, PopupMenuRequest, TextEdit, Tx, Waker,
+    AppHandle, DisplayTarget, GpuBudget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
+    OverlayPlacement, PopupAnchor, PopupMenuRequest, TextEdit, Tx, WakeKey, Waker,
 };
 use shelf_core::{AgentPolicy, Clock, LocalTime, SystemClock};
 use shelf_platform::{
@@ -58,9 +59,19 @@ const FIRST_SCREEN: usize = 14;
 pub(crate) const SLICE: usize = 1_000;
 /// Cards that ⌘1 to ⌘9 paste.
 const NUMBERED: usize = 9;
-/// How often, and how many times, to look again for the app being pasted into.
-const PASTE_CHECK_MS: u64 = 4;
-const PASTE_CHECKS: u8 = 40;
+/// Adaptive paste-handoff polling intervals and deadline.
+const PASTE_POLL_FAST_MS: u64 = 2;
+const PASTE_POLL_FAST_WINDOW_MS: u64 = 30;
+const PASTE_POLL_SLOW_MS: u64 = 5;
+const PASTE_DEADLINE_MS: u64 = 160;
+const PASTE_CHECKS_CAP: u8 = 60;
+/// Multi-slot speculative paste payload LRU limits.
+const PREFETCH_CACHE_CAP: usize = 8;
+const PREFETCH_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+/// Delay after hiding before idle caches, GPU budget and SQLite scratch pages are evicted.
+const IDLE_EVICT_AFTER_MS: u64 = 9_000;
+/// Rune wake key for post-hide idle eviction.
+const IDLE_EVICT_WAKE_KEY: WakeKey = WakeKey::new(0x5348_454C_4600_0001);
 /// How long cards stay in view before anyone can be said to be looking at them.
 const LOOK_MS: u64 = 400;
 /// How long the keyboard may be away before another window has it for good. A system menu gives it
@@ -126,6 +137,17 @@ impl ViewMode {
     }
 }
 
+/// Why the panel is being hidden.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseReason {
+    /// Explicit close by the person (Escape or toggle): restore focus to the previous app.
+    User,
+    /// Paste flow: `apply_paste_content` handles target activation itself.
+    Paste,
+    /// External dismissal (focus moved elsewhere, URL opened, or keyboard never arrived).
+    External,
+}
+
 /// Where a paste has got to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Paste {
@@ -136,9 +158,99 @@ enum Paste {
         id: ItemId,
         target: Option<i32>,
         checks_left: u8,
+        started_ms: u64,
         deadline_ms: u64,
         may_press_keys: bool,
     },
+}
+
+/// Adaptive polling delay for `Paste::Leaving`, clamped to remaining deadline budget.
+const fn paste_poll_delay_ms(elapsed_ms: u64, remaining_ms: u64) -> u64 {
+    let base = if elapsed_ms < PASTE_POLL_FAST_WINDOW_MS {
+        PASTE_POLL_FAST_MS
+    } else {
+        PASTE_POLL_SLOW_MS
+    };
+    if base < remaining_ms {
+        base
+    } else {
+        remaining_ms
+    }
+}
+
+/// Approximate heap footprint of a clipboard payload for LRU byte budgeting.
+fn payload_bytes(items: &[Vec<ClipboardRepresentation>]) -> usize {
+    items
+        .iter()
+        .flatten()
+        .map(|rep| rep.uti.len().saturating_add(rep.bytes.len()))
+        .sum()
+}
+
+/// Bounded multi-slot LRU cache of speculative paste payloads.
+#[derive(Debug, Default)]
+struct PrefetchCache {
+    /// Most-recently-used entries sit at the back.
+    entries: VecDeque<(ItemId, Vec<Vec<ClipboardRepresentation>>, usize)>,
+    total_bytes: usize,
+}
+
+impl PrefetchCache {
+    fn contains(&self, id: ItemId) -> bool {
+        self.entries.iter().any(|(entry_id, _, _)| *entry_id == id)
+    }
+
+    fn get_cloned(&mut self, id: ItemId) -> Option<Vec<Vec<ClipboardRepresentation>>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|(entry_id, _, _)| *entry_id == id)?;
+        let entry = self.entries.remove(pos)?;
+        let cloned = entry.1.clone();
+        self.entries.push_back(entry);
+        Some(cloned)
+    }
+
+    fn insert(&mut self, id: ItemId, items: Vec<Vec<ClipboardRepresentation>>) {
+        let bytes = payload_bytes(&items);
+        if bytes > PREFETCH_CACHE_MAX_BYTES {
+            self.remove(id);
+            return;
+        }
+        self.remove(id);
+        while self.entries.len() >= PREFETCH_CACHE_CAP
+            || self.total_bytes.saturating_add(bytes) > PREFETCH_CACHE_MAX_BYTES
+        {
+            let Some((_, _, evicted_bytes)) = self.entries.pop_front() else {
+                break;
+            };
+            self.total_bytes = self.total_bytes.saturating_sub(evicted_bytes);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back((id, items, bytes));
+    }
+
+    fn remove(&mut self, id: ItemId) {
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|(entry_id, _, _)| *entry_id == id)
+            && let Some((_, _, bytes)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        self.total_bytes = 0;
+    }
 }
 
 /// Bounded LRU-ish cache of `Rc<CardItem>` reused across synchronous UI-thread `MemIndex` searches.
@@ -183,6 +295,13 @@ impl CardCache {
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
+    }
+
+    fn clear_and_shrink(&mut self) {
+        self.map.clear();
+        self.map.shrink_to_fit();
+        self.order.clear();
+        self.order.shrink_to_fit();
     }
 }
 
@@ -345,10 +464,16 @@ pub(crate) struct ShelfState {
     order_changed: bool,
     /// Timestamp of the last `WorkerCommand::RefreshStatus` request (throttled to 30 s on open).
     last_status_refresh_ms: Option<u64>,
-    /// Single-slot speculative paste payload cache for the selected clip (`<= 4 MiB`).
-    prefetched: Option<(ItemId, Vec<Vec<ClipboardRepresentation>>)>,
-    /// Post-paste rewind/search/trim deferred until `press_paste()` finishes.
-    post_paste_cleanup: bool,
+    /// Multi-slot speculative paste payload LRU cache (`<= 8` items, `<= 8 MiB`).
+    prefetched: PrefetchCache,
+    /// In-flight `WorkerCommand::PrefetchContent` requests to avoid duplicates.
+    prefetch_in_flight: HashSet<ItemId>,
+    /// Deferred list-rewind/scroll reset consumed on the next open or idle eviction.
+    pending_reset: bool,
+    /// Unix ms timestamp when idle caches should be evicted while hidden.
+    idle_evict_at_ms: Option<u64>,
+    /// Saved Rune GPU image budget while throttled to zero during hide-idle eviction.
+    saved_gpu_budget: Option<GpuBudget>,
     /// Next offset when paginating directly from `MemIndex`.
     mem_next_offset: Option<usize>,
 }
@@ -452,8 +577,11 @@ impl ShelfState {
             dirty_while_hidden: false,
             order_changed: false,
             last_status_refresh_ms: None,
-            prefetched: None,
-            post_paste_cleanup: false,
+            prefetched: PrefetchCache::default(),
+            prefetch_in_flight: HashSet::new(),
+            pending_reset: false,
+            idle_evict_at_ms: None,
+            saved_gpu_budget: None,
             mem_next_offset: None,
         }
     }
@@ -551,6 +679,14 @@ impl ShelfState {
             self.advance_mem_seek_end(tx);
             changed = true;
         }
+        if !self.is_open()
+            && self
+                .idle_evict_at_ms
+                .is_some_and(|at| self.clock.now_unix_ms() >= at)
+        {
+            self.evict_idle_caches();
+            changed = true;
+        }
         changed
     }
 
@@ -591,9 +727,8 @@ impl ShelfState {
                 }
                 for id in &gone {
                     self.card_cache.remove(*id);
-                    if self.prefetched.as_ref().is_some_and(|(pid, _)| pid == id) {
-                        self.prefetched = None;
-                    }
+                    self.prefetched.remove(*id);
+                    self.prefetch_in_flight.remove(id);
                 }
                 self.list.adopt_shared_cards(shared);
                 self.list.drop_gone(&gone);
@@ -603,8 +738,9 @@ impl ShelfState {
                 true
             }
             WorkerEvent::PrefetchedContent { id, items } => {
-                if self.is_open() && self.list.selected() == Some(id) {
-                    self.prefetched = Some((id, items));
+                self.prefetch_in_flight.remove(&id);
+                if self.is_open() {
+                    self.prefetched.insert(id, items);
                 }
                 false
             }
@@ -640,13 +776,14 @@ impl ShelfState {
             WorkerEvent::Page { address } => {
                 // Whatever was after the site and path may be secret, so no log gets it.
                 if self.is_open() && tx.open_url_redacted(&address).is_ok() {
-                    self.hide_shelf(tx);
+                    self.hide_panel(tx, CloseReason::External);
                 }
                 true
             }
             WorkerEvent::StoreMutated => {
                 self.card_cache.clear();
-                self.prefetched = None;
+                self.prefetched.clear();
+                self.prefetch_in_flight.clear();
                 if !self.is_open() {
                     if self.mem_index.is_some() {
                         self.start_search();
@@ -670,9 +807,8 @@ impl ShelfState {
             }
             WorkerEvent::Gone(id) => {
                 self.card_cache.remove(id);
-                if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
-                    self.prefetched = None;
-                }
+                self.prefetched.remove(id);
+                self.prefetch_in_flight.remove(&id);
                 self.list.drop_gone(&[id]);
                 self.tell(Notice::Gone, tx);
                 true
@@ -927,11 +1063,14 @@ impl ShelfState {
             if self.readings.loading_more || self.readings.refreshing || self.readings.awaiting {
                 return;
             }
+            let guard = match idx.try_read() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(err)) => err.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return,
+            };
             let parsed = self.parse_local_search(&search);
-            let res = idx
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .search(&parsed, None, how_many, offset);
+            let res = guard.search(&parsed, None, how_many, offset);
+            drop(guard);
             let (rows, cached, missing) = self.build_mem_rows(&res.ids, how_many == PAGE);
             self.list.append(rows, None);
             if !cached.is_empty() {
@@ -1029,60 +1168,64 @@ impl ShelfState {
         if self.menu.is_none()
             && let Some(idx) = self.mem_index.clone()
         {
-            let parsed = self.parse_local_search(&search);
-            let guard = idx
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            self.has_other_device_clips = guard.has_other_device_clips();
-            let res = guard.search(&parsed, None, PAGE, 0);
-            drop(guard);
-            self.match_count = Some(res.total_matches);
-            self.match_oldest_ms = res.oldest_ms;
-            self.match_newest_ms = res.newest_ms;
-            self.saved_count = res.saved_count;
-            self.top_apps = res.top_apps;
-            self.top_sites = res.top_sites;
-            self.top_langs = res.top_langs;
-            self.top_devices = res.top_devices;
-            self.day_histogram = res.day_histogram;
-            self.highlight_terms = parsed.highlight_terms();
-            if search.0.text.is_empty() && !search.0.is_narrowed() {
-                self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
-            }
-            let (rows, cached, missing) = self.build_mem_rows(&res.ids, true);
-            let ringed = self.list.selected();
-            self.now_ms = self.clock.now_unix_ms();
-            self.list.replace(rows, None);
-            if !cached.is_empty() {
-                self.list.adopt_shared_cards(cached);
-            }
-            self.mem_next_offset = (res.total_matches > res.ids.len()).then_some(res.ids.len());
-            self.readings = Readings {
-                generation: self.readings.generation + 1,
-                awaiting: false,
-                searched: Some(search.clone()),
-                ..Readings::default()
+            let guard = match idx.try_read() {
+                Ok(guard) => Some(guard),
+                Err(std::sync::TryLockError::Poisoned(err)) => Some(err.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
             };
-            self.shown = Some(search);
-            self.dirty_while_hidden = false;
-            self.show_numbers(self.numbers_shown());
-            if !self.chose {
-                self.list.select_first();
-                self.on_screen = 0..self.on_screen.len();
+            if let Some(guard) = guard {
+                let parsed = self.parse_local_search(&search);
+                self.has_other_device_clips = guard.has_other_device_clips();
+                let res = guard.search(&parsed, None, PAGE, 0);
+                drop(guard);
+                self.match_count = Some(res.total_matches);
+                self.match_oldest_ms = res.oldest_ms;
+                self.match_newest_ms = res.newest_ms;
+                self.saved_count = res.saved_count;
+                self.top_apps = res.top_apps;
+                self.top_sites = res.top_sites;
+                self.top_langs = res.top_langs;
+                self.top_devices = res.top_devices;
+                self.day_histogram = res.day_histogram;
+                self.highlight_terms = parsed.highlight_terms();
+                if search.0.text.is_empty() && !search.0.is_narrowed() {
+                    self.total_active = u64::try_from(res.total_matches).unwrap_or(u64::MAX);
+                }
+                let (rows, cached, missing) = self.build_mem_rows(&res.ids, true);
+                let ringed = self.list.selected();
+                self.now_ms = self.clock.now_unix_ms();
+                self.list.replace(rows, None);
+                if !cached.is_empty() {
+                    self.list.adopt_shared_cards(cached);
+                }
+                self.mem_next_offset = (res.total_matches > res.ids.len()).then_some(res.ids.len());
+                self.readings = Readings {
+                    generation: self.readings.generation + 1,
+                    awaiting: false,
+                    searched: Some(search.clone()),
+                    ..Readings::default()
+                };
+                self.shown = Some(search);
+                self.dirty_while_hidden = false;
+                self.show_numbers(self.numbers_shown());
+                if !self.chose {
+                    self.list.select_first();
+                    self.on_screen = 0..self.on_screen.len();
+                }
+                if self.list.selected() != ringed {
+                    self.reset_preview_payload();
+                }
+                if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
+                    self.send(WorkerCommand::LoadFullPreview { id });
+                }
+                if !missing.is_empty() {
+                    self.send(WorkerCommand::LoadCards { ids: missing });
+                }
+                self.settle_window();
+                self.maybe_prefetch_selected();
+                self.load_what_waits();
+                return;
             }
-            if self.list.selected() != ringed {
-                self.reset_preview_payload();
-            }
-            if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
-                self.send(WorkerCommand::LoadFullPreview { id });
-            }
-            if !missing.is_empty() {
-                self.send(WorkerCommand::LoadCards { ids: missing });
-            }
-            self.settle_window();
-            self.maybe_prefetch_selected();
-            self.load_what_waits();
-            return;
         }
         self.mem_next_offset = None;
         self.readings = Readings {
@@ -1397,21 +1540,36 @@ impl ShelfState {
         if !self.is_open() {
             return;
         }
-        let Some(id) = self.list.selected() else {
+        let Some(selected_idx) = self.list.selected_index() else {
             return;
         };
-        if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
-            return;
+        if let Some(id) = self.list.selected()
+            && self.can_prefetch(id, false)
+        {
+            self.prefetch_in_flight.insert(id);
+            self.send(WorkerCommand::PrefetchContent { id });
+        }
+        if self.prefetch_in_flight.len() < 2
+            && let Some(next_idx) = selected_idx.checked_add(1)
+            && let Some(next_id) = self.list.slots().get(next_idx).map(|s| s.id)
+            && self.can_prefetch(next_id, true)
+        {
+            self.prefetch_in_flight.insert(next_id);
+            self.send(WorkerCommand::PrefetchContent { id: next_id });
+        }
+    }
+
+    fn can_prefetch(&self, id: ItemId, require_loaded: bool) -> bool {
+        if self.prefetched.contains(id) || self.prefetch_in_flight.contains(&id) {
+            return false;
         }
         if !matches!(self.whereabouts(id), Whereabouts::Here) {
-            return;
+            return false;
         }
-        if let Some(card) = self.list.card(id)
-            && card.estimated_bytes > MAX_PREFETCH_BYTES
-        {
-            return;
+        match self.list.card(id) {
+            Some(card) => card.estimated_bytes <= MAX_PREFETCH_BYTES,
+            None => !require_loaded,
         }
-        self.send(WorkerCommand::PrefetchContent { id });
     }
 
     /// A click selects a card, and a click on the selected one pastes it.
@@ -1572,11 +1730,8 @@ impl ShelfState {
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
         self.dismiss_notice(tx);
         self.timings.start(Wait::Paste);
-        // Zero-hop fast path: paste straight from the single-slot speculative RAM prefetch cache.
-        if !plain_only
-            && self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id)
-            && let Some((_, items)) = self.prefetched.take()
-        {
+        // Zero-hop fast path: paste straight from the multi-slot speculative RAM prefetch cache.
+        if !plain_only && let Some(items) = self.prefetched.get_cloned(id) {
             self.apply_paste_content(id, Ok(items), tx);
             return;
         }
@@ -1622,24 +1777,23 @@ impl ShelfState {
             false => Err(WhyNot::Refused),
         });
         if let Err(why) = put {
+            self.timings.cancel(Wait::Paste);
             return self.say(Notice::NotDone(Purpose::Paste, why));
         }
         let target = self.previous_app_pid;
-        // Defer rewind/search/trim until after `press_paste()` runs to avoid SQLite contention.
-        self.hide_panel(tx, true);
+        self.hide_panel(tx, CloseReason::Paste);
         if let Some(pid) = target
             && self.desktop.front_pid() != Some(pid)
         {
             self.desktop.activate(pid);
         }
+        let started_ms = self.clock.now_unix_ms();
         self.paste = Some(Paste::Leaving {
             id,
             target,
-            checks_left: PASTE_CHECKS,
-            deadline_ms: self
-                .clock
-                .now_unix_ms()
-                .saturating_add(u64::from(PASTE_CHECKS) * PASTE_CHECK_MS),
+            checks_left: PASTE_CHECKS_CAP,
+            started_ms,
+            deadline_ms: started_ms.saturating_add(PASTE_DEADLINE_MS),
             may_press_keys: self.desktop.may_press_keys(),
         });
         self.finish_paste(false, tx);
@@ -1654,6 +1808,7 @@ impl ShelfState {
             id,
             target,
             checks_left,
+            started_ms,
             deadline_ms,
             may_press_keys,
         }) = self.paste
@@ -1680,29 +1835,38 @@ impl ShelfState {
                     self.record_paste(id, target);
                 }
                 Some(PasteOutcome::PastedDuringSecureInput) => {
+                    self.timings.end(Wait::Paste);
                     self.record_paste(id, target);
                     self.tell(Notice::SecureInput, tx);
                 }
                 // The Linux backend has already said this with a desktop notification.
-                Some(PasteOutcome::CopiedOnlyNoAccessibility) if cfg!(target_os = "linux") => {}
+                Some(PasteOutcome::CopiedOnlyNoAccessibility) if cfg!(target_os = "linux") => {
+                    self.timings.cancel(Wait::Paste);
+                }
                 Some(PasteOutcome::CopiedOnlyNoAccessibility) | None => {
+                    self.timings.cancel(Wait::Paste);
                     self.tell(Notice::MayNotPressKeys, tx);
                 }
             }
-            self.run_post_paste_cleanup(tx);
         } else if checks_left == 0 || self.clock.now_unix_ms() >= deadline_ms {
             self.paste = None;
+            self.timings.cancel(Wait::Paste);
             self.tell(Notice::PasteYourself, tx);
-            self.run_post_paste_cleanup(tx);
         } else {
+            let now_ms = self.clock.now_unix_ms();
+            let delay_ms = paste_poll_delay_ms(
+                now_ms.saturating_sub(started_ms),
+                deadline_ms.saturating_sub(now_ms),
+            );
             self.paste = Some(Paste::Leaving {
                 id,
                 target,
                 checks_left: checks_left - 1,
+                started_ms,
                 deadline_ms,
                 may_press_keys,
             });
-            self.start_timer(Timer::PasteCheck, PASTE_CHECK_MS);
+            self.start_timer(Timer::PasteCheck, delay_ms);
         }
     }
 
@@ -1922,6 +2086,8 @@ impl ShelfState {
         match state {
             FetchState::Done => {
                 self.fetches.remove(&id);
+                self.prefetched.remove(id);
+                self.prefetch_in_flight.remove(&id);
                 self.list.edit_card(id, |card| card.away = None);
                 self.read_afresh();
                 self.on_arrival(id, tx);
@@ -2007,9 +2173,8 @@ impl ShelfState {
     /// Takes a clip away, with ten seconds to change your mind.
     pub(crate) fn delete(&mut self, id: ItemId, tx: &mut Tx) {
         self.card_cache.remove(id);
-        if self.prefetched.as_ref().is_some_and(|(pid, _)| *pid == id) {
-            self.prefetched = None;
-        }
+        self.prefetched.remove(id);
+        self.prefetch_in_flight.remove(&id);
         // Pressed just before, when this clip had the ring.
         let ringed = Some(id);
         let sooner = |w: &mut (Act, Aim)| w.1 == Aim::Newest { ringed };
@@ -2234,7 +2399,7 @@ impl ShelfState {
                 self.wait_for_keyboard(KEYBOARD_BACK_WITHIN_MS);
             }
             (Panel::Open, false) => {
-                self.hide_shelf(tx);
+                self.hide_panel(tx, CloseReason::External);
                 self.panel = Panel::Closed;
             }
             (Panel::Closing, false) => {
@@ -2264,7 +2429,7 @@ impl ShelfState {
             return;
         }
         if self.keyboard_asks == 0 {
-            self.hide_shelf(tx);
+            self.hide_panel(tx, CloseReason::External);
             return;
         }
         trace_lifecycle("asking for the keyboard again");
@@ -2275,25 +2440,31 @@ impl ShelfState {
         self.wait_for_keyboard(KEYBOARD_COMES_WITHIN_MS);
     }
 
-    /// Shows the shelf on the active display. Search, filter and selection were reset when it was
-    /// last hidden, so the first frame is already the right one.
+    /// Shows the shelf on the active display. Panel reveal and focus happen first; metadata,
+    /// keyboard watches and any needed search follow.
     fn show_shelf(&mut self, activation_token: Option<String>, tx: &mut Tx) {
+        self.timings.start(Wait::Open);
+        self.idle_evict_at_ms = None;
+        tx.cancel_wake(IDLE_EVICT_WAKE_KEY);
+        if let Some(budget) = self.saved_gpu_budget.take() {
+            ImageCache::set_gpu_budget(Some(budget));
+        }
         let now_ms = self.clock.now_unix_ms();
         trace_lifecycle(&format!(
             "show_shelf (has_token={})",
             activation_token.as_deref().is_some_and(|t| !t.is_empty())
         ));
-        if self.post_paste_cleanup {
-            self.run_post_paste_cleanup(tx);
-        }
-        self.timings.start(Wait::Open);
         self.previous_app_pid = self.desktop.front_pid();
-        self.invoked_app_name = self
-            .previous_app_pid
-            .and_then(|pid| self.desktop.app_identity_for_pid(pid).map(|(_, name)| name));
-        self.last_caret_bounds = self
-            .previous_app_pid
-            .and_then(|pid| self.desktop.focused_caret_bounds(pid));
+        if self.pending_reset {
+            self.run_lightweight_reset(tx);
+        }
+        // Only query focused caret bounds in Stack mode where it positions the panel.
+        self.last_caret_bounds = match self.view_mode {
+            ViewMode::Stack => self
+                .previous_app_pid
+                .and_then(|pid| self.desktop.focused_caret_bounds(pid)),
+            ViewMode::Strip | ViewMode::River => None,
+        };
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
         self.panel = Panel::Waiting;
@@ -2319,10 +2490,14 @@ impl ShelfState {
                 None => handle.open(),
             }
         }
+        tx.focus("search-input", false);
+
+        self.invoked_app_name = self
+            .previous_app_pid
+            .and_then(|pid| self.desktop.app_identity_for_pid(pid).map(|(_, name)| name));
         self.expect_keyboard();
         let sees_keys = self.desktop.watch_keys(true);
         self.commands.watch(sees_keys);
-        tx.focus("search-input", false);
         // Zero-work open: skip redundant search when the list is already warm and clean.
         if self.shown.is_none() || self.dirty_while_hidden {
             self.start_search();
@@ -2340,17 +2515,38 @@ impl ShelfState {
     }
 
     /// Hides the panel (never calling `[NSApp hide:]` so `.accessory()` + `nonactivating_panel` can
-    /// always reveal cleanly) and gets the next open ready.
+    /// always reveal cleanly) and restores focus to the previous app.
     pub(crate) fn hide_shelf(&mut self, tx: &mut Tx) {
-        self.hide_panel(tx, false);
+        self.hide_panel(tx, CloseReason::User);
     }
 
-    fn hide_panel(&mut self, tx: &mut Tx, defer_cleanup: bool) {
+    fn hide_panel(&mut self, tx: &mut Tx, reason: CloseReason) {
         trace_lifecycle("hide_shelf");
+        let was_open = self.is_open();
+        if was_open {
+            self.timings.start(Wait::Close);
+            self.timings.cancel(Wait::Open);
+            self.timings.cancel(Wait::Step);
+        }
+        if reason != CloseReason::Paste {
+            self.timings.cancel(Wait::Paste);
+        }
         self.panel = match self.panel {
             Panel::Open => Panel::Closing,
             _ => Panel::Closed,
         };
+        if let Some(ref handle) = self.app_handle {
+            handle.hide();
+        }
+        if reason == CloseReason::User
+            && let Some(pid) = self.previous_app_pid
+        {
+            self.desktop.activate(pid);
+        }
+        if was_open {
+            self.timings.end(Wait::Close);
+        }
+
         self.closing = None;
         self.commands.see(self.desktop.key_moves());
         self.commands.watch(false);
@@ -2361,43 +2557,102 @@ impl ShelfState {
         }
         self.paste = None;
         self.paste_on_arrival = None;
-        self.prefetched = None;
+        self.prefetched.clear();
+        self.prefetch_in_flight.clear();
         // What was so then may not be when it is next asked for.
         self.fetches.retain(|_, state| !has_failed(state));
-        self.close_preview();
+        self.clear_preview_state();
         self.settings_open = false;
         self.take_notice_down();
-        if let Some(ref handle) = self.app_handle {
-            handle.hide();
-        }
-        if defer_cleanup {
-            self.post_paste_cleanup = true;
-            return;
-        }
-        self.reset_and_cleanup(tx);
-    }
 
-    fn run_post_paste_cleanup(&mut self, tx: &mut Tx) {
-        if !self.post_paste_cleanup {
-            return;
-        }
-        self.post_paste_cleanup = false;
-        self.reset_and_cleanup(tx);
-    }
-
-    fn reset_and_cleanup(&mut self, tx: &mut Tx) {
+        // Cheap query/filter clear now so hidden-store mutations match against the clean view.
+        // Heavy rewind, texture eviction, GPU budget release and TrimMemory are deferred.
         let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
-        let needs_reset = had_query || self.dirty_while_hidden || self.order_changed;
-        self.order_changed = false;
+        if had_query || self.order_changed {
+            self.order_changed = false;
+            self.dirty_while_hidden = true;
+        }
+        self.filters.apply(FilterEvent::ResetAll);
+        self.search_edit = TextEdit::new("");
+        self.pending_reset = true;
+
+        self.idle_evict_at_ms = Some(self.clock.now_unix_ms().saturating_add(IDLE_EVICT_AFTER_MS));
+        tx.wake_after_key(
+            IDLE_EVICT_WAKE_KEY,
+            Duration::from_millis(IDLE_EVICT_AFTER_MS),
+        );
+    }
+
+    /// Lightweight reset run on open when `pending_reset` is still set (never trims memory).
+    fn run_lightweight_reset(&mut self, tx: &mut Tx) {
+        if !self.pending_reset {
+            return;
+        }
+        self.pending_reset = false;
+        let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
         self.filters.apply(FilterEvent::ResetAll);
         self.search_edit = TextEdit::new("");
         self.list.rewind();
         self.on_screen = 0..self.on_screen.len();
         tx.scroll_to_instant("strip", 0.0, 0.0);
-        if needs_reset {
-            self.start_search();
+        if had_query || self.order_changed {
+            self.order_changed = false;
+            self.dirty_while_hidden = true;
         }
-        self.trim_memory(false);
+    }
+
+    /// Releases decoded textures, transient caches, GPU budget and SQLite scratch pages after
+    /// the panel has remained hidden past [`IDLE_EVICT_AFTER_MS`].
+    pub(crate) fn evict_idle_caches(&mut self) {
+        if self.is_open() {
+            return;
+        }
+        self.idle_evict_at_ms = None;
+        if self.pending_reset {
+            self.pending_reset = false;
+            let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
+            self.filters.apply(FilterEvent::ResetAll);
+            self.search_edit = TextEdit::new("");
+            self.list.rewind();
+            self.on_screen = 0..self.on_screen.len();
+            if had_query {
+                self.dirty_while_hidden = true;
+            }
+        }
+        self.thumbs.keep_only(&HashSet::new());
+        self.icons.keep_only(&HashSet::new());
+        self.preview_image = None;
+        self.card_cache.clear_and_shrink();
+        self.reset_preview_payload();
+        self.prefetched.clear_and_shrink();
+        self.prefetch_in_flight.clear();
+        self.prefetch_in_flight.shrink_to_fit();
+        self.top_apps.clear();
+        self.top_apps.shrink_to_fit();
+        self.top_sites.clear();
+        self.top_sites.shrink_to_fit();
+        self.top_langs.clear();
+        self.top_langs.shrink_to_fit();
+        self.top_devices.clear();
+        self.top_devices.shrink_to_fit();
+        self.day_histogram.clear();
+        self.day_histogram.shrink_to_fit();
+        self.highlight_terms.clear();
+        self.highlight_terms.shrink_to_fit();
+        if self.shown.is_some() {
+            self.dirty_while_hidden = true;
+        }
+        if self.saved_gpu_budget.is_none()
+            && let Some(budget) = ImageCache::gpu_budget()
+        {
+            self.saved_gpu_budget = Some(budget);
+            ImageCache::set_gpu_budget(Some(GpuBudget {
+                resident: 0,
+                volatile: 0,
+            }));
+        }
+        self.send(WorkerCommand::TrimMemory);
+        // Lane 1 hook: call release_unused_heap() and unload_idle() here once exposed.
     }
 
     /// A frame of this state is on its way to the screen.
@@ -2427,11 +2682,11 @@ impl ShelfState {
     /// hooks. While hidden the first screen's pictures stay, unless memory is short.
     pub(crate) fn trim_memory(&mut self, urgent: bool) -> bool {
         if !self.is_open() {
-            let first = if urgent {
-                0
-            } else {
-                FIRST_SCREEN.max(self.on_screen.len())
-            };
+            if urgent {
+                self.evict_idle_caches();
+                return false;
+            }
+            let first = FIRST_SCREEN.max(self.on_screen.len());
             let (thumbs, icons) = self.pictures_in(0..first);
             self.thumbs.keep_only(&thumbs);
             self.icons.keep_only(&icons);
@@ -2442,12 +2697,19 @@ impl ShelfState {
 
     // Preview.
 
+    /// Clears preview state and loaded preview payload without resizing the panel.
+    fn clear_preview_state(&mut self) {
+        self.preview_open = false;
+        self.reset_preview_payload();
+    }
+
     /// Closes the quick preview and releases what it had loaded.
     pub(crate) fn close_preview(&mut self) {
         if self.preview_open {
-            self.preview_open = false;
-            self.reset_preview_payload();
-            self.place_panel();
+            self.clear_preview_state();
+            if self.is_open() {
+                self.place_panel();
+            }
         }
     }
 

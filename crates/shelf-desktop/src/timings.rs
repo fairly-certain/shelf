@@ -23,13 +23,16 @@ pub(crate) enum Wait {
     Search,
     /// Return to the paste keys being sent.
     Paste,
+    /// Shelf being asked to close to the window actually hiding.
+    Close,
 }
 
-const ALL: [(Wait, &str); 4] = [
+const ALL: [(Wait, &str); 5] = [
     (Wait::Open, "open"),
     (Wait::Step, "step"),
     (Wait::Search, "search"),
     (Wait::Paste, "paste"),
+    (Wait::Close, "close"),
 ];
 
 /// A frame is only lent the state it was drawn from, so this can be written to through a shared one.
@@ -59,6 +62,11 @@ impl Timings {
         let took = &mut waits.took_ms[wait as usize];
         took.truncate(KEPT - 1);
         took.push_front(start.elapsed().as_secs_f64() * 1_000.0);
+    }
+
+    /// Drops an in-flight wait so an aborted or timed-out action does not bleed into a later one.
+    pub(crate) fn cancel(&self, wait: Wait) {
+        self.0.borrow_mut().started[wait as usize] = None;
     }
 
     /// Everything kept, as the file has it, if there is anything new since the last time.
@@ -105,6 +113,8 @@ mod tests {
             timings.end(Wait::Step);
         }
         timings.start(Wait::Paste);
+        timings.start(Wait::Close);
+        timings.end(Wait::Close);
         let said: serde_json::Value = serde_json::from_str(&timings.news().unwrap()).unwrap();
         let times = |name: &str| said[name].as_array().unwrap().len();
         assert_eq!(
@@ -112,10 +122,20 @@ mod tests {
                 times("open"),
                 times("step"),
                 times("search"),
-                times("paste")
+                times("paste"),
+                times("close"),
             ],
-            [1, KEPT, 0, 0]
+            [1, KEPT, 0, 0, 1]
         );
+        assert_eq!(timings.news(), None);
+    }
+
+    #[test]
+    fn cancel_drops_inflight_wait() {
+        let timings = Timings::default();
+        timings.start(Wait::Close);
+        timings.cancel(Wait::Close);
+        timings.end(Wait::Close);
         assert_eq!(timings.news(), None);
     }
 }
