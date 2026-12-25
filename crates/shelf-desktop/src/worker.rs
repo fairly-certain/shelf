@@ -99,8 +99,8 @@ pub(crate) enum Timer {
     PasteCheck,
     /// The notice with this number has been up long enough.
     NoticeDone(u64),
-    /// The menu on a card closed a moment ago.
-    MenuClosed,
+    /// The shelf has been without the keyboard for a while. Each time it goes missing is counted.
+    Keyboard(u64),
     /// Look again whether the shortcut has come up.
     KeysHeld,
 }
@@ -135,8 +135,12 @@ pub(crate) enum WorkerCommand {
     },
     /// `id` was copied from the shelf, which makes it the most recent.
     Copied { id: ItemId },
-    /// Send [`WorkerEvent::Due`] after `after_ms`.
-    StartTimer { timer: Timer, after_ms: u64 },
+    /// Send [`WorkerEvent::Due`] once `after_ms` have passed since `now_ms`.
+    StartTimer {
+        timer: Timer,
+        now_ms: u64,
+        after_ms: u64,
+    },
     /// Toggle `is_saved` on `id`.
     ToggleSaved { id: ItemId, saved: bool },
     /// Hide `id` now and erase it once it can no longer be undone.
@@ -158,7 +162,10 @@ pub(crate) enum WorkerCommand {
     /// Release SQLite scratch pages (`PRAGMA shrink_memory` + passive WAL checkpoint).
     TrimMemory,
     /// Another program wrote to `shelf.sock`.
-    FromSocket { event: ShelfNotifyEvent, at_ms: u64 },
+    FromSocket(ShelfNotifyEvent),
+    /// GNOME's overview keeps the keyboard from every window.
+    #[cfg(target_os = "linux")]
+    LeaveOverview,
     /// Gracefully exit the worker loop.
     Shutdown,
 }
@@ -232,8 +239,8 @@ pub(crate) enum WorkerEvent {
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
     ToggleRequested {
         activation_token: Option<String>,
-        /// When the desktop ran the command, which is when the key went down.
-        asked_at_ms: u64,
+        /// When a key ran the command, in milliseconds since the machine started.
+        pressed_at_ms: Option<u64>,
     },
     /// How long a held key waits before it repeats, and how often it does then.
     #[cfg(target_os = "linux")]
@@ -430,7 +437,8 @@ struct Worker {
     socket: Option<IpcThread>,
     sync: Option<SyncBridge>,
     highlighter: Highlighter,
-    timers: Vec<(u64, Timer)>,
+    /// When each is due and how long that was from when it was set.
+    timers: Vec<(u64, u64, Timer)>,
     /// When each hidden clip stops being recoverable.
     erase_at: Vec<u64>,
     next_store_check: u64,
@@ -455,11 +463,7 @@ impl Worker {
                 return None;
             }
         };
-        let heard = clock.clone();
-        let to_inbox = move |event| {
-            let at_ms = heard.now_unix_ms();
-            drop(inbox.send(WorkerCommand::FromSocket { event, at_ms }));
-        };
+        let to_inbox = move |event| drop(inbox.send(WorkerCommand::FromSocket(event)));
         let socket = match IpcListener::bind(&data_dir).and_then(|l| l.spawn(to_inbox)) {
             Ok(thread) => Some(thread),
             Err(err) => {
@@ -533,7 +537,7 @@ impl Worker {
         let watch = self.socket.is_none().then_some(self.next_store_check);
         self.timers
             .iter()
-            .map(|(at, _)| *at)
+            .map(|(at, ..)| *at)
             .chain(self.erase_at.iter().copied())
             .chain(self.housekeep_at)
             .chain(watch)
@@ -543,8 +547,9 @@ impl Worker {
     fn do_what_is_due(&mut self) {
         let now = self.clock.now_unix_ms();
         let mut due = Vec::new();
-        self.timers.retain(|(at, timer)| {
-            let is_due = *at <= now;
+        self.timers.retain(|(at, after_ms, timer)| {
+            // The clock can be set back, which must not leave the shelf waiting for an hour.
+            let is_due = *at <= now || *at - now > *after_ms;
             if is_due {
                 due.push(*timer);
             }
@@ -577,15 +582,15 @@ impl Worker {
         }
     }
 
-    fn on_socket_event(&mut self, ev: ShelfNotifyEvent, at_ms: u64) {
+    fn on_socket_event(&mut self, ev: ShelfNotifyEvent) {
         match ev {
             ShelfNotifyEvent::ToggleShelf {
                 activation_token,
-                asked_ms_ago,
+                pressed_at_ms,
             } => {
                 self.out.send(WorkerEvent::ToggleRequested {
                     activation_token,
-                    asked_at_ms: at_ms.saturating_sub(asked_ms_ago),
+                    pressed_at_ms,
                 });
                 return;
             }
@@ -675,9 +680,13 @@ impl Worker {
                     ));
                 }
             }
-            WorkerCommand::StartTimer { timer, after_ms } => {
-                let at = self.clock.now_unix_ms().saturating_add(after_ms);
-                self.timers.push((at, timer));
+            WorkerCommand::StartTimer {
+                timer,
+                now_ms,
+                after_ms,
+            } => {
+                let at = now_ms.saturating_add(after_ms);
+                self.timers.push((at, after_ms, timer));
             }
             WorkerCommand::ToggleSaved { id, saved } => {
                 if self.store.set_saved(id, saved, self.clock.as_ref()).is_ok() {
@@ -721,7 +730,9 @@ impl Worker {
                 self.read_key_repeat();
             }
             WorkerCommand::TrimMemory => drop(self.store.trim_memory()),
-            WorkerCommand::FromSocket { event, at_ms } => self.on_socket_event(event, at_ms),
+            WorkerCommand::FromSocket(event) => self.on_socket_event(event),
+            #[cfg(target_os = "linux")]
+            WorkerCommand::LeaveOverview => shelf_platform::linux::app::leave_overview(),
             WorkerCommand::Shutdown => {}
         }
     }
@@ -1146,23 +1157,30 @@ mod tests {
 
         worker.handle(WorkerCommand::StartTimer {
             timer: Timer::PasteCheck,
+            now_ms: clock.now_unix_ms(),
             after_ms: 20,
         });
         assert_eq!(worker.next_deadline(), Some(1_000_020));
         clock.advance(20);
         worker.do_what_is_due();
         assert_eq!(worker.next_deadline(), None);
+        // Setting the clock back does not put off what was due in 20 ms.
+        worker.handle(WorkerCommand::StartTimer {
+            timer: Timer::PasteCheck,
+            now_ms: clock.now_unix_ms(),
+            after_ms: 20,
+        });
+        clock.set(5);
+        worker.do_what_is_due();
+        assert_eq!(worker.next_deadline(), None);
 
         // The socket wakes it without being polled.
         let event = ShelfNotifyEvent::ToggleShelf {
             activation_token: None,
-            asked_ms_ago: 0,
+            pressed_at_ms: None,
         };
         assert!(shelf_cli::ipc::notify_listener(dir.path(), &event));
         let woken = commands.recv_timeout(Duration::from_secs(5)).unwrap();
-        assert!(
-            matches!(woken, WorkerCommand::FromSocket { .. }),
-            "{woken:?}"
-        );
+        assert!(matches!(woken, WorkerCommand::FromSocket(_)), "{woken:?}");
     }
 }

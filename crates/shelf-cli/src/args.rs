@@ -380,7 +380,7 @@ pub const COMMANDS: &[Command] = &[
             "spawn",
             Accepts::Switch,
             Surface::Cli,
-            "start the app if it is not running",
+            "for a keyboard shortcut: also start the app, and count a held key once",
         )],
     },
     Command {

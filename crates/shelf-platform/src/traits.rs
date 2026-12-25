@@ -266,6 +266,24 @@ pub trait PasteInjectorBackend: Send {
     fn send_paste_shortcut(&self) -> Result<PasteOutcome, PlatformError>;
 }
 
+/// A key that went down or came up. A held key repeating is neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyMove {
+    /// Milliseconds since the machine started.
+    pub at_ms: u64,
+    pub down: bool,
+    pub is_modifier: bool,
+}
+
+/// Tells real key presses from a held key repeating, while Shelf has the keyboard.
+pub trait KeyWatchBackend: Send {
+    /// Starts or stops watching. Returns whether key moves will be reported.
+    fn watch_keys(&self, on: bool) -> bool;
+
+    /// What moved since the last call.
+    fn take_key_moves(&self) -> Vec<KeyMove>;
+}
+
 /// Active display bottom-docking geometry contract.
 pub trait DisplayGeometryBackend: Send {
     /// Computes the full-width bottom shelf bounds on the active display containing the cursor.

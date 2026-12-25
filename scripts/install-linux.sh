@@ -165,16 +165,19 @@ if [[ -d /opt/amdgpu && -f "$SYSTEM_LIB/libdrm_amdgpu.so.1" ]]; then
   environment="Environment=LD_LIBRARY_PATH=$SYSTEM_LIB"
 fi
 
+# Copies are lost while Shelf is not running, so however it ends, it starts again. Only this start,
+# with --service, stops other copies.
 place 0644 "$CONFIG_HOME/systemd/user/$UNIT" <<EOF
 [Unit]
 Description=Shelf clipboard history
 PartOf=graphical-session.target
 After=graphical-session.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=exec
-ExecStart=$LIB_DIR/shelf-desktop --hidden
-Restart=on-failure
+ExecStart=$LIB_DIR/shelf-desktop --hidden --service
+Restart=always
 RestartSec=2
 $environment
 
@@ -186,7 +189,7 @@ EOF
 place 0644 "$DATA_HOME/dbus-1/services/$APP_ID.service" <<EOF
 [D-BUS Service]
 Name=$APP_ID
-Exec=$LIB_DIR/shelf-desktop --hidden
+Exec=$LIB_DIR/shelf-desktop --hidden --service
 SystemdService=$UNIT
 EOF
 

@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod display;
 mod holder;
 pub mod inject;
+mod keys;
 mod marks;
 mod mime;
 mod process;
@@ -16,6 +17,7 @@ mod x11;
 pub use clipboard::LinuxClipboard;
 pub use display::{LinuxDisplayGeometry, dock};
 pub use inject::LinuxPasteInjector;
+pub use keys::LinuxKeyWatch;
 pub use session::{begin, is_gnome};
 pub use workspace::LinuxWorkspace;
 

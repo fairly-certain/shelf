@@ -1,7 +1,8 @@
-//! Runs the paste tools (`wtype`, `xdotool`, `ydotool`) with a strict time limit, and asks the
-//! desktop's settings tools.
+//! Runs the paste tools (`wtype`, `xdotool`, `ydotool`) and the desktop's settings tools, each with
+//! a strict time limit.
 
-use std::process::{Command, Stdio};
+use std::io::Read;
+use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -14,50 +15,60 @@ pub(crate) fn command_exists(name: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
 }
 
-/// Runs `program` with `args` and `/dev/null` stdio, returning `true` when it exits cleanly within
-/// `timeout`.
+/// Runs `program`, returning `true` when it exits cleanly within `timeout`.
+pub(crate) fn run_status(program: &str, args: &[&str], timeout: Duration) -> bool {
+    run(program, args, Stdio::null(), timeout).is_some()
+}
+
+/// What `program` printed, when it ran and succeeded. For tools that print a few lines: more than a
+/// pipe holds would keep them from ending within `timeout`.
+pub(crate) fn output(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    let mut printed = Vec::new();
+    run(program, args, Stdio::piped(), timeout)?
+        .stdout?
+        .read_to_end(&mut printed)
+        .ok()?;
+    Some(String::from_utf8_lossy(&printed).into_owned())
+}
+
+/// The ended process if it succeeded. One that takes longer than `timeout` is stopped.
 #[expect(
     clippy::disallowed_methods,
     reason = "home(process): bounded Linux utility runner with strict timeout"
 )]
-pub(crate) fn run_status(program: &str, args: &[&str], timeout: Duration) -> bool {
-    let Ok(mut child) = Command::new(program)
+fn run(program: &str, args: &[&str], stdout: Stdio, timeout: Duration) -> Option<Child> {
+    let mut child = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(stdout)
         .stderr(Stdio::null())
         .spawn()
-    else {
-        return false;
-    };
+        .ok()?;
     let deadline = Instant::now() + timeout;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() >= deadline => {
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(5)),
+            Ok(Some(status)) => return status.success().then_some(child),
+            Ok(None) | Err(_) => {
                 drop(child.kill());
                 drop(child.wait());
-                return false;
+                return None;
             }
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-            Err(_) => return false,
         }
     }
 }
 
-/// What `program` printed, when it ran and succeeded.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "home(process): settings tools that answer and exit at once"
-)]
-pub(crate) fn output(program: &str, args: &[&str]) -> Option<String> {
-    let done = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    done.status
-        .success()
-        .then(|| String::from_utf8_lossy(&done.stdout).into_owned())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tool_that_hangs_is_stopped() {
+        let short = Duration::from_millis(100);
+        let long = Duration::from_secs(20);
+        assert_eq!(output("echo", &["hello"], long).unwrap(), "hello\n");
+        assert_eq!(output("false", &[], long), None);
+        assert_eq!(output("sleep", &["30"], short), None);
+        assert!(!run_status("sleep", &["30"], short));
+    }
 }

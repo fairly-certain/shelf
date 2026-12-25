@@ -5,8 +5,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
-use shelf_core::{FakeClock, PrivacyPolicy};
-use shelf_platform::{ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, FakePlatform};
+use shelf_core::{Clock, FakeClock, PrivacyPolicy};
+use shelf_platform::{
+    ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, FakePlatform, KeyMove,
+};
 use shelf_protocol::{ClipItem, DeviceId, FetchState, ItemId};
 use shelf_store::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ShelfStore, StoreConfig,
@@ -880,56 +882,223 @@ fn the_shelf_closes_when_asked_or_when_its_keyboard_is_taken_and_never_otherwise
     step("keyboard goes", Panel::Closed);
     step("keyboard comes", Panel::Closed);
 
-    step("press", Panel::Opening);
-    step("keyboard goes", Panel::Opening);
+    step("press", Panel::Waiting);
+    step("keyboard goes", Panel::Waiting);
     step("keyboard comes", Panel::Open);
     step("keyboard goes", Panel::Closed);
 
-    step("press", Panel::Opening);
+    step("press", Panel::Waiting);
     step("keyboard comes", Panel::Open);
     step("press", Panel::Closing);
     step("keyboard comes", Panel::Closing);
     step("keyboard goes", Panel::Closed);
 
     // Opened again before the keyboard had gone. That loss is the old one.
-    step("press", Panel::Opening);
+    step("press", Panel::Waiting);
     step("keyboard comes", Panel::Open);
     step("press", Panel::Closing);
-    step("press", Panel::Opening);
-    step("keyboard goes", Panel::Opening);
+    step("press", Panel::Waiting);
+    step("keyboard goes", Panel::Waiting);
     step("keyboard comes", Panel::Open);
     step("press", Panel::Closing);
     step("keyboard goes", Panel::Closed);
 
     // Where the keyboard never comes, a press still closes it.
-    step("press", Panel::Opening);
+    step("press", Panel::Waiting);
     step("press", Panel::Closed);
 }
 
-#[test]
-fn a_command_repeated_by_a_held_key_toggles_once() {
-    let (other, _) = abc();
-    let mut rig = other.start();
-    let ask = |rig: &mut Rig, ms_ago: u64| {
+/// The shelf as it is on Linux: it sees the shortcut's keys, and has to work out for itself whether
+/// a window that takes the keyboard means to keep it.
+struct OnLinux {
+    rig: Rig,
+    /// Since the machine started. The time of day is no use for telling presses apart.
+    now_ms: u64,
+}
+
+impl OnLinux {
+    fn new() -> Self {
+        let mut rig = abc().0.start();
+        let desk = rig.desk.clone();
+        rig.rt
+            .update(|s, _| s.desktop = Desktop::fake(&desk).with_key_watch(&desk));
+        Self {
+            rig,
+            now_ms: 5_000_000,
+        }
+    }
+
+    fn pass(&mut self, ms: u64) {
+        self.now_ms += ms;
+        self.rig.pass(ms);
+        self.rig.settle();
+    }
+
+    fn key(&self, down: bool, is_modifier: bool) {
+        self.rig.desk.simulate_key(KeyMove {
+            at_ms: self.now_ms,
+            down,
+            is_modifier,
+        });
+    }
+
+    /// The shortcut's key ran `shelf toggle`, or without `by_key` a script did.
+    fn command(&mut self, by_key: bool) {
         let event = shelf_cli::ipc::ShelfNotifyEvent::ToggleShelf {
             activation_token: None,
-            asked_ms_ago: ms_ago,
+            pressed_at_ms: by_key.then_some(self.now_ms),
         };
-        assert!(shelf_cli::ipc::notify_listener(
-            rig.other.dir.path(),
-            &event
-        ));
-        rig.settle();
-    };
-    ask(&mut rig, 0);
-    assert!(rig.rt.state.is_open());
-    // The first repeat arrives late on a busy machine, and says when it was asked for.
-    rig.other.clock.advance(700);
-    ask(&mut rig, 200);
-    assert!(rig.rt.state.is_open(), "still the same press");
-    rig.other.clock.advance(400);
-    ask(&mut rig, 0);
-    assert!(!rig.rt.state.is_open(), "a second press");
+        let dir = self.rig.other.dir.path();
+        assert!(shelf_cli::ipc::notify_listener(dir, &event));
+        self.rig.settle();
+    }
+
+    fn focus(&mut self, comes: bool) {
+        self.rig.rt.update(|s, tx| s.handle_focus_change(comes, tx));
+    }
+
+    fn open(&mut self) {
+        self.command(true);
+        self.focus(true);
+        assert_eq!(self.panel(), Panel::Open);
+    }
+
+    fn panel(&self) -> Panel {
+        self.rig.rt.state.panel
+    }
+
+    fn typed(&self) -> &str {
+        &self.rig.rt.state.search_edit.text
+    }
+}
+
+#[test]
+fn a_held_key_toggles_once_and_another_press_toggles_back() {
+    let mut shelf = OnLinux::new();
+    shelf.open();
+    shelf.pass(500);
+    shelf.command(true);
+    assert_eq!(shelf.panel(), Panel::Open, "still the same press");
+    shelf.pass(30);
+    // Somebody sets the clock back by an hour. The keys do not care.
+    let clock = &shelf.rig.other.clock;
+    clock.set(clock.now_unix_ms() - 3_600_000);
+    shelf.command(true);
+    assert_eq!(shelf.panel(), Panel::Open, "still the same press");
+    shelf.key(false, false);
+    shelf.pass(400);
+    shelf.command(true);
+    shelf.key(false, false);
+    shelf.pass(20);
+    assert_eq!(shelf.panel(), Panel::Closing, "a second press");
+}
+
+/// Ctrl and Shift may stay down between presses. Only the letter says that a press is over.
+#[test]
+fn three_taps_with_the_modifiers_kept_down_open_close_and_open() {
+    let mut shelf = OnLinux::new();
+    shelf.open();
+    shelf.pass(80);
+    shelf.key(false, false);
+    shelf.pass(320);
+    shelf.command(true);
+    assert_eq!(shelf.panel(), Panel::Open, "the letter is still down");
+    shelf.pass(80);
+    shelf.key(false, false);
+    shelf.pass(20);
+    assert_eq!(shelf.panel(), Panel::Closing);
+    shelf.focus(false);
+    shelf.pass(300);
+    shelf.open();
+}
+
+#[test]
+fn closing_waits_for_the_letter_but_not_for_ever() {
+    let mut shelf = OnLinux::new();
+    shelf.open();
+    shelf.pass(80);
+    shelf.key(false, false);
+    shelf.pass(1_000);
+    shelf.command(true);
+    // Held on, it repeats, and all of that is one press.
+    shelf.pass(500);
+    for _ in 0..5 {
+        shelf.command(true);
+        shelf.pass(30);
+        assert_eq!(shelf.panel(), Panel::Open);
+    }
+    // Where its coming up is never seen, the shelf closes all the same.
+    for _ in 0..60 {
+        shelf.pass(20);
+    }
+    assert_eq!(shelf.panel(), Panel::Closing);
+}
+
+#[test]
+fn a_script_that_toggles_twice_has_toggled_twice() {
+    let mut shelf = OnLinux::new();
+    shelf.command(false);
+    assert!(shelf.rig.rt.state.is_open());
+    shelf.command(false);
+    assert!(!shelf.rig.rt.state.is_open());
+}
+
+/// The shortcut's letter often comes up long after its modifiers. Until then X11 repeats it into
+/// the window that has the keyboard by then.
+#[test]
+fn a_letter_held_since_before_the_shelf_opened_types_nothing() {
+    let mut shelf = OnLinux::new();
+    shelf.open();
+    shelf.rig.type_text("bbb");
+    shelf.key(false, false);
+    shelf.rig.type_text("b");
+    shelf.rig.settle();
+    assert_eq!(shelf.typed(), "");
+    // Shift for a capital letter is no letter yet.
+    shelf.key(true, true);
+    shelf.key(true, false);
+    shelf.rig.type_text("H");
+    shelf.key(false, false);
+    shelf.key(true, false);
+    shelf.rig.type_text("i");
+    shelf.rig.settle();
+    assert_eq!(shelf.typed(), "Hi");
+}
+
+/// `wl-copy` and `wl-paste` open a window for a moment, which takes the keyboard and gives it back.
+#[test]
+fn on_linux_a_window_that_has_the_keyboard_for_a_moment_does_not_close_the_shelf() {
+    let mut shelf = OnLinux::new();
+    shelf.open();
+    for _ in 0..3 {
+        shelf.focus(false);
+        assert_eq!(shelf.panel(), Panel::Waiting);
+        shelf.pass(100);
+        shelf.focus(true);
+        shelf.pass(1_000);
+        assert_eq!(shelf.panel(), Panel::Open);
+    }
+    shelf.focus(false);
+    shelf.pass(150);
+    assert_eq!(shelf.panel(), Panel::Waiting);
+    shelf.pass(100);
+    assert_eq!(shelf.panel(), Panel::Closed, "the person went elsewhere");
+}
+
+/// As from GNOME's overview, which keeps the keyboard. Without it neither Escape nor a click
+/// elsewhere would take the shelf away.
+#[test]
+fn on_linux_a_shelf_that_gets_no_keyboard_asks_again_and_then_closes() {
+    let mut shelf = OnLinux::new();
+    shelf.command(true);
+    let me = i32::try_from(std::process::id()).unwrap();
+    shelf.pass(300);
+    assert_eq!(shelf.panel(), Panel::Waiting);
+    assert_eq!(shelf.rig.desk.last_activated_pid(), Some(me), "asked again");
+    for _ in 0..10 {
+        shelf.pass(300);
+    }
+    assert_eq!(shelf.panel(), Panel::Closed);
 }
 
 #[test]

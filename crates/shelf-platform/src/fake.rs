@@ -7,9 +7,9 @@ use std::time::Duration;
 use crate::PlatformError;
 use crate::traits::{
     ActiveAppBackend, ActiveAppInfo, ClipboardBackend, ClipboardRepresentation, ClipboardSnapshot,
-    DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, MissingRepresentation,
-    PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI, ShelfBounds, is_concealed_uti,
-    split_repeated_types,
+    DisplayGeometryBackend, FilePreviewBackend, FileQuickInfo, KeyMove, KeyWatchBackend,
+    MissingRepresentation, PasteInjectorBackend, PasteOutcome, SHELF_INTERNAL_UTI, ShelfBounds,
+    is_concealed_uti, split_repeated_types,
 };
 
 #[derive(Debug)]
@@ -26,6 +26,7 @@ struct FakeState {
     secure_input: bool,
     paste_count: u64,
     bounds: ShelfBounds,
+    key_moves: Vec<KeyMove>,
 }
 
 impl Default for FakeState {
@@ -53,6 +54,7 @@ impl Default for FakeState {
                 height: 332.0,
                 scale_factor: 2.0,
             },
+            key_moves: Vec::new(),
         }
     }
 }
@@ -121,6 +123,11 @@ impl FakePlatform {
         let count = st.replace(items);
         st.empty_reads = empty_reads;
         count
+    }
+
+    /// Simulates a key going down or coming up while Shelf has the keyboard.
+    pub fn simulate_key(&self, key: KeyMove) {
+        self.lock().key_moves.push(key);
     }
 
     /// Makes every later `read_snapshot` block for `delay`, like a slow source app.
@@ -287,6 +294,17 @@ impl PasteInjectorBackend for FakePlatform {
         } else {
             PasteOutcome::Pasted
         })
+    }
+}
+
+impl KeyWatchBackend for FakePlatform {
+    fn watch_keys(&self, _on: bool) -> bool {
+        self.lock().key_moves.clear();
+        true
+    }
+
+    fn take_key_moves(&self) -> Vec<KeyMove> {
+        std::mem::take(&mut self.lock().key_moves)
     }
 }
 

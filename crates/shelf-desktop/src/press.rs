@@ -2,10 +2,12 @@
 //!
 //! A desktop shortcut that runs `shelf toggle` says neither when its key goes down nor when it
 //! comes up. Holding it runs the command again and again. Two things tell a held key from a second
-//! press: when each command ran, and whether a key of the shortcut came up in between, which Shelf
-//! sees while it has the keyboard.
+//! press: when each command ran, and whether a key moved in between, which Shelf sees while it has
+//! the keyboard.
 //!
 //! Where Shelf registers a shortcut itself, Rune passes on one press for both.
+
+use shelf_platform::KeyMove;
 
 /// No second press comes this soon. A keyboard's own first repeat comes after 250 ms on Linux, and
 /// a remapper such as Toshy presses its shortcut again at it, so to GNOME that is a new press.
@@ -13,18 +15,25 @@ const SOONEST_SECOND_PRESS_MS: u64 = 340;
 /// How far from the desktop's repeat delay its first repeat may be seen.
 const EARLY_MS: u64 = 25;
 const LATE_MS: u64 = 60;
+/// How long the desktop may take to run the command of a key. The key can be up again by then.
+const RUN_WITHIN_MS: u64 = 250;
 
 /// Tells a held key from a pressed one among `shelf toggle` commands.
+///
+/// All times are in milliseconds since the machine started, so setting the clock changes nothing.
 #[derive(Debug)]
 pub(crate) struct Commands {
     /// How long a key is held before it repeats, and how often it does then.
     pub(crate) repeat_ms: (u64, u64),
-    /// When the last command ran, whether or not it counted.
-    last_ms: u64,
-    /// A modifier key is down.
-    held: bool,
-    /// When a key was first seen to come up since the last command. That ends the repeating.
-    let_go_ms: Option<u64>,
+    /// When the newest command ran, whether or not it counted.
+    last_ms: Option<u64>,
+    /// Keys that moved since then. Empty where Shelf cannot see them.
+    moves: Vec<KeyMove>,
+    sees_keys: bool,
+    /// When a key that is no modifier last came up.
+    letter_up_ms: Option<u64>,
+    /// One went down since Shelf began to watch.
+    letter_pressed: bool,
 }
 
 impl Default for Commands {
@@ -32,54 +41,72 @@ impl Default for Commands {
         Self {
             // GNOME's own defaults, until the settings have been read.
             repeat_ms: (500, 30),
-            last_ms: 0,
-            held: false,
-            let_go_ms: None,
+            last_ms: None,
+            moves: Vec::new(),
+            sees_keys: false,
+            letter_up_ms: None,
+            letter_pressed: false,
         }
     }
 }
 
 impl Commands {
     /// Takes in a command. False when it is the key of the last one, still held.
+    ///
+    /// Commands of one key can arrive in any order. One that ran before the newest is no news.
     pub(crate) fn is_new_press(&mut self, at_ms: u64) -> bool {
-        let gap = at_ms.saturating_sub(self.last_ms);
+        let Some(last_ms) = self.last_ms else {
+            self.last_ms = Some(at_ms);
+            return true;
+        };
+        if at_ms <= last_ms {
+            return false;
+        }
+        let gap = at_ms - last_ms;
         let (delay, interval) = self.repeat_ms;
         let repeats_on = gap < SOONEST_SECOND_PRESS_MS.max(interval + LATE_MS);
         // A key that came up only now may have repeated just before.
-        let let_go = self.let_go_ms.is_some_and(|up| up + LATE_MS <= at_ms);
+        let moved = self.moves.iter().any(|key| {
+            let known_ms = key.at_ms + if key.down { 0 } else { LATE_MS };
+            key.at_ms > last_ms && known_ms <= at_ms
+        });
         let first_repeat =
-            !let_go && (delay.saturating_sub(EARLY_MS)..=delay + LATE_MS).contains(&gap);
-        self.last_ms = at_ms;
-        self.let_go_ms = None;
+            !moved && (delay.saturating_sub(EARLY_MS)..=delay + LATE_MS).contains(&gap);
+        self.last_ms = Some(at_ms);
+        self.moves.retain(|key| key.at_ms > at_ms);
         !(repeats_on || first_repeat)
     }
 
-    /// Whether the shortcut of the last command is known to be down.
-    pub(crate) const fn is_held(&self) -> bool {
-        self.held
+    /// Shelf begins to watch the keys, or finds that it cannot.
+    pub(crate) fn watch(&mut self, sees_keys: bool) {
+        self.sees_keys = sees_keys;
+        self.letter_pressed = false;
+        self.letter_up_ms = None;
     }
 
-    /// Whether any modifier key is down now, seen while Shelf has the keyboard.
-    pub(crate) fn see_modifiers(&mut self, held: bool, now_ms: u64) {
-        if self.held && !held {
-            self.see_key_up(now_ms);
+    pub(crate) fn see(&mut self, moves: Vec<KeyMove>) {
+        for key in moves.iter().filter(|key| !key.is_modifier) {
+            if key.down {
+                self.letter_pressed = true;
+            } else {
+                self.letter_up_ms = Some(key.at_ms);
+            }
         }
-        self.held = held;
+        self.moves.extend(moves);
     }
 
-    /// A key came up, seen while Shelf has the keyboard.
-    pub(crate) fn see_key_up(&mut self, now_ms: u64) {
-        self.let_go_ms.get_or_insert(now_ms);
+    /// Whether the letter of the last command's shortcut has not been seen to come up.
+    pub(crate) fn is_letter_down(&self) -> bool {
+        self.sees_keys
+            && self
+                .letter_up_ms
+                .is_none_or(|up| self.last_ms.is_some_and(|last| up + RUN_WITHIN_MS < last))
     }
 
-    /// Shelf is about to give the keyboard up, so it no longer sees the keys.
-    pub(crate) const fn lose_sight(&mut self) {
-        self.held = false;
-    }
-
-    /// Another window took the keyboard. Rune reports every key up just before that, held or not.
-    pub(crate) const fn keyboard_taken(&mut self) {
-        self.let_go_ms = None;
+    /// Whether a letter that arrives now was typed before Shelf was watching: it is the shortcut's
+    /// own, still held and repeating.
+    pub(crate) const fn is_letter_from_before(&self) -> bool {
+        self.sees_keys && !self.letter_pressed
     }
 }
 
@@ -94,15 +121,27 @@ mod tests {
         let mut counted = Vec::new();
         let mut last = 0;
         for &at in times {
-            for up in ups.iter().filter(|&&up| up >= last && up < at + 50) {
-                commands.see_key_up(100_000 + up);
-            }
+            let seen = ups.iter().filter(|&&up| up >= last && up < at + 50);
+            commands.see(
+                seen.map(|up| KeyMove {
+                    at_ms: 100_000 + up,
+                    down: false,
+                    is_modifier: false,
+                })
+                .collect(),
+            );
             if commands.is_new_press(100_000 + at) {
                 counted.push(at);
             }
             last = at + 50;
         }
         counted
+    }
+
+    fn held_from(from: u64, to: u64) -> Vec<u64> {
+        std::iter::once(from)
+            .chain((from + 500..to).step_by(30))
+            .collect()
     }
 
     #[test]
@@ -119,16 +158,26 @@ mod tests {
             "let go before the repeat was heard of"
         );
         // Toshy taps its shortcut, presses it for good at 250 ms, and GNOME repeats that.
-        let toshy: Vec<u64> = [0, 250]
-            .into_iter()
-            .chain((750..3_000).step_by(30))
-            .collect();
+        let toshy: Vec<u64> = std::iter::once(0).chain(held_from(250, 3_000)).collect();
         assert_eq!(count(&toshy, &[60]), [0]);
 
         assert_eq!(count(&[0, 400, 800], &[]), [0, 400, 800]);
         assert_eq!(count(&[0, 800, 1_600], &[]), [0, 800, 1_600]);
         // Just as a held key would repeat, but a key came up in between.
         assert_eq!(count(&[0, 500, 1_000], &[80, 580]), [0, 500, 1_000]);
+    }
+
+    #[test]
+    fn pressing_a_modifier_again_makes_it_a_second_press() {
+        let mut commands = Commands::default();
+        assert!(commands.is_new_press(1_000));
+        // The first press was over before Shelf had the keyboard. The second begins with Ctrl.
+        commands.see(vec![KeyMove {
+            at_ms: 1_480,
+            down: true,
+            is_modifier: true,
+        }]);
+        assert!(commands.is_new_press(1_500));
     }
 
     #[test]
@@ -140,5 +189,22 @@ mod tests {
         let at = [0, 1_000, 1_400, 1_800, 2_700].map(|ms| 100_000 + ms);
         let counted = at.map(|ms| commands.is_new_press(ms));
         assert_eq!(counted, [true, false, false, false, true]);
+    }
+
+    /// On a busy machine the commands of one hold overtake each other. Going back in time once made
+    /// the next one look like a second press.
+    #[test]
+    fn the_commands_of_one_hold_count_once_in_any_order_a_busy_machine_gives_them() {
+        let held = held_from(0, 3_000);
+        for late_by in 1..11 {
+            let mut heard = held.clone();
+            // Every third one is overtaken by up to ten others, 300 ms worth.
+            for at in (0..heard.len()).step_by(3) {
+                let to = (at + late_by).min(heard.len() - 1);
+                heard[at..=to].rotate_left(1);
+            }
+            assert_ne!(heard, held);
+            assert_eq!(count(&heard, &[]).len(), 1, "{heard:?}");
+        }
     }
 }

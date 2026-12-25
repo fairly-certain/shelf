@@ -3,12 +3,13 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use rune_x11::XcbConn;
 use rune_x11::randr::MonitorInfo;
+use rune_x11::xinput::{self, XIEventMask};
 use rune_x11::xproto::{
     AtomEnum, ClientMessageEvent, CreateWindowAux, EventMask, GetPropertyReply, PropMode,
     WindowClass,
 };
+use rune_x11::{Event, XcbConn};
 
 /// Longest property read, in 32-bit units. Enough for a few thousand windows.
 const PROPERTY_LIMIT: u32 = 4096;
@@ -215,6 +216,40 @@ impl X11 {
             .ok()?;
         // Rune shows the window over a connection of its own, and must not get there first.
         self.conn.sync().ok()
+    }
+
+    /// Starts or stops collecting what [`Self::key_moves`] gives.
+    pub(crate) fn watch_keys(&self, on: bool) -> Option<()> {
+        self.conn.xinput_xi_query_version(2, 1).ok()?.reply().ok()?;
+        let mask = if on {
+            XIEventMask::RAW_KEY_PRESS | XIEventMask::RAW_KEY_RELEASE
+        } else {
+            XIEventMask::default()
+        };
+        let events = xinput::EventMask {
+            deviceid: xinput::Device::ALL_MASTER.into(),
+            mask: vec![mask],
+        };
+        self.conn
+            .xinput_xi_select_events(self.root, &[events])
+            .ok()?
+            .check()
+            .ok()?;
+        self.key_moves();
+        Some(())
+    }
+
+    /// Every key that went down or came up since the last call: when, which, and whether down.
+    pub(crate) fn key_moves(&self) -> Vec<(u32, u32, bool)> {
+        // With its answer comes everything the server has said up to now.
+        self.conn.sync().ok();
+        std::iter::from_fn(|| self.conn.poll_for_event().ok()?)
+            .filter_map(|event| match event {
+                Event::XinputRawKeyPress(key) => Some((key.time, key.detail, true)),
+                Event::XinputRawKeyRelease(key) => Some((key.time, key.detail, false)),
+                _ => None,
+            })
+            .collect()
     }
 
     /// The primary monitor, or the first when none is marked.

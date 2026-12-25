@@ -37,7 +37,7 @@ use shelf_core::SystemClock;
 use shelf_protocol::DeviceId;
 use shelf_store::default_data_dir;
 
-use crate::state::{MIN_WIDTH, ShelfState};
+use crate::state::ShelfState;
 use crate::theme::{DEFAULT_WIDTH, PANEL_RADIUS, SHELF_HEIGHT};
 use crate::worker::ShelfWorker;
 
@@ -69,7 +69,6 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
         .on_clipboard_change(|s: &mut ShelfState, _tx| s.on_clipboard_change())
         .on_key_capture(ShelfState::handle_key_capture)
         .on_modifiers(ShelfState::handle_modifiers)
-        .on_key_up_capture(ShelfState::handle_key_up)
         .on_popup_menu(ShelfState::draw_menu)
         .on_focus(ShelfState::handle_focus_change)
         .on_rest(|s: &mut ShelfState, _tx| s.trim_memory(false))
@@ -92,19 +91,12 @@ fn main() {
         return;
     }
     #[cfg(target_os = "linux")]
-    {
-        use shelf_platform::linux::app::{APP_ID, replace_other_programs, stop_other_copies};
-        // An older version hands over by stopping: its shortcut, sockets and bus name go with it.
-        replace_other_programs();
-        if !rune::single_instance(APP_ID) {
-            return;
-        }
-        stop_other_copies();
+    if !shelf_platform::linux::app::become_the_app(rune::single_instance) {
+        return;
     }
 
     let start_hidden = std::env::args().any(|a| a == "--hidden");
-    let width =
-        state::active_bounds(SHELF_HEIGHT).map_or(DEFAULT_WIDTH, |b| b.width.max(MIN_WIDTH));
+    let width = state::active_bounds(SHELF_HEIGHT).map_or(DEFAULT_WIDTH, |b| b.width);
     spec.size = (width, SHELF_HEIGHT);
 
     let opts = WindowOptions::launcher_panel()
@@ -170,6 +162,10 @@ fn main() {
     let app = turns::report_slow_ones(app);
 
     let handle = app.handle();
+    let displays = handle.clone();
+    let app = app.on_displays(move |_, _| {
+        displays.update(|s: &mut ShelfState, _tx| s.on_displays_changed());
+    });
     let data_dir = default_data_dir();
     let device_id = shelf_sync::device_id_for_data_dir(&data_dir).unwrap_or_else(|_| {
         DeviceId::new(if cfg!(target_os = "macos") {
