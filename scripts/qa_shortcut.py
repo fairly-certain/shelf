@@ -5,7 +5,7 @@ through a GNOME custom shortcut to `shelf toggle --spawn`. A small GNOME Shell e
 every map, move, change of keyboard focus and painted frame of the private session (`private_gnome`
 in `qa-linux-smoke.py`).
 
-A case that fails prints its timeline. `SHELF_QA_ONLY=hold` runs the cases with "hold" in the name.
+A case that fails prints its timeline. `SHELF_QA_ONLY='hold|tap'` runs the cases with either word in the name.
 """
 
 from __future__ import annotations
@@ -31,6 +31,7 @@ SHELF_HEIGHT = 336
 ESCAPE, ENTER, CTRL, SHIFT, ALT, SUPER, B, Z, F9, SPACE = (
     1, 28, 29, 42, 56, 125, 48, 44, 67, 57
 )
+F2 = 60
 PLAIN = (CTRL, SHIFT, B)
 TOSHY = (CTRL, ALT, SHIFT, F9)
 MAC = (SUPER, SHIFT, B)
@@ -144,6 +145,8 @@ def prepare(tmp: Path, env: dict[str, str], desktop_bin: Path, cli_bin: Path) ->
     env["CARGO_TARGET_DIR"] = str(tmp / "target")
     env["SHELF_QA_TIMELINE"] = str(tmp / "timeline")
     env["SHELF_DEBUG_LIFECYCLE"] = "1"
+    # As installed. The private XDG_DATA_HOME keeps the store apart from the owner's.
+    del env["SHELF_DATA_DIR"]
 
 
 def run_plain_app(app_id: str) -> None:
@@ -191,10 +194,17 @@ class Desk:
     def start_services(self) -> None:
         self._bus_call("UpdateActivationEnvironment", "(a{ss})", (self.env,))
         log = (self.tmp / "settings-daemon.log").open("wb")
-        self.media_keys = subprocess.Popen(
-            ["/usr/libexec/gsd-media-keys"], env=self.env, stdout=log, stderr=log
-        )
+        # The first runs the shortcuts, the second tells X11 apps how large to draw.
+        self.services = [
+            subprocess.Popen([f"/usr/libexec/{name}"], env=self.env, stdout=log, stderr=log)
+            for name in ("gsd-media-keys", "gsd-xsettings")
+        ]
         time.sleep(1)
+
+    def stop_services(self) -> None:
+        for service in self.services:
+            service.terminate()
+            service.wait(5)
 
     def _bus_call(self, method: str, signature: str, args: tuple[Any, ...]) -> Any:
         return self.gnome._bus.call_sync(
@@ -272,15 +282,22 @@ class Desk:
         self.gnome._call(self.gnome._session, session, method, args)
 
     def press(
-        self, chord: tuple[int, ...], hold: float = 0.08, letter_last: bool = False
+        self,
+        chord: tuple[int, ...],
+        hold: float = 0.08,
+        letter_last: bool = False,
+        lingers: float = 0.015,
     ) -> None:
-        """Presses the whole chord, holds it, and lets go of the letter first, or last."""
+        """Presses the whole chord, holds it, and lets go of the letter first, or last, which is
+        then `lingers` seconds after the modifiers."""
         for code in chord[:-1]:
             self.key(code, True)
         self.pressed_at = time.monotonic() * 1000
         self.key(chord[-1], True)
         time.sleep(hold)
         for code in chord if letter_last else reversed(chord):
+            if code == chord[-1]:
+                time.sleep(lingers)
             self.key(code, False)
             time.sleep(0.015)
 
@@ -298,6 +315,47 @@ class Desk:
             self._input("NotifyPointerButton", "(ib)", (LEFT_BUTTON, down))
             time.sleep(0.05)
 
+    # The monitors.
+
+    def layout(self) -> list[dict[str, Any]]:
+        """Each monitor in use: where it is, its scale, whether it is the main one, its connector
+        and its mode with the scales that can have."""
+        _, monitors, logical, _ = self._displays("GetCurrentState", None)
+        # Once another has been the main one, Mutter lists both as that.
+        main_at = self.screen()[:2]
+        modes = {m[0][0]: next(o for o in m[1] if o[6].get("is-current")) for m in monitors if any(
+            o[6].get("is-current") for o in m[1])}
+        return [
+            {"x": x, "y": y, "scale": scale, "main": [x, y] == main_at, "name": shown[0][0],
+             "mode": modes[shown[0][0]][0], "scales": modes[shown[0][0]][5]}
+            for x, y, scale, _, _, shown, _ in logical
+        ]
+
+    def arrange(self, layout: list[dict[str, Any]]) -> None:
+        serial = self._displays("GetCurrentState", None)[0]
+        before = len(self.events())
+        self._displays("ApplyMonitorsConfig", self.gnome._glib.Variant(
+            "(uua(iiduba(ssa{sv}))a{sv})",
+            (serial, 1, [(m["x"], m["y"], m["scale"], 0, m["main"], [(m["name"], m["mode"], {})])
+                         for m in layout], {})))
+        if not wait_until(lambda: any(e["what"] == "screen" for e in self.events()[before:]), 5):
+            raise Failed("the monitors did not change")
+        time.sleep(1)
+
+    def _displays(self, method: str, args: Any) -> Any:
+        name = "org.gnome.Mutter.DisplayConfig"
+        path = "/org/gnome/Mutter/DisplayConfig"
+        return self.gnome._bus.call_sync(name, path, name, method, args, None, 0, 5000, None).unpack()
+
+    @contextmanager
+    def arranged(self, change: Callable[[list[dict[str, Any]]], list[dict[str, Any]]]) -> Iterator[None]:
+        was = self.layout()
+        self.arrange(change([dict(m) for m in was]))
+        try:
+            yield
+        finally:
+            self.arrange(was)
+
     # The timeline.
 
     def events(self) -> list[dict[str, Any]]:
@@ -309,8 +367,12 @@ class Desk:
         self.since = len(self.events())
         return self.since
 
+    def screen(self) -> list[int]:
+        """The main monitor."""
+        return [e["box"] for e in self.events() if e["what"] == "screen"][-1]
+
     def dock(self) -> list[int]:
-        x, y, width, height = [e["box"] for e in self.events() if e["what"] == "screen"][-1]
+        x, y, width, height = self.screen()
         return [x, y + height - SHELF_HEIGHT, width, SHELF_HEIGHT]
 
     def focus(self) -> str | None:
@@ -428,18 +490,21 @@ def two_taps_are_two_toggles(desk: Desk, chord: tuple[int, ...]) -> None:
         desk.check(opens=1, closes=1, is_open=False)
 
 
-def two_taps_with_the_modifiers_down(desk: Desk, chord: tuple[int, ...]) -> None:
-    for apart in (0.4, 0.7):
+def taps_with_the_modifiers_down(desk: Desk, chord: tuple[int, ...]) -> None:
+    is_open = False
+    for taps, apart in ((2, 0.4), (3, 0.5), (2, 0.4), (3, 0.7)):
         desk.mark()
         for code in chord[:-1]:
             desk.key(code, True)
-        for wait in (apart - 0.08, 0):
+        for _ in range(taps):
             desk.press(chord[-1:])
-            time.sleep(wait)
+            time.sleep(apart - 0.11)
         for code in chord[:-1]:
             desk.key(code, False)
-        time.sleep(SETTLE)
-        desk.check(opens=1, closes=1, is_open=False)
+        time.sleep(1.2)
+        opens = (taps + (not is_open)) // 2
+        is_open ^= taps % 2 == 1
+        desk.check(opens=opens, closes=taps - opens, is_open=is_open)
 
 
 def two_taps_reopen(desk: Desk, chord: tuple[int, ...]) -> None:
@@ -483,18 +548,21 @@ def the_shortcut_types_nothing(desk: Desk, chord: tuple[int, ...]) -> None:
     """Its own letter must not run on in the search box, or in the app behind once Shelf closes."""
     for backend in ("wayland", "x11"):
         with desk.app(backend=backend) as log:
-            for hold, letter_last in ((0.08, False), (0.08, True), (1.2, False)):
+            # A finger often leaves the letter long after the modifiers.
+            for hold, letter_last, lingers in (
+                (0.08, False, 0), (0.08, True, 0), (1.2, False, 0), (0.08, True, 0.9)
+            ):
                 desk.mark()
-                desk.press(chord, hold, letter_last)
+                desk.press(chord, hold, letter_last, lingers)
                 time.sleep(1.2)
                 # The first Escape clears the search box, if anything is in it.
                 desk.type(ESCAPE)
                 time.sleep(SETTLE)
                 desk.check(opens=1, closes=1, is_open=False)
-            for letter_last in (False, True):
+            for letter_last, lingers in ((False, 0), (True, 0), (True, 0.9)):
                 desk.press(chord)
                 time.sleep(1)
-                desk.press(chord, letter_last=letter_last)
+                desk.press(chord, 0.08, letter_last, lingers)
                 time.sleep(1.2)
             typed = {line.split()[1] for line in log.read_text().splitlines() if "typed" in line}
             if typed & {"b", "B", "F9"}:
@@ -597,24 +665,98 @@ def a_preview_grows_upwards(desk: Desk) -> None:
 
 
 def docks_on_a_new_main_monitor(desk: Desk) -> None:
-    config = desk.gnome._bus.call_sync
-    where = ("org.gnome.Mutter.DisplayConfig", "/org/gnome/Mutter/DisplayConfig",
-             "org.gnome.Mutter.DisplayConfig")
-    serial, monitors, logical, _ = config(
-        *where, "GetCurrentState", None, None, 0, 5000, None).unpack()
-    if len(logical) < 2:
-        raise Failed("the private session has one monitor")
-    modes = {m[0][0]: next(mode[0] for mode in m[1] if mode[6].get("is-current")) for m in monitors}
-    swapped = [(x, y, scale, turn, not main, [(m[0], modes[m[0]], {}) for m in shown])
-               for x, y, scale, turn, main, shown, _ in logical]
-    old = desk.dock()
-    config(*where, "ApplyMonitorsConfig", desk.gnome._glib.Variant(
-        "(uua(iiduba(ssa{sv}))a{sv})", (serial, 1, swapped, {})), None, 0, 5000, None)
-    if not wait_until(lambda: desk.dock() != old, 3):
-        raise Failed("the main monitor did not change")
+    with desk.arranged(lambda monitors: [m | {"main": not m["main"]} for m in monitors]):
+        for _ in range(2):
+            tap_opens_and_tap_closes(desk, PLAIN)
+
+
+def fills_a_scaled_monitor(desk: Desk) -> None:
+    """GNOME draws X11 windows at twice the size and shrinks them for a scale in between."""
+    for want in (1.25, 2.0):
+
+        def scale(monitors: list[dict[str, Any]], want: float = want) -> list[dict[str, Any]]:
+            main = next(m for m in monitors if m["main"])
+            near = min(main["scales"], key=lambda scale: abs(scale - want))
+            if abs(near - want) > 0.05:
+                raise Failed(f"the monitor cannot be scaled by {want}, only {main['scales']}")
+            return [main | {"x": 0, "y": 0, "scale": near}]
+
+        with desk.arranged(scale):
+            for _ in range(2):
+                tap_opens_and_tap_closes(desk, PLAIN)
+
+
+def moves_when_its_monitor_goes(desk: Desk) -> None:
+    desk.press(PLAIN)
+    time.sleep(SETTLE)
+    with desk.arranged(lambda monitors: [
+        m | {"x": 0, "y": 0, "main": True} for m in monitors if not m["main"]
+    ]):
+        time.sleep(1)
+        # GNOME may have taken the window off the screen for a moment.
+        if not desk.is_open() or desk.focus() != APP_ID:
+            raise Failed(f"open: {desk.is_open()}, {desk.focus()} has the keyboard")
+        if (at := desk.frames()[-1][1]["box"]) != desk.dock():
+            raise Failed(f"the shelf is at {at}, not {desk.dock()}")
+
+
+def stays_open_while_a_tool_uses_the_clipboard(desk: Desk) -> None:
+    """wl-copy and wl-paste take the keyboard for a moment. Scripts and editors run them."""
+    desk.press(PLAIN)
+    time.sleep(SETTLE)
+    desk.mark()
+    for command in ("wl-copy one", "wl-paste", "wl-copy two", "wl-paste", "wl-copy three"):
+        subprocess.run(command.split(), env=desk.env, timeout=5, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.5)
+        desk.check(opens=0, closes=0, is_open=True)
+
+
+def opens_from_the_overview(desk: Desk) -> None:
+    with desk.app():
+        desk.type(SUPER)
+        time.sleep(1)
+        desk.press(PLAIN)
+        time.sleep(1.5)
+        if not desk.is_open() or desk.focus() != APP_ID:
+            raise Failed(f"open: {desk.is_open()}, {desk.focus()} has the keyboard")
+        desk.type(ESCAPE)
+        time.sleep(1)
+        if desk.is_open() or desk.focus() != "qa.before":
+            raise Failed(f"after Escape, open: {desk.is_open()}, {desk.focus()} has the keyboard")
+
+
+def closes_where_it_cannot_have_the_keyboard(desk: Desk) -> None:
+    """GNOME's Run dialog keeps it. A shelf without it could not be closed by any key."""
+    desk.press((ALT, F2))
     time.sleep(1)
-    for _ in range(2):
-        tap_opens_and_tap_closes(desk, PLAIN)
+    toggle(desk)
+    if not wait_until(desk.is_open, 3):
+        raise Failed("it did not open")
+    if not wait_until(lambda: not desk.is_open(), 5):
+        raise Failed("it stays on top without the keyboard")
+    desk.type(ESCAPE)
+    time.sleep(1)
+    tap_opens_and_tap_closes(desk, PLAIN)
+
+
+def toggle(desk: Desk) -> None:
+    said = json.loads(subprocess.check_output([desk.gnome.cli_bin, "toggle"], env=desk.env))
+    if said != {"toggled": True}:
+        raise Failed(f"shelf toggle said {said}")
+
+
+def the_toggle_command_does_what_it_says(desk: Desk) -> None:
+    """A person or a script means every one, however quickly they come."""
+    is_open = False
+    for toggles, apart in ((2, 0.5), (2, 0), (3, 0), (1, 0)):
+        for _ in range(toggles):
+            toggle(desk)
+            time.sleep(apart)
+        time.sleep(1)
+        is_open ^= toggles % 2 == 1
+        if desk.is_open() != is_open or (is_open and desk.focus() != APP_ID):
+            raise Failed(f"{toggles} toggles, {apart} s apart: open: {desk.is_open()}")
 
 
 def the_service_restarted(desk: Desk) -> None:
@@ -636,6 +778,73 @@ def the_command_starts_it_once(desk: Desk) -> None:
         raise Failed(f"running: {running}")
 
 
+@contextmanager
+def slow_start(desk: Desk, seconds: float) -> Iterator[None]:
+    """Shelf takes this much longer to come up, as after an update or on a busy machine."""
+    service = Path(desk.env["XDG_DATA_HOME"]) / f"dbus-1/services/{APP_ID}.service"
+    was = service.read_text()
+    run = re.search(r"^Exec=(.*)$", was, re.MULTILINE)[1]
+    slow = desk.tmp / "slow-start"
+    slow.write_text(f"#!/bin/sh\nsleep {seconds}\nexec {run}\n")
+    slow.chmod(0o755)
+    try:
+        service.write_text(was.replace(f"Exec={run}", f"Exec={slow}"))
+        desk._bus_call("ReloadConfig", "()", ())
+        yield
+    finally:
+        service.write_text(was)
+        desk._bus_call("ReloadConfig", "()", ())
+
+
+def held_while_it_starts_slowly(desk: Desk) -> None:
+    """The held key runs dozens of commands before Shelf can hear the first of them."""
+    with slow_start(desk, 1):
+        for chord, hold in ((PLAIN, 2.5), (TOSHY, 2.5), (PLAIN, 1.0), (PLAIN, 0.08)):
+            desk.stop_shelf()
+            desk.mark()
+            desk.press(chord, hold=hold)
+            wait_until(desk.is_open, 10)
+            time.sleep(1.5)
+            desk.check(opens=1, closes=0, is_open=True)
+            time.sleep(1)
+
+
+def another_build_leaves_the_installed_one(desk: Desk) -> None:
+    """Such as `cargo run`. The installed Shelf goes on, and no copy is lost."""
+    other = desk.tmp / "other/shelf-desktop"
+    other.parent.mkdir(exist_ok=True)
+    shutil.copy2(desk.program, other)
+    installed = desk.processes()
+    quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+
+    def is_undisturbed(when: str) -> None:
+        if not installed.items() <= desk.processes().items():
+            raise Failed(f"{when}: running {desk.processes()}, before {installed}")
+        before = len(desk.gnome.clips())
+        subprocess.run(["wl-copy", when], env=desk.env, timeout=5, check=True, **quiet)
+        if not wait_until(lambda: len(desk.gnome.clips()) > before, 3):
+            raise Failed(f"{when}: a copy was lost")
+
+    with_own_store = desk.env | {"SHELF_DATA_DIR": str(other.parent / "store")}
+    own = subprocess.Popen([other, "--hidden"], env=with_own_store, **quiet)
+    try:
+        time.sleep(2)
+        if own.poll() is not None:
+            raise Failed("a build with a store of its own did not start")
+        is_undisturbed("beside a build with its own store")
+    finally:
+        own.terminate()
+        own.wait(5)
+    is_undisturbed("after that build ended")
+    # With the same store there is one Shelf, and this only opens it.
+    desk.mark()
+    if subprocess.run([other], env=desk.env, timeout=20, check=False, **quiet).returncode != 0:
+        raise Failed("a build with the same store did not hand over")
+    time.sleep(1)
+    desk.check(opens=1, closes=0, is_open=True)
+    is_undisturbed("after a build with the same store")
+
+
 def an_old_copy_gives_way_to_the_installed_one(desk: Desk) -> None:
     """A copy whose program is gone still runs and answers, as an orphan did on 24 December."""
     desk.stop_shelf()
@@ -643,7 +852,8 @@ def an_old_copy_gives_way_to_the_installed_one(desk: Desk) -> None:
     old.parent.mkdir(exist_ok=True)
     shutil.copy2(desk.program, old)
     quiet = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
-    stray = subprocess.Popen([old, "--hidden"], env=desk.env, **quiet)
+    # An older version starts whether or not Shelf is installed. This one does as the service.
+    stray = subprocess.Popen([old, "--hidden", "--service"], env=desk.env, **quiet)
     try:
         if not wait_until(lambda: desk.status().get("pid") == stray.pid, 10):
             raise Failed("the old copy did not start")
@@ -712,7 +922,7 @@ CASES: tuple[tuple[str, Callable[[Desk], None]], ...] = (
             ("hold", hold_is_one_toggle),
             ("short_hold", hold_let_go_as_it_starts_to_repeat),
             ("two_taps", two_taps_are_two_toggles),
-            ("two_taps_modifiers_down", two_taps_with_the_modifiers_down),
+            ("taps_modifiers_down", taps_with_the_modifiers_down),
             ("two_taps_reopen", two_taps_reopen),
             ("five_in_a_row", five_times_in_a_row),
             ("types_nothing", the_shortcut_types_nothing),
@@ -728,10 +938,18 @@ CASES: tuple[tuple[str, Callable[[Desk], None]], ...] = (
     ("status_says_what_is_registered", status_says_what_is_registered),
     ("a_preview_grows_upwards", a_preview_grows_upwards),
     ("docks_on_a_new_main_monitor", docks_on_a_new_main_monitor),
+    ("fills_a_scaled_monitor", fills_a_scaled_monitor),
+    ("moves_when_its_monitor_goes", moves_when_its_monitor_goes),
+    ("open_while_a_tool_uses_the_clipboard", stays_open_while_a_tool_uses_the_clipboard),
+    ("opens_from_the_overview", opens_from_the_overview),
+    ("closes_where_it_cannot_have_the_keyboard", closes_where_it_cannot_have_the_keyboard),
+    ("the_toggle_command", the_toggle_command_does_what_it_says),
     ("the_service_restarted", the_service_restarted),
     ("installing_again_replaces_the_running_one", installing_again_replaces_the_running_one),
     ("the_app_grid_starts_and_opens_it", the_app_grid_starts_and_opens_it),
     ("the_command_starts_it_once", the_command_starts_it_once),
+    ("held_while_it_starts_slowly", held_while_it_starts_slowly),
+    ("another_build_leaves_the_installed_one", another_build_leaves_the_installed_one),
     ("an_old_copy_gives_way", an_old_copy_gives_way_to_the_installed_one),
 )
 
@@ -758,7 +976,7 @@ def run_cases(gnome: Any) -> dict[str, Any]:
     try:
         desk.install()
         for name, case in CASES:
-            if only not in name:
+            if not re.search(only, name):
                 continue
             try:
                 close_again(desk)
@@ -771,8 +989,7 @@ def run_cases(gnome: Any) -> dict[str, Any]:
                 print(f"\nFAILED {name}: {error}\n{desk.tell()}\n{desk.shelf_log()}", file=sys.stderr)
         speed = {} if only else measure(desk)
     finally:
-        desk.media_keys.terminate()
-        desk.media_keys.wait(5)
+        desk.stop_services()
     return {"passed": all(checks.values()), "checks": checks, "problems": problems, "speed": speed}
 
 

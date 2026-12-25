@@ -349,7 +349,7 @@ class Gnome:
 
         self.tmp, self.env = tmp, env
         self.desktop_bin, self.cli_bin = desktop_bin.resolve(), cli_bin.resolve()
-        self.data_dir = Path(env["SHELF_DATA_DIR"])
+        self.data_dir = Path(env.get("SHELF_DATA_DIR", f"{env['XDG_DATA_HOME']}/shelf"))
         self._glib = GLib
         self._bus = Gio.DBusConnection.new_for_address_sync(
             env["DBUS_SESSION_BUS_ADDRESS"],
@@ -776,7 +776,7 @@ def run_shortcut_checks(desktop_bin: Path, cli_bin: Path) -> dict[str, Any]:
     if shutil.which("gnome-shell") is None:
         return {"skipped": True, "reason": "gnome-shell is not installed", "passed": True}
     with private_gnome(
-        desktop_bin, cli_bin, "1600x900", "1280x720", prepare=qa_shortcut.prepare
+        desktop_bin, cli_bin, "1920x1080", "1280x720", prepare=qa_shortcut.prepare
     ) as gnome:
         return qa_shortcut.run_cases(gnome)
 
