@@ -1193,14 +1193,11 @@ impl MemIndex {
                     out.newest_ms = entry.newest_ms;
                     out.saved_count = entry.saved_count;
                     if limit > 0 && offset < entry.matched_rows.len() {
-                        out.ids.extend(
-                            entry
-                                .matched_rows
-                                .iter()
-                                .skip(offset)
-                                .take(limit)
-                                .map(|&idx| self.ids[idx as usize]),
-                        );
+                        for &idx in entry.matched_rows.iter().skip(offset).take(limit) {
+                            let row = idx as usize;
+                            out.ids.push(self.ids[row]);
+                            out.recencies_ms.push(self.updated_at_ms[row]);
+                        }
                     }
                     return out;
                 }
@@ -3236,6 +3233,8 @@ mod tests {
             },
         );
         assert_eq!(lean_cached, lean);
+        assert_eq!(lean_cached.recencies_ms.len(), lean_cached.ids.len());
+        assert_eq!(lean_cached.recencies_ms, full.recencies_ms);
 
         // Upsert replacing a cold item with SourceContext keeps AgentPolicy isolated.
         let (cold_id, cold_ms) = *expected_rows.last().unwrap();
@@ -3666,5 +3665,61 @@ mod tests {
         assert!(r_inc2.total_matches >= 100);
         assert!(r_inc3.total_matches >= 100);
         let _ = rbench("empty-cached-lean", "", true);
+    }
+
+    #[test]
+    fn cached_paginated_search_preserves_recencies_for_non_uuidv7_ids() {
+        let mut idx = MemIndex::default();
+        let base_ms = 1_766_586_000_000u64;
+        let mut expected_by_id = HashMap::new();
+        for i in 0..10u64 {
+            let ts = base_ms - i * 60_000;
+            // Construct non-UUIDv7 (UUIDv4) IDs whose first 48 bits look like huge bogus timestamps.
+            let mut raw = [0u8; 16];
+            let bogus_ts = (0x6239_4500_0000u64 + i * 0x10_000).to_be_bytes();
+            raw[0..6].copy_from_slice(&bogus_ts[2..8]);
+            raw[6] = 0x40 | (i as u8 & 0x0f);
+            raw[7] = i as u8;
+            raw[8] = 0x80;
+            raw[15] = i as u8;
+            let id = ItemId(raw);
+            assert_eq!(id.checked_timestamp_ms(), None);
+
+            let mut item = make_synthetic_item(
+                i,
+                ts,
+                &format!("paginated item {i}"),
+                None,
+                None,
+                false,
+                false,
+            );
+            item.id = id;
+            expected_by_id.insert(id, ts);
+            idx.upsert(&item, 1, None, false);
+        }
+        let q = ParsedQuery::default();
+        // Prime exact cache with page 1 (full options).
+        let page1 = idx.search_with_options(&q, None, 4, 0, SearchOptions::default());
+        assert_eq!(page1.ids.len(), 4);
+        assert_eq!(page1.recencies_ms.len(), 4);
+
+        // Hit CacheHit::Exact fast path for page 2 (offset > 0, no facets, no histogram).
+        let page2 = idx.search_with_options(
+            &q,
+            None,
+            4,
+            4,
+            SearchOptions {
+                include_facets: false,
+                include_day_histogram: false,
+            },
+        );
+        assert_eq!(page2.ids.len(), 4);
+        assert_eq!(page2.recencies_ms.len(), page2.ids.len());
+        for (&id, &recency) in page2.ids.iter().zip(page2.recencies_ms.iter()) {
+            assert_eq!(recency, expected_by_id[&id]);
+            assert_ne!(recency, id.timestamp_ms());
+        }
     }
 }

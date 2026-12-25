@@ -57,6 +57,13 @@ impl ItemId {
         u64::from_be_bytes(buf)
     }
 
+    /// Extracts the 48-bit Unix millisecond timestamp only if this identifier is an RFC 9562
+    /// UUIDv7 (version nibble `7`). Legacy Paste-migrated UUIDv4 or random IDs return `None`.
+    #[must_use]
+    pub fn checked_timestamp_ms(&self) -> Option<u64> {
+        ((self.0[6] >> 4) == 7).then(|| self.timestamp_ms())
+    }
+
     /// Formats as a standard lowercase hyphenated UUID string.
     #[must_use]
     pub fn to_uuid_string(&self) -> String {
@@ -1299,5 +1306,27 @@ mod tests {
         assert_eq!(StalenessVerdict::Stale.as_str(), "stale");
         assert_eq!(StalenessVerdict::Missing.as_str(), "missing");
         assert_eq!(StalenessVerdict::Unverifiable.as_str(), "unverifiable");
+    }
+
+    #[test]
+    fn checked_timestamp_ms_accepts_only_uuidv7() {
+        let ts = 1_766_586_000_000u64;
+        let v7 = ItemId::from_unix_ms(ts, [0x12; 10]);
+        assert_eq!(v7.checked_timestamp_ms(), Some(ts));
+        assert_eq!(v7.timestamp_ms(), ts);
+
+        // UUIDv4 (version nibble 4) with random high bytes resembling a Paste-migrated ID.
+        let mut v4_bytes = [
+            0x62, 0x39, 0x45, 0xAA, 0xBB, 0xCC, 0x40, 0x11, 0x80, 0x22, 0x33, 0x44, 0x55, 0x66,
+            0x77, 0x88,
+        ];
+        let v4 = ItemId(v4_bytes);
+        assert_eq!(v4.checked_timestamp_ms(), None);
+
+        // Version nibble 0 and 15 must also return None.
+        v4_bytes[6] = 0x0f;
+        assert_eq!(ItemId(v4_bytes).checked_timestamp_ms(), None);
+        v4_bytes[6] = 0xf0;
+        assert_eq!(ItemId(v4_bytes).checked_timestamp_ms(), None);
     }
 }
