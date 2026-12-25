@@ -79,11 +79,21 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
         .on_focus(ShelfState::handle_focus_change)
         .on_rest(|s: &mut ShelfState, _tx| {
             s.save_timings();
-            s.trim_memory(false)
+            let keep = s.trim_memory(false);
+            shelf_platform::memory::release_unused_heap();
+            keep
         })
         .on_frame_drawn(|rt| rt.state.on_drawn())
-        .on_active_trim(|s: &mut ShelfState, _tx| s.trim_memory(false))
-        .on_memory_warning(|s: &mut ShelfState, _tx| s.trim_memory(true))
+        .on_active_trim(|s: &mut ShelfState, _tx| {
+            let keep = s.trim_memory(false);
+            shelf_platform::memory::release_unused_heap();
+            keep
+        })
+        .on_memory_warning(|s: &mut ShelfState, _tx| {
+            let keep = s.trim_memory(true);
+            shelf_platform::memory::release_unused_heap();
+            keep
+        })
         .on_close(|s: &mut ShelfState, _tx| s.shut_down())
         .on_quit(|s: &mut ShelfState, _tx| s.shut_down())
 }
