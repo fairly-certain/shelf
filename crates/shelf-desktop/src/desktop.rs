@@ -92,4 +92,9 @@ impl Desktop {
     pub(crate) fn press_paste(&self) -> Option<PasteOutcome> {
         self.keys.send_paste_shortcut().ok()
     }
+
+    /// Tells the person to press them, without a window of Shelf's own.
+    pub(crate) fn ask_to_paste(&self) {
+        self.keys.ask_to_paste();
+    }
 }

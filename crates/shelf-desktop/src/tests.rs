@@ -21,6 +21,7 @@ use crate::worker::{Content, Purpose, ShelfWorker, WorkerCommand, WorkerEvent};
 
 mod chosen;
 mod kept;
+mod random;
 
 const TEXT: &str = "public.utf8-plain-text";
 const SIZE: (f32, f32) = (1440.0, 336.0);
@@ -181,6 +182,16 @@ impl Rig {
         if let Some(worker) = &self.rt.state.worker {
             worker.send(WorkerCommand::RefreshStatus);
         }
+    }
+
+    /// Whether the person was told, once, that the clip is copied and theirs to paste.
+    fn says_paste_yourself(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            return self.rt.state.notice == Some(Notice::PasteYourself)
+                && self.rt.state.panel == Panel::NoticeBar;
+        }
+        // A bar would take the keyboard, and with it the paste keys they are told to press.
+        self.desk.asked_to_paste() == 1 && self.rt.state.panel == Panel::Hidden
     }
 
     fn toggle(&mut self) {
@@ -373,8 +384,7 @@ fn paste_keys_are_not_sent_to_the_wrong_app() {
             rig.turn();
         }
     }
-    assert_eq!(rig.rt.state.notice, Some(Notice::PasteYourself));
-    assert_eq!(rig.rt.state.panel, Panel::NoticeBar, "it has to be seen");
+    assert!(rig.says_paste_yourself(), "it has to be seen");
     assert_eq!(rig.desk.paste_count(), 0);
 }
 

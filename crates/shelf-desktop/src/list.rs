@@ -114,6 +114,12 @@ impl ResultList {
         self.slots.iter().find(|s| s.id == id)?.card.as_ref()
     }
 
+    /// Whether `id` is listed without its card.
+    pub(crate) fn lacks_card(&self, id: ItemId) -> bool {
+        let slot = self.slots.iter().find(|s| s.id == id);
+        slot.is_some_and(|s| s.card.is_none())
+    }
+
     pub(crate) fn selected_card(&self) -> Option<&Rc<CardItem>> {
         self.selected.and_then(|id| self.card(id))
     }
@@ -251,8 +257,7 @@ impl ResultList {
             return;
         }
         let at = self.selected_index();
-        self.slots
-            .retain(|s| !gone.contains(&s.id) || self.held.contains(&s.id));
+        self.slots.retain(|s| !gone.contains(&s.id));
         self.order_version += 1;
         self.forget_missing_selection(at);
     }

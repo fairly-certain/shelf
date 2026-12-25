@@ -183,13 +183,25 @@ fn a_second_choice_made_while_the_first_loads_is_the_one_pasted() {
 
 #[test]
 fn a_delete_still_waiting_for_its_search_can_be_taken_back() {
-    let (other, [_, bravo, _]) = abc();
+    let (other, [alpha, bravo, charlie]) = abc();
     let mut rig = other.open_shelf();
-    rig.type_text("bravo");
-    rig.key(Key::Backspace, delete_keys());
-    rig.command('z');
+    // No answer can come in between, so the delete is still waiting at the undo.
+    rig.at_once(|s, tx| {
+        s.search_edit = rune::TextEdit::new("bravo");
+        for (key, mods) in [
+            (Key::Backspace, delete_keys()),
+            (Key::Command('z'), command()),
+        ] {
+            s.handle_key_capture(&KeyEvent { key, mods }, tx);
+        }
+    });
     rig.settle();
-    assert!(rig.other.is_listed(bravo));
+    assert_eq!(rig.order(), [bravo], "the search was answered");
+    assert!(
+        [alpha, bravo, charlie]
+            .iter()
+            .all(|id| rig.other.is_listed(*id))
+    );
 }
 
 #[test]
@@ -225,7 +237,7 @@ fn keys_are_never_pressed_while_shelf_still_has_the_keyboard() {
         rig.settle();
     }
     assert_eq!(rig.desk.paste_count(), 0, "Shelf would have got them");
-    assert_eq!(rig.rt.state.notice, Some(Notice::PasteYourself));
+    assert!(rig.says_paste_yourself());
 }
 
 #[test]
@@ -409,4 +421,304 @@ fn letting_a_device_in_lets_in_the_one_on_screen() {
     });
     let left = &rig.other.store.list_pending_peers().unwrap()[0];
     assert_ne!(left.endpoint_id, shown, "the other one was refused");
+}
+
+#[test]
+fn copy_then_delete_right_after_opening_copies_the_clip_that_had_the_ring() {
+    let (other, [_, _, charlie]) = abc();
+    let mut rig = other.start();
+    rig.open_and_press([
+        (Key::Command('c'), command()),
+        (Key::Backspace, delete_keys()),
+    ]);
+    rig.settle();
+    assert!(!rig.other.is_listed(charlie));
+    assert_eq!(rig.clipboard_text(), "charlie");
+
+    // The copy was asked for before the ring moved on to the clip that is deleted.
+    let (other, [_, bravo, _]) = abc();
+    let mut rig = other.start();
+    rig.open_and_press([
+        (Key::Command('c'), command()),
+        (Key::Right, Mods::default()),
+        (Key::Backspace, delete_keys()),
+    ]);
+    rig.settle();
+    assert!(!rig.other.is_listed(bravo));
+    assert_eq!(rig.clipboard_text(), "charlie");
+}
+
+/// macOS is asked four times a second whether anything was copied, so Shelf hears of its own copy
+/// late.
+#[test]
+fn news_of_shelfs_own_copy_does_not_call_off_the_next_one() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.command('c');
+    rig.settle();
+    assert_eq!(rig.clipboard_text(), "charlie");
+    rig.press(Key::Right);
+    rig.at_once(|s, tx| {
+        let (key, mods) = (Key::Command('c'), command());
+        s.handle_key_capture(&KeyEvent { key, mods }, tx);
+        s.on_clipboard_change();
+    });
+    rig.settle();
+    assert_eq!(rig.clipboard_text(), "bravo");
+
+    let mut remote = Remote::new();
+    remote.rig.press(Key::Right);
+    remote.rig.command('c');
+    remote.rig.settle();
+    remote.rig.press(Key::Left);
+    remote.rig.command('c');
+    remote.rig.settle();
+    remote.rig.at_once(|s, _| s.on_clipboard_change());
+    remote.answer(FetchState::Fetching {
+        received_bytes: 1,
+        total_bytes: 7,
+    });
+    remote.arrive();
+    remote.rig.settle();
+    assert_eq!(remote.rig.clipboard_text(), "charlie");
+}
+
+#[test]
+fn the_preview_follows_a_number_to_a_clip_that_has_to_be_fetched() {
+    let mut remote = Remote::new();
+    remote.rig.press(Key::Right);
+    remote.rig.press(Key::Text(" ".to_owned()));
+    remote.rig.settle();
+    let shown = |r: &Remote| r.rig.rt.state.preview_full_text.clone();
+    assert_eq!(shown(&remote).as_deref(), Some("bravo"));
+    remote.rig.command('1');
+    remote.rig.settle();
+    assert_eq!(remote.rig.selected(), Some(remote.id));
+    assert!(remote.rig.rt.state.is_open());
+    assert_eq!(shown(&remote), None, "bravo's text under charlie's name");
+
+    // The same when a search finds it while bravo's text is still on its way.
+    let mut remote = Remote::new();
+    remote.rig.press(Key::Right);
+    remote.rig.at_once(|s, tx| {
+        s.toggle_preview();
+        s.search_edit = rune::TextEdit::new("charlie");
+        s.search_if_edited(tx);
+    });
+    remote.rig.settle();
+    assert_eq!(remote.rig.selected(), Some(remote.id));
+    assert_eq!(shown(&remote), None);
+}
+
+#[test]
+fn a_preview_opened_before_the_first_answer_stays_on_its_clip() {
+    let (other, [_, _, charlie]) = abc();
+    let mut rig = other.start();
+    rig.other.copy_text("delta");
+    rig.open_and_press([(Key::Text(" ".to_owned()), Mods::default())]);
+    rig.settle();
+    assert_eq!(rig.selected(), Some(charlie));
+    let shown = rig.rt.state.preview_full_text.as_deref();
+    assert_eq!(shown, Some("charlie"));
+}
+
+#[test]
+fn a_paste_asked_for_before_the_first_answer_still_waits_for_its_fetch() {
+    // The clip to fetch is in this place when the shelf opens, and a newer one is on its way.
+    for number in ['1', '2'] {
+        let mut remote = Remote::new();
+        if number == '2' {
+            remote.rig.other.copy_text("delta");
+            remote.rig.announce_change();
+        }
+        remote.rig.toggle();
+        remote.rig.settle();
+        let id = remote.id;
+        remote.rig.at_once(move |s, _| {
+            s.list.edit_card(id, |card| {
+                card.away = Some(Away {
+                    device: Some("MacBook".to_owned()),
+                    missing_bytes: 7,
+                });
+            });
+        });
+        remote.rig.other.copy_text("echo");
+        remote
+            .rig
+            .open_and_press([(Key::Command(number), command())]);
+        remote.rig.settle();
+        remote.answer(FetchState::Fetching {
+            received_bytes: 1,
+            total_bytes: 7,
+        });
+        remote.arrive();
+        remote.rig.settle();
+        assert_eq!(remote.rig.clipboard_text(), "charlie", "⌘{number}");
+    }
+}
+
+/// More clips than a page, so the oldest is listed without its card at first.
+fn long(drawn_menus: bool) -> (Rig, ItemId) {
+    let mut other = Elsewhere::new();
+    let oldest = other.copy_text("the very first");
+    for n in 0..200 {
+        other.copy_text(&format!("clip number {n}"));
+    }
+    let mut rig = other.start_with(drawn_menus);
+    rig.toggle();
+    rig.settle();
+    (rig, oldest)
+}
+
+#[test]
+fn keys_right_after_end_act_on_the_last_clip() {
+    let (mut rig, oldest) = long(false);
+    rig.key(Key::End, Mods::default());
+    rig.command('s');
+    rig.until("it is starred", |r| r.other.item(oldest).is_saved);
+    assert_eq!(rig.selected(), Some(oldest));
+
+    let (mut rig, oldest) = long(false);
+    rig.key(Key::End, Mods::default());
+    rig.command('c');
+    rig.key(Key::Backspace, delete_keys());
+    rig.until("it is deleted", |r| !r.other.is_listed(oldest));
+    rig.settle();
+    assert_eq!(rig.clipboard_text(), "the very first");
+
+    let (mut rig, oldest) = long(true);
+    rig.key(Key::End, Mods::default());
+    rig.key(Key::ContextMenu, Mods::default());
+    rig.until("its menu opens", |r| {
+        r.rt.state.menu.as_ref().map(|m| m.id) == Some(oldest)
+    });
+}
+
+#[test]
+fn a_number_pastes_a_card_that_was_let_go_while_scrolled_far_away() {
+    let (mut rig, _) = long(false);
+    rig.press(Key::End);
+    rig.settle();
+    let second = rig.order()[1];
+    assert!(rig.rt.state.list.card(second).is_none(), "it was let go");
+    rig.command('2');
+    rig.until("it is pasted", |r| r.clipboard_text() == "clip number 198");
+}
+
+#[test]
+fn a_star_that_had_no_clip_yet_when_the_person_went_on_is_said() {
+    let (mut rig, oldest) = long(false);
+    rig.at_once(|s, tx| {
+        for (key, mods) in [
+            (Key::End, Mods::default()),
+            (Key::Command('s'), command()),
+            (Key::Home, Mods::default()),
+        ] {
+            s.handle_key_capture(&KeyEvent { key, mods }, tx);
+        }
+    });
+    rig.settle();
+    assert!(!rig.other.item(oldest).is_saved);
+    assert!(rig.rt.state.notice.is_some(), "neither starred nor said");
+
+    let (mut rig, _) = long(false);
+    rig.at_once(|s, tx| {
+        for text in ["clip number 7", "clip number 8"] {
+            s.search_edit = rune::TextEdit::new(text);
+            s.search_if_edited(tx);
+            if text.ends_with('7') {
+                let (key, mods) = (Key::Command('s'), command());
+                s.handle_key_capture(&KeyEvent { key, mods }, tx);
+            }
+        }
+    });
+    rig.settle();
+    assert!(rig.rt.state.notice.is_some(), "neither starred nor said");
+}
+
+#[test]
+fn return_and_then_shift_return_pastes_plain_text() {
+    let (other, _) = abc_with_formatting();
+    let mut rig = other.open_shelf();
+    rig.press(Key::Right);
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    rig.at_once(move |s, tx| {
+        for mods in [Mods::default(), shift] {
+            let key = Key::Enter;
+            s.handle_key_capture(&KeyEvent { key, mods }, tx);
+        }
+    });
+    rig.settle();
+    assert_eq!(rig.clipboard_text(), "bravo");
+    assert_eq!(rig.formats(), [TEXT], "the last one asked for");
+}
+
+#[test]
+fn of_two_pastes_waiting_for_an_answer_the_last_one_counts() {
+    let mut other = Elsewhere::new();
+    for text in ["apple one", "pear", "apple two"] {
+        other.copy_text(text);
+    }
+    let mut rig = other.open_shelf();
+    rig.at_once(|s, tx| {
+        s.search_edit = rune::TextEdit::new("apple");
+        for digit in ['2', '1'] {
+            let (key, mods) = (Key::Command(digit), command());
+            s.handle_key_capture(&KeyEvent { key, mods }, tx);
+        }
+    });
+    rig.settle();
+    assert_eq!(rig.clipboard_text(), "apple two");
+}
+
+#[test]
+fn two_deletes_right_after_end_take_the_last_two_clips() {
+    let (mut rig, oldest) = long(false);
+    let all = rig.other.store.count_items(None).unwrap();
+    rig.at_once(|s, tx| {
+        for (key, mods) in [
+            (Key::End, Mods::default()),
+            (Key::Backspace, delete_keys()),
+            (Key::Backspace, delete_keys()),
+        ] {
+            s.handle_key_capture(&KeyEvent { key, mods }, tx);
+        }
+    });
+    rig.until("both are deleted", |r| {
+        r.other.store.count_items(None).unwrap() == all - 2
+    });
+    assert!(!rig.other.is_listed(oldest));
+}
+
+#[test]
+fn holding_the_delete_keys_deletes_one_clip() {
+    let (other, ids) = abc();
+    let mut rig = other.open_shelf();
+    let listed = |r: &Rig| ids.iter().filter(|id| r.other.is_listed(**id)).count();
+    let held = || KeyEvent {
+        key: Key::Backspace,
+        mods: command(),
+    };
+    rig.rt.key(held());
+    for _ in 0..3 {
+        rig.rt.repeat_key(held());
+        rig.turn();
+    }
+    rig.settle();
+    assert_eq!(listed(&rig), 2);
+
+    // Held to clear the search box, they do not go on to delete.
+    rig.type_text("alpha");
+    rig.settle();
+    rig.rt.key(held());
+    for _ in 0..3 {
+        rig.rt.repeat_key(held());
+        rig.turn();
+    }
+    rig.settle();
+    assert_eq!(rig.rt.state.search_edit.text, "");
+    assert_eq!(listed(&rig), 2);
 }

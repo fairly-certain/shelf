@@ -11,9 +11,12 @@
 //! - End was pressed and the last clip has not been loaded: the last clip.
 //! - Return or ⌘C within [`SEEN_MS`] of opening, before the strip has caught up: the newest clip.
 //!   Nobody can have read the strip yet, and who copies, opens and presses Return means that copy.
-//!   Deleting and starring are not like that. They always go by what is on screen.
+//!   Deleting and starring are not like that. They always go by what is on screen. If the clip that
+//!   had the ring is deleted before the strip catches up, it is the one that was meant after all.
 //!
-//! Asking something else while a key waits drops it, because its answer will never come.
+//! Every key is done as soon as its clip is known and its card is loaded, in the order they were
+//! pressed. Asking something else while a key waits drops it, because its answer will never come.
+//! A key held down acts once.
 
 use shelf_protocol::ItemId;
 
@@ -50,18 +53,18 @@ pub(crate) enum Pointer {
     Number(usize),
 }
 
-/// A place in an answer that has not come yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Place {
-    Nth(usize),
-    Last,
-}
-
 /// What a key was bound to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Aim {
     Clip(ItemId),
-    Answer(Place),
+    /// The clip in this place, counted from 0, of the answer to come.
+    Nth(usize),
+    /// The first clip of the answer to come, unless the one that had the ring is deleted first.
+    Newest {
+        ringed: Option<ItemId>,
+    },
+    /// The last clip, once everything before it has been listed.
+    Last,
 }
 
 /// What the person had in front of them when the key was pressed.
@@ -88,13 +91,14 @@ impl Seen {
         numbered: impl Fn(usize) -> Option<ItemId>,
     ) -> Option<Aim> {
         match pointer {
-            Pointer::Ring if self.seeking_end => Some(Aim::Answer(Place::Last)),
+            Pointer::Ring if self.seeking_end => Some(Aim::Last),
             Pointer::Ring if self.chose => self.ringed.map(Aim::Clip),
-            Pointer::Ring if self.is_outdated || (self.is_unread && act.may_be_blind()) => {
-                Some(Aim::Answer(Place::Nth(0)))
-            }
+            Pointer::Ring if self.is_outdated => Some(Aim::Nth(0)),
+            Pointer::Ring if self.is_unread && act.may_be_blind() => Some(Aim::Newest {
+                ringed: self.ringed,
+            }),
             Pointer::Ring => self.ringed.map(Aim::Clip),
-            Pointer::Number(at) if self.is_outdated => Some(Aim::Answer(Place::Nth(at))),
+            Pointer::Number(at) if self.is_outdated => Some(Aim::Nth(at)),
             Pointer::Number(at) => numbered(at).map(Aim::Clip),
         }
     }

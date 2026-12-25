@@ -67,14 +67,14 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    fn parse(&self, store: &ShelfStore, clock: &dyn Clock) -> Option<ParsedQuery> {
-        let mut parsed = store.parse_query(&self.text, clock).ok()?;
+    fn parse(&self, store: &ShelfStore, clock: &dyn Clock) -> Result<ParsedQuery, StoreError> {
+        let mut parsed = store.parse_query(&self.text, clock)?;
         if self.filter == FilterTab::Saved {
             parsed.saved_only = true;
         } else if parsed.kind.is_none() {
             parsed.kind = self.filter.content_kind();
         }
-        Some(parsed)
+        Ok(parsed)
     }
 }
 
@@ -233,6 +233,10 @@ pub(crate) enum WorkerEvent {
     NotKept(NotKept),
     /// A star, a delete or an undo did not make it into the history, and why.
     NotSaved(String),
+    /// A clip to star or bring back is no longer there.
+    Gone(ItemId),
+    /// A reading failed, and is tried again in a moment.
+    CannotRead(String),
 
     /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`),
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
@@ -241,6 +245,7 @@ pub(crate) enum WorkerEvent {
     },
     Content {
         id: ItemId,
+        plain_only: bool,
         purpose: Purpose,
         content: Content,
     },
@@ -441,6 +446,8 @@ struct Worker {
     unwritten: VecDeque<Write>,
     /// When to try those again.
     write_at: Option<u64>,
+    /// Readings that failed since the last search, and when to try them again.
+    unread: Vec<(u64, WorkerCommand)>,
     /// When each hidden clip stops being recoverable.
     erase_at: Vec<u64>,
     next_store_check: u64,
@@ -488,6 +495,7 @@ impl Worker {
             timers: Vec::new(),
             unwritten: VecDeque::new(),
             write_at: None,
+            unread: Vec::new(),
             erase_at: Vec::new(),
             next_store_check: 0,
             housekeep_at: None,
@@ -560,6 +568,7 @@ impl Worker {
             .chain(self.erase_at.iter().copied())
             .chain(self.housekeep_at)
             .chain(self.write_at)
+            .chain(self.unread.iter().map(|(at, _)| *at))
             .chain(watch)
             .min()
     }
@@ -575,6 +584,13 @@ impl Worker {
         });
         for timer in due {
             self.out.send(WorkerEvent::Due(timer));
+        }
+
+        let unread = std::mem::take(&mut self.unread);
+        let (again, later) = unread.into_iter().partition(|(at, _)| *at <= now);
+        self.unread = later;
+        for (_, reading) in again {
+            self.handle(reading);
         }
 
         // Before erasing, because a delete may have been taken back in the meantime.
@@ -631,8 +647,21 @@ impl Worker {
                 count,
                 detail,
             } => {
-                let Some((rows, next)) = self.read(&search, from, count, &detail) else {
-                    return;
+                // Nothing asked before this is wanted any more.
+                self.unread.clear();
+                let (rows, next) = match self.read(&search, from, count, &detail) {
+                    Ok(read) => read,
+                    Err(err) => {
+                        self.out.send(WorkerEvent::CannotRead(err.to_string()));
+                        return self.read_later(WorkerCommand::Query {
+                            generation,
+                            search,
+                            reading,
+                            from,
+                            count,
+                            detail,
+                        });
+                    }
                 };
                 // Only an empty search box shows the number.
                 let total = (search.text.is_empty() && reading != Reading::More)
@@ -648,15 +677,18 @@ impl Worker {
             }
             WorkerCommand::LoadCards { ids } => {
                 let mut cards = Vec::with_capacity(ids.len());
-                let mut gone = Vec::new();
+                let (mut gone, mut unread) = (Vec::new(), Vec::new());
                 for id in ids {
                     match self.store.get_item(id) {
                         Ok(Some(item)) if item.deleted_at_ms.is_none() => {
                             cards.push(self.card(&item));
                         }
                         Ok(_) => gone.push(id),
-                        Err(_) => {}
+                        Err(_) => unread.push(id),
                     }
+                }
+                if !unread.is_empty() {
+                    self.read_later(WorkerCommand::LoadCards { ids: unread });
                 }
                 self.out.send(WorkerEvent::Cards { cards, gone });
             }
@@ -687,6 +719,7 @@ impl Worker {
                 let content = self.load_content(id, plain_only);
                 self.out.send(WorkerEvent::Content {
                     id,
+                    plain_only,
                     purpose,
                     content,
                 });
@@ -731,6 +764,12 @@ impl Worker {
         }
     }
 
+    /// Tries a reading again in a moment. The UI waits for its answer, however late.
+    fn read_later(&mut self, reading: WorkerCommand) {
+        let at = self.clock.now_unix_ms().saturating_add(RETRY_MS);
+        self.unread.push((at, reading));
+    }
+
     /// Reads in chunks, so asking for all of history never holds all of it at once.
     fn read(
         &mut self,
@@ -738,7 +777,7 @@ impl Worker {
         from: Option<SearchCursor>,
         count: usize,
         detail: &Range<usize>,
-    ) -> Option<(Vec<Row>, Option<SearchCursor>)> {
+    ) -> Result<(Vec<Row>, Option<SearchCursor>), StoreError> {
         let parsed = search.parse(&self.store, self.clock.as_ref())?;
         let mut rows = Vec::new();
         let mut next = from;
@@ -747,8 +786,7 @@ impl Worker {
             let page = match next {
                 Some(cursor) => self.store.search_after(&parsed, want, cursor),
                 None => self.store.search(&parsed, want, 0),
-            }
-            .ok()?;
+            }?;
             for item in &page.items {
                 let wanted = detail.contains(&rows.len());
                 rows.push(Row {
@@ -761,7 +799,7 @@ impl Worker {
             next = page.next;
             if next.is_none() || rows.len() >= count {
                 self.highlighter.shrink_idle();
-                return Some((rows, next));
+                return Ok((rows, next));
             }
         }
     }
@@ -812,8 +850,11 @@ impl Worker {
             Write::Star { id, saved } => {
                 if self.store.set_saved(*id, *saved, clock.as_ref())? {
                     self.sync_soon();
+                } else {
+                    self.out.send(WorkerEvent::Gone(*id));
                 }
             }
+            // A clip that is gone already is what the person wanted.
             Write::Hide(id) => {
                 if self.store.hide_item(*id, clock.as_ref())? {
                     let at = clock.now_unix_ms() + UNDO_WINDOW_MS + ERASE_GRACE_MS;
@@ -821,7 +862,10 @@ impl Worker {
                 }
             }
             Write::Restore(id) => {
-                self.store.restore_item(*id)?;
+                // Nothing to do is fine for a clip that never went, but not for one that is gone.
+                if !self.store.restore_item(*id)? && self.store.get_item(*id)?.is_none() {
+                    self.out.send(WorkerEvent::Gone(*id));
+                }
             }
         }
         Ok(())
