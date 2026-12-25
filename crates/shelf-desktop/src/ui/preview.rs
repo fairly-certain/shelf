@@ -175,11 +175,12 @@ fn way_back(s: &ShelfState, id: ItemId, page: &CardPage, look: &Look) -> El {
             row()
                 .grow(1.0)
                 .shrink()
-                // The path gives way first, down to nothing. Only then is the site cut.
+                // The path gives way first, down to nothing. Only then is the site cut, in the
+                // middle, because its end says whose it is.
                 .child(
-                    words(page.site.as_str(), look.site(), p.text)
+                    row()
                         .max_w_frac(1.0)
-                        .truncate(),
+                        .child(words(page.site.as_str(), look.site(), p.text).truncate_middle()),
                 )
                 .child(
                     words(page.path.as_str(), look.body(), p.tertiary)

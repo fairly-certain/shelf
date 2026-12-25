@@ -106,11 +106,13 @@ fn origin(
             from = from.children(icon.map(|icon| icon_of(icon, look.with_text(APP_ICON))));
             item.source.as_str()
         };
-        from = from.child(
-            words(source, look.detail(), p.secondary)
-                .shrink()
-                .truncate(),
-        );
+        let name = words(source, look.detail(), p.secondary).shrink();
+        from = from.child(if item.named_page().is_some() {
+            // The end of a site's name says whose it is.
+            name.truncate_middle()
+        } else {
+            name.truncate()
+        });
         if let Some(fact) = &item.fact {
             from = from.child(words(fact.as_str(), look.detail(), p.tertiary));
         }
