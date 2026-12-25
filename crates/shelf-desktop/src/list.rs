@@ -114,6 +114,12 @@ impl ResultList {
         self.slots.iter().find(|s| s.id == id)?.card.as_ref()
     }
 
+    /// Whether `id` is listed without its card.
+    pub(crate) fn lacks_card(&self, id: ItemId) -> bool {
+        let slot = self.slots.iter().find(|s| s.id == id);
+        slot.is_some_and(|s| s.card.is_none())
+    }
+
     pub(crate) fn selected_card(&self) -> Option<&Rc<CardItem>> {
         self.selected.and_then(|id| self.card(id))
     }
@@ -186,7 +192,7 @@ impl ResultList {
 
     /// Starts over with the results of a new search.
     pub(crate) fn replace(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) {
-        let keep = self.selected;
+        let at = self.selected_index();
         let mut old: HashMap<ItemId, Slot> = self.slots.drain(..).map(|s| (s.id, s)).collect();
         self.slots = rows
             .into_iter()
@@ -204,7 +210,7 @@ impl ResultList {
         self.next = next;
         self.held.clear();
         self.order_version += 1;
-        self.selected = keep.filter(|id| self.contains(*id));
+        self.forget_missing_selection(at);
     }
 
     /// Takes in a fresh reading of the newest part of the same search. Clips already listed keep
@@ -263,8 +269,7 @@ impl ResultList {
             return;
         }
         let at = self.selected_index();
-        self.slots
-            .retain(|s| !gone.contains(&s.id) || self.held.contains(&s.id));
+        self.slots.retain(|s| !gone.contains(&s.id));
         self.order_version += 1;
         self.forget_missing_selection(at);
     }

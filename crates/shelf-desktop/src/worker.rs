@@ -25,12 +25,12 @@ use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence,
 };
 use shelf_store::{
-    DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor,
-    ShelfStore, SiteIcon, StoreConfig, StoreError, Unfinished, Wait, WallTime, copied_from,
-    dots_of, ingest_clipboard_items,
+    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor, ShelfStore,
+    SiteIcon, StoreConfig, StoreError, Unfinished, Wait, WallTime, copied_from, dots_of,
+    ingest_clipboard_items,
 };
 
-use shelf_sync::{PairingRequest, pending_pairings};
+use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
 
 use crate::away::Away;
 use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code};
@@ -45,13 +45,17 @@ const WATCH_STORE_MS: u64 = 1_000;
 const HOUSEKEEP_MS: u64 = 60_000;
 /// Grace after the undo window, so a last-moment ⌘Z always wins.
 const ERASE_GRACE_MS: u64 = 1_000;
-/// How soon to try again when another program was reading the history.
-const ERASE_RETRY_MS: u64 = 2_000;
 /// How long to leave a site alone that has no icon or may not be asked, and one that did not answer.
 const NO_ICON_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const NO_ANSWER_MS: u64 = 60 * 60 * 1_000;
 /// Settings key for whether websites are asked for their icons.
 const SETTING_SITE_ICONS: &str = "show_site_icons";
+/// How soon to try again when another program was using the history.
+const RETRY_MS: u64 = 2_000;
+/// Tries to write what still waits when Shelf quits. SQLite waits a few seconds at each.
+const TRIES_AT_QUIT: usize = 4;
+/// Copies held while another program has the history. The person is told of any more.
+const MAX_WAITING_COPIES: usize = 32;
 /// Who the audit log says decided a pairing.
 const PAIRING_ACTOR: &str = "person";
 /// Clips read from the store at a time when more than a page is wanted. Bounds memory.
@@ -69,14 +73,14 @@ pub(crate) struct Search {
 }
 
 impl Search {
-    fn parse(&self, store: &ShelfStore, clock: &dyn Clock) -> Option<ParsedQuery> {
-        let mut parsed = store.parse_query(&self.text, clock).ok()?;
+    fn parse(&self, store: &ShelfStore, clock: &dyn Clock) -> Result<ParsedQuery, StoreError> {
+        let mut parsed = store.parse_query(&self.text, clock)?;
         if self.filter == FilterTab::Saved {
             parsed.saved_only = true;
         } else if parsed.kind.is_none() {
             parsed.kind = self.filter.content_kind();
         }
-        Some(parsed)
+        Ok(parsed)
     }
 }
 
@@ -141,6 +145,8 @@ pub(crate) enum WorkerCommand {
     LoadPage { id: ItemId },
     /// Ingest a raw clipboard snapshot.
     IngestSnapshot(ClipboardSnapshot),
+    /// Something was copied, and this is why it could not be read.
+    CouldNotRead(String),
     /// Load everything needed to put `id` on the clipboard.
     LoadContent {
         id: ItemId,
@@ -253,6 +259,12 @@ pub(crate) enum WorkerEvent {
     StoreMutated,
     /// Something was copied that Shelf could not keep, or not all of it.
     NotKept(NotKept),
+    /// A star, a delete or an undo did not make it into the history, and why.
+    NotSaved(String),
+    /// A clip to star or bring back is no longer there.
+    Gone(ItemId),
+    /// A reading failed, and is tried again in a moment.
+    CannotRead(String),
 
     /// Signals the UI to toggle shelf visibility (received via `shelf toggle` over `shelf.sock`),
     /// optionally carrying a Wayland/X11 activation token for compositor-authorized focus.
@@ -261,6 +273,7 @@ pub(crate) enum WorkerEvent {
     },
     Content {
         id: ItemId,
+        plain_only: bool,
         purpose: Purpose,
         content: Content,
     },
@@ -432,6 +445,23 @@ fn check_accessibility() -> bool {
     false
 }
 
+/// Something the person did that the history has yet to take in.
+enum Write {
+    Keep(Box<Copied>),
+    Used(ItemId),
+    Star { id: ItemId, saved: bool },
+    Hide(ItemId),
+    Restore(ItemId),
+}
+
+/// A copy as it was read from the clipboard.
+struct Copied {
+    items: Vec<Vec<RawRepresentation>>,
+    source_app: Option<IngestSourceApp>,
+    /// What is missing from it.
+    lost: Option<NotKept>,
+}
+
 /// Everything the worker thread owns.
 struct Worker {
     store: ShelfStore,
@@ -446,6 +476,12 @@ struct Worker {
     show_site_icons: bool,
     highlighter: Highlighter,
     timers: Vec<(u64, Timer)>,
+    /// What waits for another program to let go of the history, in the order it was done.
+    unwritten: VecDeque<Write>,
+    /// When to try those again.
+    write_at: Option<u64>,
+    /// Readings that failed since the last search, and when to try them again.
+    unread: Vec<(u64, WorkerCommand)>,
     /// When each hidden clip stops being recoverable.
     erase_at: Vec<u64>,
     next_store_check: u64,
@@ -505,6 +541,9 @@ impl Worker {
             sync: None,
             highlighter: Highlighter::new(),
             timers: Vec::new(),
+            unwritten: VecDeque::new(),
+            write_at: None,
+            unread: Vec::new(),
             erase_at: Vec::new(),
             next_store_check: 0,
             housekeep_at: None,
@@ -536,7 +575,23 @@ impl Worker {
                     self.handle(cmd);
                 }
             }
-            self.do_what_is_due();
+            // An undo is sent before its time is up, and an erase falls due only after that. So with
+            // the clock read first, any undo still in time is in the inbox by now, and goes first.
+            let now = self.clock.now_unix_ms();
+            waiting.extend(inbox.try_iter());
+            let is_undo = |cmd: &WorkerCommand| matches!(cmd, WorkerCommand::RestoreItem { .. });
+            if !waiting.iter().any(is_undo) {
+                self.do_what_is_due(now);
+            }
+        }
+        for _ in 0..TRIES_AT_QUIT {
+            if !self.unwritten.is_empty() {
+                self.write_waiting();
+            }
+        }
+        if !self.unwritten.is_empty() {
+            let lost = self.unwritten.len();
+            eprintln!("shelf-desktop: the history was busy, so the last {lost} changes are lost");
         }
         if let Some(mut sync) = self.sync.take() {
             sync.shutdown();
@@ -561,12 +616,13 @@ impl Worker {
             .map(|(at, _)| *at)
             .chain(self.erase_at.iter().copied())
             .chain(self.housekeep_at)
+            .chain(self.write_at)
+            .chain(self.unread.iter().map(|(at, _)| *at))
             .chain(watch)
             .min()
     }
 
-    fn do_what_is_due(&mut self) {
-        let now = self.clock.now_unix_ms();
+    fn do_what_is_due(&mut self, now: u64) {
         let mut due = Vec::new();
         self.timers.retain(|(at, timer)| {
             let is_due = *at <= now;
@@ -577,6 +633,18 @@ impl Worker {
         });
         for timer in due {
             self.out.send(WorkerEvent::Due(timer));
+        }
+
+        let unread = std::mem::take(&mut self.unread);
+        let (again, later) = unread.into_iter().partition(|(at, _)| *at <= now);
+        self.unread = later;
+        for (_, reading) in again {
+            self.handle(reading);
+        }
+
+        // Before erasing, because a delete may have been taken back in the meantime.
+        if self.write_at.is_some_and(|at| at <= now) {
+            self.write_waiting();
         }
 
         let waiting = self.erase_at.len();
@@ -628,8 +696,21 @@ impl Worker {
                 count,
                 detail,
             } => {
-                let Some((rows, next)) = self.read(&search, from, count, &detail) else {
-                    return;
+                // Nothing asked before this is wanted any more.
+                self.unread.clear();
+                let (rows, next) = match self.read(&search, from, count, &detail) {
+                    Ok(read) => read,
+                    Err(err) => {
+                        self.out.send(WorkerEvent::CannotRead(err.to_string()));
+                        return self.read_later(WorkerCommand::Query {
+                            generation,
+                            search,
+                            reading,
+                            from,
+                            count,
+                            detail,
+                        });
+                    }
                 };
                 // Only an empty search box shows the number.
                 let total = (search.text.is_empty() && reading != Reading::More)
@@ -645,15 +726,18 @@ impl Worker {
             }
             WorkerCommand::LoadCards { ids } => {
                 let mut cards = Vec::with_capacity(ids.len());
-                let mut gone = Vec::new();
+                let (mut gone, mut unread) = (Vec::new(), Vec::new());
                 for id in ids {
                     match self.store.get_item(id) {
                         Ok(Some(item)) if item.deleted_at_ms.is_none() => {
                             cards.push(self.card(&item));
                         }
                         Ok(_) => gone.push(id),
-                        Err(_) => {}
+                        Err(_) => unread.push(id),
                     }
+                }
+                if !unread.is_empty() {
+                    self.read_later(WorkerCommand::LoadCards { ids: unread });
                 }
                 self.out.send(WorkerEvent::Cards { cards, gone });
             }
@@ -702,6 +786,9 @@ impl Worker {
                 }
             }
             WorkerCommand::IngestSnapshot(snap) => self.ingest(snap),
+            WorkerCommand::CouldNotRead(why) => {
+                self.out.send(WorkerEvent::NotKept(NotKept::Other(why)));
+            }
             WorkerCommand::LoadContent {
                 id,
                 plain_only,
@@ -710,38 +797,19 @@ impl Worker {
                 let content = self.load_content(id, plain_only);
                 self.out.send(WorkerEvent::Content {
                     id,
+                    plain_only,
                     purpose,
                     content,
                 });
             }
-            WorkerCommand::Copied { id } => {
-                if let Ok(Some(mut item)) = self.store.get_item(id) {
-                    item.updated_at_ms = self.clock.now_unix_ms();
-                    drop(self.store.insert_item(
-                        &item,
-                        DedupeMode::BumpExisting,
-                        self.clock.as_ref(),
-                    ));
-                }
-            }
+            WorkerCommand::Copied { id } => self.write(Write::Used(id)),
             WorkerCommand::StartTimer { timer, after_ms } => {
                 let at = self.clock.now_unix_ms().saturating_add(after_ms);
                 self.timers.push((at, timer));
             }
-            WorkerCommand::ToggleSaved { id, saved } => {
-                if self.store.set_saved(id, saved, self.clock.as_ref()).is_ok() {
-                    self.sync_soon();
-                }
-            }
-            WorkerCommand::DeleteItem { id } => {
-                if matches!(self.store.hide_item(id, self.clock.as_ref()), Ok(true)) {
-                    let at = self.clock.now_unix_ms() + UNDO_WINDOW_MS + ERASE_GRACE_MS;
-                    self.erase_at.push(at);
-                }
-            }
-            WorkerCommand::RestoreItem { id } => {
-                drop(self.store.restore_item(id));
-            }
+            WorkerCommand::ToggleSaved { id, saved } => self.write(Write::Star { id, saved }),
+            WorkerCommand::DeleteItem { id } => self.write(Write::Hide(id)),
+            WorkerCommand::RestoreItem { id } => self.write(Write::Restore(id)),
             WorkerCommand::StartFetch { id } => match &self.sync {
                 Some(sync) => sync.start_fetch(id),
                 None => self.out.send(WorkerEvent::FetchUpdate {
@@ -774,6 +842,12 @@ impl Worker {
         }
     }
 
+    /// Tries a reading again in a moment. The UI waits for its answer, however late.
+    fn read_later(&mut self, reading: WorkerCommand) {
+        let at = self.clock.now_unix_ms().saturating_add(RETRY_MS);
+        self.unread.push((at, reading));
+    }
+
     /// Reads in chunks, so asking for all of history never holds all of it at once.
     fn read(
         &mut self,
@@ -781,7 +855,7 @@ impl Worker {
         from: Option<SearchCursor>,
         count: usize,
         detail: &Range<usize>,
-    ) -> Option<(Vec<Row>, Option<SearchCursor>)> {
+    ) -> Result<(Vec<Row>, Option<SearchCursor>), StoreError> {
         let parsed = search.parse(&self.store, self.clock.as_ref())?;
         let mut rows = Vec::new();
         let mut next = from;
@@ -790,8 +864,7 @@ impl Worker {
             let page = match next {
                 Some(cursor) => self.store.search_after(&parsed, want, cursor),
                 None => self.store.search(&parsed, want, 0),
-            }
-            .ok()?;
+            }?;
             for item in &page.items {
                 let wanted = detail.contains(&rows.len());
                 rows.push(Row {
@@ -804,12 +877,83 @@ impl Worker {
             next = page.next;
             if next.is_none() || rows.len() >= count {
                 self.highlighter.shrink_idle();
-                return Some((rows, next));
+                return Ok((rows, next));
             }
         }
     }
 
+    /// Changes the history now, or as soon as another program lets go of it. Nothing overtakes what
+    /// was done before it.
+    fn write(&mut self, write: Write) {
+        self.unwritten.push_back(write);
+        if self.write_at.is_none() {
+            self.write_waiting();
+        }
+    }
+
+    fn write_waiting(&mut self) {
+        let was_late = self.write_at.take().is_some();
+        while let Some(write) = self.unwritten.pop_front() {
+            match self.try_write(&write) {
+                Ok(()) => {}
+                // SQLite has already waited a few seconds.
+                Err(StoreError::Busy) => {
+                    self.unwritten.push_front(write);
+                    self.write_at = Some(self.clock.now_unix_ms().saturating_add(RETRY_MS));
+                    return;
+                }
+                Err(err) => self.out.send(match (write, err) {
+                    (Write::Keep(_), StoreError::DiskFull) => {
+                        WorkerEvent::NotKept(NotKept::DiskFull)
+                    }
+                    (Write::Keep(_), err) => WorkerEvent::NotKept(NotKept::Other(err.to_string())),
+                    (_, err) => WorkerEvent::NotSaved(err.to_string()),
+                }),
+            }
+        }
+        if was_late {
+            self.out.send(WorkerEvent::StoreMutated);
+        }
+    }
+
+    fn try_write(&mut self, write: &Write) -> Result<(), StoreError> {
+        let clock = Arc::clone(&self.clock);
+        match write {
+            Write::Keep(copied) => self.keep(copied)?,
+            Write::Used(id) => {
+                if self.store.mark_used(*id, clock.as_ref())? {
+                    self.sync_soon();
+                }
+            }
+            Write::Star { id, saved } => {
+                if self.store.set_saved(*id, *saved, clock.as_ref())? {
+                    self.sync_soon();
+                } else {
+                    self.out.send(WorkerEvent::Gone(*id));
+                }
+            }
+            // A clip that is gone already is what the person wanted.
+            Write::Hide(id) => {
+                if self.store.hide_item(*id, clock.as_ref())? {
+                    let at = clock.now_unix_ms() + UNDO_WINDOW_MS + ERASE_GRACE_MS;
+                    self.erase_at.push(at);
+                }
+            }
+            Write::Restore(id) => {
+                // Nothing to do is fine for a clip that never went, but not for one that is gone.
+                if !self.store.restore_item(*id)? && self.store.get_item(*id)?.is_none() {
+                    self.out.send(WorkerEvent::Gone(*id));
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn erase_hidden(&mut self, cutoff_ms: u64) {
+        if let Some(at) = self.write_at {
+            self.erase_at.push(at);
+            return;
+        }
         let report = match self
             .store
             .erase_hidden_older_than(cutoff_ms, self.clock.as_ref())
@@ -826,7 +970,7 @@ impl Worker {
         if let Some(unfinished) = report.unfinished {
             // Traces stay queued in the store, so keep asking until they are gone.
             let wait = match unfinished {
-                Unfinished::InUse => ERASE_RETRY_MS,
+                Unfinished::InUse => RETRY_MS,
                 Unfinished::Failed(reason) => {
                     eprintln!("shelf-desktop: could not finish erasing ({reason})");
                     HOUSEKEEP_MS
@@ -993,35 +1137,52 @@ impl Worker {
             accent_argb: None,
             icon_png: a.icon_png,
         });
-        let privacy = self.store.load_privacy_policy().unwrap_or_default();
+        let copied = Copied {
+            items,
+            source_app,
+            lost,
+        };
+        let is_copy = |write: &&Write| matches!(write, Write::Keep(_));
+        if self.unwritten.iter().filter(is_copy).count() < MAX_WAITING_COPIES {
+            self.write(Write::Keep(Box::new(copied)));
+        } else {
+            self.out.send(WorkerEvent::NotKept(NotKept::Busy));
+        }
+    }
+
+    fn keep(&mut self, copied: &Copied) -> Result<(), StoreError> {
+        // Without it, a copy from an app the person told Shelf to ignore would be stored.
+        let privacy = self.store.load_privacy_policy()?;
         let outcome = ingest_clipboard_items(
             &mut self.store,
-            &items,
-            source_app.as_ref(),
+            &copied.items,
+            copied.source_app.as_ref(),
             &privacy,
             &self.device_id,
             self.clock.as_ref(),
             &IngestOptions::default(),
-        );
+        )?;
         let trouble = match outcome {
-            Ok(IngestOutcome::Stored { .. }) => {
+            IngestOutcome::Stored { .. } => {
                 // By this copy alone. The clip may have come from elsewhere before.
-                if let Some(page) = copied_from(&items).as_deref().and_then(Page::parse) {
+                if let Some(page) = copied_from(&copied.items).as_deref().and_then(Page::parse) {
                     self.want_site_icon(page, true);
                 }
                 self.sync_soon();
                 self.out.send(WorkerEvent::StoreMutated);
-                lost
+                copied.lost.clone()
             }
-            Ok(IngestOutcome::Unreadable { .. }) => Some(lost.unwrap_or(NotKept::Nothing { app })),
-            Ok(IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy) => None,
-            Err(StoreError::DiskFull) => Some(NotKept::DiskFull),
-            Err(StoreError::Busy) => Some(NotKept::Busy),
-            Err(err) => Some(NotKept::Other(err.to_string())),
+            IngestOutcome::Unreadable { .. } => {
+                Some(copied.lost.clone().unwrap_or_else(|| NotKept::Nothing {
+                    app: copied.source_app.as_ref().map(|a| a.name.clone()),
+                }))
+            }
+            IngestOutcome::Empty | IngestOutcome::SkippedByPrivacy => None,
         };
         if let Some(trouble) = trouble {
             self.out.send(WorkerEvent::NotKept(trouble));
         }
+        Ok(())
     }
 
     /// Everything needed to put `id` on the clipboard, or why that cannot be done.
@@ -1105,12 +1266,9 @@ impl Worker {
             let fetched = self.out.clone();
             let on_fetch =
                 Arc::new(move |id, state| fetched.send(WorkerEvent::FetchUpdate { id, state }));
-            match SyncBridge::start(
-                self.data_dir.clone(),
-                self.device_id.clone(),
-                on_mutation,
-                on_fetch,
-            ) {
+            let mut cfg = SyncNodeConfig::desktop(self.data_dir.clone(), self.device_id.clone());
+            cfg.on_remote_mutation = Some(on_mutation);
+            match SyncBridge::start(cfg, on_fetch) {
                 Ok(bridge) => self.sync = Some(bridge),
                 Err(err) => eprintln!("shelf-desktop: could not start sync node ({err})"),
             }
@@ -1204,7 +1362,7 @@ mod tests {
         });
         assert_eq!(worker.next_deadline(), Some(1_000_020));
         clock.advance(20);
-        worker.do_what_is_due();
+        worker.do_what_is_due(clock.now_unix_ms());
         assert_eq!(worker.next_deadline(), None);
 
         // The socket wakes it without being polled.

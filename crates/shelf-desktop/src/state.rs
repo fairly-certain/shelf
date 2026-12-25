@@ -15,12 +15,13 @@ use shelf_protocol::{ContentHash, ContentKind, FetchState, ItemId};
 use shelf_store::SearchCursor;
 use shelf_sync::PairingRequest;
 
+use crate::aim::{Act, Aim, Pointer, SEEN_MS, Seen};
 use crate::away::{Away, Whereabouts};
 use crate::capture::Capture;
 use crate::desktop::Desktop;
 use crate::list::{PAGE, ResultList, Slot};
 use crate::menu::{Action, CardMenu};
-use crate::model::{CodeSpans, FilterTab, SharedSpans};
+use crate::model::{CardItem, CodeSpans, FilterTab, SharedSpans};
 use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::theme::{Faint, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_HEIGHT, SHELF_HEIGHT};
@@ -36,6 +37,10 @@ const MAX_THUMBS: usize = 32;
 const MAX_ICONS: usize = 48;
 /// Cards whose pictures stay ready while hidden, so the next open is complete on its first frame.
 const FIRST_SCREEN: usize = 14;
+/// Clips loaded at a time on the way to the last one. Other work gets its turn in between.
+pub(crate) const SLICE: usize = 1_000;
+/// Cards that ⌘1 to ⌘9 paste.
+const NUMBERED: usize = 9;
 /// How often, and how many times, to look again for the app being pasted into.
 const PASTE_CHECK_MS: u64 = 20;
 const PASTE_CHECKS: u8 = 10;
@@ -71,7 +76,7 @@ pub(crate) enum Panel {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Paste {
     /// Waiting for the clip's bytes. The panel is still up.
-    Loading(ItemId),
+    Loading { id: ItemId, plain_only: bool },
     /// On the clipboard, panel gone, waiting for the target app to have the keyboard.
     Leaving {
         target: Option<i32>,
@@ -80,8 +85,15 @@ enum Paste {
     },
 }
 
-/// The clipboard as it was when a copy was asked for: what the system counts, and what Shelf heard.
-type ClipboardMark = (Option<i64>, u64);
+/// The clipboard as it was when a copy was asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardMark {
+    /// What the system counts. It counts every copy at once.
+    Counted(i64),
+    /// How many copies Shelf heard of, where the system does not count. News of Shelf's own comes
+    /// late, and is then taken for somebody else's.
+    Heard(u64),
+}
 
 /// A copy waiting for its content.
 #[derive(Debug, Clone, Copy)]
@@ -92,17 +104,12 @@ struct Copying {
     mark: ClipboardMark,
 }
 
-/// Which clip a paste key meant.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Choice {
-    Selected,
-    Place(usize),
-}
-
 /// A clip that can still be brought back.
 #[derive(Debug)]
 struct Deleted {
-    slot: Slot,
+    id: ItemId,
+    /// Its place on the strip, unless it was no longer there.
+    slot: Option<Slot>,
     until_ms: u64,
 }
 
@@ -120,6 +127,14 @@ struct Readings {
     /// End was pressed before the last clip had been loaded.
     seeking_end: bool,
     searched: Option<Search>,
+}
+
+/// Whether a fetch ended without the content.
+const fn has_failed(state: &FetchState) -> bool {
+    matches!(
+        state,
+        FetchState::Gone | FetchState::Changed | FetchState::Failed { .. }
+    )
 }
 
 /// Top-level Shelf desktop application state.
@@ -155,17 +170,21 @@ pub(crate) struct ShelfState {
     pub(crate) desktop: Desktop,
     pub(crate) clock: Arc<dyn Clock>,
     notice_number: u64,
-    /// Said at the next open, where showing a bar now would take the keyboard.
-    unsaid: Option<Notice>,
+    notice_since_ms: u64,
+    /// Still to be said, when there is room for it and somebody to read it.
+    unsaid: Vec<Notice>,
     #[cfg(debug_assertions)]
     pub(crate) turns: Turns,
     readings: Readings,
+    /// The search whose answer is on the strip.
+    shown: Option<Search>,
     /// The person has moved the selection since the current search began.
     chose: bool,
-    waiting_paste: Option<(Choice, bool)>,
+    /// Keys whose clip has yet to be found or loaded, in the order they were pressed.
+    waiting: Vec<(Act, Aim)>,
     paste: Option<Paste>,
     deleted: Vec<Deleted>,
-    /// The latest word on each fetch that has not finished.
+    /// The latest word on each fetch under way, and on those that failed while the shelf was open.
     fetches: HashMap<ItemId, FetchState>,
 
     /// Return was pressed on a clip that is not here: which, plain or not, and when.
@@ -178,8 +197,9 @@ pub(crate) struct ShelfState {
     pub(crate) pairing: Vec<PairingRequest>,
     shown_at_ms: u64,
     last_toggle_ms: u64,
-    /// ⌘ is held, so cards show the number that pastes them.
-    pub(crate) shows_numbers: bool,
+    /// The clips that ⌘1 to ⌘9 paste, for as long as ⌘ is held and shows it. A clip that arrives
+    /// meanwhile does not change them.
+    numbered: Option<Vec<ItemId>>,
     has_focus: bool,
     received_focus_since_show: bool,
 }
@@ -235,12 +255,14 @@ impl ShelfState {
             desktop: Desktop::fake(&FakePlatform::new()),
             clock: Arc::new(SystemClock),
             notice_number: 0,
-            unsaid: None,
+            notice_since_ms: 0,
+            unsaid: Vec::new(),
             #[cfg(debug_assertions)]
             turns: Turns::default(),
             readings: Readings::default(),
+            shown: None,
             chose: false,
-            waiting_paste: None,
+            waiting: Vec::new(),
             paste: None,
             deleted: Vec::new(),
             fetches: HashMap::new(),
@@ -253,7 +275,7 @@ impl ShelfState {
             pairing: Vec::new(),
             shown_at_ms: 0,
             last_toggle_ms: 0,
-            shows_numbers: false,
+            numbered: None,
             has_focus: false,
             received_focus_since_show: false,
         }
@@ -288,8 +310,11 @@ impl ShelfState {
         worker: &ShelfWorker,
     ) {
         let send = worker.sender();
-        match Capture::spawn(clipboard, move |snap| {
-            send(WorkerCommand::IngestSnapshot(snap));
+        match Capture::spawn(clipboard, move |read| {
+            send(match read {
+                Ok(snap) => WorkerCommand::IngestSnapshot(snap),
+                Err(err) => WorkerCommand::CouldNotRead(err.to_string()),
+            });
         }) {
             Ok(capture) => self.capture = Some(capture),
             Err(err) => self.say(Notice::Fatal(format!("Shelf cannot see copies: {err}"))),
@@ -357,6 +382,7 @@ impl ShelfState {
                 self.list.adopt_cards(cards);
                 self.list.drop_gone(&gone);
                 self.load_pictures();
+                self.do_what_waited(tx);
                 true
             }
             WorkerEvent::Pictures { thumbs, icons } => {
@@ -391,18 +417,35 @@ impl ShelfState {
                 self.tell(Notice::NotKept(why), tx);
                 true
             }
+            WorkerEvent::NotSaved(why) => {
+                self.tell(Notice::NotSaved(why), tx);
+                self.refresh();
+                true
+            }
+            WorkerEvent::Gone(id) => {
+                self.list.drop_gone(&[id]);
+                self.tell(Notice::Gone, tx);
+                true
+            }
+            WorkerEvent::CannotRead(why) => {
+                if self.is_open() {
+                    self.say(Notice::CannotRead(why));
+                }
+                true
+            }
             WorkerEvent::ToggleRequested { activation_token } => {
                 self.toggle_shelf_with_token(activation_token, tx);
                 true
             }
             WorkerEvent::Content {
                 id,
+                plain_only,
                 purpose,
                 content,
             } => {
                 match purpose {
-                    Purpose::Paste => self.on_paste_content(id, content, tx),
-                    Purpose::Copy => self.on_copy_content(id, content, tx),
+                    Purpose::Paste => self.on_paste_content(id, plain_only, content, tx),
+                    Purpose::Copy => self.on_copy_content(id, plain_only, content, tx),
                 }
                 true
             }
@@ -426,7 +469,7 @@ impl ShelfState {
                 if number != self.notice_number {
                     return false;
                 }
-                self.dismiss_notice();
+                self.dismiss_notice(tx);
                 true
             }
             WorkerEvent::FullTextPreviewLoaded { id, text, code } => {
@@ -474,10 +517,11 @@ impl ShelfState {
         }
     }
 
-    /// No search or reading is under way.
+    /// No search or reading is under way, and no key waits for its clip.
     #[cfg(test)]
     pub(crate) const fn is_settled(&self) -> bool {
-        !(self.readings.awaiting || self.readings.refreshing || self.readings.loading_more)
+        let r = &self.readings;
+        !(r.awaiting || r.refreshing || r.loading_more) && self.waiting.is_empty()
     }
 
     // Finding clips.
@@ -490,14 +534,28 @@ impl ShelfState {
         tx: &mut Tx,
     ) {
         self.now_ms = self.clock.now_unix_ms();
+        let was_empty = self.list.is_empty();
+        let ringed = self.list.selected();
         match reading {
             Reading::New => {
                 self.list.replace(rows, next);
                 self.readings.awaiting = false;
-                if !self.chose || self.list.selected().is_none() {
+                if self.shown != self.readings.searched {
+                    self.shown.clone_from(&self.readings.searched);
+                    self.show_numbers(self.numbers_shown());
+                }
+                // A clip the person chose and that is gone leaves nothing selected. They did not
+                // choose the one that took its place.
+                if !self.chose {
                     self.list.select_first();
                     self.on_screen = 0..self.on_screen.len();
                     tx.scroll_to_instant("strip", 0.0, 0.0);
+                }
+                if self.list.selected() != ringed {
+                    self.reset_preview_payload();
+                }
+                if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
+                    self.send(WorkerCommand::LoadFullPreview { id });
                 }
             }
             Reading::Again => {
@@ -506,6 +564,9 @@ impl ShelfState {
                 if !self.list.refresh(rows, next) {
                     self.read_again(count * 8);
                     return;
+                }
+                if was_empty {
+                    self.list.select_first();
                 }
             }
             Reading::More => {
@@ -518,14 +579,11 @@ impl ShelfState {
             self.refresh();
         }
         if self.readings.seeking_end {
-            self.select_last(tx);
+            self.seek_end(tx);
         }
         self.settle_window();
-        if reading == Reading::New
-            && let Some((choice, plain)) = self.waiting_paste.take()
-        {
-            self.paste_choice(choice, plain, tx);
-        }
+        self.do_what_waited(tx);
+        self.load_what_waits();
     }
 
     /// Loads what the visible part of the strip needs and lets go of what it does not.
@@ -628,8 +686,14 @@ impl ShelfState {
         }
     }
 
-    /// Starts a search from the top. Return waits for its answer.
+    /// Starts a search from the top. What waited for an earlier one is dropped.
     pub(crate) fn start_search(&mut self) {
+        self.chose = false;
+        self.drop_waiting(|_| true);
+        self.search();
+    }
+
+    fn search(&mut self) {
         let search = self.current_search();
         self.readings = Readings {
             generation: self.readings.generation + 1,
@@ -637,8 +701,6 @@ impl ShelfState {
             searched: Some(search.clone()),
             ..Readings::default()
         };
-        self.chose = false;
-        self.waiting_paste = None;
         self.send(WorkerCommand::Query {
             generation: self.readings.generation,
             search,
@@ -672,10 +734,9 @@ impl ShelfState {
     /// just deleted, restored, starred or fetched never flickers back.
     fn read_afresh(&mut self) {
         if self.readings.awaiting {
-            let (chose, waiting_paste) = (self.chose, self.waiting_paste);
-            self.start_search();
-            self.chose = chose;
-            self.waiting_paste = waiting_paste;
+            let seeking_end = self.readings.seeking_end;
+            self.search();
+            self.readings.seeking_end = seeking_end;
         } else {
             self.readings.generation += 1;
             self.readings.stale = false;
@@ -740,34 +801,59 @@ impl ShelfState {
 
     /// Moves the selection by `delta` cards and brings the new one into view.
     pub(crate) fn move_selection(&mut self, delta: isize, tx: &mut Tx) {
+        self.move_on();
         if self.list.step(delta).is_some() {
-            self.after_choosing(tx);
+            self.show_selected(tx);
         }
     }
 
+    /// The person pointed at `id`.
     pub(crate) fn select(&mut self, id: ItemId, tx: &mut Tx) {
-        if self.list.selected() != Some(id) && self.list.select(id) {
-            self.after_choosing(tx);
+        if self.list.selected() == Some(id) {
+            self.chose = true;
+        } else if self.list.select(id) {
+            self.move_on();
+            self.show_selected(tx);
         }
     }
 
     fn select_last(&mut self, tx: &mut Tx) {
+        self.move_on();
+        self.seek_end(tx);
+    }
+
+    /// Loads the next part of the way to the last clip, or selects it once it is there.
+    fn seek_end(&mut self, tx: &mut Tx) {
         self.readings.seeking_end = self.list.next_page().is_some();
         if self.readings.seeking_end {
-            self.load_more(usize::MAX / 2);
+            self.load_more(SLICE);
         } else if self
             .list
             .select_index(self.list.len().saturating_sub(1))
             .is_some()
         {
-            self.after_choosing(tx);
+            self.show_selected(tx);
         }
     }
 
-    fn after_choosing(&mut self, tx: &mut Tx) {
-        self.chose = true;
-        self.waiting_paste = None;
+    /// The person went for another clip, so nothing about the last one may still come up.
+    fn move_on(&mut self) {
+        self.readings.seeking_end = false;
+        self.drop_waiting(|(act, aim)| act.is_for_now() || *aim == Aim::Last);
         self.paste_on_arrival = None;
+    }
+
+    /// Forgets keys whose clip will not be found any more. One that would have pasted or opened a
+    /// menu is of no use by now. Of any other the person hears that it did nothing.
+    fn drop_waiting(&mut self, which: impl Fn(&(Act, Aim)) -> bool) {
+        let dropped = self.waiting.extract_if(.., |waiting| which(waiting));
+        if dropped.filter(|(act, _)| !act.is_for_now()).count() > 0 {
+            self.say_when_open(Notice::NotFoundInTime);
+        }
+    }
+
+    fn show_selected(&mut self, tx: &mut Tx) {
+        self.chose = self.list.selected().is_some();
         self.reset_preview_payload();
         if let Some(id) = self.list.selected() {
             tx.scroll_into_view_in("strip", id.to_string());
@@ -786,40 +872,140 @@ impl ShelfState {
         }
     }
 
-    // Pasting.
-
-    /// Pastes `choice`, after the search on screen has answered.
-    fn paste_choice(&mut self, choice: Choice, plain: bool, tx: &mut Tx) {
-        self.search_if_edited(tx);
-        if self.readings.awaiting {
-            self.waiting_paste = Some((choice, plain));
-            return;
-        }
-        let id = match choice {
-            Choice::Selected => self.list.selected(),
-            Choice::Place(at) => self.list.slots().get(at).map(|s| s.id),
-        };
-        if let Some(id) = id {
-            self.list.select(id);
-            self.paste_clip(id, plain, tx);
+    /// What a key pressed now would go by.
+    pub(crate) fn seen(&self) -> Seen {
+        let awaiting = self.readings.awaiting;
+        let up_for_ms = self.clock.now_unix_ms().saturating_sub(self.shown_at_ms);
+        Seen {
+            ringed: self.list.selected(),
+            chose: self.chose,
+            is_outdated: awaiting && self.shown != self.readings.searched,
+            is_unread: awaiting && up_for_ms < SEEN_MS,
+            seeking_end: self.readings.seeking_end,
         }
     }
 
+    /// A key about a clip was pressed. Returns whether there was a clip for it, or may be soon.
+    fn press(&mut self, act: Act, pointer: Pointer, tx: &mut Tx) -> bool {
+        if tx.key_repeat() {
+            return true;
+        }
+        self.search_if_edited(tx);
+        let seen = self.seen();
+        let numbered = |at: usize| match &self.numbered {
+            Some(ids) => ids.get(at).copied(),
+            None => self.list.slots().get(at).map(|s| s.id),
+        };
+        let Some(aim) = seen.aim(act, pointer, numbered) else {
+            return false;
+        };
+        self.waiting.push((act, aim));
+        self.do_what_waited(tx);
+        self.load_what_waits();
+        true
+    }
+
+    /// Does every key whose clip is known and loaded by now.
+    fn do_what_waited(&mut self, tx: &mut Tx) {
+        let is_ready = |s: &Self, aim| {
+            s.is_found(aim) && s.clip_at(aim).is_none_or(|id| !s.list.lacks_card(id))
+        };
+        while let Some(at) = self.waiting.iter().position(|w| is_ready(self, w.1)) {
+            // An act may drop what was pressed before it, and never what was pressed after.
+            let mut later = self.waiting.split_off(at);
+            let (act, aim) = later.remove(0);
+            if let Some(id) = self.clip_at(aim) {
+                self.act(act, id, tx);
+            }
+            self.waiting.append(&mut later);
+        }
+    }
+
+    /// Asks for the cards that keys are waiting for.
+    fn load_what_waits(&self) {
+        let found = self.waiting.iter().filter(|w| self.is_found(w.1));
+        let ids: Vec<ItemId> = found.filter_map(|w| self.clip_at(w.1)).collect();
+        if !ids.is_empty() {
+            self.send(WorkerCommand::LoadCards { ids });
+        }
+    }
+
+    /// Whether the place `aim` points at has been listed.
+    const fn is_found(&self, aim: Aim) -> bool {
+        match aim {
+            Aim::Clip(_) => true,
+            Aim::Nth(_) | Aim::Newest { .. } => !self.readings.awaiting,
+            Aim::Last => !self.readings.awaiting && !self.readings.seeking_end,
+        }
+    }
+
+    /// The clip there now, if any.
+    fn clip_at(&self, aim: Aim) -> Option<ItemId> {
+        let slots = self.list.slots();
+        let slot = match aim {
+            Aim::Clip(id) => return Some(id),
+            Aim::Nth(at) => slots.get(at),
+            Aim::Newest { .. } => slots.first(),
+            Aim::Last => slots.last(),
+        };
+        slot.map(|s| s.id)
+    }
+
+    fn act(&mut self, act: Act, id: ItemId, tx: &mut Tx) {
+        match act {
+            Act::Paste { plain } => self.paste_clip(id, plain, tx),
+            Act::Copy => self.copy_clip(id, false),
+            Act::Delete => self.delete(id, tx),
+            Act::OpenPage => {
+                self.open_page(id);
+            }
+            Act::ToggleStar | Act::OpenMenu => match self.list.card(id).map(|c| c.is_saved) {
+                Some(saved) if act == Act::ToggleStar => self.set_saved(id, !saved),
+                Some(_) => self.open_menu(id, id.to_string(), tx),
+                None => self.say(Notice::Gone),
+            },
+        }
+    }
+
+    /// Whether to show on the first cards which number pastes them.
+    pub(crate) fn show_numbers(&mut self, show: bool) {
+        self.numbered = show.then(|| {
+            let first = self.list.slots().iter().take(NUMBERED);
+            first.map(|slot| slot.id).collect()
+        });
+    }
+
+    pub(crate) const fn numbers_shown(&self) -> bool {
+        self.numbered.is_some()
+    }
+
+    /// The number shown on `id`, counted from 1.
+    pub(crate) fn number_of(&self, id: ItemId) -> Option<usize> {
+        let at = self.numbered.as_ref()?.iter().position(|n| *n == id)?;
+        Some(at + 1)
+    }
+
+    // Pasting.
+
     fn paste_clip(&mut self, id: ItemId, plain_only: bool, tx: &mut Tx) {
-        if self.paste.is_some() {
+        let loading = Some(Paste::Loading { id, plain_only });
+        if self.paste == loading {
             return;
         }
+        // The last one chosen counts.
+        self.paste = None;
+        self.select(id, tx);
         match self.whereabouts(id) {
             Whereabouts::Here => {}
             Whereabouts::Away(Away { device: None, .. }) => {
                 return self.say(Notice::NotDone(Purpose::Paste, WhyNot::NotHere));
             }
             Whereabouts::Coming { .. } | Whereabouts::Offline(_) => {
-                let just_asked = self
-                    .paste_on_arrival
-                    .is_some_and(|(wanted, _, at)| wanted == id && self.is_prompt(at));
-                if !just_asked {
-                    self.cancel_fetch(id);
+                match self.paste_on_arrival {
+                    Some((wanted, _, at)) if wanted == id && self.is_prompt(at) => {
+                        self.paste_on_arrival = Some((id, plain_only, at));
+                    }
+                    _ => self.cancel_fetch(id),
                 }
                 return;
             }
@@ -827,14 +1013,14 @@ impl ShelfState {
                 return self.say(Notice::CannotFetch);
             }
             Whereabouts::Away(_) | Whereabouts::Failed(_) => {
-                self.dismiss_notice();
+                self.dismiss_notice(tx);
                 self.paste_on_arrival = Some((id, plain_only, self.clock.now_unix_ms()));
                 return self.fetch(id);
             }
         }
         tx.haptic(Haptic::Impact(ImpactStrength::Light));
-        self.dismiss_notice();
-        self.paste = Some(Paste::Loading(id));
+        self.dismiss_notice(tx);
+        self.paste = loading;
         self.send(WorkerCommand::LoadContent {
             id,
             plain_only,
@@ -855,9 +1041,9 @@ impl ShelfState {
         Err(why)
     }
 
-    fn on_paste_content(&mut self, id: ItemId, content: Content, tx: &mut Tx) {
+    fn on_paste_content(&mut self, id: ItemId, plain_only: bool, content: Content, tx: &mut Tx) {
         // The panel was closed or something else chosen since. Never paste late.
-        if self.paste != Some(Paste::Loading(id)) {
+        if self.paste != Some(Paste::Loading { id, plain_only }) {
             return;
         }
         self.paste = None;
@@ -902,7 +1088,8 @@ impl ShelfState {
             Some(pid) => self.desktop.front_pid() == Some(pid),
             None => !self.desktop.knows_front_app,
         };
-        let left = waited || !self.has_focus;
+        // A window that is hidden may never say that it lost the keyboard. Time passing says nothing.
+        let left = !self.has_focus || (waited && self.is_off_screen());
         if left && (target_in_front || !may_press_keys) {
             self.paste = None;
             // Without permission nothing is pressed. On Linux asking anyway is what tells the person.
@@ -914,17 +1101,17 @@ impl ShelfState {
             match outcome {
                 Some(PasteOutcome::Pasted) => {}
                 Some(PasteOutcome::PastedDuringSecureInput) => {
-                    self.show_notice_bar(Notice::SecureInput, tx);
+                    self.tell(Notice::SecureInput, tx);
                 }
                 // The Linux backend has already said this with a desktop notification.
                 Some(PasteOutcome::CopiedOnlyNoAccessibility) if cfg!(target_os = "linux") => {}
                 Some(PasteOutcome::CopiedOnlyNoAccessibility) | None => {
-                    self.show_notice_bar(Notice::MayNotPressKeys, tx);
+                    self.tell(Notice::MayNotPressKeys, tx);
                 }
             }
         } else if checks_left == 0 {
             self.paste = None;
-            self.show_notice_bar(Notice::PasteYourself, tx);
+            self.tell(Notice::PasteYourself, tx);
         } else {
             self.paste = Some(Paste::Leaving {
                 target,
@@ -935,10 +1122,18 @@ impl ShelfState {
         }
     }
 
+    fn is_off_screen(&self) -> bool {
+        self.app_handle.as_ref().is_some_and(|h| !h.is_visible())
+    }
+
     // Copying.
 
     fn clipboard_mark(&self) -> ClipboardMark {
-        (self.desktop.clipboard_version(), self.copies_heard)
+        let counted = self.desktop.clipboard_version();
+        counted.map_or(
+            ClipboardMark::Heard(self.copies_heard),
+            ClipboardMark::Counted,
+        )
     }
 
     /// Puts a clip on the clipboard and leaves everything else as it is.
@@ -971,12 +1166,14 @@ impl ShelfState {
         }
     }
 
-    fn on_copy_content(&mut self, id: ItemId, content: Content, tx: &mut Tx) {
-        let Some(copying) = self.copying.take_if(|c| c.id == id) else {
+    fn on_copy_content(&mut self, id: ItemId, plain_only: bool, content: Content, tx: &mut Tx) {
+        // Asked for again, with or without its formatting. The last one counts.
+        let is_this = |c: &mut Copying| c.id == id && c.plain_only == plain_only;
+        let Some(copying) = self.copying.take_if(is_this) else {
             return;
         };
         if copying.mark != self.clipboard_mark() {
-            return;
+            return self.tell(Notice::NotDone(Purpose::Copy, WhyNot::Overtaken), tx);
         }
         let put = self
             .unpack(content)
@@ -996,6 +1193,10 @@ impl ShelfState {
     // The menu on a card.
 
     pub(crate) fn open_menu(&mut self, id: ItemId, anchor: impl Into<PopupAnchor>, tx: &mut Tx) {
+        // One at a time: an answer to the first would be taken for an answer to the second.
+        if self.menu.is_some() {
+            return;
+        }
         let Some(card) = self.list.card(id) else {
             return;
         };
@@ -1087,10 +1288,14 @@ impl ShelfState {
 
     /// Where the content of a listed clip is.
     pub(crate) fn whereabouts(&self, id: ItemId) -> Whereabouts<'_> {
-        Whereabouts::of(
-            self.list.card(id).and_then(|c| c.away.as_ref()),
-            self.fetches.get(&id),
-        )
+        self.list
+            .card(id)
+            .map_or(Whereabouts::Here, |card| self.whereabouts_of(card))
+    }
+
+    /// The same for a card at hand, without looking for it in the list.
+    pub(crate) fn whereabouts_of<'a>(&'a self, card: &'a CardItem) -> Whereabouts<'a> {
+        Whereabouts::of(card.away.as_ref(), self.fetches.get(&card.id))
     }
 
     fn is_prompt(&self, asked_at_ms: u64) -> bool {
@@ -1123,16 +1328,37 @@ impl ShelfState {
                 self.read_afresh();
                 self.on_arrival(id, tx);
             }
+            // The person's own word is not answered. This is because the clip was deleted.
             FetchState::Cancelled => {
                 self.fetches.remove(&id);
+                if self.stop_wanting(id) {
+                    self.tell(Notice::Gone, tx);
+                }
             }
             // The person cancelled, and this was already on its way.
             FetchState::Fetching { .. } | FetchState::Offline
                 if !self.fetches.contains_key(&id) => {}
+            state if has_failed(&state) => {
+                if self.stop_wanting(id) {
+                    let notice = match &state {
+                        FetchState::Failed { message } => Notice::FetchFailed(message.clone()),
+                        _ => Notice::CannotFetch,
+                    };
+                    self.tell(notice, tx);
+                }
+                self.fetches.insert(id, state);
+            }
             state => {
                 self.fetches.insert(id, state);
             }
         }
+    }
+
+    /// Nothing is pasted or copied when `id` arrives. Returns whether something would have been.
+    fn stop_wanting(&mut self, id: ItemId) -> bool {
+        let to_paste = self.paste_on_arrival.take_if(|(wanted, ..)| *wanted == id);
+        let to_copy = self.copying.take_if(|c| c.id == id);
+        to_paste.is_some() || to_copy.is_some()
     }
 
     fn on_arrival(&mut self, id: ItemId, tx: &mut Tx) {
@@ -1141,6 +1367,7 @@ impl ShelfState {
                 self.copy_clip(id, copying.plain_only);
             } else {
                 self.copying = None;
+                self.tell(Notice::NotDone(Purpose::Copy, WhyNot::Overtaken), tx);
             }
         }
         let asked = self.paste_on_arrival.take_if(|(wanted, ..)| *wanted == id);
@@ -1164,21 +1391,13 @@ impl ShelfState {
         self.fetches.insert(id, state);
     }
 
-    pub(crate) fn answer_pairing(&mut self, allow: bool) {
-        if !self.pairing.is_empty() {
-            let endpoint_id = self.pairing.remove(0).endpoint_id;
-            self.send(WorkerCommand::AnswerPairing { endpoint_id, allow });
-        }
+    /// Answers the device the person was shown, which need not be the first in line any more.
+    pub(crate) fn answer_pairing(&mut self, endpoint_id: String, allow: bool) {
+        self.pairing.retain(|p| p.endpoint_id != endpoint_id);
+        self.send(WorkerCommand::AnswerPairing { endpoint_id, allow });
     }
 
     // Keeping and deleting.
-
-    /// Toggles Saved / Starred (`⌘S`) on the selected card.
-    pub(crate) fn toggle_saved_selected(&mut self) {
-        if let Some((id, saved)) = self.list.selected_card().map(|c| (c.id, !c.is_saved)) {
-            self.set_saved(id, saved);
-        }
-    }
 
     fn set_saved(&mut self, id: ItemId, saved: bool) {
         self.list.edit_card(id, |card| card.is_saved = saved);
@@ -1186,43 +1405,51 @@ impl ShelfState {
         self.change(WorkerCommand::ToggleSaved { id, saved });
     }
 
-    /// Takes the selected card away, with ten seconds to change your mind.
-    pub(crate) fn delete_selected(&mut self, tx: &mut Tx) {
-        if let Some(id) = self.list.selected() {
-            self.delete(id, tx);
+    /// Takes a clip away, with ten seconds to change your mind.
+    pub(crate) fn delete(&mut self, id: ItemId, tx: &mut Tx) {
+        // Pressed just before, when this clip had the ring.
+        let ringed = Some(id);
+        let sooner = |w: &mut (Act, Aim)| w.1 == Aim::Newest { ringed };
+        let sooner: Vec<_> = self.waiting.extract_if(.., sooner).collect();
+        for (act, _) in sooner {
+            self.act(act, id, tx);
         }
-    }
-
-    fn delete(&mut self, id: ItemId, tx: &mut Tx) {
-        let Some(slot) = self.list.remove(id) else {
-            return;
-        };
+        let slot = self.list.remove(id);
+        self.show_numbers(self.numbers_shown());
         if self.fetches.contains_key(&id) {
             self.cancel_fetch(id);
         }
         let now = self.clock.now_unix_ms();
         self.deleted.retain(|d| d.until_ms > now);
         self.deleted.push(Deleted {
+            id,
             slot,
             until_ms: now + UNDO_WINDOW_MS,
         });
-        self.after_choosing(tx);
+        self.show_selected(tx);
         self.change(WorkerCommand::DeleteItem { id });
         self.say(Notice::Deleted);
     }
 
     /// Brings back the last clip deleted, if there is still time. Returns whether there was one.
     fn undo_delete(&mut self, tx: &mut Tx) -> bool {
+        // The last delete may still be waiting for its clip.
+        if let Some(at) = self.waiting.iter().rposition(|w| w.0 == Act::Delete) {
+            self.waiting.remove(at);
+            return true;
+        }
         let now = self.clock.now_unix_ms();
         self.deleted.retain(|d| d.until_ms > now);
-        let Some(Deleted { slot, .. }) = self.deleted.pop() else {
+        let Some(Deleted { id, slot, .. }) = self.deleted.pop() else {
             return false;
         };
-        let id = slot.id;
-        if !self.list.contains(id) {
+        if let Some(slot) = slot
+            && !self.list.contains(id)
+        {
             self.list.insert(slot);
+            self.show_numbers(self.numbers_shown());
         }
-        self.dismiss_notice();
+        self.dismiss_notice(tx);
         self.select(id, tx);
         self.change(WorkerCommand::RestoreItem { id });
         true
@@ -1231,26 +1458,68 @@ impl ShelfState {
     // Saying things.
 
     fn say(&mut self, notice: Notice) {
+        let lasts_ms = notice.lasts_ms();
+        self.say_for(notice, lasts_ms);
+    }
+
+    fn say_for(&mut self, notice: Notice, lasts_ms: Option<u64>) {
+        if self.notice.as_ref() != Some(&notice) {
+            self.take_notice_down();
+        }
+        self.unsaid.retain(|n| *n != notice);
         self.notice_number += 1;
-        if let Some(after_ms) = notice.lasts_ms() {
+        if let Some(after_ms) = lasts_ms {
             self.start_timer(Timer::NoticeDone(self.notice_number), after_ms);
         }
+        self.notice_since_ms = self.clock.now_unix_ms();
         self.notice = Some(notice);
     }
 
-    /// Says something nobody asked about. If the shelf is closed, a small bar says it.
+    /// Says something nobody asked about, also when the shelf is closed.
     fn tell(&mut self, notice: Notice, tx: &mut Tx) {
         if self.is_open() {
             self.say(notice);
         } else if cfg!(target_os = "macos") {
             self.show_notice_bar(notice, tx);
         } else {
-            self.unsaid = Some(notice);
+            // A bar would take the keyboard here, just when the person is about to use it.
+            match notice {
+                Notice::PasteYourself | Notice::MayNotPressKeys => self.desktop.ask_to_paste(),
+                Notice::Copied => {}
+                notice => self.say_when_open(notice),
+            }
         }
     }
 
-    pub(crate) fn dismiss_notice(&mut self) {
-        if matches!(self.notice, Some(Notice::Fatal(_))) {
+    /// Says it now if the shelf is open, and otherwise when it next is.
+    fn say_when_open(&mut self, notice: Notice) {
+        if self.is_open() {
+            self.say(notice);
+        } else if !self.unsaid.contains(&notice) {
+            self.unsaid.push(notice);
+        }
+    }
+
+    fn notice_may_go(&self) -> bool {
+        let now = self.clock.now_unix_ms();
+        let up_ms = now.saturating_sub(self.notice_since_ms);
+        self.notice.as_ref().is_none_or(|n| n.may_go(up_ms))
+    }
+
+    /// Makes room. What has yet to be read is said again later.
+    fn take_notice_down(&mut self) {
+        let was_read = self.notice_may_go();
+        if let Some(notice) = self.notice.take().filter(|_| !was_read)
+            && !self.unsaid.contains(&notice)
+        {
+            self.unsaid.push(notice);
+        }
+    }
+
+    /// The person did something else, or the notice has been up long enough. What waited to be said
+    /// comes next.
+    pub(crate) fn dismiss_notice(&mut self, tx: &mut Tx) {
+        if !self.notice_may_go() {
             return;
         }
         self.notice = None;
@@ -1259,6 +1528,10 @@ impl ShelfState {
             if let Some(ref handle) = self.app_handle {
                 handle.hide();
             }
+        }
+        if !self.unsaid.is_empty() && (self.is_open() || cfg!(target_os = "macos")) {
+            let next = self.unsaid.remove(0);
+            self.tell(next, tx);
         }
     }
 
@@ -1281,7 +1554,7 @@ impl ShelfState {
         const PAGE: &str =
             "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility";
         if tx.open_url(PAGE).is_ok() {
-            self.dismiss_notice();
+            self.dismiss_notice(tx);
         }
     }
 
@@ -1388,16 +1661,12 @@ impl ShelfState {
         self.now_ms = now_ms;
         self.received_focus_since_show = false;
         self.deleted.retain(|d| d.until_ms > now_ms);
+        self.take_notice_down();
         if let Some(last) = self.deleted.last() {
-            let left = last.until_ms - now_ms;
-            self.notice_number += 1;
-            self.notice = Some(Notice::Deleted);
-            self.start_timer(Timer::NoticeDone(self.notice_number), left);
-        } else if !matches!(self.notice, Some(Notice::Fatal(_))) {
-            self.notice = None;
-            if let Some(notice) = self.unsaid.take() {
-                self.say(notice);
-            }
+            self.say_for(Notice::Deleted, Some(last.until_ms - now_ms));
+        } else if !self.unsaid.is_empty() {
+            let next = self.unsaid.remove(0);
+            self.say(next);
         }
 
         self.place_panel();
@@ -1428,15 +1697,17 @@ impl ShelfState {
         trace_lifecycle("hide_shelf");
         self.panel = Panel::Hidden;
         self.received_focus_since_show = false;
-        self.shows_numbers = false;
-        self.menu = None;
+        self.numbered = None;
+        if self.menu.is_some() {
+            self.close_menu(tx);
+        }
         self.paste = None;
         self.paste_on_arrival = None;
+        // What was so then may not be when it is next asked for.
+        self.fetches.retain(|_, state| !has_failed(state));
         self.close_preview();
         self.settings_open = false;
-        if !matches!(self.notice, Some(Notice::Fatal(_))) {
-            self.notice = None;
-        }
+        self.take_notice_down();
         if let Some(ref handle) = self.app_handle {
             handle.hide();
         }
@@ -1485,6 +1756,8 @@ impl ShelfState {
         let Some(id) = self.list.selected() else {
             return;
         };
+        // They are about to read this one, so it keeps the ring.
+        self.chose = true;
         self.preview_open = true;
         self.settings_open = false;
         self.place_panel();
@@ -1559,17 +1832,16 @@ impl ShelfState {
                 // Selected text wins, in the search box and in the preview.
                 let in_box = tx.text_focused() && !self.search_edit.selected().is_empty();
                 let in_preview = tx.text_selection().is_some_and(|t| !t.text().is_empty());
-                let Some(id) = self.list.selected() else {
-                    return false;
-                };
-                if in_box || in_preview {
-                    return false;
-                }
-                self.copy_clip(id, false);
+                return !(in_box || in_preview) && self.press(Act::Copy, Pointer::Ring, tx);
             }
-            Key::ContextMenu => return self.open_menu_by_key(tx),
-            Key::Function(10) if ev.mods.shift => return self.open_menu_by_key(tx),
-            Key::Enter => self.paste_choice(Choice::Selected, ev.mods.shift, tx),
+            Key::ContextMenu => return self.press(Act::OpenMenu, Pointer::Ring, tx),
+            Key::Function(10) if ev.mods.shift => {
+                return self.press(Act::OpenMenu, Pointer::Ring, tx);
+            }
+            Key::Enter => {
+                let plain = ev.mods.shift;
+                self.press(Act::Paste { plain }, Pointer::Ring, tx);
+            }
             Key::Home if moves => self.move_selection(isize::MIN, tx),
             Key::Left if moves && ev.mods.cmd => self.move_selection(isize::MIN, tx),
             Key::End if moves => self.select_last(tx),
@@ -1590,19 +1862,22 @@ impl ShelfState {
                 // As in any text field, ⌘⌫ clears an active search. ⌘⇧⌫, or ⌘⌫ on an empty
                 // search, deletes the selected clip.
                 if ev.mods.shift || self.search_edit.text.is_empty() {
-                    self.delete_selected(tx);
+                    self.press(Act::Delete, Pointer::Ring, tx);
                 } else {
                     self.clear_search(tx);
                 }
             }
             // Only without Shift: ⌘⇧3, ⌘⇧4 and ⌘⇧5 take screenshots on a Mac.
             Key::Command(digit @ '1'..='9') if !ev.mods.shift => {
-                self.paste_choice(Choice::Place(digit as usize - '1' as usize), false, tx);
+                let at = digit as usize - '1' as usize;
+                self.press(Act::Paste { plain: false }, Pointer::Number(at), tx);
+            }
+            Key::Command('s') => {
+                self.press(Act::ToggleStar, Pointer::Ring, tx);
             }
             Key::Command('o') if !ev.mods.shift => {
-                return self.list.selected().is_some_and(|id| self.open_page(id));
+                return self.press(Act::OpenPage, Pointer::Ring, tx);
             }
-            Key::Command('s') => self.toggle_saved_selected(),
             Key::Command('z') if !ev.mods.shift => return self.undo_delete(tx),
             Key::Text(ref t)
                 if t == " "
@@ -1616,17 +1891,9 @@ impl ShelfState {
         true
     }
 
-    fn open_menu_by_key(&mut self, tx: &mut Tx) -> bool {
-        let Some(id) = self.list.selected() else {
-            return false;
-        };
-        self.open_menu(id, id.to_string(), tx);
-        true
-    }
-
     /// Escape undoes one thing at a time: preview, settings, search, filter, then the panel.
     fn step_back(&mut self, tx: &mut Tx) {
-        self.waiting_paste = None;
+        self.waiting.retain(|(act, _)| !act.is_for_now());
         if self.preview_open {
             self.close_preview();
         } else if self.settings_open {

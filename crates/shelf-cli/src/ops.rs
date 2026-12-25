@@ -1196,24 +1196,14 @@ pub(crate) mod tests {
     #[test]
     fn several_copied_files_go_back_as_several_items() {
         let mut bench = Bench::new();
+        let files = ["a", "b", "c"].map(|name| {
+            vec![RawRepresentation {
+                uti: "public.file-url".to_owned(),
+                bytes: format!("file:///tmp/{name}.txt").into_bytes(),
+            }]
+        });
+        let item = bench.capture_items(&files, &IngestOptions::default());
         let mut ops = bench.ops("codex");
-        let id = ops.put(offer(b"three files", None)).unwrap().item.id;
-        let mut item = ops.store.get_item(id.parse().unwrap()).unwrap().unwrap();
-        // Ingest does not record `item_index` yet (the store agent is adding it), so set it here.
-        let rep = item.representations[0].clone();
-        item.representations = (0..3)
-            .map(|item_index| RepresentationMeta {
-                item_index,
-                ..rep.clone()
-            })
-            .collect();
-        item.id = ItemId::from_unix_ms(1, [1; 10]);
-        item.content_hash.0[0] ^= 1;
-        let clock = FakeClock::new(1);
-        let _ = ops
-            .store
-            .insert_item(&item, shelf_store::DedupeMode::PreserveHistory, &clock)
-            .unwrap();
         let seen = CountItems::default();
         ops.clipboard = &seen;
         ops.copy(&item.id.to_string(), false).unwrap();

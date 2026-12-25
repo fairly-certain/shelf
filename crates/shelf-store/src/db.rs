@@ -488,6 +488,31 @@ impl ShelfStore {
         Ok(changed)
     }
 
+    /// Records that a clip was just used here, which puts it on top on every device. Returns `false`
+    /// when there is no such clip to list.
+    pub fn mark_used(&mut self, id: ItemId, clock: &dyn Clock) -> Result<bool, StoreError> {
+        let tx = self.conn.transaction()?;
+        let found: Option<(i64, bool)> = tx
+            .query_row(
+                "SELECT seq, is_local_only FROM items WHERE id = ?1 AND deleted_at_ms IS NULL",
+                params![id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((seq, is_local_only)) = found else {
+            return Ok(false);
+        };
+        let now_ms = clock.now_unix_ms();
+        let at_ms = next_use(&tx, &self.device_id, now_ms)?;
+        set_used(&tx, seq, to_i64(at_ms))?;
+        if !is_local_only {
+            let news = news_of_use(&tx, id, at_ms)?;
+            append_sync_op(&tx, &self.device_id, now_ms, id, news)?;
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Reads append-only `sync_ops` rows after `after_seq` for Phase 7 peer sync.
     pub fn sync_ops_since(
         &self,
@@ -1149,17 +1174,20 @@ fn insert_item_in_tx(
         Placed::Known => None,
         _ if item.is_local_only => None,
         Placed::New => announcement(tx, stored_id)?,
-        Placed::Bumped { at_ms } => {
-            // Only the latest use counts, so the journal need not remember the others.
-            tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind = 'used'")?
-                .execute(params![stored_id.to_string()])?;
-            Some(announcement(tx, stored_id)?.unwrap_or(SyncOpKind::Used { at_ms }))
-        }
+        Placed::Bumped { at_ms } => Some(news_of_use(tx, stored_id, at_ms)?),
     };
     if let Some(op) = op {
         append_sync_op(tx, device, now_ms, stored_id, op)?;
     }
     Ok((stored_id, placed != Placed::New))
+}
+
+/// What to tell other devices about a clip that was used here again.
+fn news_of_use(tx: &Transaction<'_>, id: ItemId, at_ms: u64) -> Result<SyncOpKind, StoreError> {
+    // Only the latest use counts, so the journal need not remember the others.
+    tx.prepare_cached("DELETE FROM sync_ops WHERE item_id = ?1 AND op_kind = 'used'")?
+        .execute(params![id.to_string()])?;
+    Ok(announcement(tx, id)?.unwrap_or(SyncOpKind::Used { at_ms }))
 }
 
 /// The whole clip, for a clip of this device that others have not been told of: a new one, or an

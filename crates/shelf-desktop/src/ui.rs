@@ -140,9 +140,10 @@ fn notice_line(notice: &Notice, look: &Look) -> El {
 /// A device asking to share this history.
 fn pairing_line(peer: &shelf_sync::PairingRequest, look: &Look) -> El {
     let answer = |key: &str, label: &str, color, allow| {
+        let id = peer.endpoint_id.clone();
         word_button(key, label, color, look)
             .label(format!("{label} {}", peer.name))
-            .on_press(move |st: &mut ShelfState| st.answer_pairing(allow))
+            .on_press(move |st: &mut ShelfState| st.answer_pairing(id.clone(), allow))
     };
     row()
         .key("pairing")
@@ -343,5 +344,8 @@ fn nothing_here(s: &ShelfState, look: &Look) -> Vec<El> {
 
 /// Holding ⌘ shows which number pastes which card.
 pub(crate) fn on_modifiers(s: &mut ShelfState, mods: Mods, _tx: &mut Tx) {
-    s.shows_numbers = mods.cmd && !mods.shift && !mods.alt;
+    let show = mods.cmd && !mods.shift && !mods.alt;
+    if show != s.numbers_shown() {
+        s.show_numbers(show);
+    }
 }

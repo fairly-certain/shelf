@@ -25,6 +25,7 @@ struct FakeState {
     has_accessibility: bool,
     secure_input: bool,
     paste_count: u64,
+    asked_to_paste: u64,
     bounds: ShelfBounds,
 }
 
@@ -46,6 +47,7 @@ impl Default for FakeState {
             has_accessibility: true,
             secure_input: false,
             paste_count: 0,
+            asked_to_paste: 0,
             bounds: ShelfBounds {
                 x: 0.0,
                 y: 0.0,
@@ -158,6 +160,12 @@ impl FakePlatform {
     #[must_use]
     pub fn paste_count(&self) -> u64 {
         self.lock().paste_count
+    }
+
+    /// Returns how many times the person was asked to press the paste shortcut themselves.
+    #[must_use]
+    pub fn asked_to_paste(&self) -> u64 {
+        self.lock().asked_to_paste
     }
 
     /// Returns the last PID passed to `activate_pid`.
@@ -287,6 +295,10 @@ impl PasteInjectorBackend for FakePlatform {
         } else {
             PasteOutcome::Pasted
         })
+    }
+
+    fn ask_to_paste(&self) {
+        self.lock().asked_to_paste += 1;
     }
 }
 

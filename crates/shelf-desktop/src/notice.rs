@@ -19,6 +19,8 @@ const UNDO_KEYS: &str = "Ctrl+Z";
 pub(crate) const UNDO_WINDOW_MS: u64 = 10_000;
 /// How long other notices stay.
 const NOTICE_MS: u64 = 6_000;
+/// How long it takes to have read one.
+const READ_MS: u64 = 2_000;
 
 /// Why a clip did not reach the clipboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,6 +32,8 @@ pub(crate) enum WhyNot {
     NotHere,
     /// Plain text was asked of a clip that has none.
     NoPlainText,
+    /// Something else was copied while its content was on the way.
+    Overtaken,
 }
 
 /// Something worth telling the person.
@@ -56,7 +60,16 @@ pub(crate) enum Notice {
     Landed,
     /// The other device no longer has it, or has a different version by now.
     CannotFetch,
-
+    /// A clip that was wanted could not be fetched this time.
+    FetchFailed(String),
+    /// A star, a delete or an undo that the history did not take in.
+    NotSaved(String),
+    /// The clip to star, open or bring back was deleted by something other than this shelf.
+    Gone,
+    /// The person went on before the clip a key was for had been found.
+    NotFoundInTime,
+    /// The strip is not up to date, because the history could not be read.
+    CannotRead(String),
     /// Shelf cannot work at all.
     Fatal(String),
 }
@@ -83,6 +96,7 @@ impl Notice {
                     WhyNot::Deleted => "This clip has been deleted.",
                     WhyNot::NotHere => "This clip’s content is not on this computer.",
                     WhyNot::NoPlainText => "This clip has no plain text.",
+                    WhyNot::Overtaken => "Something else was copied first.",
                 };
                 format!("Not {what}. {why}")
             }
@@ -91,7 +105,15 @@ impl Notice {
             Self::CannotFetch => {
                 format!("This clip can no longer be fetched. {DELETE_KEYS} removes it.")
             }
-
+            Self::FetchFailed(why) => format!("This clip could not be fetched. {why}"),
+            Self::NotSaved(why) => format!("That change was not saved: {why}."),
+            Self::Gone => "That clip is gone. It was deleted elsewhere.".to_owned(),
+            Self::NotFoundInTime => {
+                "That key did nothing. Its clip had not been found yet.".to_owned()
+            }
+            Self::CannotRead(why) => {
+                format!("The history cannot be read right now. Trying again. {why}")
+            }
             Self::Fatal(message) => message.clone(),
         }
     }
@@ -101,6 +123,15 @@ impl Notice {
         match self {
             Self::MayNotPressKeys if cfg!(target_os = "macos") => Some("Allow direct paste"),
             _ => None,
+        }
+    }
+
+    /// Whether it may go after being up for `up_ms`. What reports a loss has to be read first.
+    pub(crate) const fn may_go(&self, up_ms: u64) -> bool {
+        match self {
+            Self::Fatal(_) => false,
+            Self::NotKept(_) | Self::NotSaved(_) | Self::Gone => up_ms >= READ_MS,
+            _ => true,
         }
     }
 

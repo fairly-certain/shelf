@@ -3823,6 +3823,7 @@ dependencies = [
  "rune",
  "rune-highlights",
  "rune-theme-opencode",
+ "rusqlite",
  "shelf-cli",
  "shelf-core",
  "shelf-platform",

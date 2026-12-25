@@ -16,8 +16,6 @@ use crate::theme::{
     text_on,
 };
 
-/// Cards that ⌘1 to ⌘9 paste.
-const NUMBERED: usize = 9;
 /// Files named on a card before the rest are counted.
 const NAMED_FILES: usize = 6;
 
@@ -38,7 +36,7 @@ pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
 
     let chosen = s.list.selected() == Some(id);
     let age = format_age(slot.recency_ms, s.now_ms);
-    let place = s.whereabouts(id);
+    let place = s.whereabouts_of(item);
     let away = place.line();
     let mut frame = frame
         .role("option")
@@ -60,7 +58,7 @@ pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
     if chosen {
         frame = frame.outline(RING, RING_GAP, p.ring);
     }
-    let number = (s.shows_numbers && at < NUMBERED).then_some(at + 1);
+    let number = s.number_of(id);
     // Clipped one level in, because the ring is drawn outside the card.
     frame.child(
         col()

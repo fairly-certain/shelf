@@ -46,7 +46,7 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             let thumb = || item.thumb_hash.and_then(|h| s.thumbs.get(h));
             let frame = el().key("preview-picture").w_full().grow(1.0).min_h(0.0);
             match s.preview_image.as_ref().or_else(thumb) {
-                Some(image) => frame.child(picture(image, s.whereabouts(item.id).progress())),
+                Some(image) => frame.child(picture(image, s.whereabouts_of(item).progress())),
                 None => frame,
             }
         }
@@ -125,7 +125,7 @@ fn reading(lines: Vec<El>, look: &Look) -> El {
 fn known(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     let p = look.p;
     let quiet = |said: String| words(said, look.detail(), p.secondary);
-    let away = s.whereabouts(item.id).line();
+    let away = s.whereabouts_of(item).line();
     let app = match &item.machine {
         // Where the content is names the machine already.
         Some(machine) if away.is_none() => format!("{} on {machine}", item.source),

@@ -5,14 +5,13 @@
 //! fetches concurrently without blocking `Shutdown`, and joins cleanly on `Drop`.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use shelf_protocol::{DeviceId, FetchState, ItemId};
-use shelf_sync::{FetchCallback, MutationCallback, SyncNode, SyncNodeConfig};
+use shelf_protocol::{FetchState, ItemId};
+use shelf_sync::{FetchCallback, SyncNode, SyncNodeConfig};
 use tokio::sync::{Notify, mpsc as async_mpsc, watch};
 
 /// How often a fetch the user asked for is tried again while the other device is away.
@@ -40,17 +39,15 @@ impl std::fmt::Debug for SyncBridge {
 }
 
 impl SyncBridge {
-    /// Spawns the named `shelf-sync` thread running a single-threaded Tokio runtime hosting
-    /// [`SyncNode`]. Returns `Ok(SyncBridge)` once the endpoint has bound, or `Err` if binding
-    /// fails.
+    /// Spawns the named `shelf-sync` thread running a single-threaded Tokio runtime hosting a
+    /// [`SyncNode`] with this `cfg`. Returns `Ok(SyncBridge)` once the endpoint has bound, or `Err`
+    /// if binding fails.
     #[expect(
         clippy::disallowed_methods,
         reason = "home(spawn): SyncBridge owns and cleanly joins its single shelf-sync thread on Drop"
     )]
     pub(crate) fn start(
-        data_dir: PathBuf,
-        device_id: DeviceId,
-        on_remote_mutation: MutationCallback,
+        cfg: SyncNodeConfig,
         on_fetch_update: FetchCallback,
     ) -> Result<Self, String> {
         let (tx, rx) = async_mpsc::unbounded_channel::<SyncRequest>();
@@ -59,14 +56,7 @@ impl SyncBridge {
         let handle = std::thread::Builder::new()
             .name("shelf-sync".into())
             .spawn(move || {
-                run_sync_thread(
-                    data_dir,
-                    device_id,
-                    on_remote_mutation,
-                    on_fetch_update,
-                    rx,
-                    ready_tx,
-                );
+                run_sync_thread(cfg, on_fetch_update, rx, ready_tx);
             })
             .map_err(|e| format!("failed to spawn shelf-sync thread: {e}"))?;
 
@@ -103,8 +93,8 @@ impl SyncBridge {
         drop(self.tx.send(SyncRequest::StartFetch(id)));
     }
 
-    /// Cancels a running or waiting fetch, keeping the bytes already here. Its callback
-    /// receives [`FetchState::Cancelled`].
+    /// Cancels a running or waiting fetch, keeping the bytes already here. Its callback hears
+    /// nothing: an answer could arrive after the clip was asked for again, and end that fetch.
     pub(crate) fn cancel_fetch(&self, id: ItemId) {
         drop(self.tx.send(SyncRequest::CancelFetch(id)));
     }
@@ -126,9 +116,7 @@ impl Drop for SyncBridge {
 }
 
 fn run_sync_thread(
-    data_dir: PathBuf,
-    device_id: DeviceId,
-    on_remote_mutation: MutationCallback,
+    cfg: SyncNodeConfig,
     on_fetch_update: FetchCallback,
     mut rx: async_mpsc::UnboundedReceiver<SyncRequest>,
     ready_tx: mpsc::Sender<Result<(), String>>,
@@ -145,8 +133,6 @@ fn run_sync_thread(
     };
 
     rt.block_on(async move {
-        let mut cfg = SyncNodeConfig::desktop(data_dir, device_id);
-        cfg.on_remote_mutation = Some(on_remote_mutation);
         let node = match SyncNode::start(cfg).await {
             Ok(n) => {
                 drop(ready_tx.send(Ok(())));
@@ -204,11 +190,8 @@ fn run_sync_thread(
                     fetches.insert(id, (task, again));
                 }
                 SyncRequest::CancelFetch(id) => {
-                    if let Some((task, _)) = fetches.remove(&id)
-                        && !task.is_finished()
-                    {
+                    if let Some((task, _)) = fetches.remove(&id) {
                         task.abort();
-                        on_fetch_update(id, FetchState::Cancelled);
                     }
                 }
                 SyncRequest::Shutdown => break,
@@ -251,5 +234,67 @@ async fn fetch_until_settled(
             () = tokio::time::sleep(OFFLINE_RETRY) => {}
             () = again.notified() => offline_shown.store(false, Ordering::Relaxed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shelf_core::{FakeClock, PrivacyPolicy};
+    use shelf_protocol::{DeviceId, Hlc, SyncOp, SyncOpKind};
+    use shelf_store::{
+        IngestOptions, IngestOutcome, RawRepresentation, ShelfStore, StoreConfig,
+        ingest_clipboard_items,
+    };
+
+    use super::*;
+
+    #[test]
+    fn a_fetch_cancelled_and_asked_for_again_is_not_ended_by_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = DeviceId::new("local:test");
+        let open = |dir: &tempfile::TempDir, device: &DeviceId| {
+            ShelfStore::open(&StoreConfig::new(dir.path().into()), device.clone()).unwrap()
+        };
+        // Copied on a device that then told this one of it, without the content.
+        let (far_dir, far) = (tempfile::tempdir().unwrap(), DeviceId::new("other:test"));
+        let clock = FakeClock::new(1_000_000);
+        let text = RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"on another device".to_vec(),
+        };
+        let stored = ingest_clipboard_items(
+            &mut open(&far_dir, &far),
+            &[vec![text]],
+            None,
+            &PrivacyPolicy::default(),
+            &far,
+            &clock,
+            &IngestOptions::default(),
+        );
+        let Ok(IngestOutcome::Stored { item, .. }) = stored else {
+            panic!("not stored: {stored:?}");
+        };
+        let told = SyncOp {
+            op_id: item.id,
+            hlc: Hlc::new(1_000_000, 0, far),
+            item_id: item.id,
+            kind: SyncOpKind::InsertItem { item: item.clone() },
+        };
+        open(&dir, &device)
+            .apply_remote_sync_ops_batch(&[(1, told)], &[], &clock)
+            .unwrap();
+
+        let (said, heard) = mpsc::channel();
+        let on_fetch: FetchCallback = Arc::new(move |_, state| drop(said.send(state)));
+        let cfg = SyncNodeConfig::loopback(dir.path().into(), device, "test");
+        let bridge = SyncBridge::start(cfg, on_fetch).unwrap();
+        let next = || heard.recv_timeout(Duration::from_secs(10)).unwrap();
+        bridge.start_fetch(item.id);
+        assert!(matches!(next(), FetchState::Fetching { .. }));
+        // Nobody is paired, so it waits.
+        assert_eq!(next(), FetchState::Offline);
+        bridge.cancel_fetch(item.id);
+        bridge.start_fetch(item.id);
+        assert!(matches!(next(), FetchState::Fetching { .. }));
     }
 }

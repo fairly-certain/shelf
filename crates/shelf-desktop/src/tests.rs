@@ -21,6 +21,10 @@ use crate::site_icons::{Lookup, Net};
 use crate::state::{Panel, ShelfState};
 use crate::worker::{Content, Purpose, ShelfWorker, WorkerCommand, WorkerEvent};
 
+mod chosen;
+mod kept;
+mod random;
+
 const TEXT: &str = "public.utf8-plain-text";
 const SIZE: (f32, f32) = (1440.0, 336.0);
 /// The app in front when [`FakePlatform`] starts.
@@ -187,6 +191,16 @@ impl Rig {
         if let Some(worker) = &self.rt.state.worker {
             worker.send(WorkerCommand::RefreshStatus);
         }
+    }
+
+    /// Whether the person was told, once, that the clip is copied and theirs to paste.
+    fn says_paste_yourself(&self) -> bool {
+        if cfg!(target_os = "macos") {
+            return self.rt.state.notice == Some(Notice::PasteYourself)
+                && self.rt.state.panel == Panel::NoticeBar;
+        }
+        // A bar would take the keyboard, and with it the paste keys they are told to press.
+        self.desk.asked_to_paste() == 1 && self.rt.state.panel == Panel::Hidden
     }
 
     fn toggle(&mut self) {
@@ -380,8 +394,7 @@ fn paste_keys_are_not_sent_to_the_wrong_app() {
             rig.turn();
         }
     }
-    assert_eq!(rig.rt.state.notice, Some(Notice::PasteYourself));
-    assert_eq!(rig.rt.state.panel, Panel::NoticeBar, "it has to be seen");
+    assert!(rig.says_paste_yourself(), "it has to be seen");
     assert_eq!(rig.desk.paste_count(), 0);
 }
 
@@ -827,12 +840,10 @@ fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
     assert!(!url.contains("/home/ana"), "{url}");
 }
 
-#[test]
-fn a_waiting_device_is_let_in_only_by_a_person() {
-    let (other, _) = abc();
-    let mut rig = other.open_shelf();
-    let peer = shelf_store::SyncPeerRecord {
-        endpoint_id: "ab".repeat(32),
+/// A device that asks to be paired, with a key made of `byte`.
+fn waiting_device(byte: &str) -> shelf_store::SyncPeerRecord {
+    shelf_store::SyncPeerRecord {
+        endpoint_id: byte.repeat(32),
         name: "MacBook".to_owned(),
         addrs: Vec::new(),
         relay_url: None,
@@ -843,7 +854,14 @@ fn a_waiting_device_is_let_in_only_by_a_person() {
         revoked: false,
         approved_at_ms: None,
         last_error: None,
-    };
+    }
+}
+
+#[test]
+fn a_waiting_device_is_let_in_only_by_a_person() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    let peer = waiting_device("ab");
     let clock = rig.other.clock.clone();
     let ask = |rig: &Rig| rig.other.store.request_peer(&peer, "agent", clock.as_ref());
     ask(&rig).unwrap();
@@ -1369,13 +1387,12 @@ fn copying_a_clip_from_another_device_waits_for_it_and_gives_way_to_a_newer_copy
     assert_eq!(overtaken.rig.clipboard_text(), "something else");
 }
 
-#[test]
-#[ignore = "prints timings over a 25,000-clip store; run alone with --release --nocapture"]
-fn timings_over_a_long_history() {
+/// A seed clip and `count` older ones.
+fn long_history(count: u64) -> Elsewhere {
     let mut other = Elsewhere::new();
     let seed = other.copy_text("seed");
     let seed = other.item(seed);
-    let items: Vec<ClipItem> = (0..25_000u64)
+    let items: Vec<ClipItem> = (0..count)
         .map(|n| {
             let at = seed.updated_at_ms - n * 60_000 - 1;
             let mut rand = [0u8; 10];
@@ -1402,6 +1419,43 @@ fn timings_over_a_long_history() {
             false,
         )
         .unwrap();
+    other
+}
+
+#[test]
+#[ignore = "prints timings over a 25,000-clip store; run alone with --release --nocapture"]
+fn timings_over_a_long_history() {
+    let other = long_history(25_000);
+    let worker = other.worker();
+    for count in [usize::MAX / 2, crate::state::SLICE] {
+        let search = crate::worker::Search {
+            text: String::new(),
+            filter: crate::model::FilterTab::All,
+        };
+        worker.send(WorkerCommand::Query {
+            generation: 1,
+            search,
+            reading: crate::worker::Reading::More,
+            from: None,
+            count,
+            detail: 0..0,
+        });
+        worker.send(WorkerCommand::LoadPictures {
+            thumbs: Vec::new(),
+            icons: Vec::new(),
+        });
+        let asked = real_time();
+        while !worker
+            .drain_events()
+            .iter()
+            .any(|ev| matches!(ev, WorkerEvent::Pictures { .. }))
+        {
+            std::thread::park_timeout(Duration::from_micros(200));
+        }
+        let waited = asked.elapsed();
+        eprintln!("work asked for while {count} clips are read waits {waited:.1?}");
+    }
+    drop(worker);
     let mut rig = other.open_shelf();
     let timed = |rig: &mut Rig, what: &str, act: &dyn Fn(&mut Rig), done: &dyn Fn(&Rig) -> bool| {
         let (mut worst, mut turns) = (Duration::ZERO, 0);
