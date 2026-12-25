@@ -63,6 +63,14 @@ impl Page {
         &self.site
     }
 
+    /// [`Self::site`] as people write it: `fáilte.ie`, not `xn--filte-xqa.ie`. To show and to say,
+    /// never to compare. A name that could pass for another one stays in code.
+    #[must_use]
+    pub fn name(&self) -> String {
+        let labels = self.site.split('.').map(readable_label);
+        labels.collect::<Vec<_>>().join(".")
+    }
+
     /// The path, readable, and empty for a site's front page. Never what follows a `?` or a `#`.
     #[must_use]
     pub fn path(&self) -> String {
@@ -81,8 +89,10 @@ impl Page {
     /// last word: see [`is_public_ip`].
     #[must_use]
     pub fn may_be_public(&self) -> bool {
-        const PRIVATE: [&str; 9] = [
+        // The last two are not for name servers at all: Tor (RFC 7686) and I2P.
+        const PRIVATE: [&str; 11] = [
             "local", "internal", "intranet", "lan", "home", "corp", "private", "test", "arpa",
+            "onion", "i2p",
         ];
         match self.url.host() {
             Some(Host::Domain(name)) => {
@@ -193,6 +203,37 @@ fn without_www(host: &str) -> &str {
         .unwrap_or(host)
 }
 
+/// One part of a site's name, out of code when no part of it can be taken for a plain Latin letter
+/// that it is not.
+fn readable_label(label: &str) -> String {
+    // Each stands alone: the accented letters of European languages, and scripts that look nothing
+    // like Latin. Cyrillic and Greek do, and so do the letters left out of the first.
+    let scripts: [fn(char) -> bool; 6] = [
+        |c| {
+            let is_accented = matches!(c, 'ß'..='ö' | 'ø'..='ž');
+            c.is_ascii_lowercase() || is_accented && !matches!(c, 'ı' | 'ĸ' | 'ŀ' | 'ŉ')
+        },
+        |c| matches!(c, '々' | 'ぁ'..='ゖ' | 'ァ'..='ヺ' | 'ー' | '一'..='鿿'),
+        |c| matches!(c, '가'..='힣'),
+        |c| matches!(c, 'ء'..='ي' | 'ٱ'..='ۓ'),
+        |c| matches!(c, 'א'..='ת'),
+        |c| matches!(c, '\u{900}'..='\u{963}' | '\u{966}'..='\u{96f}'),
+    ];
+    if !label.starts_with("xn--") {
+        return label.to_owned();
+    }
+    let (plain, decoded) = idna::domain_to_unicode(label);
+    let is_one_script = scripts.iter().any(|is_own| {
+        let mut letters = plain.chars();
+        letters.all(|c| is_own(c) || c.is_ascii_digit() || c == '-')
+    });
+    if decoded.is_ok() && is_one_script {
+        plain
+    } else {
+        label.to_owned()
+    }
+}
+
 /// `None` when the plain form is not text, or holds anything that would not show as itself.
 fn percent_decoded(path: &str) -> Option<String> {
     let bytes = path.as_bytes();
@@ -288,6 +329,28 @@ mod tests {
     }
 
     #[test]
+    fn a_site_is_named_as_people_write_it_unless_that_could_be_taken_for_another() {
+        for (host, name) in [
+            ("www.github.com:8443", "github.com:8443"),
+            ("fáilte.ie", "fáilte.ie"),
+            ("żółw.example.pl", "żółw.example.pl"),
+            ("مثال.إختبار", "مثال.إختبار"),
+            ("例え.テスト", "例え.テスト"),
+            ("한국.com", "한국.com"),
+            // All Cyrillic, one Cyrillic letter, a dotless i, a phonetic g, and two scripts in one.
+            ("аррӏе.com", "xn--80ak6aa92e.com"),
+            ("pаypal.com", "xn--pypal-4ve.com"),
+            ("gıthub.com", "xn--gthub-n4a.com"),
+            ("ɡoogle.com", "xn--oogle-qmc.com"),
+            ("shop例え.com", "xn--shop-t63cv06p.com"),
+        ] {
+            let page = Page::parse(&format!("https://{host}/")).unwrap();
+            assert!(page.site().is_ascii(), "{host}");
+            assert_eq!(page.name(), name, "{host}");
+        }
+    }
+
+    #[test]
     fn an_address_nobody_else_can_open_is_not_a_page() {
         for address in [
             "chrome://settings/passwords",
@@ -360,6 +423,7 @@ mod tests {
             "https://wiki/",
             "https://jira.corp/",
             "https://nas.local./",
+            "http://abcdefghijklmnop.onion/",
             "https://192.168.1.1/",
             "https://[fe80::1]/",
         ] {
