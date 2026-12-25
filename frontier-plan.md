@@ -172,6 +172,10 @@ From the review of all 12 current scenes.
 | **Plain words** | "50.2 MB SQLite DB", "IPC: Active" |
 
 - **A small set of tokens** for type, space, colour and radius, in `theme.rs`, with a check that fails on a stray value. Somewhere's desktop app has one to copy.
+- **Provenance and filters (from the 28-agent review in [handover-primitive-plan.md](handover-primitive-plan.md)):**
+  - Cards down to 148 px River width use a **conditional 2-row footer** (row 2 collapses completely when empty, no pills or fills). Row 1 (mandatory): icon + source + monochrome `A` glyph for agents only + star + age/⌘n. Row 2 (tertiary): remote machine, active `@peg`, `repo@branch`, `micro_fact` (dropping `micro_fact`, then `@branch`, then `repo`; remote machine and active peg never drop). Replace `"this Mac"` string checks with explicit `is_remote: bool` and show remote machine in Stack too.
+  - Preview owns full plain-text attestation (`observed on this machine`, `claimed by harness`, `self-declared`, `reported by <machine>` — never trust shields, colours, or "verified"), sanitised LTR-isolated remote names, 4.5:1 contrast (including the star glyph), an **object shadow** showing live `⌘V` status (`Offers HTML + plain text`, `Copy as plain`, `Concealed copy · not saved`), and inline `Reveal characters` caution for bidi/invisible/`ESC[201~` without mutating bytes.
+  - Filters split mutually exclusive **`ActorScope { Any, Me, Agent }`** (AND predicates) from OR-union **`SourceMask`** (`Web`, `OtherDevice`), so `Me + Other device` returns your own copies on Linux. Keep Hex visible by default ("the clipboard is the filter") with an optional counted per-app toggle (`"N hidden · Show"`). Replies stay flat in River time order with one quiet `↳ <short_id>` link.
 - **A design round before F3 is built.** At least three layouts of the stack and the river, drawn in Rune with realistic clips, light and dark, on both machines. You choose by using them. The mocks are the starting point, not the answer.
 - **Until then,** the strip gets only fixes that carry over: tokens, contrast, one left edge, instant selection and the large-item states.
 
@@ -179,14 +183,18 @@ From the review of all 12 current scenes.
 
 ### F1. Start the record
 - One event per copy, repeat copy, paste through Shelf, search, give-up and agent read: item, time, source, target, position shown, what was on screen. Kept in its own file, on this machine, erased by one command.
+- **Append-only occurrences on dedup:** share content-addressed blobs, but record each `put` as its own occurrence so a second actor putting identical text never overwrites the first actor's provenance.
+- **Transaction-sequenced push seam:** assign monotonic `seq` inside the SQLite commit transaction (`clip_events.seq` + store boot epoch) so `shelf.sock` broadcasts wake hints in exact commit order to a dedicated bounded subscriber pool (per-connection writer tasks with `try_send`, never blocking capture or hitting the 1 s RPC deadline).
+- **Before-image handback (`shelf undo-copy`):** record `(before_item_id, after_item_id, os_generation)` locally before live writes and restore the prior clipboard safely via the write fence if untouched (never persisting concealed or transient before-images).
 - Never text around a selection, keystrokes, screenshots or window titles by default.
 - `after:` and `before:` in search. "Yes, like that" runs in shadow from day one.
 
-**Passes when** 50 scripted actions give 50 correct rows. **Thread at risk if** under a quarter of copies have a recorded landing after two weeks.
+**Passes when** 50 scripted actions give 50 correct rows, push `wait` wakes in `< 10 ms` at `< 0.1%` idle CPU, and 20 alternating human/agent copies restore cleanly with `shelf undo-copy` and zero echo loops. **Thread at risk if** under a quarter of copies have a recorded landing after two weeks.
 
 ### F2. The engine, and sync that agrees
-- **Facts:** each copy as it happened, item structure intact, including "too large" and "timed out".
-- **State:** one clock per field: copied, starred, title, deleted, expires. Merges in any order. Syncing this record *is* the protocol, so old history moves with no migration and any machine can relay. Origin travels with the clip.
+- **Facts:** each copy as it happened, item structure intact, including "too large" and "timed out". Preserve existing OS metadata currently dropped (`org.chromium.web-custom-data`, `org.nspasteboard.source`, indexed `source_url` on text clips, multi-file `item_index`).
+- **Format fidelity & versioned hashing:** one canonical bidirectional UTI/MIME table (macOS writes UTIs only; Linux writes MIMEs including `text/plain;charset=utf-8`), deterministic representation order (HTML/RTF -> UTF-8 plain -> images -> other -> internal marker last), and versioned `primary_digest` vs representation-set hash (keeping older peer hashes read-compatible).
+- **State:** one clock per field: copied, starred, title, deleted, expires. Merges in any order. Syncing this record *is* the protocol, so old history moves with no migration and any machine can relay. Optional sync-safe `actor` (`observed | harness_claimed | self_declared | peer_asserted`) and `provenance` travel inside `InsertItem` (no new `SyncOpKind`, automatic `PRAGMA secure_delete = ON` erasure; never `WITHOUT ROWID` for text/peg tables).
 - **Cache:** kind, preview, thumbnail, text, vectors, keyed by content, maker and version.
 - One writer, one change stream, nothing polls. Re-import from the Paste backup to recover multi-file grouping.
 - The *live* clipboard stays with Plugged In, which already carries it. Shelf carries history.
@@ -205,14 +213,23 @@ The re-use data puts 59 to 63% in the last ten, which leans towards the river fi
 **Passes when** open, step, search, scroll and paste meet their aims over 200 real opens, the polish rules are clean, you picked the layout by using it, and the river beats a plain list on ten find-that-thing tasks. Then delete the strip.
 
 ### F4. Hand it over
-Six verbs, the same in the CLI and MCP and backed by one parser: `put`, `get`, `find`, `wait`, `ask`, `why`. They replace today's nine tools, and MCP moves to the current protocol revision. Short handles, one line per clip (330 tokens for twenty, against 3,785), real exit codes, one short skill for every agent.
-- Start with **`wait`** and one notification. **`ask`** is for what an agent cannot reach: your phone, a paper letter, a machine it has no access to, your opinion. Your next copy answers and one key releases it. One open ask at a time.
-- **`lend`** gives a rented or client box a narrow slot over SSH, with a stand-in `xclip` so image paste works today. Delete the stand-in when terminals support kitty's clipboard protocol.
-- **Receipts** are automatic: folder, commit, file hash, session, machine. `why` says whether a clip is stale.
-- Agents can read the whole history. The existing switch in Settings turns that off.
-- `ask --pick`, ten results side by side, waits until ten real choices were slower in Finder.
+Detailed core-vs-experiments breakdown in [handover-primitive-plan.md](handover-primitive-plan.md). Build the durable core first, and gate speculative handover features behind real weekly use.
 
-**Passes when** a week's hand tally shows it saved time and you answered more asks than you dismissed. Otherwise keep `wait` and drop the prompt.
+**Five orthogonal MCP tools (down from nine, backed by one parser in `args.rs` and MCP `2026-07-28`), plus warm CLI over `shelf.sock`:**
+- **`shelf_find(query, limit, cursor)`:** 3 params only (replaces `latest`, `list`, `search` and 11 duplicated filter params). Reuses query syntax (`from:me`, `from:agent`, `device:`, `kind:`, `lang:`, `site:`, `after:`/`before:`), returns tab-separated 1-line rows (`~15–18` tokens/clip), `has_more`, and opaque keyset `next_cursor`. Zero matches is a normal `0` / `isError: false` result.
+- **`shelf_get(id, type?, meta?, offset?, limit?, max_bytes?)`:** absorbs `why` into Layer 2 (`meta: true` returns provenance, representations, and staleness; CLI keeps `shelf why`). Always prints a 1-line provenance/staleness header with 12-char short IDs, supports line ranges, and spills binary or `> 8–16 KiB` text strictly inside `<data-dir>/exports/` via MCP `resource_link` + `structuredContent`.
+- **`shelf_put`:** no `copy: true` on MCP so `destructiveHint: false` is truthful. CLI keeps `--copy` (returning exit `0` + `copied_live: false` when headless to stop duplicate retry loops) and reads stdin only with `-` / `--stdin` (never hangs on a PTY).
+- **`shelf_wait`:** cursor-based (`--after-seq`), push-backed over `shelf.sock`. MCP defaults to 45s (hard max 55s, under Codex/Cursor 60s timeouts), returns `isError: false, timed_out: true, cursor` so models resume instead of restarting, emits `notifications/progress` every ~15s, and runs without blocking `serve_stdio` `ping`/reads.
+- **`shelf_copy`:** separate `destructiveHint: true` gate so MCP hosts prompt/audit live-clipboard replacement cleanly, with `--as plain|html|raw`.
+- **Cross-harness hygiene:** spec-exact annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint: false`), bounds/defaults repeated in descriptions (Codex strips schema bounds), purpose-first `INSTRUCTIONS` (`< 1,000 B`) for Claude Code Tool Search, warm `SocketQuery` filter support (`< 5 ms` p99 CLI), and one updated skill (`docs/agent-skill.md`).
+- **Containment & honest policy:** keep OS `concealed` as the one hard capture exclusion; close arbitrary MCP file paths; add per-client first-call approval + revocation; default agent reads to a 24h window (+ explicitly shared clips, opt-in full history); keep secret/credential-URL checks as read-time warnings (never permanent heuristic DB taint locks); label `AgentPolicy` a user preference, not a same-UID OS sandbox.
+- **Strictly external triggers:** add write-side `shelf trigger --source <label> --item <id>` (appends one neutral event, executes nothing inside Shelf). External subscribers watch `shelf wait` / `shelf events --follow` and reply via `shelf put --in-reply-to <id>`. Routine agent reads aggregate quietly (`3 reads/1h` + audit log); only live `shelf_wait` shows a static menu-bar line.
+- **Content-fingerprint staleness:** `why` / `get --meta` compute `fresh | stale | missing | unverifiable` at read time via file SHA-256 or git blob OID (`<commit>:<path>`), not raw `HEAD` movement (`git status` stays in CLI, never desktop capture).
+- **Gated handover extensions (only after Core Track + weekly proof):**
+  - **`shelf_ask`** (optional 6th MCP tool): never steals focus, no default button, previews exact outgoing bytes + destination + attestation, requires ~600 ms hold or deliberate chord (never Return/Space) bound to single-use `(ask_id, option_id, content_hash, nonce)`.
+  - **`lend`** over SSH (`trusted_device` vs `limited_lend` + optional `OSC 52` / Ghostty & Kitty `OSC 5522` fallback) and `ask --pick` wait until weekly use proves them.
+
+**Passes when** eager `tools/list` is `<= 750–900` tokens, warm filtered CLI reads stay `< 5 ms` p99, 100 concurrent writes pass with zero errors, and a week's hand tally shows `wait` / `trigger` / `put` saved real handovers. Otherwise keep the lean CLI + push seam and drop unused MCP/prompt layers.
 
 ### F5. Pull the thread
 Only what won its trial: **`back`**, then **`where`** ("where Shelf put it", unless receipts work), then **the other end moved**, which tells you and touches nothing.
@@ -245,6 +262,12 @@ One each Friday. Ninety-four are in study 11.
 | **Shelf as an input method** | Puts text in any app with no clipboard and no fake keys, and knows where the caret is | A stub that types one word into Safari, Slack and Terminal |
 | **The secret handle** | Paste a key into a browser and it works. Paste it into an agent and it gets a one-use reference | One key, one agent, one host, through `sw-broker` |
 | **The margin** | You write on the printout. Hold it up and each note lands on its paragraph | A code in the footer and an agent |
+| **Double-copy gesture (E1)** | Press ⌘C twice to quietly stage help from an external agent without opening a chat | `Worker::keep` + 20–30 ms adaptive 700 ms burst probe (`120–500 ms` primary-digest window); gated on P0 `>= 8/10` apps |
+| **Static polymorphic `--also` (E2)** | One clip hands clean HTML to Slack, Markdown to terminal, and structured context to an agent | `--also TYPE=@PATH`, `dev.fairlycertain.shelf.context` conforming to `public.data` only; custom JSON gated on `>= 2` weekly producers |
+| **Ephemeral workbench pegs & handoff offers (E3)** | Agents pass `@latest-bench` across machines without folders or silent reconnect overwrites | Owner-versioned TTL aliases + collapsed-by-default peg strip + target-owned `offered\|armed\|written` handoffs; gated on `>= 5`/week use |
+| **Exemplar Ledger (E5)** | CopyCat / Citrine without a built-in learner: agents fetch your past formatting transforms as few-shot pairs | `shelf examples --for <id> [--intent "..."]` returning up to 3 before/after derived pairs |
+| **Handful (E5)** | Hand over a 4-artefact bug report (log, screenshot, diff, command) across Mac and Linux in one call | Immutable ordered manifest of `ItemId`s + roles resolved by one `get` |
+| **Thread-in-Text (E5)** | Opt-in Xanadu transclusion without app cooperation | `shelf trace <id>` mints a visible `[sh:7KQ2]` handle (never invisible Unicode) that auto-links `derived_from` on re-copy |
 
 ## Joining the suite
 
@@ -270,7 +293,14 @@ Judged one at a time. Each stream stops alone.
 
 ## What's Next
 
-F0 is done and installed on both machines (25 December 2026), with the climb baselines and the picture check. Next: the five trials and the design round.
+F0 is done and installed on both machines (25 December 2026), with the climb baselines, picture check, and hill-climb performance work merged on `main` (`43b15ed`). The 28-agent handover and UX review is integrated here and detailed phase-by-phase in [handover-primitive-plan.md](handover-primitive-plan.md).
+
+Next order of work (durable core first, speculative experiments gated behind proof/usage):
+1. **P0 empirical trials + design round:** 10-app double-`⌘C` + sleep/wake capture reliability test, `same-again` 5-tool MCP vs 9-tool MCP vs CLI+skill eval, and the remaining frontier trials.
+2. **Core P1 (F1/F2 foundation):** containment (MCP export path lock, per-client approval, 24h default agent window), existing OS format fidelity & canonical UTI/MIME table, honest provenance (`observed | harness_claimed | self_declared | peer_asserted`), append-only occurrences, content-fingerprint staleness, `ActorScope`, and 148 px 2-row card footer + object shadow.
+3. **Core P2 (F1/F4 push seam):** transaction-sequenced `shelf.sock` push subscriptions, `shelf trigger`, `shelf wait`, `shelf undo-copy`, and aggregated agent visibility.
+4. **Core P3 (F4 surface):** 5-tool MCP consolidation, warm filtered `SocketQuery` RPC, PTY-safe CLI, and updated `docs/agent-skill.md`.
+5. **Gated Experiments (E1–E5):** double-copy, polymorphic `context+json`, `@peg` + remote handoff offers, `shelf_ask`, and Friday 1-day proofs only as each earns its gate.
 
 Known gaps from F0:
 
