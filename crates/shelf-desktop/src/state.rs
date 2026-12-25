@@ -1119,8 +1119,12 @@ impl ShelfState {
             }
             WorkerEvent::Cards { cards, gone } => {
                 let shared: Vec<Rc<CardItem>> = cards.into_iter().map(Rc::new).collect();
-                for card in &shared {
-                    self.card_cache.insert(Rc::clone(card));
+                {
+                    let mut render_cache = self.card_render_cache.borrow_mut();
+                    for card in &shared {
+                        render_cache.remove_id(card.id);
+                        self.card_cache.insert(Rc::clone(card));
+                    }
                 }
                 for id in &gone {
                     self.invalidate_item_caches(*id);
@@ -1898,12 +1902,21 @@ impl ShelfState {
     #[must_use]
     pub(crate) fn desired_preview_pane_height(&self, item: &CardItem, scale: f32) -> f32 {
         let max_pane = (PREVIEW_HEIGHT - SHELF_HEIGHT).max(PREVIEW_MIN_HEIGHT);
+        let shown_text = self
+            .preview_full_text
+            .as_deref()
+            .unwrap_or(item.excerpt.as_str());
+        let has_hidden = matches!(
+            &item.details,
+            shelf_protocol::ItemDetails::Text(_) | shelf_protocol::ItemDetails::Code(_)
+        ) && crate::model::has_hidden_or_control_chars(shown_text);
         let extra_passport = usize::from(item.page.is_some())
             + usize::from(self.preview_trail.is_some())
             + usize::from(self.preview_staleness.is_some())
             + usize::from(item.context.is_some())
             + usize::from(item.reply_to_short.is_some())
-            + usize::from(item.offers_summary().is_some() || self.on_clipboard_id == Some(item.id));
+            + usize::from(item.offers_summary().is_some() || self.on_clipboard_id == Some(item.id))
+            + usize::from(has_hidden);
         let passport_pad = (extra_passport as f32) * (PREVIEW_LINE_HEIGHT * scale);
         match &item.details {
             shelf_protocol::ItemDetails::Image(_) => max_pane,

@@ -243,6 +243,7 @@ struct QuerySignature {
     source_mask: u8,
     after_recency: Option<i64>,
     before_recency: Option<i64>,
+    recent_or_saved_recency: Option<i64>,
     pos_needles: Vec<String>,
     neg_needles: Vec<String>,
     policy_key: Option<PolicyKey>,
@@ -290,6 +291,9 @@ impl QuerySignature {
             (Some(p), Some(s)) if s <= p => {}
             (Some(_), _) => return false,
         }
+        if prev.recent_or_saved_recency != self.recent_or_saved_recency {
+            return false;
+        }
         match (&prev.app_folded, &self.app_folded) {
             (None, _) => {}
             (Some(p), Some(s)) if s.contains(p.as_str()) => {}
@@ -332,6 +336,7 @@ impl QuerySignature {
             && self.source_mask == 0
             && self.after_recency.is_none()
             && self.before_recency.is_none()
+            && self.recent_or_saved_recency.is_none()
             && self.pos_needles.is_empty()
             && self.neg_needles.is_empty()
             && self.policy_key.is_none()
@@ -955,11 +960,9 @@ impl MemIndex {
         if item.is_local_only {
             flags |= FLAG_LOCAL_ONLY;
         }
-        if item
-            .source_app
-            .as_ref()
-            .is_some_and(|a| a.bundle_id.starts_with("agent."))
-        {
+        if item.source_app.as_ref().is_some_and(|a| {
+            a.bundle_id.len() >= 6 && a.bundle_id[..6].eq_ignore_ascii_case("agent.")
+        }) {
             flags |= FLAG_AGENT;
         }
         if site_opt.is_some() {
@@ -1123,6 +1126,7 @@ impl MemIndex {
         let want_lang = query.lang.map(encode_lang);
         let after_recency = query.after_ms.map(to_i64);
         let before_recency = query.before_ms.map(to_i64);
+        let recent_or_saved_recency = query.recent_or_saved_after_ms.map(to_i64);
         let source_mask = {
             let mut mask = 0u8;
             if query.sources.web {
@@ -1171,6 +1175,7 @@ impl MemIndex {
             source_mask,
             after_recency,
             before_recency,
+            recent_or_saved_recency,
             pos_needles,
             neg_needles,
             policy_key,
@@ -1483,6 +1488,12 @@ impl MemIndex {
             }
 
             let flags = self.flags[i];
+            if let Some(cutoff) = recent_or_saved_recency
+                && (flags & FLAG_SAVED) == 0
+                && rec < cutoff
+            {
+                continue;
+            }
             if policy.is_some() && (flags & FLAG_LOCAL_ONLY) != 0 {
                 continue;
             }
@@ -2138,7 +2149,7 @@ impl ShelfStore {
         let mut stmt = self.conn.prepare(
             "SELECT i.seq, i.id, i.recency, i.updated_at_ms, i.kind, i.lang, i.is_saved,
                     i.is_local_only, i.source_bundle_id, a.name, i.site, i.origin_device,
-                    i.title, i.search_text, i.received, i.representations_json
+                    i.title, i.search_text, i.received, i.representations_json, i.actor_kind
              FROM items i
              LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
              WHERE i.deleted_at_ms IS NULL AND i.recency IS NOT NULL
@@ -2162,6 +2173,7 @@ impl ShelfStore {
             let search_text = borrowed_text(r, 13)?;
             let received: bool = r.get::<_, i64>(14)? != 0;
             let reps_json = borrowed_text(r, 15)?;
+            let actor_kind = borrowed_opt_text(r, 16)?;
 
             let id = crate::db::item_id_or_digest(&id_str);
             let kind = ContentKind::from_str(&kind_str).map_or(NONE_U8, encode_kind);
@@ -2199,9 +2211,10 @@ impl ShelfStore {
             if is_local_only {
                 flags |= FLAG_LOCAL_ONLY;
             }
-            if bundle_id
-                .as_deref()
-                .is_some_and(|b| b.starts_with("agent."))
+            if actor_kind.as_deref() == Some("agent")
+                || bundle_id
+                    .as_deref()
+                    .is_some_and(|b| b.len() >= 6 && b[..6].eq_ignore_ascii_case("agent."))
             {
                 flags |= FLAG_AGENT;
             }

@@ -4,7 +4,6 @@
 use std::borrow::Cow;
 
 use rusqlite::{OptionalExtension, params};
-use shelf_core::Page;
 use shelf_core::{
     CaptureDecision, ClassificationInput, Clock, PrivacyPolicy, classify, hash_bytes,
 };
@@ -314,17 +313,7 @@ pub fn ingest_clipboard_items_with_provenance(
     });
 
     let source_url = copied_from(pasteboard_items);
-    let mut search_text = cls.search_text;
-    // Index the site host (never path/query tokens) on text clips so host searches find them.
-    if cls.kind == ContentKind::Text
-        && let Some(page) = source_url.as_deref().and_then(Page::parse)
-    {
-        let site = page.site();
-        if !search_text.contains(site) {
-            search_text.push(' ');
-            search_text.push_str(site);
-        }
-    }
+    let search_text = cls.search_text;
 
     let now_ms = clock.now_unix_ms();
     let content_hash = if representations.len() == 1 || matches!(&cls.details, ItemDetails::File(_))

@@ -3,8 +3,10 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use shelf_core::{ClassificationInput, FakeClock, Page, classify, hash_bytes};
-use shelf_protocol::formats::sort_canonical_reps;
+use shelf_core::{ClassificationInput, FakeClock, classify, hash_bytes};
+use shelf_protocol::formats::{
+    PASTEBOARD_SOURCE_UTI, is_internal_format, sort_canonical_reps, uti_to_mime,
+};
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, ItemDetails, ItemId, RepresentationMeta,
     SourceAppMeta,
@@ -112,7 +114,7 @@ fn row(
         hashes.extend_from_slice(&blob_hash.0);
         representations.push(RepresentationMeta {
             uti: f.uti.clone(),
-            mime: mime(&f.uti).to_owned(),
+            mime: uti_to_mime(&f.uti).to_owned(),
             blob_hash,
             byte_size: f.bytes.len() as u64,
             item_index: 0,
@@ -122,15 +124,6 @@ fn row(
         sort_canonical_reps(&mut representations, |r| r.uti.as_str());
     }
     let source_url = words(SOURCE_URL_UTI);
-    if found.kind == ContentKind::Text
-        && let Some(page) = source_url.as_deref().and_then(Page::parse)
-    {
-        let site = page.site();
-        if !found.search_text.contains(site) {
-            found.search_text.push(' ');
-            found.search_text.push_str(site);
-        }
-    }
     if let (ItemDetails::Image(meta), Some(png)) = (&mut found.details, picture) {
         let webp = webp(png)?;
         let thumb: ContentHash = hash_bytes(&webp);
@@ -143,7 +136,18 @@ fn row(
         found.title = Some(label.clone());
         found.preview_text = label;
     }
-    let content_hash = hash_bytes(&hashes);
+    let content_hash =
+        if representations.len() == 1 || matches!(&found.details, ItemDetails::File(_)) {
+            hash_bytes(&hashes)
+        } else {
+            let mut sorted_hashes = Vec::with_capacity(representations.len() * 32);
+            for rep in &representations {
+                if rep.uti != PASTEBOARD_SOURCE_UTI && !is_internal_format(&rep.uti) {
+                    sorted_hashes.extend_from_slice(&rep.blob_hash.0);
+                }
+            }
+            hash_bytes(&sorted_hashes)
+        };
     let mut rand = [0; 10];
     let id_seed = hash_bytes(&[&content_hash.0[..], &clip.copied_ms.to_be_bytes()].concat());
     rand.copy_from_slice(&id_seed.0[..10]);
@@ -180,16 +184,6 @@ fn webp(png: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut out = std::io::Cursor::new(Vec::new());
     image::load_from_memory(png)?.write_to(&mut out, image::ImageFormat::WebP)?;
     Ok(out.into_inner())
-}
-
-fn mime(uti: &str) -> &'static str {
-    match uti {
-        "public.utf8-plain-text" => "text/plain",
-        "public.html" => "text/html",
-        "public.png" => "image/png",
-        "public.file-url" => "text/uri-list",
-        _ => "text/x-uri",
-    }
 }
 
 /// Writes a file and lets the system get it to the disk when it likes.

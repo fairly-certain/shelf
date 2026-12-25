@@ -33,7 +33,7 @@ const PICTURES: &[(&str, &str)] = &[
     ("image/png", "public.png"),
     ("image/jpeg", "public.jpeg"),
     ("image/jpg", "public.jpeg"),
-    ("image/webp", "org.webmproject.webp"),
+    ("image/webp", "public.webp"),
     ("image/gif", "com.compuserve.gif"),
     ("image/tiff", "public.tiff"),
     ("image/bmp", "com.microsoft.bmp"),

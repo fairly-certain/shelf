@@ -347,6 +347,17 @@ impl CardItem {
     /// Plain-text attestation line for the preview ("say it once", zero trust shields/colours).
     pub(crate) fn attestation_text(&self, away: Option<&str>) -> Option<String> {
         if let Some(label) = self.attestation_label.as_deref().filter(|l| !l.is_empty()) {
+            if away.is_some() && label.starts_with("reported by ") {
+                return Some("peer-reported".to_owned());
+            }
+            if let Some(rest) = label.strip_prefix("reported by ") {
+                let clean = sanitize_label(rest);
+                return Some(if clean.is_empty() {
+                    "peer-reported".to_owned()
+                } else {
+                    format!("reported by {}", isolate_ltr(&clean))
+                });
+            }
             return Some(sanitize_label(label));
         }
         if self.is_remote {
@@ -976,8 +987,10 @@ pub(crate) fn footer_row2_text(input: FooterRow2Input<'_>) -> Option<String> {
         {
             return Some(format_parts(&[(remote, true), (r_only, true)]));
         }
-        // 4. Remote + micro_fact when no repo/reply fits (still never drops remote!)
-        if let Some(fact) = fact
+        // 4. Remote + micro_fact ONLY when neither repo nor reply was present (strict drop order:
+        // micro_fact drops before repo, never re-added after repo fails to fit).
+        if rb.is_none()
+            && let Some(fact) = fact
             && fits(&[(remote, true), (fact, false)])
         {
             return Some(format_parts(&[(remote, true), (fact, false)]));
@@ -1008,7 +1021,9 @@ pub(crate) fn footer_row2_text(input: FooterRow2Input<'_>) -> Option<String> {
     {
         return Some(format_parts(&[(r_only, true)]));
     }
-    if let Some(fact) = fact {
+    if rb.is_none()
+        && let Some(fact) = fact
+    {
         if fits(&[(fact, false)]) {
             return Some(fact.to_owned());
         }

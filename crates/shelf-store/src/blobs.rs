@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageBuffer, ImageFormat as ImgCrateFormat, ImageReader, Limits, Pixel};
+use rusqlite::Connection;
 use shelf_core::hash_bytes;
 use shelf_protocol::ContentHash;
 
 use crate::StoreError;
+use crate::erase::is_referenced;
 use crate::schema::{ROLE_BLOB, ROLE_THUMB};
 
 #[path = "image_header.rs"]
@@ -116,10 +118,46 @@ impl BlobStore {
         fs::read_dir(&self.unfinished_dir).is_ok_and(|mut files| files.next().is_some())
     }
 
-    /// Removes what killed processes left. Call it with the write lock held.
-    pub(crate) fn clear_unfinished(&self) -> io::Result<()> {
+    /// Removes what killed processes left, including any file moved into `blobs/` or `thumbs/`
+    /// whose transaction never committed (tracked by `.ref` markers). Call it with the write lock
+    /// held.
+    pub(crate) fn clear_unfinished(&self, conn: &Connection) -> Result<(), StoreError> {
         for file in fs::read_dir(&self.unfinished_dir)? {
-            fs::remove_file(file?.path())?;
+            let path = file?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("ref")
+                && let Ok(text) = fs::read_to_string(&path)
+            {
+                for line in text.lines() {
+                    let Some((kind, hex)) = line.split_once(' ') else {
+                        continue;
+                    };
+                    let role = match kind {
+                        "blob" => ROLE_BLOB,
+                        "thumb" => ROLE_THUMB,
+                        _ => continue,
+                    };
+                    let Ok(hash) = hex.parse::<ContentHash>() else {
+                        continue;
+                    };
+                    if !is_referenced(conn, hash, role)? {
+                        let target = if role == ROLE_BLOB {
+                            self.blob_path(hash)
+                        } else {
+                            self.thumb_path(hash)
+                        };
+                        match fs::remove_file(target) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+                }
+            }
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
         }
         Ok(())
     }

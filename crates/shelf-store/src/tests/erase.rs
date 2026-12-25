@@ -544,35 +544,112 @@ fn doomed_capture() {
 fn a_capture_killed_half_way_leaves_nothing_an_erase_misses() {
     let clock = FakeClock::new(1_766_586_000_000);
     for restarted in [false, true] {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = open(dir.path(), "mac");
-        let mut doomed = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "tests::erase::doomed_capture"])
-            .env(DOOMED_DIR, dir.path())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let half_written = || {
-            let mut files = files_under(dir.path()).into_iter();
-            files.any(|path| fs::metadata(path).is_ok_and(|meta| meta.len() > 1_000_000))
-        };
-        while !half_written() {
-            assert!(doomed.try_wait().unwrap().is_none(), "it finished first");
-        }
-        doomed.kill().unwrap();
-        doomed.wait().unwrap();
-        assert_eq!(files_containing(dir.path(), &[CANARY.into()]).len(), 1);
+        // On a busy machine the OS can occasionally preempt this test thread long enough for the
+        // child to finish `COMMIT` before `SIGKILL` arrives; retry until we truly killed it mid-way.
+        let mut killed_midway = false;
+        for _attempt in 0..5 {
+            let dir = tempfile::tempdir().unwrap();
+            let mut store = open(dir.path(), "mac");
+            let unfinished = dir.path().join("unfinished");
+            let mut doomed = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "tests::erase::doomed_capture"])
+                .env(DOOMED_DIR, dir.path())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let half_written = || {
+                fs::read_dir(&unfinished)
+                    .into_iter()
+                    .flatten()
+                    .any(|entry| {
+                        entry
+                            .ok()
+                            .and_then(|e| e.metadata().ok())
+                            .is_some_and(|meta| meta.len() > 64 * 1024)
+                    })
+            };
+            let mut finished_first = false;
+            while !half_written() {
+                if doomed.try_wait().unwrap().is_some() {
+                    finished_first = true;
+                    break;
+                }
+            }
+            if finished_first {
+                continue;
+            }
+            doomed.kill().unwrap();
+            doomed.wait().unwrap();
+            let committed_rows: i64 = store
+                .conn
+                .query_row("SELECT count(*) FROM items", [], |r| r.get(0))
+                .unwrap();
+            if committed_rows > 0 {
+                continue;
+            }
+            killed_midway = true;
+            assert_eq!(files_containing(dir.path(), &[CANARY.into()]).len(), 1);
 
-        if restarted {
-            // It was never a clip, so nobody can ask for it to be erased.
-            drop(open(dir.path(), "mac"));
-        } else {
-            let formats = [vec![rep("public.data", too_big_to_write_at_once())]];
-            let item = capture(&mut store, &formats, None, &clock);
-            erase(&mut store, item.id, &clock);
+            if restarted {
+                // It was never a clip, so nobody can ask for it to be erased.
+                drop(open(dir.path(), "mac"));
+            } else {
+                let formats = [vec![rep("public.data", too_big_to_write_at_once())]];
+                let item = capture(&mut store, &formats, None, &clock);
+                erase(&mut store, item.id, &clock);
+            }
+            assert_clean(dir.path(), &[CANARY.into()]);
+            break;
         }
-        assert_clean(dir.path(), &[CANARY.into()]);
+        assert!(
+            killed_midway,
+            "child committed before kill on every attempt (restarted={restarted})"
+        );
     }
+}
+
+#[test]
+fn a_capture_killed_between_rename_and_commit_is_reaped_on_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_586_000_000);
+    let store = open(dir.path(), "mac");
+
+    // 1. Orphaned blob in `blobs/` with a `.ref` marker in `unfinished/` and no committed row.
+    let payload = [CANARY.as_bytes(), &vec![b'x'; 8 * 1024]].concat();
+    let staged = store.blobs().stage_blob(&payload).unwrap();
+    assert!(!staged.is_inline());
+    let orphan_path = store.blobs().blob_path(staged.hash());
+    fs::create_dir_all(orphan_path.parent().unwrap()).unwrap();
+    write(&orphan_path, staged.stored_bytes());
+    let marker = dir.path().join("unfinished").join(".landing.99999.0.ref");
+    write(
+        &marker,
+        format!("blob {}\n", staged.hash().to_hex()).as_bytes(),
+    );
+    drop(store);
+
+    let mut reopened = open(dir.path(), "mac");
+    assert_clean(dir.path(), &[CANARY.into()]);
+    assert!(!marker.exists());
+
+    // 2. A committed clip whose `.ref` marker remained after `COMMIT` must stay intact on reopen.
+    let committed_payload = [b"keep-me-".as_slice(), &vec![b'y'; 8 * 1024]].concat();
+    let item = capture(
+        &mut reopened,
+        &[vec![rep("public.data", committed_payload.clone())]],
+        None,
+        &clock,
+    );
+    let kept_hash = item.representations[0].blob_hash;
+    write(&marker, format!("blob {}\n", kept_hash.to_hex()).as_bytes());
+    drop(reopened);
+
+    let verified = open(dir.path(), "mac");
+    assert!(!marker.exists());
+    assert_eq!(
+        verified.content(item.id, kept_hash).unwrap().unwrap(),
+        committed_payload
+    );
 }
 
 /// The trigger stands in for another process whose erase commits while this one is emptying the

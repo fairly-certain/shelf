@@ -185,6 +185,8 @@ fn execute(
     if !is_mcp {
         tidy(&mut store, &data_dir, &SystemClock);
     }
+    let explicit_agent =
+        agent.is_some() || std::env::var("SHELF_AGENT").is_ok_and(|v| !v.trim().is_empty());
     let mut ops = ShelfOps {
         store: &mut store,
         clipboard: clipboard.as_ref(),
@@ -193,6 +195,7 @@ fn execute(
         data_dir,
         device_id,
         agent_name: agent.unwrap_or_else(|| if is_mcp { DEFAULT_AGENT } else { "cli" }.to_owned()),
+        explicit_agent,
     };
     if is_mcp {
         return serve_stdio(&mut ops, std::io::stdin().lock(), std::io::stdout().lock())

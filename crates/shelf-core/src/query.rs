@@ -88,6 +88,9 @@ pub struct ParsedQuery {
     /// Only clips last used before this Unix time in milliseconds (`before:monday` leaves Monday
     /// out; relative durations subtract from `now_ms`).
     pub before_ms: Option<u64>,
+    /// Agent default window: include clips at or after this Unix time in milliseconds OR any saved
+    /// clip (`is_saved = 1`), regardless of age.
+    pub recent_or_saved_after_ms: Option<u64>,
     /// Positive free-text terms and quoted phrases.
     pub terms: Vec<QueryTerm>,
     /// Negated terms (`-draft`).

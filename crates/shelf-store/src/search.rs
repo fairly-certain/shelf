@@ -398,6 +398,12 @@ fn page_query(
     if let Some(ms) = query.before_ms {
         filter.add(&format!(" AND {order} < ?"), SqlValue::Integer(to_i64(ms)));
     }
+    if let Some(ms) = query.recent_or_saved_after_ms {
+        filter.add(
+            &format!(" AND ({order} >= ? OR i.is_saved = 1)"),
+            SqlValue::Integer(to_i64(ms)),
+        );
+    }
     if let Some(words) = query.excluded_fts5_match() {
         filter.add(
             " AND i.recency NOT IN (SELECT rowid FROM items_fts WHERE items_fts MATCH ?)",
@@ -424,14 +430,15 @@ fn page_query(
         filter.sql.push_str(" AND i.is_saved = 1");
     }
     if query.human_only {
-        filter
-            .sql
-            .push_str(" AND (i.source_bundle_id IS NULL OR i.source_bundle_id NOT LIKE 'agent.%')");
+        filter.sql.push_str(
+            " AND (i.actor_kind IS NULL OR i.actor_kind != 'agent') \
+              AND (i.source_bundle_id IS NULL OR i.source_bundle_id NOT LIKE 'agent.%')",
+        );
     }
     if query.agent_only {
         filter
             .sql
-            .push_str(" AND i.source_bundle_id LIKE 'agent.%'");
+            .push_str(" AND (i.actor_kind = 'agent' OR i.source_bundle_id LIKE 'agent.%')");
     }
     if query.has_page {
         filter.sql.push_str(" AND i.site IS NOT NULL");
@@ -447,7 +454,7 @@ fn page_query(
             clauses.push("i.site IS NOT NULL");
         }
         if query.sources.agent {
-            clauses.push("i.source_bundle_id LIKE 'agent.%'");
+            clauses.push("(i.actor_kind = 'agent' OR i.source_bundle_id LIKE 'agent.%')");
         }
         if query.sources.other_device {
             clauses.push("i.received != 0");

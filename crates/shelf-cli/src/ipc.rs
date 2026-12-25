@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use shelf_protocol::{ContentKind, ItemId};
+use shelf_protocol::{ActorMeta, ClipProvenance, ContentKind, ItemId};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinSet;
@@ -152,6 +152,10 @@ pub enum SocketQuery {
         save: bool,
         copy: bool,
         agent: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<Box<ActorMeta>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<Box<ClipProvenance>>,
     },
     Copy {
         target: String,
@@ -960,7 +964,7 @@ mod tests {
                     |_| {},
                     |query| {
                         match query {
-                    SocketQuery::Put { reps, title, save, copy, agent } => SocketReply::Ok {
+                    SocketQuery::Put { reps, title, save, copy, agent, .. } => SocketReply::Ok {
                         payload_json: serde_json::json!({
                             "count": reps.len(),
                             "bytes": reps.into_iter().next().unwrap().into_raw().unwrap().1.len(),
@@ -1001,6 +1005,8 @@ mod tests {
                 save: true,
                 copy: false,
                 agent: Some("tester".to_owned()),
+                actor: None,
+                provenance: None,
             },
             MUTATE_WAIT,
         );
@@ -1094,6 +1100,8 @@ mod tests {
                     save: false,
                     copy: false,
                     agent: None,
+                    actor: None,
+                    provenance: None,
                 },
                 Duration::from_millis(80),
             ),

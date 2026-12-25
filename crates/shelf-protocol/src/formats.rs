@@ -34,22 +34,29 @@ pub const PASTEBOARD_SOURCE_UTI: &str = "org.nspasteboard.source";
 pub const PASTEBOARD_SOURCE_MIME: &str = "application/x-nspasteboard-source";
 
 /// Canonical format table. When multiple rows share a MIME type, the first row is the canonical
-/// UTI stored by Shelf. Order is HTML/RTF -> UTF-8 plain -> structured text -> images -> files/URLs
-/// -> containers -> metadata -> internal marker last.
+/// UTI stored by Shelf. Order is files -> HTML/RTF -> UTF-8 plain -> structured text -> images ->
+/// URLs -> containers -> metadata -> internal marker last.
 pub const CANONICAL_FORMATS: &[CanonicalFormat] = &[
+    CanonicalFormat {
+        uti: "public.file-url",
+        mime: "text/uri-list",
+        extension: "txt",
+        is_textual: true,
+        rank: 0,
+    },
     CanonicalFormat {
         uti: "public.html",
         mime: "text/html",
         extension: "html",
         is_textual: true,
-        rank: 0,
+        rank: 1,
     },
     CanonicalFormat {
         uti: "public.rtf",
         mime: "text/rtf",
         extension: "rtf",
         is_textual: true,
-        rank: 1,
+        rank: 2,
     },
     CanonicalFormat {
         uti: "public.utf8-plain-text",
@@ -176,13 +183,6 @@ pub const CANONICAL_FORMATS: &[CanonicalFormat] = &[
         extension: "avif",
         is_textual: false,
         rank: 49,
-    },
-    CanonicalFormat {
-        uti: "public.file-url",
-        mime: "text/uri-list",
-        extension: "txt",
-        is_textual: true,
-        rank: 5,
     },
     CanonicalFormat {
         uti: "public.url",
@@ -371,7 +371,7 @@ pub fn canonical_rep_rank(uti_or_mime: &str) -> u8 {
     }
 }
 
-/// Stably sorts `reps` into canonical order (`HTML/RTF -> plain -> images -> other -> metadata -> internal`).
+/// Stably sorts `reps` into canonical order (`files -> HTML/RTF -> plain -> images -> other -> metadata -> internal`).
 pub fn sort_canonical_reps<T>(reps: &mut [T], uti_of: impl Fn(&T) -> &str) {
     reps.sort_by(|a, b| {
         let ua = uti_of(a);

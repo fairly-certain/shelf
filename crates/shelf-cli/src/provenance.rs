@@ -112,10 +112,17 @@ fn non_empty(s: &str) -> Option<String> {
 
 /// Collects sync-safe Git provenance (`repo`, `branch`, `commit_short`, `dirty`, `thread_id`,
 /// `file_name`, `source_ref`). Strictly confined to `shelf-cli` (never called on desktop capture).
+///
+/// Hashes `payload_bytes` directly in memory (never re-opens caller-supplied paths, preventing
+/// TOCTOU symlink/FIFO reads). Skips `git` subprocess probing when `allow_git_probe` is `false`
+/// (e.g. MCP callers passing arbitrary paths). Never stores absolute local paths in sync-safe
+/// `source_ref.target`.
 #[must_use]
 pub fn collect_provenance(
     target_path: Option<&Path>,
+    payload_bytes: Option<&[u8]>,
     in_reply_to: Option<shelf_protocol::ItemId>,
+    allow_git_probe: bool,
 ) -> Option<ClipProvenance> {
     let cwd = std::env::current_dir().ok();
     let probe_dir = target_path
@@ -132,7 +139,8 @@ pub fn collect_provenance(
         ..ClipProvenance::default()
     };
 
-    if let Some(dir) = probe_dir
+    if allow_git_probe
+        && let Some(dir) = probe_dir
         && let Some(root) = git_stdout(dir, &["rev-parse", "--show-toplevel"])
     {
         let root_path = Path::new(&root);
@@ -145,37 +153,42 @@ pub fn collect_provenance(
         prov.commit_short = git_stdout(dir, &["rev-parse", "--short=7", "HEAD"]);
         prov.dirty = git_stdout(dir, &["status", "--porcelain"]).map(|out| !out.is_empty());
 
-        if let Some(file) = target_path
-            && file.is_file()
-            && let Some(oid) = file_git_blob_oid(file)
+        if let (Some(file), Some(bytes)) = (target_path, payload_bytes)
+            && let Some(rel) = std::fs::canonicalize(file).ok().and_then(|abs| {
+                std::fs::canonicalize(root_path)
+                    .ok()
+                    .and_then(|r| abs.strip_prefix(r).ok().map(Path::to_path_buf))
+            })
+            && let Some(rel_str) = rel.to_str()
+            && !rel_str.is_empty()
         {
-            let target = std::fs::canonicalize(file)
-                .ok()
-                .and_then(|abs| {
-                    std::fs::canonicalize(root_path)
-                        .ok()
-                        .and_then(|r| abs.strip_prefix(r).ok().map(Path::to_path_buf))
-                        .or(Some(abs))
-                })
-                .unwrap_or_else(|| file.to_path_buf());
             prov.source_ref = Some(SourceRef {
                 kind: SourceRefKind::GitBlobOid,
-                target: target.to_string_lossy().into_owned(),
-                digest: oid,
+                target: rel_str.to_owned(),
+                digest: git_blob_oid_hex(bytes),
             });
         }
-    } else if let Some(file) = target_path
-        && file.is_file()
-        && let Some(digest) = file_sha256_hex(file)
-    {
-        prov.source_ref = Some(SourceRef {
-            kind: SourceRefKind::FileSha256,
-            target: file.to_string_lossy().into_owned(),
-            digest,
-        });
     }
 
     (!prov.is_empty()).then_some(prov)
+}
+
+/// Walks ancestors of `path` (without spawning subprocesses) to locate a Git repository root
+/// whose folder name matches `expected_repo` (when given).
+#[must_use]
+pub fn resolve_repo_root(path: &Path, expected_repo: Option<&str>) -> Option<PathBuf> {
+    let start = if path.is_dir() { path } else { path.parent()? };
+    for dir in start.ancestors() {
+        if dir.join(".git").exists() {
+            if let Some(want) = expected_repo
+                && dir.file_name().and_then(|n| n.to_str()) != Some(want)
+            {
+                return None;
+            }
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
 }
 
 #[expect(
@@ -184,6 +197,8 @@ pub fn collect_provenance(
 )]
 fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
     let out = Command::new("git")
+        .arg("--no-optional-locks")
+        .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(cwd)
         .args(args)
@@ -198,7 +213,9 @@ fn git_stdout(cwd: &Path, args: &[&str]) -> Option<String> {
 /// Computes a read-time [`StalenessVerdict`] for `source_ref`.
 ///
 /// Crucially, `GitBlobOid` hashes the file contents directly, so if `HEAD` moved without changing
-/// the file's bytes the verdict stays [`StalenessVerdict::Fresh`].
+/// the file's bytes the verdict stays [`StalenessVerdict::Fresh`]. Relative targets without a
+/// verified `base_dir` return [`StalenessVerdict::Unverifiable`] rather than resolving against an
+/// arbitrary caller `cwd`.
 #[must_use]
 pub fn verify_source_ref(source_ref: &SourceRef, base_dir: Option<&Path>) -> StalenessVerdict {
     if source_ref.kind == SourceRefKind::Url || source_ref.target.trim().is_empty() {
@@ -210,7 +227,7 @@ pub fn verify_source_ref(source_ref: &SourceRef, base_dir: Option<&Path>) -> Sta
     } else if let Some(base) = base_dir {
         base.join(raw)
     } else {
-        raw.to_path_buf()
+        return StalenessVerdict::Unverifiable;
     };
     match std::fs::metadata(&path) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return StalenessVerdict::Missing,
@@ -284,7 +301,10 @@ pub fn scan_secret_warnings(text: Option<&str>, source_url: Option<&str>) -> Vec
         check_url_warnings(url, &mut push);
     }
     if let Some(body) = text {
-        if body.contains("-----BEGIN ") && body.contains("PRIVATE KEY-----") {
+        if body
+            .lines()
+            .any(|line| line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----"))
+        {
             push("warning: looks like a private key block");
         }
         if has_aws_key(body) {
@@ -318,24 +338,37 @@ fn check_url_warnings(url: &str, push: &mut impl FnMut(&str)) {
     {
         push("warning: URL contains embedded credentials");
     }
-    if let Some((_, query)) = rest.split_once('?') {
-        let lower = query.to_ascii_lowercase();
-        if [
-            "token=",
-            "access_token=",
-            "api_key=",
-            "apikey=",
-            "secret=",
-            "password=",
-            "auth=",
-            "sig=",
-            "x-amz-signature=",
-        ]
-        .iter()
-        .any(|key| lower.contains(key))
-        {
-            push("warning: URL contains a sensitive query parameter");
-        }
+    const SENSITIVE_KEYS: &[&str] = &[
+        "token",
+        "access_token",
+        "api_key",
+        "apikey",
+        "secret",
+        "password",
+        "auth",
+        "sig",
+        "x-amz-signature",
+    ];
+    let has_sensitive_param = |segment: &str| {
+        segment.split('&').any(|pair| {
+            pair.split_once('=').is_some_and(|(k, v)| {
+                !v.is_empty()
+                    && SENSITIVE_KEYS
+                        .iter()
+                        .any(|s| k.trim().eq_ignore_ascii_case(s))
+            })
+        })
+    };
+    let (before_frag, frag) = match rest.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (rest, None),
+    };
+    let query_hit = before_frag
+        .split_once('?')
+        .is_some_and(|(_, q)| has_sensitive_param(q));
+    let frag_hit = frag.is_some_and(has_sensitive_param);
+    if query_hit || frag_hit {
+        push("warning: URL contains a sensitive query parameter");
     }
 }
 
@@ -349,8 +382,22 @@ fn has_aws_key(text: &str) -> bool {
 }
 
 fn has_sk_token(text: &str) -> bool {
+    const KNOWN_PREFIXES: &[&str] = &["sk-ant-", "sk-proj-", "sk-live-", "sk-test-", "sk-svcacct-"];
     text.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-        .any(|tok| tok.starts_with("sk-") && tok.len() >= 20)
+        .any(|tok| {
+            if KNOWN_PREFIXES.iter().any(|p| tok.starts_with(p)) && tok.len() >= 20 {
+                return true;
+            }
+            if let Some(tail) = tok.strip_prefix("sk-")
+                && tail.len() >= 24
+                && !tail.contains('-')
+            {
+                let has_digit = tail.bytes().any(|b| b.is_ascii_digit());
+                let has_alpha = tail.bytes().any(|b| b.is_ascii_alphabetic());
+                return has_digit && has_alpha;
+            }
+            false
+        })
 }
 
 fn to_hex(bytes: &[u8]) -> String {
@@ -717,6 +764,38 @@ mod tests {
                 .all(|w| !w.contains("hunter2") && !w.contains("s3cr3t"))
         );
         assert!(scan_secret_warnings(Some("ordinary text"), None).is_empty());
+        // Query boundary precision + fragment token detection + tightened sk-/PEM checks.
+        assert!(
+            scan_secret_warnings(
+                Some("https://example.com/?oauth=1&unauth=true&preauth=1"),
+                None
+            )
+            .is_empty()
+        );
+        assert!(
+            scan_secret_warnings(Some("https://example.com/cb#access_token=abc123"), None)
+                .iter()
+                .any(|w| w.contains("sensitive query"))
+        );
+        assert!(scan_secret_warnings(Some("sk-production-release-2026"), None).is_empty());
+        assert!(
+            scan_secret_warnings(
+                Some("-----BEGIN DOC-----\nlater line PRIVATE KEY-----"),
+                None
+            )
+            .is_empty()
+        );
+        assert_eq!(
+            verify_source_ref(
+                &SourceRef {
+                    kind: SourceRefKind::GitBlobOid,
+                    target: "src/main.rs".into(),
+                    digest: "00".repeat(20),
+                },
+                None
+            ),
+            StalenessVerdict::Unverifiable
+        );
     }
 
     #[test]

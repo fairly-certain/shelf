@@ -353,6 +353,7 @@ pub struct ShelfOps<'a> {
     pub data_dir: PathBuf,
     pub device_id: DeviceId,
     pub agent_name: String,
+    pub explicit_agent: bool,
 }
 
 impl std::fmt::Debug for ShelfOps<'_> {
@@ -586,14 +587,19 @@ impl ShelfOps<'_> {
             icon_png: None,
         };
         let pasteboard_items = [offer.representations];
+        let primary_bytes = pasteboard_items[0].first().map(|r| r.bytes.as_slice());
         let actor = crate::provenance::detect_actor(
             &self.agent_name,
-            offer.explicit_agent,
+            offer.explicit_agent || self.explicit_agent,
             offer.is_mcp,
             Some(source.bundle_id.clone()),
         );
-        let prov =
-            crate::provenance::collect_provenance(offer.source_path.as_deref(), offer.in_reply_to);
+        let prov = crate::provenance::collect_provenance(
+            offer.source_path.as_deref(),
+            primary_bytes,
+            offer.in_reply_to,
+            !offer.is_mcp,
+        );
         let ingest_options = IngestOptions {
             title_override: offer.title.clone(),
             mark_saved: offer.save,
@@ -844,11 +850,15 @@ impl ShelfOps<'_> {
         let base_dir = context
             .as_ref()
             .and_then(|c| c.document_path.as_deref())
-            .and_then(|p| Path::new(p).parent());
+            .and_then(|p| {
+                let path = Path::new(p);
+                let repo = provenance.as_ref().and_then(|pr| pr.repo.as_deref());
+                crate::provenance::resolve_repo_root(path, repo)
+            });
         let staleness_verdict = provenance
             .as_ref()
             .and_then(|p| p.source_ref.as_ref())
-            .map(|sref| crate::provenance::verify_source_ref(sref, base_dir));
+            .map(|sref| crate::provenance::verify_source_ref(sref, base_dir.as_deref()));
         let warnings = crate::provenance::scan_secret_warnings(
             Some(&item.preview_text),
             item.source_url.as_deref(),
@@ -1275,6 +1285,7 @@ pub(crate) mod tests {
                 data_dir: self.dir.path().to_path_buf(),
                 device_id: DeviceId::new("mac-test"),
                 agent_name: agent.to_owned(),
+                explicit_agent: false,
             }
         }
 

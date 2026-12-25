@@ -81,6 +81,7 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             } else {
                 sized(raw_shown, look)
             };
+            let is_revealed = revealed.is_some();
             let mut body = if let Some(display) = revealed {
                 words(display, look.code(), p.text)
             } else {
@@ -90,7 +91,7 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
                 }
             }
             .wrap_anywhere()
-            .selectable(true);
+            .selectable(!is_revealed);
 
             // Apply syntax/search spans only on the raw text so character offsets match exactly.
             if !s.reveal_hidden_chars || !has_hidden_or_control_chars(raw_shown) {

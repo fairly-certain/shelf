@@ -313,9 +313,9 @@ impl ShelfStore {
         }
         schema::upgrade(&mut conn, &blobs)?;
         if blobs.has_unfinished()
-            && let Ok(_lock) = conn.transaction()
+            && let Ok(lock) = conn.transaction()
         {
-            drop(blobs.clear_unfinished());
+            drop(blobs.clear_unfinished(&lock));
         }
 
         Ok(Self {
@@ -737,6 +737,58 @@ impl ShelfStore {
             .and_then(|j| serde_json::from_str::<ClipProvenance>(j).ok())
             .filter(|p| !p.is_empty());
         Ok((actor, provenance))
+    }
+
+    /// Batched read of `(actor, provenance, received)` for a page of clips (avoids per-card N+1
+    /// queries in desktop card loading).
+    #[allow(clippy::type_complexity)]
+    pub fn get_item_provenances(
+        &self,
+        ids: &[ItemId],
+    ) -> Result<HashMap<ItemId, (Option<ActorMeta>, Option<ClipProvenance>, bool)>, StoreError>
+    {
+        let mut out = HashMap::new();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT id, actor_kind, actor_attestation, actor_name, source_bundle_id, provenance_json, received
+                 FROM items
+                 WHERE id IN ({marks})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_vec: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+                let id_str = lossy_text(r, 0)?;
+                let kind_s: Option<String> = r.get(1)?;
+                let att_s: Option<String> = r.get(2)?;
+                let name: Option<String> = r.get(3)?;
+                let bundle_id: Option<String> = r.get(4)?;
+                let prov_json: Option<String> = r.get(5)?;
+                let received: bool = r.get::<_, i64>(6)? != 0;
+                Ok((id_str, kind_s, att_s, name, bundle_id, prov_json, received))
+            })?;
+            for row in rows {
+                let (id_str, kind_s, att_s, name, bundle_id, prov_json, received) = row?;
+                if let Ok(id) = ItemId::from_str(&id_str) {
+                    let actor = match (kind_s, att_s) {
+                        (Some(k), Some(a)) => Some(ActorMeta {
+                            kind: ActorKind::from_str(&k).unwrap_or(ActorKind::Human),
+                            attestation: ActorAttestation::from_str(&a)
+                                .unwrap_or(ActorAttestation::Observed),
+                            name,
+                            bundle_id,
+                        }),
+                        _ => None,
+                    };
+                    let provenance = prov_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str::<ClipProvenance>(j).ok())
+                        .filter(|p| !p.is_empty());
+                    out.insert(id, (actor, provenance, received));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Reads versioned `primary_digest` and `rep_set_hash` stored for `id`.
