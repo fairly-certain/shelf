@@ -6,7 +6,7 @@ use super::{word_button, words};
 use crate::state::ShelfState;
 use crate::theme::{
     APART, BAR_HEIGHT, EDGE, Look, NEAR, RING, SETTING_HEIGHT, SETTINGS_WIDTH, SNUG, SWITCH_HEIGHT,
-    SWITCH_WIDTH,
+    SWITCH_WIDTH, pill,
 };
 
 pub(super) fn bar(look: &Look) -> El {
@@ -162,13 +162,13 @@ fn setting(
     let mut track = row()
         .size(wide, high)
         .px(RING)
-        .radius(high * 0.5)
+        .radius(pill(high))
         .center_y()
         .fill(if on { p.switch_on } else { p.switch_off });
     if on {
         track = track.justify_end();
     }
-    let track = track.child(el().size(knob, knob).radius(knob * 0.5).fill(p.knob));
+    let track = track.child(el().size(knob, knob).radius(pill(knob)).fill(p.knob));
     let mut value = row().shrink().gap(APART).center_y().a11y_hidden();
     if let Some(also) = also {
         value = value.child(words(also, look.body(), p.tertiary).shrink().truncate());

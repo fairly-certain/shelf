@@ -9,6 +9,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// How many files are open at once while many are written. Linux often allows a process 1024.
 const OPEN_AT_ONCE: usize = 128;
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// Times this process has waited for the drive here. For the work budgets in `shelf-climb`.
+pub fn flushes() -> u64 {
+    FLUSHES.load(Ordering::Relaxed)
+}
+
+fn flush(file: impl std::os::fd::AsFd) -> io::Result<()> {
+    FLUSHES.fetch_add(1, Ordering::Relaxed);
+    Ok(rustix::fs::fsync(file)?)
+}
 
 /// Atomically writes `bytes` to `target` through a sibling temp file, a flush and a rename.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -49,17 +60,18 @@ pub(crate) fn write_all_atomic(
                 open.push(file);
             }
             for file in &open {
-                rustix::fs::fsync(file)?;
+                flush(file)?;
             }
         }
         for ((target, _), tmp) in files.iter().zip(&temps) {
             fs::rename(tmp, target)?;
         }
         for dir in dirs {
-            rustix::fs::fsync(File::open(dir)?)?;
+            flush(File::open(dir)?)?;
         }
         #[cfg(target_vendor = "apple")]
         if let Some((target, _)) = files.last() {
+            FLUSHES.fetch_add(1, Ordering::Relaxed);
             rustix::fs::fcntl_fullfsync(File::open(target)?)?;
         }
         Ok(())

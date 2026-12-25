@@ -253,6 +253,23 @@ async fn a_pairing_moves_nothing_until_a_person_approves_it_on_both_machines() {
 }
 
 #[tokio::test]
+async fn the_first_bytes_are_reported_as_soon_as_they_arrive() {
+    let (mac, linux) = paired().await;
+    let path = mac.dir.path().join("video.bin");
+    write_file(&path, &noise(8 * MIB, 5));
+    let id = mac.copy_file(&path);
+    mac.sync().await;
+    let (watch, seen, _) = watcher(1.0);
+    assert_eq!(linux.node.fetch_item(id, &watch).await, FetchState::Done);
+    let first = seen.lock().unwrap().iter().find_map(|state| match state {
+        FetchState::Fetching { received_bytes, .. } if *received_bytes > 0 => Some(*received_bytes),
+        _ => None,
+    });
+    let chunk = u64::try_from(FETCH_CHUNK_BYTES).unwrap();
+    assert!(first.is_some_and(|bytes| bytes <= chunk), "{first:?}");
+}
+
+#[tokio::test]
 async fn a_40_mib_picture_waits_to_be_asked_for_then_arrives_byte_identical() {
     let (mac, linux) = paired().await;
     let (width, height) = (3840, 3641);

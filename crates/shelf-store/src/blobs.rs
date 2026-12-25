@@ -6,7 +6,7 @@ use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
 
 use image::imageops::FilterType;
-use image::{ImageFormat as ImgCrateFormat, ImageReader, Limits};
+use image::{DynamicImage, ImageBuffer, ImageFormat as ImgCrateFormat, ImageReader, Limits, Pixel};
 use shelf_core::hash_bytes;
 use shelf_protocol::ContentHash;
 
@@ -264,7 +264,7 @@ impl BlobStore {
             image::load_from_memory(raw_image).map_err(|e| StoreError::Image(e.to_string()))?;
         let (width, height) = (decoded.width(), decoded.height());
         let resized = if width > edge || height > edge {
-            decoded.resize(edge, edge, FilterType::Triangle)
+            shrink(&decoded, edge)
         } else {
             decoded
         };
@@ -289,11 +289,73 @@ fn is_older_than(file: &fs::DirEntry, secs: u64) -> bool {
     modified.is_ok_and(|at| at.elapsed().is_ok_and(|age| age.as_secs() > secs))
 }
 
+/// Fits a picture into `edge` by `edge`. Averages whole blocks of pixels down to at least twice that,
+/// then lets the smooth filter finish, which on its own reads every pixel several times over.
+fn shrink(picture: &DynamicImage, edge: u32) -> DynamicImage {
+    let longest = picture.width().max(picture.height());
+    let fit = |side: u32| {
+        let scaled = f64::from(side) * f64::from(edge) / f64::from(longest);
+        (scaled.round() as u32).max(1)
+    };
+    let (width, height) = (fit(picture.width()), fit(picture.height()));
+    let block = longest / (2 * edge);
+    let averaged = match picture {
+        _ if block < 2 => None,
+        DynamicImage::ImageRgb8(p) => average_blocks::<_, 3>(p, block).map(DynamicImage::from),
+        DynamicImage::ImageRgba8(p) => average_blocks::<_, 4>(p, block).map(DynamicImage::from),
+        _ => None,
+    };
+    averaged
+        .as_ref()
+        .unwrap_or(picture)
+        .resize_exact(width, height, FilterType::Triangle)
+}
+
+/// Replaces each `block` by `block` square with its average. `N` is the bytes in a pixel.
+fn average_blocks<P: Pixel<Subpixel = u8>, const N: usize>(
+    picture: &ImageBuffer<P, Vec<u8>>,
+    block: u32,
+) -> Option<ImageBuffer<P, Vec<u8>>> {
+    let (width, height) = (
+        picture.width().div_ceil(block),
+        picture.height().div_ceil(block),
+    );
+    let block = block as usize;
+    let row_bytes = picture.width() as usize * N;
+    let mut out = Vec::with_capacity(width as usize * height as usize * N);
+    let mut sums = vec![[0u32; N]; width as usize];
+    for rows in picture.as_raw().chunks(row_bytes * block) {
+        sums.fill([0; N]);
+        for row in rows.chunks_exact(row_bytes) {
+            for (sum, pixels) in sums.iter_mut().zip(row.chunks(block * N)) {
+                for pixel in pixels.as_chunks::<N>().0 {
+                    for (total, byte) in sum.iter_mut().zip(pixel) {
+                        *total += u32::from(*byte);
+                    }
+                }
+            }
+        }
+        let deep = rows.len() / row_bytes;
+        for (sum, across) in sums.iter().zip(row_widths(picture.width() as usize, block)) {
+            let count = (deep * across) as u32;
+            out.extend(sum.iter().map(|total| ((total + count / 2) / count) as u8));
+        }
+    }
+    ImageBuffer::from_raw(width, height, out)
+}
+
+/// How many pixels each block spans across a row. The last may be narrower.
+fn row_widths(width: usize, block: usize) -> impl Iterator<Item = usize> {
+    (0..width)
+        .step_by(block)
+        .map(move |at| block.min(width - at))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::durable::write_atomic;
-    use image::{ImageBuffer, Rgba};
+    use image::Rgba;
 
     fn put(staged: &StagedFile) -> ContentHash {
         write_atomic(&staged.path, &staged.bytes).unwrap();
@@ -347,5 +409,33 @@ mod tests {
         assert!(decoded.height() <= MAX_THUMB_EDGE_PX);
         assert_eq!(decoded.width(), 480);
         assert_eq!(decoded.height(), 300);
+    }
+
+    /// The quick way must look like the slow way. An uneven last block moves the far edge by a third
+    /// of a thumbnail pixel at most, which here is worth up to 9 levels of 255.
+    #[test]
+    fn a_thumbnail_looks_like_the_whole_picture_shrunk_smoothly() {
+        for (width, height, alpha) in [(3_456, 2_234, 255), (1_000, 2_999, 255), (2_880, 30, 128)] {
+            let picture = ImageBuffer::from_fn(width, height, |x, y| {
+                let wave = |n: u32| (127.0 + 120.0 * (f64::from(n) / 40.0).sin()) as u8;
+                Rgba([wave(x), wave(y), wave(x + y), alpha])
+            });
+            let picture = DynamicImage::from(picture);
+            let slow = picture.resize(MAX_THUMB_EDGE_PX, MAX_THUMB_EDGE_PX, FilterType::Triangle);
+            for picture in [picture.clone(), DynamicImage::from(picture.to_rgb8())] {
+                let quick = shrink(&picture, MAX_THUMB_EDGE_PX);
+                assert_eq!(
+                    (quick.width(), quick.height()),
+                    (slow.width(), slow.height())
+                );
+                let (quick, slow) = (quick.to_rgb8(), slow.to_rgb8());
+                let furthest = quick
+                    .iter()
+                    .zip(slow.iter())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max();
+                assert!(furthest.unwrap() <= 10, "{width}x{height}: {furthest:?}");
+            }
+        }
     }
 }

@@ -29,7 +29,7 @@ pub use erase::{EraseReport, Unfinished};
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };
-pub use search::{SearchCursor, SearchPage, WallTime};
+pub use search::{SearchCursor, SearchPage, SearchWork, WallTime};
 pub use site_icons::{MAX_SITE_ICON_BYTES, SiteIcon, Wait, clean_icon, dots_of};
 pub use transfer::{
     ContentPart, ContentSource, Grant, MissingPart, Partial, PartialAccess, Received, Unavailable,

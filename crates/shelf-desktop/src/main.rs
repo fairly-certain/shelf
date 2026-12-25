@@ -23,6 +23,11 @@ mod sync_bridge;
 #[cfg(test)]
 mod tests;
 mod theme;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the call sites land with the F0 interface work")
+)]
+mod timings;
 #[cfg(debug_assertions)]
 mod turns;
 mod ui;

@@ -253,6 +253,11 @@ impl Palette {
     }
 }
 
+/// The radius that rounds a side `high` into a half circle.
+pub(crate) fn pill(high: f32) -> f32 {
+    high * 0.5
+}
+
 /// The colour a clip holds, without its transparency.
 #[must_use]
 pub(crate) fn swatch_fill(colour: &ColourMeta) -> Color {

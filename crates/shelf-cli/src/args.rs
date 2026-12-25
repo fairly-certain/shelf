@@ -364,7 +364,12 @@ pub const COMMANDS: &[Command] = &[
         words: Words::None,
         about: "Where the data is, how many clips, and what agents may do",
         tool: reads("Where the data is, how many clips, and what agents may do."),
-        params: &[],
+        params: &[param(
+            "timings",
+            Accepts::Switch,
+            Surface::Cli,
+            "how long opening, stepping and pasting took in the app",
+        )],
     },
     Command {
         name: "audit",

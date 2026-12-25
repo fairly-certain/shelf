@@ -13,6 +13,7 @@ reqwest.workspace = true
 rune.workspace = true
 rune-highlights.workspace = true
 rune-theme-opencode.workspace = true
+serde_json.workspace = true
 shelf-cli.workspace = true
 shelf-core.workspace = true
 shelf-platform.workspace = true

@@ -365,13 +365,19 @@ struct Progress {
     /// Sum of known sizes. Grows when a piece of unknown size announces itself.
     total: u64,
     reported: Option<Instant>,
+    /// Some bytes have been reported.
+    moving: bool,
 }
 
 impl Progress {
     fn report(&mut self, received: u64, piece_total: u64, announced: Option<u64>) {
-        if self
-            .reported
-            .is_some_and(|at| at.elapsed() < PROGRESS_INTERVAL)
+        // The first bytes say it is working, so they never wait their turn.
+        let first_bytes = !self.moving && self.done.saturating_add(received) > 0;
+        self.moving |= first_bytes;
+        if !first_bytes
+            && self
+                .reported
+                .is_some_and(|at| at.elapsed() < PROGRESS_INTERVAL)
         {
             return;
         }
@@ -454,6 +460,7 @@ pub(crate) async fn fetch_item(
             .iter()
             .fold(0, |sum, m| sum.saturating_add(m.byte_size.unwrap_or(0))),
         reported: None,
+        moving: false,
     };
     let mut lines: Vec<Line> = peers.into_iter().map(Line::new).collect();
     for part in &missing {
