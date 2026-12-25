@@ -434,7 +434,11 @@ mod tests {
         assert_eq!(state.actor, ActorScope::Any);
 
         // Me toggles on.
-        assert!(state.apply(FilterEvent::ToggleActor(ActorScope::Me)).changed);
+        assert!(
+            state
+                .apply(FilterEvent::ToggleActor(ActorScope::Me))
+                .changed
+        );
         assert_eq!(state.actor, ActorScope::Me);
         state.apply(FilterEvent::ToggleSource(SourceBit::OtherDevice));
 
@@ -446,7 +450,11 @@ mod tests {
         assert_eq!(state.summary_labels(), vec!["Me", "Other device"]);
 
         // Switching to Agent replaces Me cleanly.
-        assert!(state.apply(FilterEvent::ToggleActor(ActorScope::Agent)).changed);
+        assert!(
+            state
+                .apply(FilterEvent::ToggleActor(ActorScope::Agent))
+                .changed
+        );
         assert_eq!(state.actor, ActorScope::Agent);
         let parsed = state.compile(&loc);
         assert!(!parsed.human_only);
@@ -455,7 +463,11 @@ mod tests {
         assert_eq!(state.summary_labels(), vec!["Agents", "Other device"]);
 
         // Clicking active Agent toggles back to Any.
-        assert!(state.apply(FilterEvent::ToggleActor(ActorScope::Agent)).changed);
+        assert!(
+            state
+                .apply(FilterEvent::ToggleActor(ActorScope::Agent))
+                .changed
+        );
         assert_eq!(state.actor, ActorScope::Any);
         let parsed = state.compile(&loc);
         assert!(!parsed.human_only);

@@ -278,16 +278,14 @@ fn context_passport(item: &CardItem, s: &ShelfState, look: &Look) -> Option<El> 
         .filter(|r| !r.is_empty())
     {
         parts.push(
-            row()
-                .key("preview-reply-link")
-                .child(
-                    words(
-                        format!("↳ {}", isolate_ltr(&reply)),
-                        look.detail(),
-                        p.secondary,
-                    )
-                    .max_w_full(),
-                ),
+            row().key("preview-reply-link").child(
+                words(
+                    format!("↳ {}", isolate_ltr(&reply)),
+                    look.detail(),
+                    p.secondary,
+                )
+                .max_w_full(),
+            ),
         );
     }
     if let Some(ctx) = &item.context {

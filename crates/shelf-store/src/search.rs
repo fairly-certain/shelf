@@ -424,9 +424,9 @@ fn page_query(
         filter.sql.push_str(" AND i.is_saved = 1");
     }
     if query.human_only {
-        filter.sql.push_str(
-            " AND (i.source_bundle_id IS NULL OR i.source_bundle_id NOT LIKE 'agent.%')",
-        );
+        filter
+            .sql
+            .push_str(" AND (i.source_bundle_id IS NULL OR i.source_bundle_id NOT LIKE 'agent.%')");
     }
     if query.agent_only {
         filter

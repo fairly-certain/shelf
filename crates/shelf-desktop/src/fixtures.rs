@@ -599,7 +599,11 @@ fn scene_pages(previewed: Option<usize>) -> ShelfState {
     for at in 0..state.list.len() {
         let id = state.list.slots()[at].id;
         let is_remote = at == 4;
-        let machine = if is_remote { "MacBook" } else { "this computer" };
+        let machine = if is_remote {
+            "MacBook"
+        } else {
+            "this computer"
+        };
         let machine = Some(machine.to_owned());
         state.list.edit_card(id, |card| {
             card.is_remote = is_remote;
