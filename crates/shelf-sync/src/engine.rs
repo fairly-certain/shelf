@@ -734,7 +734,7 @@ pub(crate) fn collect_outgoing_batch(
                 match budget.checked_sub(size.saturating_add(40)) {
                     Some(left) => {
                         if let Some((bytes, false)) =
-                            store.blobs().get_blob_prefix(rep.blob_hash, size)?
+                            store.content_prefix(op.item_id, rep.blob_hash, size)?
                         {
                             budget = left;
                             blobs.push(InlineBlob {

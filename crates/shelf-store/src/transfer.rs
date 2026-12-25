@@ -83,16 +83,44 @@ pub enum Grant {
 }
 
 impl ShelfStore {
+    /// Whether clip `id` has the content `hash` on this device. Another clip may have the same
+    /// content here. That one may be private, and its content goes when it does.
+    fn has_content(&self, id: ItemId, hash: ContentHash) -> Result<bool, StoreError> {
+        item_seq(&self.conn, &id.to_string())?
+            .map_or(Ok(false), |seq| has_ref(&self.conn, seq, hash, ROLE_BLOB))
+    }
+
+    /// The content `hash` of clip `id`, or `None` if that clip does not have it on this device. This
+    /// and [`Self::content_prefix`] are the only ways to read content outside this crate, so nobody
+    /// reads one clip through another.
+    pub fn content(&self, id: ItemId, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.has_content(id, hash)? {
+            self.blobs().get_blob(hash)
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// The first `max_bytes` of [`Self::content`], and whether there is more.
+    pub fn content_prefix(
+        &self,
+        id: ItemId,
+        hash: ContentHash,
+        max_bytes: usize,
+    ) -> Result<Option<(Vec<u8>, bool)>, StoreError> {
+        if self.has_content(id, hash)? {
+            self.blobs().get_blob_prefix(hash, max_bytes)
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Lists what a fetch of `item` would still have to transfer.
     #[must_use]
     pub fn missing_parts(&self, item: &ClipItem) -> Vec<MissingPart> {
         let mut missing: Vec<MissingPart> = Vec::new();
-        let seq = item_seq(&self.conn, &item.id.to_string()).ok().flatten();
-        // Another clip may have the same content here. It goes when that clip does.
-        let is_here = |hash| {
-            seq.is_some_and(|seq| has_ref(&self.conn, seq, hash, ROLE_BLOB).unwrap_or(false))
-                && self.blobs().has_blob(hash)
-        };
+        let is_here =
+            |hash| self.has_content(item.id, hash).unwrap_or(false) && self.blobs().has_blob(hash);
         for rep in address::content(&item.representations) {
             let part = ContentPart::Blob(rep.blob_hash);
             if !is_here(rep.blob_hash) && missing.iter().all(|m| m.part != part) {
@@ -225,14 +253,8 @@ impl ShelfStore {
                 Unavailable::Elsewhere
             }
         };
-        let seq = item_seq(&self.conn, &id.to_string())?;
         Ok(match part {
-            // Another clip having these bytes says nothing about what may be given for this one.
-            ContentPart::Blob(hash)
-                if !seq.map_or(Ok(false), |s| has_ref(&self.conn, s, hash, ROLE_BLOB))? =>
-            {
-                Err(lost())
-            }
+            ContentPart::Blob(hash) if !self.has_content(id, hash)? => Err(lost()),
             ContentPart::Blob(hash) => item
                 .representations
                 .iter()

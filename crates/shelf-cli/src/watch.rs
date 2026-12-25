@@ -105,6 +105,8 @@ fn look(
         Err(TrySendError::Disconnected(_)) => Err(stopped()),
     };
     let mut last_change_count = clipboard.change_count().ok();
+    // The copy that was last said to be unreadable, which is said once.
+    let mut reported = None;
     let mut last_tidy_ms = None;
     let mut idle_ticks: u64 = 0;
     let mut stats = WatchStats::default();
@@ -126,13 +128,20 @@ fn look(
             idle_ticks = 0;
             // Only a copy that was handed on counts as seen. Any other is still on the clipboard,
             // so the next look tries again.
-            if let Ok(snap) = clipboard.read_snapshot() {
-                if snap.is_internal {
-                    stats.skipped_internal += 1;
-                } else if !snap.items.is_empty() && !ask(Job::Store(snap))? {
-                    continue;
+            match clipboard.read_snapshot() {
+                Ok(snap) => {
+                    if snap.is_internal {
+                        stats.skipped_internal += 1;
+                    } else if !snap.items.is_empty() && !ask(Job::Store(snap))? {
+                        continue;
+                    }
+                    last_change_count = Some(current);
                 }
-                last_change_count = Some(current);
+                Err(why) if reported != Some(current) => {
+                    reported = Some(current);
+                    report(&format!("a copy could not be read: {why}"));
+                }
+                Err(_) => {}
             }
         } else {
             idle_ticks += 1;

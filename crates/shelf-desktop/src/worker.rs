@@ -4,9 +4,9 @@
 //! blocks on SQLite queries, compression, syntax highlighting or thumbnail reads. Never calls
 //! AppKit. Strictly joins on `Drop`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use rune::Waker;
 use rune_highlights::Highlighter;
+use shelf_cli::content::{NotReady, for_clipboard, plain_text_of};
 use shelf_cli::files::sweep_exports;
 use shelf_cli::ipc::{IpcListener, IpcThread, ShelfNotifyEvent};
 use shelf_core::{AgentPolicy, Clock, Page, ParsedQuery};
@@ -22,7 +23,6 @@ use shelf_platform::{
 };
 use shelf_protocol::{
     ClipItem, ContentHash, ContentKind, DeviceId, FetchState, ItemDetails, ItemId, ItemPresence,
-    RepresentationMeta,
 };
 use shelf_store::{
     DedupeMode, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SearchCursor,
@@ -33,9 +33,7 @@ use shelf_store::{
 use shelf_sync::{PairingRequest, pending_pairings};
 
 use crate::away::Away;
-use crate::model::{
-    CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code, plain_text_of,
-};
+use crate::model::{CardItem, CodeSpans, FilterTab, Row, card_width, highlight_code};
 use crate::notice::UNDO_WINDOW_MS;
 use crate::site_icons::{Answer, Ask, Net, SiteIcons};
 use crate::sync_bridge::SyncBridge;
@@ -925,7 +923,7 @@ impl Worker {
         let words = plain_text_of(&item.representations)
             .filter(|_| is_words)
             .and_then(|rep| {
-                let bytes = self.store.blobs().get_blob(rep.blob_hash).ok().flatten()?;
+                let bytes = self.store.content(id, rep.blob_hash).ok().flatten()?;
                 Some(shelf_store::ingest::decode_text(&rep.uti, &bytes))
             });
         Some(page.link(words.as_deref()))
@@ -1034,66 +1032,11 @@ impl Worker {
         if item.deleted_at_ms.is_some() {
             return Content::Gone;
         }
-        let mut by_item: BTreeMap<u32, Vec<&RepresentationMeta>> = BTreeMap::new();
-        for rep in &item.representations {
-            by_item.entry(rep.item_index).or_default().push(rep);
+        match for_clipboard(&self.store, &item, plain_only) {
+            Ok(items) => Content::Ready(items),
+            Err(NotReady::NoPlainText) => Content::NoPlainText,
+            Err(NotReady::NotHere | NotReady::Store(_)) => Content::NotHere,
         }
-        if plain_only {
-            let texts: Vec<&RepresentationMeta> = by_item
-                .values()
-                .filter_map(|reps| plain_text_of(reps.iter().copied()))
-                .collect();
-            if texts.is_empty() {
-                return Content::NoPlainText;
-            }
-            let mut lines = Vec::with_capacity(texts.len());
-            for rep in texts {
-                let Ok(Some(bytes)) = self.store.blobs().get_blob(rep.blob_hash) else {
-                    return Content::NotHere;
-                };
-                lines.push(shelf_store::ingest::decode_text(&rep.uti, &bytes));
-            }
-            return Content::Ready(vec![vec![ClipboardRepresentation {
-                uti: "public.utf8-plain-text".to_owned(),
-                bytes: lines.join("\n").into_bytes(),
-            }]]);
-        }
-        if self.store.item_presence(&item) != ItemPresence::Here {
-            return Content::NotHere;
-        }
-        let here = self.store.local_file_paths(&item);
-        if let ItemDetails::File(meta) = &item.details
-            && !here.is_empty()
-            && !here
-                .iter()
-                .eq(meta.entries.iter().map(|e| Path::new(&e.path)))
-        {
-            // Copied on another device and fetched. Its own paths mean nothing on this one.
-            return Content::Ready(here.iter().map(|path| fetched_file(path)).collect());
-        }
-        let mut items = Vec::with_capacity(by_item.len());
-        for reps in by_item.values() {
-            let mut out = Vec::with_capacity(reps.len());
-            for rep in reps {
-                if rep.uti == shelf_platform::SHELF_INTERNAL_UTI {
-                    continue;
-                }
-                let Ok(Some(bytes)) = self.store.blobs().get_blob(rep.blob_hash) else {
-                    return Content::NotHere;
-                };
-                out.push(ClipboardRepresentation {
-                    uti: rep.uti.clone(),
-                    bytes,
-                });
-            }
-            if !out.is_empty() {
-                items.push(out);
-            }
-        }
-        if items.is_empty() {
-            return Content::NotHere;
-        }
-        Content::Ready(items)
     }
 
     fn load_preview(&mut self, id: ItemId) {
@@ -1110,7 +1053,7 @@ impl Worker {
                         "image/png" | "image/jpeg" | "image/webp" | "image/gif"
                     ) && r.byte_size <= MAX_PREVIEW_IMAGE_BYTES
                 })
-                .and_then(|r| self.store.blobs().get_blob(r.blob_hash).ok().flatten());
+                .and_then(|r| self.store.content(id, r.blob_hash).ok().flatten());
             let thumb = || match item.details {
                 ItemDetails::Image(ref meta) => meta
                     .thumb_hash
@@ -1129,10 +1072,9 @@ impl Worker {
         let Some(rep) = plain_text_of(&item.representations) else {
             return;
         };
-        let Ok(Some((bytes, truncated))) = self
-            .store
-            .blobs()
-            .get_blob_prefix(rep.blob_hash, MAX_PREVIEW_TEXT_BYTES)
+        let Ok(Some((bytes, truncated))) =
+            self.store
+                .content_prefix(id, rep.blob_hash, MAX_PREVIEW_TEXT_BYTES)
         else {
             return;
         };
@@ -1221,29 +1163,6 @@ fn is_overtaken(cmd: &WorkerCommand, waiting: &VecDeque<WorkerCommand>) -> bool 
     waiting
         .iter()
         .any(|w| matches!(w, WorkerCommand::Query { generation: g, .. } if g > generation))
-}
-
-/// One pasteboard item for a file that was fetched from another device.
-fn fetched_file(path: &Path) -> Vec<ClipboardRepresentation> {
-    let mut url = "file://".to_owned();
-    for byte in path.as_os_str().as_encoded_bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-_.~".contains(byte) {
-            url.push(char::from(*byte));
-        } else {
-            url.push_str(&format!("%{byte:02X}"));
-        }
-    }
-    let name = path.file_name().unwrap_or_default().to_string_lossy();
-    vec![
-        ClipboardRepresentation {
-            uti: "public.file-url".to_owned(),
-            bytes: url.into_bytes(),
-        },
-        ClipboardRepresentation {
-            uti: "public.utf8-plain-text".to_owned(),
-            bytes: name.into_owned().into_bytes(),
-        },
-    ]
 }
 
 fn counts(store: &ShelfStore) -> Option<(u64, u64)> {

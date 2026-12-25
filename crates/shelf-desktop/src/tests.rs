@@ -360,15 +360,15 @@ fn paste_keys_go_at_once_when_the_app_is_in_front_and_shelf_has_left() {
 fn paste_keys_are_not_sent_to_the_wrong_app() {
     let (other, _) = abc();
     let mut rig = other.open_shelf();
-    // No frame yet, so the answer cannot have arrived.
-    rig.key(Key::Enter, Mods::default());
-    // Another app takes the front as the panel closes.
+    // Another app takes the front as the panel closes. Said before the key is pressed, because the
+    // worker can answer within the same frame.
     rig.desk.set_frontmost_app(Some(ActiveAppInfo {
         bundle_id: "com.example.other".to_owned(),
         name: "Other".to_owned(),
         pid: EDITOR + 1,
         icon_png: None,
     }));
+    rig.press(Key::Enter);
     rig.until("the clip is on the clipboard", |r| {
         r.clipboard_text() == "charlie"
     });
@@ -761,7 +761,7 @@ fn a_file_fetched_from_another_device_is_pasted_from_where_it_landed() {
         .representations
         .iter()
         .map(|rep| {
-            let bytes = other.store.blobs().get_blob(rep.blob_hash);
+            let bytes = other.store.content(item.id, rep.blob_hash);
             far.store
                 .blobs()
                 .stage_blob(&bytes.unwrap().unwrap())
@@ -1693,10 +1693,7 @@ fn copying_what_another_machine_sent_does_not_reach_where_it_says_it_is_from() {
     item.source_url = Some("https://wiki.private.example/".to_owned());
     let mut here = Elsewhere::new();
     here.net = sites.net.clone();
-    let words = far
-        .store
-        .blobs()
-        .get_blob(item.representations[0].blob_hash);
+    let words = far.store.content(id, item.representations[0].blob_hash);
     let words = here.store.blobs().stage_blob(&words.unwrap().unwrap());
     let op = shelf_protocol::SyncOp {
         op_id: ItemId::from_unix_ms(1, [9; 10]),
@@ -1831,4 +1828,13 @@ fn what_cannot_be_opened_offers_no_way_to() {
     rig.settle();
     assert!(rig.rt.state.is_open() && !shows(&rig, "Open page"));
     assert_eq!(rig.rt.take_url_requests(), [""; 0]);
+}
+
+#[test]
+fn a_second_app_does_not_start_on_the_same_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = crate::only_app(dir.path()).unwrap();
+    assert!(crate::only_app(dir.path()).is_err());
+    drop(first);
+    assert!(crate::only_app(dir.path()).unwrap().is_some());
 }

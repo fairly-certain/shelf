@@ -92,6 +92,26 @@ fn app(spec: AppSpec<ShelfState>) -> App<ShelfState> {
         .on_quit(|s: &mut ShelfState, _tx| s.shut_down())
 }
 
+/// Holds `data_dir` for this app until the file is dropped or the process dies. Fails only while
+/// another app holds it: not being able to tell is no reason to keep no copies at all.
+#[cfg(any(target_os = "macos", test))]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(files): an empty file that is only ever locked"
+)]
+fn only_app(data_dir: &std::path::Path) -> Result<Option<std::fs::File>, AlreadyRunning> {
+    drop(std::fs::create_dir_all(data_dir));
+    let file = std::fs::File::create(data_dir.join("app.lock")).ok();
+    match file.as_ref().map(std::fs::File::try_lock) {
+        Some(Err(std::fs::TryLockError::WouldBlock)) => Err(AlreadyRunning),
+        _ => Ok(file),
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug)]
+struct AlreadyRunning;
+
 fn main() {
     shelf_platform::run_helper_if_requested();
     #[cfg(target_os = "linux")]
@@ -108,6 +128,13 @@ fn main() {
     if !rune::single_instance(APP_ID) {
         return;
     }
+
+    // Launch Services only knows of one copy of the app at a time, and there may be two on the disk.
+    #[cfg(target_os = "macos")]
+    let Ok(_held) = only_app(&default_data_dir()) else {
+        eprintln!("shelf-desktop: Shelf is already running");
+        return;
+    };
 
     let start_hidden = std::env::args().any(|a| a == "--hidden");
     let width =

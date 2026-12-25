@@ -4,10 +4,10 @@ use std::rc::Rc;
 
 use rune::Span;
 use rune_highlights::{Highlighter, Lang};
+use shelf_cli::content::{is_plain_text, plain_text_of};
 use shelf_core::Page;
 use shelf_protocol::{
     ClipItem, CodeLanguage, ContentHash, ContentKind, FileMeta, ItemDetails, ItemId,
-    RepresentationMeta,
 };
 
 use crate::away::Away;
@@ -375,31 +375,6 @@ pub(crate) fn card_width(item: &ClipItem) -> CardWidth {
         // A picture keeps its shape, and the shelf does not get taller.
         grows: item.kind != ContentKind::Image,
     }
-}
-
-const PLAIN_TEXT: [&str; 5] = [
-    "public.utf8-plain-text",
-    "public.plain-text",
-    "public.text",
-    "public.utf16-plain-text",
-    "public.utf16-external-plain-text",
-];
-/// Addresses that read as text when there is nothing better.
-const ADDRESS: [&str; 2] = ["public.url", "public.file-url"];
-
-fn is_plain_text(uti: &str) -> bool {
-    PLAIN_TEXT.contains(&uti)
-}
-
-/// The representation that reads as text, preferring real text over an address.
-pub(crate) fn plain_text_of<'a>(
-    reps: impl IntoIterator<Item = &'a RepresentationMeta>,
-) -> Option<&'a RepresentationMeta> {
-    let rank = |uti: &str| PLAIN_TEXT.iter().chain(&ADDRESS).position(|u| *u == uti);
-    reps.into_iter()
-        .filter_map(|rep| Some((rank(&rep.uti)?, rep)))
-        .min_by_key(|(rank, _)| *rank)
-        .map(|(_, rep)| rep)
 }
 
 /// Whether `text` is short enough to be set larger.

@@ -91,8 +91,8 @@ migrate:
 install-cli:
 	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-cli
 	mkdir -p "$(HOME)/.local/bin"
-	cp target/release/shelf "$(HOME)/.local/bin/shelf"
-	chmod 755 "$(HOME)/.local/bin/shelf"
+	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/shelf" "$(HOME)/.local/bin/.shelf.new"
+	mv -f "$(HOME)/.local/bin/.shelf.new" "$(HOME)/.local/bin/shelf"
 
 install:
 ifeq ($(UNAME_S),Linux)

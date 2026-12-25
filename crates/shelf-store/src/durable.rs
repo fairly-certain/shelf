@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+/// How many files are open at once while many are written. Linux often allows a process 1024.
+const OPEN_AT_ONCE: usize = 128;
 
 /// Atomically writes `bytes` to `target` through a sibling temp file, a flush and a rename.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -27,40 +29,43 @@ pub(crate) fn write_all_atomic(
     files: &[(&Path, &[u8])],
     temp_dir: Option<&Path>,
 ) -> io::Result<()> {
-    let mut temps: Vec<(PathBuf, File)> = Vec::with_capacity(files.len());
+    let mut temps: Vec<PathBuf> = Vec::with_capacity(files.len());
     let result = (|| -> io::Result<()> {
         let mut dirs: BTreeSet<&Path> = BTreeSet::new();
-        for (target, bytes) in files {
-            if let Some(parent) = named_parent(target) {
-                if !parent.exists() {
-                    fs::create_dir_all(parent)?;
-                    dirs.extend(named_parent(parent));
+        for group in files.chunks(OPEN_AT_ONCE) {
+            let mut open = Vec::with_capacity(group.len());
+            for (target, bytes) in group {
+                if let Some(parent) = named_parent(target) {
+                    if !parent.exists() {
+                        fs::create_dir_all(parent)?;
+                        dirs.extend(named_parent(parent));
+                    }
+                    dirs.insert(parent);
                 }
-                dirs.insert(parent);
+                let tmp = temp_path(target, temp_dir);
+                let mut file = File::create(&tmp)?;
+                temps.push(tmp);
+                file.write_all(bytes)?;
+                open.push(file);
             }
-            let tmp = temp_path(target, temp_dir);
-            let mut file = File::create(&tmp)?;
-            let written = file.write_all(bytes);
-            temps.push((tmp, file));
-            written?;
+            for file in &open {
+                rustix::fs::fsync(file)?;
+            }
         }
-        for (_, file) in &temps {
-            rustix::fs::fsync(file)?;
-        }
-        for ((target, _), (tmp, _)) in files.iter().zip(&temps) {
+        for ((target, _), tmp) in files.iter().zip(&temps) {
             fs::rename(tmp, target)?;
         }
         for dir in dirs {
             rustix::fs::fsync(File::open(dir)?)?;
         }
         #[cfg(target_vendor = "apple")]
-        if let Some((_, file)) = temps.last() {
-            rustix::fs::fcntl_fullfsync(file)?;
+        if let Some((target, _)) = files.last() {
+            rustix::fs::fcntl_fullfsync(File::open(target)?)?;
         }
         Ok(())
     })();
     if result.is_err() {
-        for (tmp, _) in &temps {
+        for tmp in &temps {
             drop(fs::remove_file(tmp));
         }
     }

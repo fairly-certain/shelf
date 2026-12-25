@@ -181,8 +181,9 @@ impl BlobStore {
         }
     }
 
-    /// Reads and Zstd-decompresses the blob identified by `hash`.
-    pub fn get_blob(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
+    /// Reads and Zstd-decompresses the blob identified by `hash`. Whose it is matters to everyone
+    /// but the store itself, so others go through [`crate::ShelfStore::content`].
+    pub(crate) fn get_blob(&self, hash: ContentHash) -> Result<Option<Vec<u8>>, StoreError> {
         if !self.has_blob(hash) {
             return Ok(None);
         }
@@ -197,7 +198,7 @@ impl BlobStore {
     ///
     /// Returns `Ok(Some((bytes, truncated)))` where `truncated` is `true` if more decompressed
     /// bytes existed past `max_bytes`.
-    pub fn get_blob_prefix(
+    pub(crate) fn get_blob_prefix(
         &self,
         hash: ContentHash,
         max_bytes: usize,
