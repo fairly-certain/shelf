@@ -136,7 +136,7 @@ fn origin(
 ) -> El {
     let p = look.p;
     let is_away = away.is_some();
-    let mut row1 = row().w_full().gap(NEAR).center_y();
+    let mut first_row = row().w_full().gap(NEAR).center_y();
     let right_label = {
         let keys = if cfg!(target_os = "macos") {
             "⌘"
@@ -149,7 +149,7 @@ fn origin(
         }
     };
     if let Some(away) = away {
-        row1 = row1.child(
+        first_row = first_row.child(
             words(away, look.detail(), p.text)
                 .grow(1.0)
                 .shrink()
@@ -180,18 +180,18 @@ fn origin(
             // Monochrome A glyph for Agent only — never a pill, fill, or colour.
             from = from.child(words("A", look.detail_strong(), p.secondary));
         }
-        row1 = row1.child(from);
+        first_row = first_row.child(from);
     }
     if item.is_saved {
-        row1 = row1.child(words("★", look.detail(), p.star));
+        first_row = first_row.child(words("★", look.detail(), p.star));
     }
-    row1 = row1.child(words(
+    first_row = first_row.child(words(
         right_label,
         look.detail(),
         if number.is_some() { p.text } else { p.tertiary },
     ));
 
-    let row2 = if is_away {
+    let second_row = if is_away {
         None
     } else {
         let inner_px = (card_width - INSET - INSET).max(0.0);
@@ -212,13 +212,9 @@ fn origin(
         .px(INSET)
         .pt(NEAR + SNUG)
         .pb(INSET - SNUG)
-        .child(row1);
-    if let Some(meta) = row2 {
-        footer = footer.child(
-            words(meta, look.detail(), p.tertiary)
-                .w_full()
-                .truncate(),
-        );
+        .child(first_row);
+    if let Some(meta) = second_row {
+        footer = footer.child(words(meta, look.detail(), p.tertiary).w_full().truncate());
     }
     footer
 }

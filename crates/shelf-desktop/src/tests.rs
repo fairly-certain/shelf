@@ -1209,12 +1209,12 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                     .collect();
                 assert!(issues.is_empty(), "{case}: {issues:?}");
                 if *name == "pages" && width > 3_000.0 {
-                    // Large text leaves a picture's card no room for its size beside its site.
+                    // With the conditional 2-row footer, the picture size stays readable even at 200% text.
                     let size = rt.elements().iter().any(|e| {
                         let text = e.text.as_deref();
                         text.is_some_and(|text| text.starts_with("2880"))
                     });
-                    assert_eq!(size, text_scale < 2.0, "{case}");
+                    assert!(size, "{case}");
                 }
                 let too_wide = rt.overflow_warnings();
                 assert!(too_wide.is_empty(), "{case}: {too_wide:?}");
@@ -2374,7 +2374,10 @@ fn scope_pills_union_spaced_apps_and_esc_unwind_interactively() {
     // Switching to Agents replaces Me cleanly -> Agents AND Other device = none here.
     rig.rt.click("scope-agents");
     rig.settle();
-    assert_eq!(rig.rt.state.filters.actor, crate::filters::ActorScope::Agent);
+    assert_eq!(
+        rig.rt.state.filters.actor,
+        crate::filters::ActorScope::Agent
+    );
     assert!(rig.order().is_empty(), "{:?}", rig.order());
 
     // Turning off Other device leaves all local agent clips.
@@ -3187,7 +3190,6 @@ fn phase2_latency_benchmarks() {
     report("paste_handoff", paste_samples);
 }
 
-
 #[test]
 fn preview_object_shadow_reveal_chars_and_reply_link_preserve_bytes() {
     let mut rig = Elsewhere::new().start();
@@ -3213,18 +3215,25 @@ fn preview_object_shadow_reveal_chars_and_reply_link_preserve_bytes() {
     });
     rig.rt.state.on_clipboard_id = Some(id);
     rig.press(Key::Text(" ".to_owned()));
-    rig.until("full text loaded", |r| r.rt.state.preview_full_text.is_some());
+    rig.until("full text loaded", |r| {
+        r.rt.state.preview_full_text.is_some()
+    });
     rig.settle();
 
     // Object shadow shows live clipboard status, offered formats, and explicit Copy as plain.
     assert!(rig.rt.find("preview-object-shadow").is_some());
     assert!(shows(&rig, "On clipboard"));
-    assert!(shows(&rig, "Offers "));
+    assert!(
+        rig.rt
+            .elements()
+            .iter()
+            .any(|el| el.text.as_deref().is_some_and(|t| t.starts_with("Offers ")))
+    );
     assert!(rig.rt.find("copy-plain").is_some());
 
     // Flat reply link slot renders cleanly.
     assert!(rig.rt.find("preview-reply-link").is_some());
-    assert!(shows(&rig, "↳ 7KQ2"));
+    assert!(shows(&rig, "↳ \u{2066}7KQ2\u{2069}"));
 
     // Hidden/control character caution shows and toggles read-only display without mutating bytes.
     assert!(rig.rt.find("preview-hidden-chars").is_some());
@@ -3232,7 +3241,11 @@ fn preview_object_shadow_reveal_chars_and_reply_link_preserve_bytes() {
     rig.rt.click("toggle-reveal-chars");
     rig.settle();
     assert!(rig.rt.state.reveal_hidden_chars);
-    assert!(shows(&rig, "⟨ESC⟩[201~⟨RLO⟩"));
+    assert!(rig.rt.elements().iter().any(|el| {
+        el.text
+            .as_deref()
+            .is_some_and(|t| t.contains("⟨ESC⟩[201~⟨RLO⟩"))
+    }));
     // Stored bytes remain untouched.
     let stored = rig.rt.state.preview_full_text.as_deref().unwrap();
     assert_eq!(stored, payload);

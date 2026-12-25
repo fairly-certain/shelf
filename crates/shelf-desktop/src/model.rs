@@ -257,9 +257,8 @@ impl CardItem {
         } else {
             None
         };
-        let is_agent = app.is_some_and(|a| {
-            a.bundle_id.starts_with("agent.") || a.name.starts_with("Agent · ")
-        });
+        let is_agent = app
+            .is_some_and(|a| a.bundle_id.starts_with("agent.") || a.name.starts_with("Agent · "));
         let source = app.map_or_else(
             || "Unknown app".to_owned(),
             |a| {
@@ -452,7 +451,11 @@ impl CardItem {
         } else {
             format!("{content}. {kind} from {source}, {when}")
         };
-        if let Some(machine) = self.remote_machine().map(sanitize_label).filter(|m| !m.is_empty()) {
+        if let Some(machine) = self
+            .remote_machine()
+            .map(sanitize_label)
+            .filter(|m| !m.is_empty())
+        {
             said.push_str(&format!(", from {machine}"));
         }
         let (repo, branch) = self.repo_branch();
@@ -462,7 +465,12 @@ impl CardItem {
                 None => said.push_str(&format!(", {repo}")),
             }
         }
-        if let Some(reply) = self.reply_to_short.as_deref().map(sanitize_label).filter(|r| !r.is_empty()) {
+        if let Some(reply) = self
+            .reply_to_short
+            .as_deref()
+            .map(sanitize_label)
+            .filter(|r| !r.is_empty())
+        {
             said.push_str(&format!(", reply to {reply}"));
         }
         if self.is_saved {
@@ -925,15 +933,21 @@ pub(crate) fn footer_row2_text(input: FooterRow2Input<'_>) -> Option<String> {
         (None, None, _) => None,
     };
 
-    let format_parts = |parts: &[&str]| -> String {
+    let format_parts = |parts: &[(&str, bool)]| -> String {
         parts
             .iter()
-            .map(|p| isolate_ltr(p))
+            .map(|(p, isolate)| {
+                if *isolate {
+                    isolate_ltr(p)
+                } else {
+                    (*p).to_owned()
+                }
+            })
             .collect::<Vec<_>>()
             .join(sep)
     };
-    let fits = |parts: &[&str]| -> bool {
-        let len = parts.iter().map(|p| grapheme_count(p)).sum::<usize>()
+    let fits = |parts: &[(&str, bool)]| -> bool {
+        let len = parts.iter().map(|(p, _)| grapheme_count(p)).sum::<usize>()
             + sep_len.saturating_mul(parts.len().saturating_sub(1));
         len <= input.max_chars
     };
@@ -945,28 +959,28 @@ pub(crate) fn footer_row2_text(input: FooterRow2Input<'_>) -> Option<String> {
 
         // 1. remote + repo@branch + micro_fact
         if let (Some(rb), Some(fact)) = (rb, fact)
-            && fits(&[remote, rb, fact])
+            && fits(&[(remote, true), (rb, true), (fact, false)])
         {
-            return Some(format_parts(&[remote, rb, fact]));
+            return Some(format_parts(&[(remote, true), (rb, true), (fact, false)]));
         }
         // 2. Drop micro_fact -> remote + repo@branch
         if let Some(rb) = rb
-            && fits(&[remote, rb])
+            && fits(&[(remote, true), (rb, true)])
         {
-            return Some(format_parts(&[remote, rb]));
+            return Some(format_parts(&[(remote, true), (rb, true)]));
         }
         // 3. Drop @branch -> remote + repo (or reply)
         if let Some(r_only) = r_only
             && r_only != rb.unwrap_or("")
-            && fits(&[remote, r_only])
+            && fits(&[(remote, true), (r_only, true)])
         {
-            return Some(format_parts(&[remote, r_only]));
+            return Some(format_parts(&[(remote, true), (r_only, true)]));
         }
         // 4. Remote + micro_fact when no repo/reply fits (still never drops remote!)
         if let Some(fact) = fact
-            && fits(&[remote, fact])
+            && fits(&[(remote, true), (fact, false)])
         {
-            return Some(format_parts(&[remote, fact]));
+            return Some(format_parts(&[(remote, true), (fact, false)]));
         }
         // 5. Remote machine alone (NEVER drops; only grapheme-truncated if wider than card).
         let clamped = truncate_graphemes(remote, input.max_chars.max(1));
@@ -979,27 +993,27 @@ pub(crate) fn footer_row2_text(input: FooterRow2Input<'_>) -> Option<String> {
     let fact = fact_raw.as_deref();
 
     if let (Some(rb), Some(fact)) = (rb, fact)
-        && fits(&[rb, fact])
+        && fits(&[(rb, true), (fact, false)])
     {
-        return Some(format_parts(&[rb, fact]));
+        return Some(format_parts(&[(rb, true), (fact, false)]));
     }
     if let Some(rb) = rb
-        && fits(&[rb])
+        && fits(&[(rb, true)])
     {
-        return Some(format_parts(&[rb]));
+        return Some(format_parts(&[(rb, true)]));
     }
     if let Some(r_only) = r_only
         && r_only != rb.unwrap_or("")
-        && fits(&[r_only])
+        && fits(&[(r_only, true)])
     {
-        return Some(format_parts(&[r_only]));
+        return Some(format_parts(&[(r_only, true)]));
     }
     if let Some(fact) = fact {
-        if fits(&[fact]) {
-            return Some(isolate_ltr(fact));
+        if fits(&[(fact, false)]) {
+            return Some(fact.to_owned());
         }
         let clamped = truncate_graphemes(fact, input.max_chars.max(1));
-        return (!clamped.is_empty()).then(|| isolate_ltr(&clamped));
+        return (!clamped.is_empty()).then_some(clamped);
     }
     None
 }
@@ -1149,7 +1163,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(full.contains("MacBook") && full.contains("shelf@main") && full.contains("Rust"), "{full}");
+        assert!(
+            full.contains("MacBook") && full.contains("shelf@main") && full.contains("Rust"),
+            "{full}"
+        );
 
         // Narrow to drop micro_fact first.
         let no_fact = footer_row2_text(FooterRow2Input {
@@ -1161,7 +1178,12 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(no_fact.contains("MacBook") && no_fact.contains("shelf@main") && !no_fact.contains("Rust"), "{no_fact}");
+        assert!(
+            no_fact.contains("MacBook")
+                && no_fact.contains("shelf@main")
+                && !no_fact.contains("Rust"),
+            "{no_fact}"
+        );
 
         // Narrower drops @branch, keeps repo and remote_machine.
         let no_branch = footer_row2_text(FooterRow2Input {
@@ -1173,7 +1195,12 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(no_branch.contains("MacBook") && no_branch.contains("shelf") && !no_branch.contains("@main"), "{no_branch}");
+        assert!(
+            no_branch.contains("MacBook")
+                && no_branch.contains("shelf")
+                && !no_branch.contains("@main"),
+            "{no_branch}"
+        );
 
         // Even narrower drops repo, remote_machine NEVER drops.
         let remote_only = footer_row2_text(FooterRow2Input {
@@ -1185,7 +1212,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(remote_only.contains("MacBook") && !remote_only.contains("shelf"), "{remote_only}");
+        assert!(
+            remote_only.contains("MacBook") && !remote_only.contains("shelf"),
+            "{remote_only}"
+        );
 
         // Remote machine is never hidden behind micro_fact.
         let remote_beats_fact = footer_row2_text(FooterRow2Input {
@@ -1195,7 +1225,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(remote_beats_fact.contains("Linux box") && !remote_beats_fact.contains("JWT"), "{remote_beats_fact}");
+        assert!(
+            remote_beats_fact.contains("Linux box") && !remote_beats_fact.contains("JWT"),
+            "{remote_beats_fact}"
+        );
 
         // Reply link replaces repo@branch cleanly.
         let reply = footer_row2_text(FooterRow2Input {
@@ -1207,7 +1240,10 @@ mod tests {
             ..Default::default()
         })
         .unwrap();
-        assert!(reply.contains("MacBook") && reply.contains("↳ 7KQ2") && !reply.contains("shelf"), "{reply}");
+        assert!(
+            reply.contains("MacBook") && reply.contains("↳ 7KQ2") && !reply.contains("shelf"),
+            "{reply}"
+        );
 
         // Empty when nothing present.
         assert_eq!(
