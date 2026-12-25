@@ -192,35 +192,13 @@ pub struct ShelfStore {
 
 impl ShelfStore {
     /// Opens or initialises `history.sqlite`, `blobs/`, and `thumbs/` under `config.root_dir`.
-    pub fn open(config: &StoreConfig, device_id: DeviceId) -> Result<Self, StoreError> {
-        Self::open_with(config, device_id, true)
-    }
-
-    /// Opens a store that never waits for the drive, so a crash of the machine can lose or damage it.
-    ///
-    /// For tests in other crates whose store is thrown away with the test. It is its own function, not
-    /// a field of [`StoreConfig`], so no setting can reach it, and `clippy.toml` forbids other
-    /// crates to call it.
-    #[doc(hidden)]
-    pub fn open_for_test_without_drive(
-        config: &StoreConfig,
-        device_id: DeviceId,
-    ) -> Result<Self, StoreError> {
-        Self::open_with(config, device_id, false)
-    }
-
     #[expect(
         clippy::disallowed_methods,
         reason = "home(sqlite): ShelfStore owns SQLite lifecycle and memory-cap pragmas"
     )]
-    fn open_with(
-        config: &StoreConfig,
-        device_id: DeviceId,
-        reach_drive: bool,
-    ) -> Result<Self, StoreError> {
+    pub fn open(config: &StoreConfig, device_id: DeviceId) -> Result<Self, StoreError> {
         std::fs::create_dir_all(&config.root_dir)?;
-        let mut blobs = BlobStore::open(&config.root_dir)?;
-        blobs.reach_drive = reach_drive;
+        let blobs = BlobStore::open(&config.root_dir)?;
         let db_path = config.root_dir.join("history.sqlite");
         let mut conn = Connection::open(&db_path)?;
         // Take the write lock when a transaction starts. One that starts as a reader cannot wait
@@ -228,9 +206,6 @@ impl ShelfStore {
         conn.set_transaction_behavior(TransactionBehavior::Immediate);
 
         apply_pragmas(&conn, config.sqlite_cache_kib, config.mmap_bytes)?;
-        if !reach_drive {
-            conn.pragma_update(None, "synchronous", "OFF")?;
-        }
         let found = schema::user_version(&conn)?;
         if found > SCHEMA_VERSION {
             return Err(StoreError::NewerSchema {

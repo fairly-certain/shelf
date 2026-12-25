@@ -23,7 +23,7 @@ fn flush(file: impl std::os::fd::AsFd) -> io::Result<()> {
 
 /// Atomically writes `bytes` to `target` through a sibling temp file, a flush and a rename.
 pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
-    write_all_atomic(&[(target, bytes)], None, true)
+    write_all_atomic(&[(target, bytes)], None)
 }
 
 /// Atomically writes several files and returns once all of them, and their directory entries, have
@@ -32,10 +32,6 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
 /// macOS separates handing bytes to the drive (`fsync`) from emptying the drive's own cache
 /// (`F_FULLFSYNC`, about 4 ms). The slow one covers everything handed over before it, so it runs
 /// once however many files there are.
-///
-/// Without `reach_drive` nothing waits for the drive. Every reader still finds whole files, but they
-/// can be lost or damaged if the machine stops. Only `ShelfStore::open_for_test_without_drive` asks
-/// for that.
 #[expect(
     clippy::disallowed_methods,
     reason = "home(files): durable atomic write implementation"
@@ -43,7 +39,6 @@ pub fn write_atomic(target: &Path, bytes: &[u8]) -> io::Result<()> {
 pub(crate) fn write_all_atomic(
     files: &[(&Path, &[u8])],
     temp_dir: Option<&Path>,
-    reach_drive: bool,
 ) -> io::Result<()> {
     let mut temps: Vec<PathBuf> = Vec::with_capacity(files.len());
     let result = (|| -> io::Result<()> {
@@ -64,17 +59,12 @@ pub(crate) fn write_all_atomic(
                 file.write_all(bytes)?;
                 open.push(file);
             }
-            if reach_drive {
-                for file in &open {
-                    flush(file)?;
-                }
+            for file in &open {
+                flush(file)?;
             }
         }
         for ((target, _), tmp) in files.iter().zip(&temps) {
             fs::rename(tmp, target)?;
-        }
-        if !reach_drive {
-            return Ok(());
         }
         for dir in dirs {
             flush(File::open(dir)?)?;

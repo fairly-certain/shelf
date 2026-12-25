@@ -176,25 +176,3 @@ pub(crate) fn write(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) {
 pub(crate) fn rename(from: impl AsRef<Path>, to: impl AsRef<Path>) {
     std::fs::rename(from, to).unwrap();
 }
-
-/// A copy that reports success must be on the drive, so only the one test opening may say otherwise.
-#[test]
-fn only_the_opening_for_tests_skips_the_drive() {
-    let dir = tempfile::tempdir().unwrap();
-    let config = StoreConfig::new(dir.path().to_path_buf());
-    let reaches_drive = |store: &ShelfStore| {
-        let synchronous: i64 = store
-            .conn
-            .pragma_query_value(None, "synchronous", |row| row.get(0))
-            .unwrap();
-        (store.blobs.reach_drive, synchronous)
-    };
-    let device = DeviceId::new("mac");
-    let normal = 1;
-    let quick = ShelfStore::open_for_test_without_drive(&config, device.clone()).unwrap();
-    assert_eq!(reaches_drive(&quick), (false, 0));
-    drop(quick);
-    // The choice is not kept in the files: the same store opened normally waits again.
-    let store = ShelfStore::open(&config, device).unwrap();
-    assert_eq!(reaches_drive(&store), (true, normal));
-}

@@ -54,16 +54,12 @@ struct Device {
 }
 
 impl Device {
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the store dies with the test, and waiting for the drive is most of its time"
-    )]
     fn new(n: u64, dice: &mut Dice) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let id = DeviceId::new(format!("device:{n}"));
         let config = StoreConfig::new(dir.path().to_path_buf());
         Self {
-            store: ShelfStore::open_for_test_without_drive(&config, id.clone()).unwrap(),
+            store: ShelfStore::open(&config, id.clone()).unwrap(),
             id,
             clock: FakeClock::new(START_MS + dice.below(300_000)),
             hidden: Vec::new(),
