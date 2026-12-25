@@ -19,7 +19,7 @@ use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
 use crate::StoreError;
 use crate::blobs::BlobStore;
 use crate::db::{ShelfStore, append_sync_op, lossy_text, to_i64};
-use crate::schema::{ROLE_BLOB, ROLE_THUMB, is_rewrite_ahead};
+use crate::schema::{ROLE_BLOB, ROLE_THUMB, is_rewrite_ahead, take_in_left_behind};
 
 /// How long emptying the write-ahead log waits for other connections to finish reading.
 const READERS_WAIT: Duration = Duration::from_secs(1);
@@ -94,7 +94,7 @@ impl ShelfStore {
         let mut erased = 0;
         if !ids.is_empty() {
             let now = clock.now_unix_ms();
-            let tx = self.conn.transaction()?;
+            let tx = self.begin_erase()?;
             for id in ids {
                 let Some(row) = erase_in_tx(&tx, *id, now)? else {
                     continue;
@@ -111,6 +111,14 @@ impl ShelfStore {
             erased,
             unfinished: self.finish_erasing(),
         })
+    }
+
+    /// Starts a transaction that may remove clips or files. An older Shelf that is still running adds
+    /// clips without saying which files they need, so that is found out first.
+    pub(crate) fn begin_erase(&self) -> Result<Transaction<'_>, StoreError> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        take_in_left_behind(&tx, &self.blobs)?;
+        Ok(tx)
     }
 
     /// Removes the files of erased clips and the old database pages that held their text. Whatever
@@ -132,7 +140,7 @@ impl ShelfStore {
 
         // Capture writes its files and its row under this same lock, so a file cannot be removed
         // just as a new clip starts to need it.
-        let tx = self.conn.transaction()?;
+        let tx = self.begin_erase()?;
         let mut stuck = self
             .blobs
             .clear_unfinished()

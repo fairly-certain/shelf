@@ -13,7 +13,7 @@ use shelf_protocol::{ContentHash, ItemDetails, RepresentationMeta};
 
 use crate::StoreError;
 use crate::blobs::BlobStore;
-use crate::db::{item_id_or_digest, lossy_text, migrate_schema};
+use crate::db::{item_id_or_digest, lossy_text, migrate_schema, set_used};
 use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
@@ -28,6 +28,11 @@ const UPGRADE_WAIT: Duration = Duration::from_secs(120);
 pub(crate) const ROLE_BLOB: i64 = 0;
 /// `blob_refs.role` for a preview in `thumbs/`.
 pub(crate) const ROLE_THUMB: i64 = 1;
+/// What an older Shelf that is still running leaves behind: clips it added, and clips it moved up by
+/// their time alone. The last times there are cannot all have a `recency` of their own that is later,
+/// so those say nothing.
+const LEFT_BEHIND: &str =
+    "(recency IS NULL OR (recency < updated_at_ms AND updated_at_ms < 4611686018427387904))";
 /// UTI under which Chromium browsers record the page a clip was copied from.
 pub(crate) const SOURCE_URL_UTI: &str = "org.chromium.source-url";
 
@@ -59,8 +64,8 @@ pub(crate) fn user_version(conn: &Connection) -> Result<i64, StoreError> {
 }
 
 /// Applies every step still missing in one transaction, so processes that open an old or new store
-/// together cannot repeat each other's steps, then adopts any clip an older Shelf added since. An app left
-/// running across the upgrade writes rows without a `recency`, and those must not be lost.
+/// together cannot repeat each other's steps, then takes in what an older Shelf left running across the
+/// upgrade has done since. The clips it added must not be lost.
 pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), StoreError> {
     if user_version(conn)? < SCHEMA_VERSION {
         // The first process to open an old store takes seconds over it. The rest wait for it.
@@ -73,9 +78,9 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
             blobs.clear_unfinished_by_older_versions();
         }
         tx.commit()?;
-    } else if has_unadopted_rows(conn)? {
+    } else if is_any_left_behind(conn)? {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        adopt_rows(&tx, blobs)?;
+        take_in_left_behind(&tx, blobs)?;
         tx.commit()?;
     }
     conn.busy_timeout(BUSY_WAIT)?;
@@ -153,11 +158,12 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
     adopt_rows(tx, blobs)?;
     drop_unusable_icons(tx, blobs)?;
     queue_files_of_no_clip(tx, blobs)?;
-    tx.execute_batch(
-        "-- All that schema 4 kept of a delete that came before its clip.
+    tx.execute_batch(&format!(
+        "CREATE INDEX idx_items_left_behind ON items (updated_at_ms) WHERE {LEFT_BEHIND};
+         -- All that schema 4 kept of a delete that came before its clip.
          INSERT OR IGNORE INTO tombstones SELECT item_id, last_hlc_wall FROM item_sync_state
-             WHERE item_id NOT IN (SELECT id FROM items);",
-    )?;
+             WHERE item_id NOT IN (SELECT id FROM items);"
+    ))?;
     // One rebuild is much quicker than having the triggers index each row as it is adopted.
     tx.execute_batch(
         "INSERT INTO items_fts(items_fts) VALUES ('rebuild');
@@ -184,12 +190,33 @@ pub(crate) fn apply_step_6(tx: &Transaction<'_>, blobs: &BlobStore) -> Result<()
     Ok(())
 }
 
-fn has_unadopted_rows(conn: &Connection) -> Result<bool, StoreError> {
-    Ok(conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM items WHERE recency IS NULL)",
-        [],
-        |r| r.get(0),
-    )?)
+fn is_any_left_behind(conn: &Connection) -> Result<bool, StoreError> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM items INDEXED BY idx_items_left_behind WHERE {LEFT_BEHIND})"
+    );
+    Ok(conn.query_row(&sql, [], |r| r.get(0))?)
+}
+
+/// Adopts the clips an older Shelf added since the upgrade, and puts those it copied again or starred
+/// where that use belongs. Until then nobody knows which files the new ones need.
+pub(crate) fn take_in_left_behind(
+    tx: &Transaction<'_>,
+    blobs: &BlobStore,
+) -> Result<(), StoreError> {
+    if !is_any_left_behind(tx)? {
+        return Ok(());
+    }
+    adopt_rows(tx, blobs)?;
+    let rows: Vec<(i64, i64)> = tx
+        .prepare(&format!(
+            "SELECT seq, updated_at_ms FROM items WHERE {LEFT_BEHIND} ORDER BY updated_at_ms, seq"
+        ))?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    for (seq, used_ms) in rows {
+        set_used(tx, seq, used_ms)?;
+    }
+    Ok(())
 }
 
 /// Gives every row that lacks them a `recency`, an index entry, blob references and a source URL.
@@ -457,7 +484,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::*;
-    use crate::tests::{capture, capture_local_only, erase, text};
+    use crate::tests::{capture, capture_local_only, erase, rep, text};
     use crate::transfer::LEGACY_ORIGIN;
     use crate::{ContentPart, PartialAccess, ShelfStore, StoreConfig, Unavailable};
     use shelf_core::{Clock, FakeClock, ParsedQuery, classify_text, hash_bytes};
@@ -1213,6 +1240,31 @@ mod tests {
         }
     }
 
+    /// An app left running across the upgrade: schema 4's own statement for copying something again.
+    #[test]
+    fn a_clip_an_older_shelf_used_after_the_upgrade_moves_to_the_top() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 20);
+        drop(open(dir.path()));
+        let conn = raw(dir.path());
+        for (seq, at_ms) in [(9, 1_900_000_000_000_i64), (4, 1_900_000_000_001)] {
+            conn.execute(
+                "UPDATE items SET updated_at_ms = max(updated_at_ms, ?1) WHERE seq = ?2",
+                params![at_ms, seq],
+            )
+            .unwrap();
+        }
+        let used = [4, 9].map(|seq| id_of(&conn, seq));
+        for _ in 0..2 {
+            let store = open(dir.path());
+            // Clip 8 has the last time there is.
+            let top = store.search(&ParsedQuery::default(), 3, 0).unwrap().items;
+            assert_eq!([top[1].id, top[2].id], used);
+            assert!(!is_any_left_behind(&store.conn).unwrap());
+            check_index(&store.conn);
+        }
+    }
+
     /// What a disk that failed leaves: a file that is empty, cut short, or full of zeros.
     #[test]
     fn copying_something_again_repairs_its_damaged_file() {
@@ -1350,6 +1402,34 @@ mod tests {
             Some("https://page/50")
         );
         check_index(&store.conn);
+    }
+
+    /// The older one may add a clip at any time, and says nothing of the files that clip needs.
+    #[test]
+    fn an_erase_knows_the_files_of_a_clip_an_older_shelf_has_just_added() {
+        let dir = tempfile::tempdir().unwrap();
+        build_v4(dir.path(), 20);
+        let mut store = open(dir.path());
+        let clock = FakeClock::new(1_766_586_000_000);
+        let hash = hash_bytes(&50_u64.to_be_bytes());
+        let first = capture(
+            &mut store,
+            &[vec![rep("public.data", 50_u64.to_be_bytes())]],
+            None,
+            &clock,
+        );
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        let id = insert_as_v4(&raw(dir.path()), &blobs, 50);
+        erase(&mut store, first.id, &clock);
+        assert!(store.blobs().has_blob(hash));
+        let item = store.get_item(id).unwrap().unwrap();
+        assert_eq!(store.item_presence(&item), ItemPresence::Here);
+
+        let hash = hash_bytes(&100_u64.to_be_bytes());
+        let id = insert_as_v4(&raw(dir.path()), &blobs, 100);
+        assert!(store.blobs().has_blob(hash));
+        erase(&mut store, id, &clock);
+        assert!(!store.blobs().has_blob(hash));
     }
 
     #[test]

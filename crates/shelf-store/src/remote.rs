@@ -47,7 +47,7 @@ impl ShelfStore {
     ) -> Result<RemoteBatchOutcome, StoreError> {
         let now = clock.now_unix_ms();
         let mut outcome = RemoteBatchOutcome::default();
-        let tx = self.conn.transaction()?;
+        let tx = self.begin_erase()?;
         let mut landing = Landing::plan(&tx, arrived)?;
         for (seq, op) in ops {
             outcome.max_seq = outcome.max_seq.max(*seq);
