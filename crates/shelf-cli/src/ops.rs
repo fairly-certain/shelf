@@ -18,7 +18,10 @@ use shelf_store::{
     StoreStats, Unfinished, ingest::decode_text, ingest_clipboard_items,
 };
 
-use crate::content::{FILE_URL, NotReady, for_clipboard, resolve_type, type_name};
+use crate::content::{
+    FILE_URL, NotReady, PLAIN_TEXT, for_clipboard, is_plain_text, one_per_line, resolve_type,
+    text_of_fetched_files, type_name,
+};
 use crate::files;
 use crate::ipc::{ShelfNotifyEvent, notify_listener};
 
@@ -348,8 +351,13 @@ impl ShelfOps<'_> {
                 }
             )));
         };
-        let (uti, mime) = (rep.uti.clone(), rep.mime.clone());
-        let bytes = if uti == FILE_URL {
+        let (mut uti, mut mime) = (rep.uti.clone(), rep.mime.clone());
+        let bytes = if is_plain_text(&uti)
+            && let Some(text) = text_of_fetched_files(self.store, &item)
+        {
+            (uti, mime) = plain_text();
+            text.map_err(|why| not_ready(&item, why))?.into_bytes()
+        } else if uti == FILE_URL {
             // Where the file is on this device, which the stored address may not be.
             let mut items = self.for_clipboard(&item, false)?.into_iter().flatten();
             let address = items.find(|rep| rep.uti == FILE_URL);
@@ -371,21 +379,18 @@ impl ShelfOps<'_> {
     /// Reads a clip for an agent: text inline up to the policy limit, anything else (and the whole
     /// of longer text) as a file in Shelf's `exports/` folder.
     pub fn get(&mut self, target: &str, wanted: Option<&str>) -> Result<GetResult, CmdError> {
-        let content = self.read(target, wanted)?;
+        let mut content = self.read(target, wanted)?;
         let limit = self.store.load_agent_policy()?.max_inline_bytes;
-        let text = match &content.item.details {
+        if wanted.is_none() && matches!(content.item.details, ItemDetails::File(_)) {
             // One line per copied file. A single format holds only one of them.
-            ItemDetails::File(_) if wanted.is_none() => {
-                if self.store.item_presence(&content.item) != ItemPresence::Here {
-                    return Err(not_here(&content.item));
-                }
-                let paths = self.store.local_file_paths(&content.item);
-                let paths: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
-                Some(paths.join("\n"))
+            if self.store.item_presence(&content.item) != ItemPresence::Here {
+                return Err(not_here(&content.item));
             }
-            _ if is_textual(&content.mime) => Some(decode_text(&content.uti, &content.bytes)),
-            _ => None,
-        };
+            let paths = self.store.local_file_paths(&content.item);
+            (content.uti, content.mime) = plain_text();
+            content.bytes = one_per_line(&paths).into_bytes();
+        }
+        let text = is_textual(&content.mime).then(|| decode_text(&content.uti, &content.bytes));
         let truncated = text.as_ref().is_some_and(|t| t.len() > limit);
         let path = if truncated || text.is_none() {
             let id = content.item.id;
@@ -660,11 +665,7 @@ impl ShelfOps<'_> {
         item: &ClipItem,
         plain_only: bool,
     ) -> Result<Vec<Vec<ClipboardRepresentation>>, CmdError> {
-        for_clipboard(self.store, item, plain_only).map_err(|why| match why {
-            NotReady::NotHere => not_here(item),
-            NotReady::NoPlainText => not_found(format!("clip {} has no plain text", item.id)),
-            NotReady::Store(err) => err.into(),
-        })
+        for_clipboard(self.store, item, plain_only).map_err(|why| not_ready(item, why))
     }
 
     fn summary(&self, item: &ClipItem) -> Result<ItemSummary, CmdError> {
@@ -808,6 +809,19 @@ fn not_found(message: impl Into<String>) -> CmdError {
     CmdError::new(WireErrorCode::NotFound, message)
 }
 
+fn not_ready(item: &ClipItem, why: NotReady) -> CmdError {
+    match why {
+        NotReady::NotHere => not_here(item),
+        NotReady::NoPlainText => not_found(format!("clip {} has no plain text", item.id)),
+        NotReady::Store(err) => err.into(),
+    }
+}
+
+/// The names of plain text, as UTI and MIME type.
+fn plain_text() -> (String, String) {
+    (PLAIN_TEXT.to_owned(), "text/plain".to_owned())
+}
+
 fn not_here(item: &ClipItem) -> CmdError {
     not_found(format!(
         "that clip's content is not on this device; `shelf sync fetch {}` asks the others for it",
@@ -921,14 +935,22 @@ pub(crate) mod tests {
         }
 
         fn capture_item(&mut self, reps: &[(&str, &str)], options: &IngestOptions) -> ClipItem {
-            self.clock.advance(1_000);
             let reps = reps.iter().map(|(uti, bytes)| RawRepresentation {
                 uti: (*uti).to_owned(),
                 bytes: bytes.as_bytes().to_vec(),
             });
+            self.capture_items(&[reps.collect()], options)
+        }
+
+        fn capture_items(
+            &mut self,
+            items: &[Vec<RawRepresentation>],
+            options: &IngestOptions,
+        ) -> ClipItem {
+            self.clock.advance(1_000);
             let outcome = ingest_clipboard_items(
                 &mut self.store,
-                &[reps.collect()],
+                items,
                 None,
                 &PrivacyPolicy::default(),
                 &DeviceId::new("mac-test"),
@@ -967,6 +989,22 @@ pub(crate) mod tests {
             self.store
                 .apply_remote_sync_ops_batch(&[(1, op)], &content, &self.clock)
                 .unwrap();
+        }
+
+        /// Fetches the one file of a received clip. Returns where it is now.
+        fn fetch_file(&mut self, id: ItemId, content: &[u8]) -> PathBuf {
+            let part = ContentPart::File(0);
+            let PartialAccess::Open(partial) = self.store.open_partial(id, part).unwrap() else {
+                panic!("the transfer could not start")
+            };
+            let mut partial = partial.read().unwrap();
+            partial.append(content).unwrap();
+            assert!(self.store.publish(id, &partial.finish().unwrap()).unwrap());
+            let item = self.store.get_item(id).unwrap().unwrap();
+            let [landed] = &self.store.local_file_paths(&item)[..] else {
+                panic!("it did not land")
+            };
+            landed.clone()
         }
 
         /// The first item on the pretend clipboard, format by format.
@@ -1242,25 +1280,12 @@ pub(crate) mod tests {
         assert_not_here(&mut bench, &short, &[address]);
         let mut ops = bench.ops("codex");
         assert_eq!(ops.get(&short, None).unwrap_err().exit_code(), 3);
-        // Its name came with it, and says nothing about where it is.
-        assert_eq!(ops.read(&short, None).unwrap().bytes, name.as_bytes());
-
-        let part = ContentPart::File(0);
-        let PartialAccess::Open(partial) = bench.store.open_partial(id, part).unwrap() else {
-            panic!("the transfer could not start")
-        };
-        let mut partial = partial.read().unwrap();
-        partial.append(b"the report").unwrap();
-        assert!(bench.store.publish(id, &partial.finish().unwrap()).unwrap());
-        let item = bench.store.get_item(id).unwrap().unwrap();
-        let [landed] = &bench.store.local_file_paths(&item)[..] else {
-            panic!("it did not land")
-        };
+        let landed = bench.fetch_file(id, b"the report");
 
         bench.ops("codex").copy(&short, false).unwrap();
         let pasted = bench.pasted();
         assert_eq!(pasted[0].0, "public.file-url");
-        let there = std::fs::canonicalize(landed).unwrap();
+        let there = std::fs::canonicalize(&landed).unwrap();
         let there = there.to_string_lossy().replace(' ', "%20");
         assert!(pasted[0].1.ends_with(&there), "{pasted:?}");
         let mut ops = bench.ops("codex");
@@ -1269,6 +1294,70 @@ pub(crate) mod tests {
         assert_eq!(
             ops.read(&short, address).unwrap().bytes,
             pasted[0].1.as_bytes()
+        );
+    }
+
+    /// Files (Nautilus) offers the path as text beside the address, Finder the name, and some apps
+    /// offer no text at all.
+    #[test]
+    fn the_text_of_a_file_from_another_device_is_where_it_is_here() {
+        let url = ("public.file-url", "file:///home/ana/a%20report.txt");
+        let path = ("public.utf8-plain-text", "/home/ana/a report.txt");
+        let name = ("public.utf8-plain-text", "a report.txt");
+        for formats in [&[url, path][..], &[url, name], &[url]] {
+            let (mut far, mut bench) = (Bench::new(), Bench::new());
+            let item = far.capture_item(formats, &IngestOptions::default());
+            let (id, short) = (item.id, item.id.to_string());
+            let content: Vec<&str> = formats.iter().map(|(_, bytes)| *bytes).collect();
+            bench.receive(item, &content);
+            let text = (formats.len() > 1).then_some("text/plain");
+            assert_not_here(&mut bench, &short, &[None, text]);
+            let plain = bench.ops("codex").copy(&short, true);
+            assert_eq!(plain.unwrap_err().exit_code(), 3);
+
+            let landed = bench.fetch_file(id, b"the report");
+            let landed = landed.to_str().unwrap();
+            let mut ops = bench.ops("codex");
+            ops.copy(&short, true).unwrap();
+            if text.is_some() {
+                assert_eq!(ops.read(&short, text).unwrap().bytes, landed.as_bytes());
+                assert_eq!(ops.read(&short, None).unwrap().bytes, landed.as_bytes());
+                assert_eq!(ops.get(&short, text).unwrap().text.as_deref(), Some(landed));
+            }
+            let plain = ("public.utf8-plain-text".to_owned(), landed.to_owned());
+            assert_eq!(bench.pasted()[0], plain);
+        }
+    }
+
+    #[test]
+    fn a_clip_of_very_many_files_is_read_whole() {
+        let mut bench = Bench::new();
+        let names: Vec<String> = (0..450)
+            .map(|i| format!("{}-{i:05}.jpeg", "holiday-picture".repeat(6)))
+            .collect();
+        let items: Vec<Vec<RawRepresentation>> = names
+            .iter()
+            .map(|name| {
+                let rep = |uti: &str, text: String| RawRepresentation {
+                    uti: uti.to_owned(),
+                    bytes: text.into_bytes(),
+                };
+                vec![
+                    rep("public.file-url", format!("file:///home/ana/{name}")),
+                    rep("public.utf8-plain-text", name.clone()),
+                ]
+            })
+            .collect();
+        let item = bench.capture_items(&items, &IngestOptions::default());
+        let got = bench.ops("codex").get(&item.id.to_string(), None).unwrap();
+        assert!(got.truncated);
+        let all = std::fs::read_to_string(got.path.unwrap()).unwrap();
+        let paths: Vec<String> = names.iter().map(|n| format!("/home/ana/{n}")).collect();
+        assert_eq!(all.lines().collect::<Vec<_>>(), paths);
+        assert_eq!(got.byte_size, all.len());
+        assert_eq!(
+            (&*got.uti, &*got.mime),
+            ("public.utf8-plain-text", "text/plain")
         );
     }
 

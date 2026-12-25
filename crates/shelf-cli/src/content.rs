@@ -11,7 +11,7 @@ use shelf_store::{RawRepresentation, ShelfStore, StoreError, ingest::decode_text
 
 use crate::ops::CmdError;
 
-const PLAIN_TEXT: &str = "public.utf8-plain-text";
+pub(crate) const PLAIN_TEXT: &str = "public.utf8-plain-text";
 pub(crate) const FILE_URL: &str = "public.file-url";
 const UTF16_TEXT: &str = "public.utf16-plain-text";
 const BINARY: &str = "public.data";
@@ -235,35 +235,32 @@ pub fn for_clipboard(
     for rep in &item.representations {
         by_item.entry(rep.item_index).or_default().push(rep);
     }
-    let fetched = fetched_files(store, item);
     let read = |rep: &RepresentationMeta| {
         store
             .content(item.id, rep.blob_hash)?
             .ok_or(NotReady::NotHere)
     };
     if plain_only {
-        let texts: Vec<&RepresentationMeta> = by_item
-            .values()
-            .filter_map(|reps| plain_text_of(reps.iter().copied()))
-            .collect();
-        if texts.is_empty() {
-            return Err(NotReady::NoPlainText);
-        }
-        let lines: Vec<String> = match fetched {
-            Some(paths) if texts.iter().any(|rep| rep.uti == FILE_URL) => {
-                paths?.iter().map(|path| file_url(path)).collect()
-            }
-            _ => texts
-                .into_iter()
+        let text = if let Some(text) = text_of_fetched_files(store, item) {
+            text?
+        } else {
+            let texts = by_item
+                .values()
+                .filter_map(|reps| plain_text_of(reps.iter().copied()));
+            let lines = texts
                 .map(|rep| Ok(decode_text(&rep.uti, &read(rep)?)))
-                .collect::<Result<_, NotReady>>()?,
+                .collect::<Result<Vec<String>, NotReady>>()?;
+            if lines.is_empty() {
+                return Err(NotReady::NoPlainText);
+            }
+            lines.join("\n")
         };
         return Ok(vec![vec![ClipboardRepresentation {
             uti: PLAIN_TEXT.to_owned(),
-            bytes: lines.join("\n").into_bytes(),
+            bytes: text.into_bytes(),
         }]]);
     }
-    if let Some(paths) = fetched {
+    if let Some(paths) = fetched_files(store, item) {
         return Ok(paths?.iter().map(|path| fetched_file(path)).collect());
     }
     let mut items = Vec::with_capacity(by_item.len());
@@ -304,6 +301,20 @@ fn fetched_files(store: &ShelfStore, item: &ClipItem) -> Option<Result<Vec<PathB
     } else {
         Err(NotReady::NotHere)
     })
+}
+
+/// The plain text of files from another device: where they are on this one. The text that came with
+/// them is often their path over there. `None` for any other clip.
+pub(crate) fn text_of_fetched_files(
+    store: &ShelfStore,
+    item: &ClipItem,
+) -> Option<Result<String, NotReady>> {
+    fetched_files(store, item).map(|paths| Ok(one_per_line(&paths?)))
+}
+
+pub(crate) fn one_per_line(paths: &[PathBuf]) -> String {
+    let lines: Vec<_> = paths.iter().map(|path| path.to_string_lossy()).collect();
+    lines.join("\n")
 }
 
 /// One pasteboard item for a file that was fetched from another device.
