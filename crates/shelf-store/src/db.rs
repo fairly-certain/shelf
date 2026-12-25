@@ -5,6 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::types::ValueRef;
@@ -25,6 +26,7 @@ use crate::StoreError;
 use crate::address::{self, site_of};
 use crate::blobs::{BlobStore, StagedFile};
 use crate::erase::is_erased;
+use crate::events;
 use crate::landing::{self, Landing};
 use crate::remote::heard_so_far;
 use crate::schema::{self, SCHEMA_VERSION, add_refs, free_recency};
@@ -261,6 +263,9 @@ pub struct ShelfStore {
     pub(crate) blobs: BlobStore,
     pub(crate) db_path: PathBuf,
     pub(crate) device_id: DeviceId,
+    pub(crate) boot_epoch: AtomicU64,
+    pub(crate) last_capture_seq: Option<i64>,
+    pub(crate) emit_stored_events: bool,
 }
 
 impl ShelfStore {
@@ -318,11 +323,15 @@ impl ShelfStore {
             drop(blobs.clear_unfinished(&lock));
         }
 
+        let boot_epoch = AtomicU64::new(events::next_boot_epoch(&conn)?);
         Ok(Self {
             conn,
             blobs,
             db_path,
             device_id,
+            boot_epoch,
+            last_capture_seq: None,
+            emit_stored_events: false,
         })
     }
 
@@ -456,8 +465,23 @@ impl ShelfStore {
                 provenance,
             )?;
         }
+        let event_seq = if self.emit_stored_events {
+            let id_str = id.to_string();
+            Some(events::record_event_in_tx(
+                &tx,
+                item.updated_at_ms,
+                Some(&id_str),
+                events::EVENT_KIND_STORED,
+                actor.and_then(|a| a.name.as_deref()),
+                item.source_app.as_ref().map(|a| a.name.as_str()),
+                None,
+            )?)
+        } else {
+            None
+        };
         landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
+        self.last_capture_seq = event_seq;
         Ok((id, deduplicated))
     }
 
@@ -1483,6 +1507,17 @@ impl ShelfStore {
     /// Clears all rows from the local `clip_events` table.
     pub fn clear_events(&self) -> Result<(), StoreError> {
         self.conn.execute("DELETE FROM clip_events", [])?;
+        if let Ok(next) = events::next_boot_epoch(&self.conn) {
+            let prev = self.boot_epoch.load(Ordering::Relaxed);
+            self.boot_epoch.store(
+                if next == prev {
+                    next.wrapping_add(1).max(1)
+                } else {
+                    next
+                },
+                Ordering::Relaxed,
+            );
+        }
         Ok(())
     }
 

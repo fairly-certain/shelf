@@ -84,6 +84,16 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                     },
                     None,
                 ))
+                .child(line(
+                    "agent-activity",
+                    "Agent activity (last hour)",
+                    words(
+                        agent_reads_label(s.agent_reads_1h),
+                        look.body(),
+                        p.secondary,
+                    ),
+                    look,
+                ))
                 .child(pasting(s, look))
                 .child(view_mode_row(s, look))
                 .child(line(
@@ -219,4 +229,12 @@ fn setting(
         .press_on_return()
         .radius(SNUG)
         .on_press(flip)
+}
+
+fn agent_reads_label(reads: u64) -> String {
+    if reads == 1 {
+        "1 read/1h".to_owned()
+    } else {
+        format!("{reads} reads/1h")
+    }
 }
