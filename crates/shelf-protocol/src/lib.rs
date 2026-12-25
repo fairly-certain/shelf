@@ -9,6 +9,8 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub mod formats;
+
 /// Parse errors for protocol identifiers and digests.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
@@ -843,6 +845,227 @@ pub enum FetchState {
     Failed { message: String },
 }
 
+
+/// Who produced a clipboard entry or occurrence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    /// Human copy or local CLI invocation without agent attribution.
+    Human,
+    /// Coding or desktop agent acting on a user's behalf.
+    Agent,
+}
+
+impl ActorKind {
+    /// Canonical lowercase storage tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Agent => "agent",
+        }
+    }
+}
+
+impl fmt::Display for ActorKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ActorKind {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "human" => Ok(Self::Human),
+            "agent" => Ok(Self::Agent),
+            other => Err(ProtocolError::UnknownContentKind(other.to_owned())),
+        }
+    }
+}
+
+/// Honest attestation strength for an actor claim (never claims cryptographic verification of a
+/// same-UID local caller).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorAttestation {
+    /// Directly observed by Shelf desktop capture or local OS peer.
+    Observed,
+    /// Claimed by a harness environment variable (`T3CODE_THREAD_ID`, `CLAUDE_CODE_SESSION_ID`,
+    /// `CODEX_THREAD_ID`, `AI_AGENT`).
+    HarnessClaimed,
+    /// Self-declared by the caller via `--agent` or MCP client metadata.
+    SelfDeclared,
+    /// Received over peer sync and asserted by a remote device.
+    PeerAsserted,
+}
+
+impl ActorAttestation {
+    /// Canonical lowercase storage tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Observed => "observed",
+            Self::HarnessClaimed => "harness_claimed",
+            Self::SelfDeclared => "self_declared",
+            Self::PeerAsserted => "peer_asserted",
+        }
+    }
+
+    /// Plain-text wording for UI previews and CLI output. Never uses "verified".
+    #[must_use]
+    pub fn plain_label(self, peer_name: Option<&str>) -> String {
+        match self {
+            Self::Observed => "observed on this machine".to_owned(),
+            Self::HarnessClaimed => "claimed by harness".to_owned(),
+            Self::SelfDeclared => "self-declared".to_owned(),
+            Self::PeerAsserted => match peer_name.filter(|s| !s.trim().is_empty()) {
+                Some(peer) => format!("reported by {peer}"),
+                None => "reported by peer".to_owned(),
+            },
+        }
+    }
+}
+
+impl fmt::Display for ActorAttestation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ActorAttestation {
+    type Err = ProtocolError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "observed" => Ok(Self::Observed),
+            "harness_claimed" => Ok(Self::HarnessClaimed),
+            "self_declared" => Ok(Self::SelfDeclared),
+            "peer_asserted" => Ok(Self::PeerAsserted),
+            other => Err(ProtocolError::UnknownContentKind(other.to_owned())),
+        }
+    }
+}
+
+/// Actor identity attached to a clip or append-only occurrence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorMeta {
+    pub kind: ActorKind,
+    pub attestation: ActorAttestation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+}
+
+/// Kind of content fingerprint stored in [`SourceRef`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceRefKind {
+    FileSha256,
+    GitBlobOid,
+    Url,
+}
+
+/// Content-fingerprinted reference used for staleness checks (survives `HEAD` movement when the
+/// underlying bytes are unchanged).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceRef {
+    pub kind: SourceRefKind,
+    /// Relative repo path, local file path, or URL.
+    pub target: String,
+    /// Hex digest (SHA-256 or Git blob OID).
+    pub digest: String,
+}
+
+/// Sync-safe structured provenance metadata recorded alongside an actor occurrence.
+/// Private window titles and arbitrary local paths stay in local-only `item_context`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipProvenance {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_short: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dirty: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<ItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_from: Option<ItemId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ref: Option<SourceRef>,
+}
+
+impl ClipProvenance {
+    /// Returns `true` when no provenance fields are populated.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.repo.is_none()
+            && self.branch.is_none()
+            && self.commit_short.is_none()
+            && self.dirty.is_none()
+            && self.thread_id.is_none()
+            && self.in_reply_to.is_none()
+            && self.derived_from.is_none()
+            && self.file_name.is_none()
+            && self.source_ref.is_none()
+    }
+}
+
+/// Read-time content staleness verdict computed from [`SourceRef`] fingerprints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StalenessVerdict {
+    /// Target content matches the recorded fingerprint (even if `HEAD` moved).
+    Fresh,
+    /// Target exists and its bytes differ from the recorded fingerprint.
+    Stale,
+    /// Target file is missing or moved.
+    Missing,
+    /// No verifiable fingerprint or target could not be inspected.
+    Unverifiable,
+}
+
+impl StalenessVerdict {
+    /// Canonical lowercase storage/wire tag.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fresh => "fresh",
+            Self::Stale => "stale",
+            Self::Missing => "missing",
+            Self::Unverifiable => "unverifiable",
+        }
+    }
+}
+
+impl fmt::Display for StalenessVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Append-only provenance occurrence row recorded on every `put` or dedup hit so a second actor
+/// never overwrites the first actor's provenance while sharing content-addressed blobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemOccurrence {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    pub item_id: ItemId,
+    pub at_ms: u64,
+    pub origin_device: DeviceId,
+    pub actor: ActorMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<ClipProvenance>,
+}
+
 /// Append-only mutation recorded in `sync_ops` for Phase 6 sovereign E2EE peer sync.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncOp {
@@ -1018,5 +1241,64 @@ mod tests {
             serde_json::from_str(&serde_json::to_string(&ev).unwrap()).unwrap();
         assert_eq!(decoded_ev, ev);
         assert_eq!(ClipEventKind::CopiedAgain.as_str(), "copied_again");
+    }
+
+    #[test]
+    fn provenance_types_and_honest_attestation_labels_round_trip() {
+        let prov = ClipProvenance {
+            repo: Some("shelf".into()),
+            branch: Some("main".into()),
+            commit_short: Some("cb73b96".into()),
+            dirty: Some(false),
+            thread_id: Some("thread-1".into()),
+            in_reply_to: None,
+            derived_from: None,
+            file_name: Some("lib.rs".into()),
+            source_ref: Some(SourceRef {
+                kind: SourceRefKind::GitBlobOid,
+                target: "crates/shelf-protocol/src/lib.rs".into(),
+                digest: "0123456789abcdef0123456789abcdef01234567".into(),
+            }),
+        };
+        assert!(!prov.is_empty());
+        assert!(ClipProvenance::default().is_empty());
+        let decoded: ClipProvenance =
+            serde_json::from_str(&serde_json::to_string(&prov).unwrap()).unwrap();
+        assert_eq!(decoded, prov);
+
+        assert_eq!(
+            ActorAttestation::Observed.plain_label(None),
+            "observed on this machine"
+        );
+        assert_eq!(
+            ActorAttestation::HarnessClaimed.plain_label(None),
+            "claimed by harness"
+        );
+        assert_eq!(
+            ActorAttestation::SelfDeclared.plain_label(None),
+            "self-declared"
+        );
+        assert_eq!(
+            ActorAttestation::PeerAsserted.plain_label(Some("MacBook")),
+            "reported by MacBook"
+        );
+        assert_eq!(
+            ActorAttestation::PeerAsserted.plain_label(None),
+            "reported by peer"
+        );
+        for att in [
+            ActorAttestation::Observed,
+            ActorAttestation::HarnessClaimed,
+            ActorAttestation::SelfDeclared,
+            ActorAttestation::PeerAsserted,
+        ] {
+            let label = att.plain_label(Some("MacBook"));
+            assert!(!label.to_ascii_lowercase().contains("verified"));
+            assert_eq!(att.as_str().parse::<ActorAttestation>().unwrap(), att);
+        }
+        assert_eq!(StalenessVerdict::Fresh.as_str(), "fresh");
+        assert_eq!(StalenessVerdict::Stale.as_str(), "stale");
+        assert_eq!(StalenessVerdict::Missing.as_str(), "missing");
+        assert_eq!(StalenessVerdict::Unverifiable.as_str(), "unverifiable");
     }
 }
