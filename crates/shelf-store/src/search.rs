@@ -12,6 +12,26 @@ use crate::db::{ITEM_COLUMNS, ShelfStore, row_to_clip_item, to_i64};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchCursor(i64);
 
+impl SearchCursor {
+    /// Encodes this cursor into an opaque URL-safe string token for CLI and MCP pagination.
+    #[must_use]
+    pub fn encode(&self) -> String {
+        format!("c1_{:016x}", self.0.cast_unsigned())
+    }
+
+    /// Decodes an opaque token previously returned by [`Self::encode`].
+    #[must_use]
+    pub fn decode(token: &str) -> Option<Self> {
+        let hex = token.trim().strip_prefix("c1_")?;
+        if hex.len() != 16 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        u64::from_str_radix(hex, 16)
+            .ok()
+            .map(|bits| Self(bits.cast_signed()))
+    }
+}
+
 /// One page of results, most recently used first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchPage {
@@ -120,6 +140,18 @@ impl ShelfStore {
         self.search_from(query, None, limit, &Start::After(cursor))
     }
 
+    /// Keyset-paginated search starting strictly after `cursor` (or from the top when `None`).
+    /// Concurrent inserts newer than `cursor` never skip or duplicate items on subsequent pages.
+    pub fn search_page_after_cursor(
+        &self,
+        query: &ParsedQuery,
+        limit: usize,
+        cursor: Option<&SearchCursor>,
+    ) -> Result<SearchPage, StoreError> {
+        let start = cursor.copied().map_or(Start::Offset(0), Start::After);
+        self.search_from(query, None, limit, &start)
+    }
+
     /// [`Self::search`] limited to what [`AgentPolicy`] lets an agent see. Hidden clips are left
     /// out before the page is counted off, so a page is never short because of them.
     pub fn search_for_agent(
@@ -130,6 +162,115 @@ impl ShelfStore {
         offset: usize,
     ) -> Result<SearchPage, StoreError> {
         self.search_from(query, Some(policy), limit, &Start::Offset(offset))
+    }
+
+    /// Keyset-paginated [`Self::search_for_agent`] starting strictly after `cursor` (or from the
+    /// top when `None`).
+    pub fn search_for_agent_after(
+        &self,
+        query: &ParsedQuery,
+        policy: &AgentPolicy,
+        limit: usize,
+        cursor: Option<SearchCursor>,
+    ) -> Result<SearchPage, StoreError> {
+        let start = cursor.map_or(Start::Offset(0), Start::After);
+        self.search_from(query, Some(policy), limit, &start)
+    }
+
+    /// Current SQLite `PRAGMA data_version`, which increments whenever another connection commits.
+    pub fn data_version(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?)
+    }
+
+    /// Highest monotonic `seq` currently stored in local `clip_events` (`0` when empty).
+    pub fn latest_event_seq(&self) -> Result<i64, StoreError> {
+        Ok(self
+            .conn
+            .query_row("SELECT coalesce(max(seq), 0) FROM clip_events", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    /// Appends a local-only lifecycle event to `clip_events` and returns its committed `seq`.
+    pub fn record_event_with_seq(
+        &self,
+        event: &shelf_protocol::ClipEvent,
+    ) -> Result<i64, StoreError> {
+        let id_str = event.item_id.map(|id| id.to_string());
+        self.conn
+            .prepare_cached(
+                "INSERT INTO clip_events (at_ms, item_id, kind, app_bundle_id, app_name, detail)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?
+            .execute(params![
+                to_i64(event.at_ms),
+                id_str,
+                event.kind.as_str(),
+                event.app_bundle_id,
+                event.app_name,
+                event.detail
+            ])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Reads up to `limit` local-only lifecycle events with `seq > after_seq` in ascending order.
+    pub fn events_after_seq(
+        &self,
+        after_seq: i64,
+        limit: usize,
+    ) -> Result<Vec<(i64, shelf_protocol::ClipEvent)>, StoreError> {
+        use std::str::FromStr;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let cap = i64::try_from(limit).unwrap_or(50);
+        let rows = stmt.query_map(params![after_seq, cap], |r| {
+            let seq: i64 = r.get(0)?;
+            let at_ms = u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+            let item_str: Option<String> = r.get(2)?;
+            let item_id = item_str
+                .as_deref()
+                .and_then(|s| shelf_protocol::ItemId::from_str(s).ok());
+            let kind_str: String = r.get(3)?;
+            let kind = match kind_str.as_str() {
+                "copied" => Some(shelf_protocol::ClipEventKind::Copied),
+                "copied_again" => Some(shelf_protocol::ClipEventKind::CopiedAgain),
+                "pasted" => Some(shelf_protocol::ClipEventKind::Pasted),
+                "copied_out" => Some(shelf_protocol::ClipEventKind::CopiedOut),
+                "agent_read" => Some(shelf_protocol::ClipEventKind::AgentRead),
+                "search_miss" => Some(shelf_protocol::ClipEventKind::SearchMiss),
+                _ => None,
+            };
+            let app_bundle_id: Option<String> = r.get(4)?;
+            let app_name: Option<String> = r.get(5)?;
+            let detail: Option<String> = r.get(6)?;
+            Ok(kind.map(|kind| {
+                (
+                    seq,
+                    shelf_protocol::ClipEvent {
+                        at_ms,
+                        item_id,
+                        kind,
+                        app_bundle_id,
+                        app_name,
+                        detail,
+                    },
+                )
+            }))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            if let Some(entry) = row? {
+                out.push(entry);
+            }
+        }
+        Ok(out)
     }
 
     /// Runs [`Self::search`] and says what it cost. For the work budgets in `shelf-climb`.
@@ -823,5 +964,119 @@ mod tests {
                 .unwrap();
             assert_eq!(cost.sorts, 0, "{input:?}: unexpected sort");
         }
+    }
+
+    #[test]
+    fn search_cursor_encodes_url_safe_and_paginates_across_concurrent_inserts() {
+        for raw in [0i64, 1, -1, 1_766_586_000_000, i64::MAX, i64::MIN] {
+            let cursor = SearchCursor(raw);
+            let encoded = cursor.encode();
+            assert!(
+                encoded
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "{encoded}"
+            );
+            assert_eq!(SearchCursor::decode(&encoded), Some(cursor));
+        }
+        assert_eq!(SearchCursor::decode(""), None);
+        assert_eq!(SearchCursor::decode("c1_short"), None);
+        assert_eq!(SearchCursor::decode("v2_0000000000000000"), None);
+        assert_eq!(SearchCursor::decode("c1_zzzzzzzzzzzzzzzz"), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        let mut store = ShelfStore::open(&config, DeviceId::new("mac")).unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let insert_one = |store: &mut ShelfStore, i: u64, salt: u8| {
+            let ms = clock.now_unix_ms() + i * 1_000;
+            let cls = classify_text(&format!("cursor clip {i}"));
+            let item = ClipItem {
+                id: ItemId::from_unix_ms(ms, [salt; 10]),
+                created_at_ms: ms,
+                updated_at_ms: ms,
+                origin_device: DeviceId::new("mac"),
+                kind: cls.kind,
+                details: cls.details,
+                title: cls.title,
+                preview_text: cls.preview_text,
+                search_text: cls.search_text,
+                content_hash: hash_bytes(&format!("{salt}-{i}").into_bytes()),
+                source_app: None,
+                source_url: None,
+                representations: Vec::new(),
+                is_saved: false,
+                is_local_only: false,
+                deleted_at_ms: None,
+            };
+            store
+                .insert_batch(&[item], &[], DedupeMode::PreserveHistory, &clock, false)
+                .unwrap();
+        };
+
+        for i in 0..5u64 {
+            insert_one(&mut store, i, 1);
+        }
+        let query = ParsedQuery::default();
+        let page1 = store.search_page_after_cursor(&query, 2, None).unwrap();
+        assert_eq!(page1.items.len(), 2);
+        let token = page1.next.unwrap().encode();
+        let page1_ids: Vec<ItemId> = page1.items.iter().map(|i| i.id).collect();
+
+        // Concurrent insert newer than page 1 must not shift page 2.
+        insert_one(&mut store, 100, 2);
+
+        let decoded = SearchCursor::decode(&token).unwrap();
+        let page2 = store
+            .search_page_after_cursor(&query, 2, Some(&decoded))
+            .unwrap();
+        assert_eq!(page2.items.len(), 2);
+        let page2_ids: Vec<ItemId> = page2.items.iter().map(|i| i.id).collect();
+        for id in &page2_ids {
+            assert!(!page1_ids.contains(id), "duplicate across pages: {id}");
+        }
+        let page3 = store
+            .search_page_after_cursor(&query, 2, page2.next.as_ref())
+            .unwrap();
+        assert_eq!(page3.items.len(), 1);
+        assert!(page3.next.is_none());
+    }
+
+    #[test]
+    fn event_cursor_helpers_track_monotonic_sequences() {
+        use shelf_protocol::{ClipEvent, ClipEventKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = StoreConfig::new(dir.path().to_path_buf());
+        let store = ShelfStore::open(&config, DeviceId::new("mac")).unwrap();
+        assert_eq!(store.latest_event_seq().unwrap(), 0);
+        assert!(store.data_version().is_ok());
+
+        let seq1 = store
+            .record_event_with_seq(&ClipEvent {
+                at_ms: 1_000,
+                item_id: None,
+                kind: ClipEventKind::CopiedAgain,
+                app_bundle_id: None,
+                app_name: Some("popclip".to_owned()),
+                detail: Some("trigger:popclip".to_owned()),
+            })
+            .unwrap();
+        let seq2 = store
+            .record_event_with_seq(&ClipEvent {
+                at_ms: 2_000,
+                item_id: None,
+                kind: ClipEventKind::Copied,
+                app_bundle_id: None,
+                app_name: Some("codex".to_owned()),
+                detail: Some("put".to_owned()),
+            })
+            .unwrap();
+        assert!(seq2 > seq1);
+        assert_eq!(store.latest_event_seq().unwrap(), seq2);
+        let after1 = store.events_after_seq(seq1, 10).unwrap();
+        assert_eq!(after1.len(), 1);
+        assert_eq!(after1[0].0, seq2);
+        assert_eq!(after1[0].1.kind, ClipEventKind::Copied);
     }
 }

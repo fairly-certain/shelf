@@ -118,8 +118,20 @@ fn execute(
     if command.name == "mcp" && args.text("serve") != Some("serve") {
         return Err(usage("the only MCP command is: shelf mcp serve"));
     }
+    if command.name == "get" && args.switch("raw") {
+        if json || args.switch("meta") || args.text("out").is_some() {
+            return Err(usage(
+                "--raw cannot be combined with --json, --meta, or --out",
+            ));
+        }
+        if std::io::stdout().is_terminal() {
+            return Err(usage(
+                "refusing to write raw binary bytes to a terminal; redirect stdout or pass --out FILE",
+            ));
+        }
+    }
 
-    // Fast path for read-only queries against a warm `Shelf.app` listener.
+    // Fast path for queries/mutations against a warm `Shelf.app` listener.
     if let Some(result) = try_socket_query(
         &data_dir,
         command,
@@ -151,6 +163,9 @@ fn execute(
     let mut store = ShelfStore::open(&StoreConfig::new(data_dir.clone()), device_id.clone())?;
     if command.name == "sync" {
         return print_json(&run_sync_command(&store, &data_dir, &device_id, raw)?);
+    }
+    if command.name == "agents" {
+        return run_agents(&store, raw);
     }
     let (clipboard, injector): (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBackend>) =
         if fake_platform {
@@ -198,7 +213,9 @@ fn execute(
         explicit_agent,
     };
     if is_mcp {
-        return serve_stdio(&mut ops, std::io::stdin().lock(), std::io::stdout().lock())
+        // Pass unlocked `Stdout` (which is `Send`) so non-blocking `shelf_wait` workers can write
+        // progress and responses while the reader loop keeps serving `ping` and reads.
+        return serve_stdio(&mut ops, std::io::stdin().lock(), std::io::stdout())
             .map(|()| 0)
             .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()));
     }
@@ -207,24 +224,59 @@ fn execute(
         "get" if args.switch("raw") || args.text("out").is_some() || args.switch("force") => {
             return get_bytes(&mut ops, args);
         }
-        "put" if args.text("text").is_none_or(|t| t == "-") && args.text("file").is_none() => {
-            put_bytes(&mut ops, args, read_stdin()?, None)?
-        }
         "put" => {
-            let mut reply = run(&mut ops, command, args, Surface::Cli)?;
-            if let Some(text) = args.text("text")
-                && !text.contains('\n')
-                && Path::new(text).is_file()
-            {
-                reply.notes.push(format!(
-                    "stored the words {text}, not the file; use --file for that"
+            let explicit_stdin = args.switch("stdin") || args.text("text") == Some("-");
+            if explicit_stdin {
+                if args.text("file").is_some() || args.text("text").is_some_and(|t| t != "-") {
+                    return Err(usage("pass only one of text, --file, or --stdin / `-`"));
+                }
+                put_bytes(&mut ops, args, read_stdin()?, None)?
+            } else if args.text("text").is_none() && args.text("file").is_none() {
+                return Err(usage(
+                    "nothing to put: pass text, --file PATH, or --stdin / `-` to read stdin",
                 ));
+            } else {
+                let mut reply = run(&mut ops, command, args, Surface::Cli)?;
+                if let Some(text) = args.text("text")
+                    && !text.contains('\n')
+                    && Path::new(text).is_file()
+                {
+                    reply.notes.push(format!(
+                        "stored the words {text}, not the file; use --file for that"
+                    ));
+                }
+                reply
             }
-            reply
         }
         _ => run(&mut ops, command, args, Surface::Cli)?,
     };
     show(&reply, json)
+}
+
+fn run_agents(store: &ShelfStore, raw: &[String]) -> Result<u8, CmdError> {
+    match raw.first().map(String::as_str).unwrap_or("list") {
+        "list" => {
+            let approvals = store.load_agent_client_approvals()?;
+            print_json(&json!(approvals))
+        }
+        "approve" => {
+            let name = raw
+                .get(1)
+                .ok_or_else(|| usage("shelf agents approve NAME"))?;
+            store.approve_agent_client(name, &SystemClock)?;
+            print_json(&json!({ "approved": name }))
+        }
+        "revoke" => {
+            let name = raw
+                .get(1)
+                .ok_or_else(|| usage("shelf agents revoke NAME"))?;
+            store.revoke_agent_client(name, &SystemClock)?;
+            print_json(&json!({ "revoked": name }))
+        }
+        other => Err(usage(&format!(
+            "unknown agents subcommand {other}; use list, approve NAME, or revoke NAME"
+        ))),
+    }
 }
 
 fn show(reply: &Reply, json: bool) -> Result<u8, CmdError> {
@@ -273,7 +325,7 @@ fn read_stdin() -> Result<Vec<u8>, CmdError> {
     let stdin = std::io::stdin();
     if stdin.is_terminal() {
         return Err(usage(
-            "nothing to put: pipe something in, or give text or --file",
+            "nothing on stdin: pipe bytes in, or pass text or --file",
         ));
     }
     let limit = u64::try_from(MAX_REPRESENTATION_BYTES).unwrap_or(u64::MAX);
@@ -295,11 +347,7 @@ fn read_stdin() -> Result<Vec<u8>, CmdError> {
     Ok(bytes)
 }
 
-/// Shows or hides the running app, forwarding any compositor activation token
-/// (`XDG_ACTIVATION_TOKEN` / `DESKTOP_STARTUP_ID`) so Wayland and X11 let it take focus.
-///
-/// `for_a_key` is what a desktop shortcut asks for. An app that is not running is started first, and
-/// the app is told when the key ran this, so that it can tell a held key from a second press.
+/// Shows or hides the running app, forwarding any compositor activation token.
 fn toggle(data_dir: &Path, for_a_key: bool) -> Result<u8, CmdError> {
     let activation_token = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
         .into_iter()
@@ -333,7 +381,6 @@ fn toggle(data_dir: &Path, for_a_key: bool) -> Result<u8, CmdError> {
         }));
     };
     for asked in 0..ASKS_FOR_START {
-        // Again now and then: a copy that is just quitting still counts as running at first.
         if asked % ASKS_PER_START == 0 {
             start_app(data_dir)?;
         }
@@ -348,19 +395,12 @@ fn toggle(data_dir: &Path, for_a_key: bool) -> Result<u8, CmdError> {
     ))
 }
 
-/// The one command that waits for the app to start.
-///
-/// A held key runs dozens while the app starts. If all of them waited, the app would get them at
-/// once and in any order, with nothing to tell which came first. So the others only leave word of
-/// when they ran, which is all the app needs to know of them, and end.
 struct StartTurn {
-    /// Locked for as long as this command waits. Holds the time the last one ran, in digits.
     file: Option<File>,
     pressed_at_ms: Option<u64>,
 }
 
 impl StartTurn {
-    /// `None` when another command is waiting. Where no file can be made, everyone waits.
     #[expect(
         clippy::disallowed_methods,
         reason = "home(fs): a lock and a number for as long as the app starts, nothing to keep"
@@ -378,12 +418,10 @@ impl StartTurn {
             .ok();
         if let Some(file) = &file {
             if matches!(file.try_lock(), Err(TryLockError::WouldBlock)) {
-                // Always as long, so that a reader never sees half of it.
                 let digits = format!("{:020}", pressed_at_ms.unwrap_or_default());
                 drop(file.write_all_at(digits.as_bytes(), 0));
                 return None;
             }
-            // A time from before the machine was last started could be later than any to come.
             drop(file.set_len(0));
         }
         Some(Self {
@@ -410,7 +448,6 @@ fn print_json(value: &Value) -> Result<u8, CmdError> {
     print(format!("{value:#}\n").as_bytes())
 }
 
-/// Writes to stdout. A reader that has seen enough (`shelf list | head -1`) is not an error.
 fn print(bytes: &[u8]) -> Result<u8, CmdError> {
     let mut out = std::io::stdout().lock();
     match out.write_all(bytes).and_then(|()| out.flush()) {
@@ -421,8 +458,6 @@ fn print(bytes: &[u8]) -> Result<u8, CmdError> {
     }
 }
 
-/// The app may take half a minute to listen once it has been started: a new version may first have
-/// to rewrite a large store.
 const ASKS_FOR_START: u32 = 1_500;
 const ASK_EVERY: Duration = Duration::from_millis(20);
 const ASKS_PER_START: u32 = if cfg!(target_os = "linux") {
@@ -431,8 +466,6 @@ const ASKS_PER_START: u32 = if cfg!(target_os = "linux") {
     ASKS_FOR_START
 };
 
-/// When the desktop ran this command, which is when its key went down. Only Linux desktops give
-/// keys to commands, and repeat them.
 fn pressed_at_ms() -> Option<u64> {
     #[cfg(target_os = "linux")]
     return Some(shelf_platform::linux::app::started_at_ms());
@@ -440,7 +473,6 @@ fn pressed_at_ms() -> Option<u64> {
     None
 }
 
-/// On Linux only the desktop's service manager starts the app, so there is never a second one.
 #[cfg(target_os = "linux")]
 fn start_app(data_dir: &Path) -> Result<(), CmdError> {
     if data_dir != default_data_dir() {
@@ -458,7 +490,6 @@ fn start_app(data_dir: &Path) -> Result<(), CmdError> {
     reason = "home(process): detached shelf-desktop launch requested explicitly via `shelf toggle --spawn`"
 )]
 fn start_app(data_dir: &Path) -> Result<(), CmdError> {
-    // The installed command is a link to the one inside the app.
     let folder = std::env::current_exe()
         .and_then(std::fs::canonicalize)
         .ok()
@@ -467,7 +498,6 @@ fn start_app(data_dir: &Path) -> Result<(), CmdError> {
         f.ancestors()
             .find(|a| a.extension().is_some_and(|e| e == "app"))
     });
-    // Opened as an app, it is Shelf that needs permission to press keys and not the terminal.
     let is_usual = data_dir == default_data_dir() && std::env::var_os("SHELF_DATA_DIR").is_none();
     let mut command = if let Some(bundle) = bundle.filter(|_| is_usual) {
         let mut open = std::process::Command::new("/usr/bin/open");
@@ -508,7 +538,6 @@ mod tests {
         assert!(StartTurn::take(&store, Some(1_560)).is_none());
         assert_eq!(first.last_pressed_at_ms(), Some(1_560));
         drop(first);
-        // The machine was started again since, and counts from nought.
         let next = StartTurn::take(&store, Some(20)).unwrap();
         assert_eq!(next.last_pressed_at_ms(), Some(20));
     }

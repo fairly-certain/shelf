@@ -85,7 +85,7 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR\0\0\x01\x40\0\0\0\xf0";
 #[test]
 fn bytes_go_in_and_come_out_unchanged() {
     let sh = Shell::new();
-    let id = sh.ok(&["put"], PNG);
+    let id = sh.ok(&["put", "--stdin"], PNG);
     assert_eq!(sh.json(&["get", &id, "--meta"])["kind"], "image");
     assert_eq!(sh.run(&["get", &id, "--raw"]).stdout, PNG);
 
@@ -96,7 +96,11 @@ fn bytes_go_in_and_come_out_unchanged() {
     let source = sh.file("main.rs", b"fn main() {}\n");
     let id = sh.ok(&["put", "--file", arg(&source)], b"");
     assert_eq!(sh.json(&["get", &id, "--meta"])["title"], "main.rs");
-    assert_eq!(sh.run(&["get", &id]).stdout, b"fn main() {}\n");
+    let got_text = String::from_utf8(sh.run(&["get", &id]).stdout).unwrap();
+    let (hdr, body) = got_text.split_once('\n').unwrap();
+    assert!(hdr.starts_with("id=") && hdr.contains("kind=text"), "{hdr}");
+    assert_eq!(body, "fn main() {}\n");
+    assert_eq!(sh.run(&["get", &id, "--raw"]).stdout, b"fn main() {}\n");
 
     let out = sh.file("taken.png", b"mine");
     let refused = sh.run(&["get", &id, "--out", arg(&out)]);
@@ -111,10 +115,12 @@ fn exit_codes_tell_failures_apart_and_help_does_nothing() {
     let sh = Shell::new();
     let code = |args: &[&str]| sh.run(args).status.code().unwrap();
     assert_eq!(code(&["latest"]), 3);
-    assert_eq!(code(&["list"]), 3);
+    assert_eq!(code(&["list"]), 0);
+    assert_eq!(code(&["find"]), 0);
     assert_eq!(code(&["put", "hello"]), 0);
     assert_eq!(code(&["search", "hello"]), 0);
-    assert_eq!(code(&["search", "absent"]), 3);
+    assert_eq!(code(&["search", "absent"]), 0);
+    assert_eq!(code(&["find", "absent"]), 0);
     assert_eq!(code(&["search", "hello", "--knd", "text"]), 2);
     assert_eq!(code(&["search", "type:imge"]), 2);
     assert_eq!(code(&["get", "ffffffffffff"]), 3);
@@ -251,7 +257,7 @@ fn read_commands_use_socket_fast_path_without_opening_sqlite() {
     assert_eq!(sh.json(&["latest", "--json"])["id"], sample.id);
     assert_eq!(sh.json(&["list", "--json"])["count"], 1);
     assert_eq!(sh.json(&["search", "fast", "--json"])["count"], 1);
-    assert_eq!(sh.run(&["search", "empty"]).status.code(), Some(3));
+    assert_eq!(sh.run(&["search", "empty"]).status.code(), Some(0));
     assert!(!store_dir.join("history.sqlite").exists());
 }
 
@@ -506,4 +512,104 @@ fn search_supports_lang_and_new_inline_filters() {
     ] {
         assert!(help.contains(token), "missing {token} in:\n{help}");
     }
+}
+
+#[test]
+fn hundred_concurrent_cli_puts_and_finds_have_zero_errors() {
+    let sh = Shell::new();
+    let mut children = Vec::with_capacity(100);
+    for i in 0..100 {
+        let child = if i < 80 {
+            sh.start(&["put", &format!("concurrent-item-{i}")])
+        } else {
+            sh.start(&["find", "concurrent-item", "--limit", "10"])
+        };
+        children.push((i, child));
+    }
+    let mut put_ids = BTreeSet::new();
+    for (i, child) in children {
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "proc {i} failed: {}", stderr(&out));
+        let text = String::from_utf8(out.stdout).unwrap();
+        if i < 80 {
+            put_ids.insert(text.trim().to_owned());
+        }
+    }
+    assert_eq!(put_ids.len(), 80);
+    assert_eq!(sh.count(), 80);
+}
+
+#[test]
+fn wave2_cli_ergonomics_also_trigger_wait_and_raw_guards() {
+    let sh = Shell::new();
+    // put with no args must fail immediately (exit 2), never hang on stdin.
+    assert_eq!(sh.run(&["put"]).status.code(), Some(2));
+    // --raw combined with --json or --meta is rejected (exit 2).
+    assert_eq!(
+        sh.run(&["get", "latest", "--raw", "--json"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        sh.run(&["get", "latest", "--raw", "--meta"]).status.code(),
+        Some(2)
+    );
+
+    let extra_file = sh.file("extra.json", br#"{"ok":true}"#);
+    let spec = format!("application/json=@{}", arg(&extra_file));
+    let id = sh.ok(
+        &[
+            "put",
+            "hello multi",
+            "--also",
+            "text/html=<b>hello</b>",
+            "--also",
+            &spec,
+        ],
+        b"",
+    );
+    let meta = sh.json(&["get", &id, "--meta"]);
+    let reps = meta["representations"].as_array().unwrap();
+    assert!(reps.len() >= 3, "expected >=3 reps, got {reps:?}");
+
+    // Mutating commands reject `latest`.
+    for cmd in ["copy", "save", "unsave", "delete"] {
+        assert_eq!(sh.run(&[cmd, "latest"]).status.code(), Some(2), "{cmd}");
+    }
+
+    // Trigger + wait round-trip and wait timeout exits 0.
+    let timed_out = sh.json(&["wait", "--timeout-sec", "0", "--json"]);
+    assert_eq!(timed_out["timed_out"], true);
+    let trig = sh.json(&["trigger", "--source", "popclip", "--item", &id, "--json"]);
+    let trig_seq = trig["seq"].as_i64().unwrap();
+    let waited = sh.json(&[
+        "wait",
+        "--after-seq",
+        &trig_seq.saturating_sub(1).to_string(),
+        "--gesture",
+        "popclip",
+        "--timeout-sec",
+        "1",
+        "--json",
+    ]);
+    assert_eq!(waited["timed_out"], false);
+    assert_eq!(waited["event"]["seq"], trig_seq);
+
+    // Keyset pagination over CLI `find`.
+    for i in 0..5 {
+        sh.ok(&["put", &format!("page-item-{i}")], b"");
+    }
+    let p1 = sh.json(&["find", "page-item", "--limit", "2", "--json"]);
+    assert_eq!(p1["count"], 2);
+    assert_eq!(p1["has_more"], true);
+    let cursor = p1["next_cursor"].as_str().unwrap();
+    let p2 = sh.json(&[
+        "find",
+        "page-item",
+        "--limit",
+        "2",
+        "--cursor",
+        cursor,
+        "--json",
+    ]);
+    assert_eq!(p2["count"], 2);
 }
