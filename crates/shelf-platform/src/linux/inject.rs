@@ -54,23 +54,24 @@ impl PasteInjectorBackend for LinuxPasteInjector {
         if pasted {
             return Ok(PasteOutcome::Pasted);
         }
-        say_press_paste();
+        self.ask_to_paste();
         Ok(PasteOutcome::CopiedOnlyNoAccessibility)
     }
-}
 
-/// Says so on the desktop. The shelf has closed by now, so a message in its window is not seen.
-fn say_press_paste() {
-    rune_notify::register(&Identity::new("dev.fairlycertain.shelf", "Shelf")).ok();
-    // `post` drops messages until the notification service has answered once, and never waits for
-    // it. `permission` calls back when it has.
-    rune_notify::permission(|_| {
-        rune_notify::post(
-            &Notification::new("paste", "Copied")
-                .body("Press Ctrl+V to paste.")
-                .expires_after(Duration::from_secs(3)),
-        );
-    });
+    /// With a desktop notification. The shelf has closed by now, so a message in its window is not
+    /// seen.
+    fn ask_to_paste(&self) {
+        rune_notify::register(&Identity::new("dev.fairlycertain.shelf", "Shelf")).ok();
+        // `post` drops messages until the notification service has answered once, and never waits
+        // for it. `permission` calls back when it has.
+        rune_notify::permission(|_| {
+            rune_notify::post(
+                &Notification::new("paste", "Copied")
+                    .body("Press Ctrl+V to paste.")
+                    .expires_after(Duration::from_secs(3)),
+            );
+        });
+    }
 }
 
 #[cfg(test)]

@@ -264,6 +264,10 @@ pub trait PasteInjectorBackend: Send {
     /// immediately before. On macOS call it from the main thread, which the keyboard layout lookup
     /// requires.
     fn send_paste_shortcut(&self) -> Result<PasteOutcome, PlatformError>;
+
+    /// Tells the person that the clip is on the clipboard and the paste shortcut is theirs to press.
+    /// Only for desktops where Shelf cannot say so in a window without taking the keyboard.
+    fn ask_to_paste(&self) {}
 }
 
 /// Active display bottom-docking geometry contract.
