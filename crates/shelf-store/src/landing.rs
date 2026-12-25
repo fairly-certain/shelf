@@ -109,7 +109,7 @@ impl<'a> Landing<'a> {
         if !blob_files.is_empty() {
             let new = blob_files.iter().filter(|(path, _)| !path.exists());
             self.written.extend(new.map(|(path, _)| path.to_path_buf()));
-            write_all_atomic(&blob_files, Some(blobs.unfinished_dir()))?;
+            write_all_atomic(&blob_files, Some(blobs.unfinished_dir()), blobs.reach_drive)?;
         }
         Ok(())
     }
