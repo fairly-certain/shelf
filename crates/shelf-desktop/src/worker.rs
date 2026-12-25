@@ -1385,19 +1385,21 @@ impl Worker {
         let first = wall_time_with_offset(item.created_at_ms, self.local_utc_offset_secs);
         let last = wall_time_with_offset(item.updated_at_ms, self.local_utc_offset_secs);
         card.copied = copied(first, last, now_wall);
-        card.machine = self.machine(item);
+        let is_remote = card.away.is_some() || self.store.is_received(item.id).unwrap_or(false);
+        card.is_remote = is_remote;
+        card.machine = self.machine(item, is_remote);
         card
     }
 
     /// The device a clip was copied on, once there is more than one it could be.
-    fn machine(&self, item: &ClipItem) -> Option<String> {
+    fn machine(&self, item: &ClipItem, is_remote: bool) -> Option<String> {
         const HERE: &str = if cfg!(target_os = "macos") {
             "this Mac"
         } else {
             "this computer"
         };
         let there = self.device_name(&item.origin_device);
-        if self.store.is_received(item.id).unwrap_or(false) {
+        if is_remote {
             return Some(there.unwrap_or_else(|| "another computer".to_owned()));
         }
         there.map(|_| HERE.to_owned())

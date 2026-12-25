@@ -1,5 +1,5 @@
 //! Fast search query parser supporting inline filters (`type:`, `lang:`, `app:`, `site:`,
-//! `device:`, `is:saved`, `from:agent`, `has:page`, `is:away`, `after:`, `before:`, `-term`,
+//! `device:`, `is:saved`, `from:me`, `from:agent`, `has:page`, `is:away`, `after:`, `before:`, `-term`,
 //! `"quoted phrases"`), removable filter chips, highlight-term extraction, diacritic folding, and
 //! safe SQLite FTS5 `MATCH` compilation.
 
@@ -72,6 +72,8 @@ pub struct ParsedQuery {
     pub device: Option<String>,
     /// Restrict results to Saved / Starred items (`is:saved`, `saved:true`).
     pub saved_only: bool,
+    /// Restrict results to human-authored (non-agent) clips (`from:me`, `is:me`).
+    pub human_only: bool,
     /// Restrict results to clips authored by an agent (`from:agent`, `is:agent`).
     pub agent_only: bool,
     /// Restrict results to clips copied from a web page (`has:page`, `is:web`).
@@ -276,6 +278,16 @@ impl ParsedQuery {
                     value: lang.as_str().to_owned(),
                     raw_token: tok.to_owned(),
                     label: lang.label().to_owned(),
+                });
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("from:me") || tok.eq_ignore_ascii_case("is:me") {
+                out.human_only = true;
+                out.push_flag_chip(QueryChip {
+                    prefix: "from",
+                    value: "me".to_owned(),
+                    raw_token: tok.to_owned(),
+                    label: "Me".to_owned(),
                 });
                 continue;
             }
@@ -524,6 +536,14 @@ impl ParsedQuery {
                 value: "saved".to_owned(),
                 raw_token: "is:saved".to_owned(),
                 label: "Saved".to_owned(),
+            });
+        }
+        if self.human_only {
+            out.push(QueryChip {
+                prefix: "from",
+                value: "me".to_owned(),
+                raw_token: "from:me".to_owned(),
+                label: "Me".to_owned(),
             });
         }
         if self.agent_only || self.sources.agent {
@@ -993,6 +1013,31 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(q3.active_chips().len(), 3);
+    }
+
+    #[test]
+    fn from_me_and_is_me_set_human_only_not_app() {
+        for token in ["from:me", "is:me", "FROM:ME", "IS:ME"] {
+            let q = ParsedQuery::parse(token);
+            assert!(q.human_only, "{token}");
+            assert!(!q.agent_only, "{token}");
+            assert_eq!(q.app, None, "{token}");
+            let chips = q.active_chips();
+            assert_eq!(chips.len(), 1, "{token}");
+            assert_eq!(chips[0].prefix, "from", "{token}");
+            assert_eq!(chips[0].value, "me", "{token}");
+            assert_eq!(chips[0].label, "Me", "{token}");
+        }
+        let q = ParsedQuery::parse("from:me is:other");
+        assert!(q.human_only);
+        assert!(q.sources.other_device);
+        assert_eq!(q.app, None);
+
+        let fallback = ParsedQuery {
+            human_only: true,
+            ..Default::default()
+        };
+        assert_eq!(fallback.active_chips()[0].raw_token, "from:me");
     }
 
     #[test]

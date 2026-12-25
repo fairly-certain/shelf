@@ -236,6 +236,7 @@ struct QuerySignature {
     site_folded: Option<String>,
     device_folded: Option<String>,
     saved_only: bool,
+    human_only: bool,
     agent_only: bool,
     has_page: bool,
     away_only: bool,
@@ -259,6 +260,9 @@ impl QuerySignature {
             return false;
         }
         if prev.saved_only && !self.saved_only {
+            return false;
+        }
+        if prev.human_only && !self.human_only {
             return false;
         }
         if prev.agent_only && !self.agent_only {
@@ -321,6 +325,7 @@ impl QuerySignature {
             && self.site_folded.is_none()
             && self.device_folded.is_none()
             && !self.saved_only
+            && !self.human_only
             && !self.agent_only
             && !self.has_page
             && !self.away_only
@@ -1159,6 +1164,7 @@ impl MemIndex {
             site_folded,
             device_folded,
             saved_only: query.saved_only,
+            human_only: query.human_only,
             agent_only: query.agent_only,
             has_page: query.has_page,
             away_only: query.away_only,
@@ -1481,6 +1487,9 @@ impl MemIndex {
                 continue;
             }
             if sig.saved_only && (flags & FLAG_SAVED) == 0 {
+                continue;
+            }
+            if sig.human_only && (flags & FLAG_AGENT) != 0 {
                 continue;
             }
             if sig.agent_only && (flags & FLAG_AGENT) == 0 {
@@ -2692,7 +2701,13 @@ mod tests {
             "site:github.com",
             "has:page",
             "is:saved",
+            "from:me",
+            "is:me",
             "from:agent",
+            "from:me is:other",
+            "from:agent is:other",
+            "from:me is:web",
+            "from:me from:agent",
             "device:linux",
             "is:away",
             "cafe",

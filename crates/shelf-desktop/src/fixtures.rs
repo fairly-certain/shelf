@@ -15,7 +15,7 @@ use shelf_store::WallTime;
 use shelf_sync::PairingRequest;
 
 use crate::away::{Away, Whereabouts};
-use crate::filters::{SourceBit, TimeScope};
+use crate::filters::{ActorScope, SourceBit, TimeScope};
 use crate::menu::{Action, CardMenu};
 use crate::model::{CardItem, Row, card_width};
 use crate::notice::Notice;
@@ -198,8 +198,8 @@ fn scene_in_order(order: [usize; 7]) -> ShelfState {
 fn scene_filtered() -> ShelfState {
     let mut state = scene_default();
     state.filters.time = TimeScope::Today;
+    state.filters.actor = ActorScope::Agent;
     state.filters.sources.toggle(SourceBit::Web);
-    state.filters.sources.toggle(SourceBit::Agents);
     state.filters.app = Some("Zed".to_owned());
     state.filters.text = "search".to_owned();
     state.search_edit = rune::TextEdit::new("search");
@@ -278,6 +278,7 @@ fn scene_context_rich() -> ShelfState {
     });
     let fourth = state.list.slots()[3].id;
     state.list.edit_card(fourth, |card| {
+        card.is_remote = true;
         card.machine = Some("Linux box".to_owned());
     });
     state.preview_open = true;
@@ -597,9 +598,17 @@ fn scene_pages(previewed: Option<usize>) -> ShelfState {
     }
     for at in 0..state.list.len() {
         let id = state.list.slots()[at].id;
-        let machine = if at == 4 { "MacBook" } else { "this computer" };
+        let is_remote = at == 4;
+        let machine = if is_remote {
+            "MacBook"
+        } else {
+            "this computer"
+        };
         let machine = Some(machine.to_owned());
-        state.list.edit_card(id, |card| card.machine = machine);
+        state.list.edit_card(id, |card| {
+            card.is_remote = is_remote;
+            card.machine = machine;
+        });
     }
     state.total_active = 23_095;
     preview_at(&mut state, previewed);
@@ -660,6 +669,7 @@ fn scene_addresses(previewed: Option<usize>) -> ShelfState {
     let id = state.list.slots()[5].id;
     state.list.edit_card(id, |card| {
         let device = "Reception iMac";
+        card.is_remote = true;
         card.machine = Some(device.to_owned());
         card.away = Some(Away {
             device: Some(device.to_owned()),
@@ -746,6 +756,7 @@ fn scene_away(fetch: Option<FetchState>) -> ShelfState {
     for (place, mb) in [(0, 42), (1, 310)] {
         let id = state.list.slots()[place].id;
         state.list.edit_card(id, |card| {
+            card.is_remote = true;
             card.away = Some(Away {
                 device: Some("MacBook".to_owned()),
                 missing_bytes: mb * MB,

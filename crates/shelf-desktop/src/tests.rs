@@ -1209,12 +1209,12 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                     .collect();
                 assert!(issues.is_empty(), "{case}: {issues:?}");
                 if *name == "pages" && width > 3_000.0 {
-                    // Large text leaves a picture's card no room for its size beside its site.
+                    // With the conditional 2-row footer, the picture size stays readable even at 200% text.
                     let size = rt.elements().iter().any(|e| {
                         let text = e.text.as_deref();
                         text.is_some_and(|text| text.starts_with("2880"))
                     });
-                    assert_eq!(size, text_scale < 2.0, "{case}");
+                    assert!(size, "{case}");
                 }
                 let too_wide = rt.overflow_warnings();
                 assert!(too_wide.is_empty(), "{case}: {too_wide:?}");
@@ -2337,11 +2337,9 @@ fn scope_pills_union_spaced_apps_and_esc_unwind_interactively() {
         Some("Brave Browser")
     );
 
-    // 1. Clicking Today, Web, Agents, Other device selects all four simultaneously as OR union,
-    //    without mutating search_edit.text.
+    // 1. Source pills (`Web`, `Other device`) compose via OR union without mutating text.
     rig.rt.click("scope-today");
     rig.rt.click("scope-web");
-    rig.rt.click("scope-agents");
     rig.rt.click("scope-other-device");
     rig.settle();
     assert_eq!(rig.rt.state.search_edit.text, "");
@@ -2358,20 +2356,34 @@ fn scope_pills_union_spaced_apps_and_esc_unwind_interactively() {
             .state
             .filters
             .sources
-            .contains(crate::filters::SourceBit::Agents)
-    );
-    assert!(
-        rig.rt
-            .state
-            .filters
-            .sources
             .contains(crate::filters::SourceBit::OtherDevice)
     );
     let shown = rig.order();
     assert!(shown.contains(&web_id), "{shown:?}");
-    assert!(shown.contains(&agent_id), "{shown:?}");
     assert!(shown.contains(&remote_id), "{shown:?}");
+    assert!(!shown.contains(&agent_id), "{shown:?}");
     assert!(!shown.contains(&local_text), "{shown:?}");
+
+    // ActorScope (`Me` / `Agents`) is mutually exclusive and ANDs with `SourceMask`.
+    rig.rt.click("scope-web"); // turn off Web; keep Other device
+    rig.rt.click("scope-me");
+    rig.settle();
+    assert_eq!(rig.rt.state.filters.actor, crate::filters::ActorScope::Me);
+    assert_eq!(rig.order(), vec![remote_id]);
+
+    // Switching to Agents replaces Me cleanly -> Agents AND Other device = none here.
+    rig.rt.click("scope-agents");
+    rig.settle();
+    assert_eq!(
+        rig.rt.state.filters.actor,
+        crate::filters::ActorScope::Agent
+    );
+    assert!(rig.order().is_empty(), "{:?}", rig.order());
+
+    // Turning off Other device leaves all local agent clips.
+    rig.rt.click("scope-other-device");
+    rig.settle();
+    assert_eq!(rig.order(), vec![agent_id]);
 
     // Reset clears everything cleanly.
     rig.rt.click("scope-reset");
@@ -3176,4 +3188,65 @@ fn phase2_latency_benchmarks() {
         rig.toggle();
     }
     report("paste_handoff", paste_samples);
+}
+
+#[test]
+fn preview_object_shadow_reveal_chars_and_reply_link_preserve_bytes() {
+    let mut rig = Elsewhere::new().start();
+    let payload = "echo ok\x1b[201~\u{202E}!";
+    rig.desk.simulate_user_copy(
+        vec![
+            rep(TEXT, payload.as_bytes()),
+            rep("public.html", b"<p>echo ok</p>"),
+        ],
+        None,
+    );
+    rig.rt.update(|s, _| s.on_clipboard_change());
+    rig.until("it is listed", |r| r.rt.state.list.len() == 1);
+    let id = rig.rt.state.list.slots()[0].id;
+    rig.toggle();
+    rig.settle();
+    rig.rt.state.list.edit_card(id, |card| {
+        card.is_agent = true;
+        card.is_remote = true;
+        card.machine = Some("Linux box".to_owned());
+        card.reply_to_short = Some("7KQ2".to_owned());
+        card.attestation_label = Some("reported by Linux box".to_owned());
+    });
+    rig.rt.state.on_clipboard_id = Some(id);
+    rig.press(Key::Text(" ".to_owned()));
+    rig.until("full text loaded", |r| {
+        r.rt.state.preview_full_text.is_some()
+    });
+    rig.settle();
+
+    // Object shadow shows live clipboard status, offered formats, and explicit Copy as plain.
+    assert!(rig.rt.find("preview-object-shadow").is_some());
+    assert!(shows(&rig, "On clipboard"));
+    assert!(
+        rig.rt
+            .elements()
+            .iter()
+            .any(|el| el.text.as_deref().is_some_and(|t| t.starts_with("Offers ")))
+    );
+    assert!(rig.rt.find("copy-plain").is_some());
+
+    // Flat reply link slot renders cleanly.
+    assert!(rig.rt.find("preview-reply-link").is_some());
+    assert!(shows(&rig, "↳ \u{2066}7KQ2\u{2069}"));
+
+    // Hidden/control character caution shows and toggles read-only display without mutating bytes.
+    assert!(rig.rt.find("preview-hidden-chars").is_some());
+    assert!(!rig.rt.state.reveal_hidden_chars);
+    rig.rt.click("toggle-reveal-chars");
+    rig.settle();
+    assert!(rig.rt.state.reveal_hidden_chars);
+    assert!(rig.rt.elements().iter().any(|el| {
+        el.text
+            .as_deref()
+            .is_some_and(|t| t.contains("⟨ESC⟩[201~⟨RLO⟩"))
+    }));
+    // Stored bytes remain untouched.
+    let stored = rig.rt.state.preview_full_text.as_deref().unwrap();
+    assert_eq!(stored, payload);
 }

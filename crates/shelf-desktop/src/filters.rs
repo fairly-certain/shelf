@@ -1,8 +1,13 @@
 //! Pure, orthogonal filter state machine for Shelf's desktop top bar and search pipeline.
 //!
-//! Every filter dimension (`kind`, `time`, `sources`, `app`, `day`, `text`) lives in its own
-//! typed field. Clicking pills never mutates `text`, and `compile()` is the single conversion path
-//! used by both `MemIndex` (UI thread) and SQLite (`ShelfWorker`).
+//! Every filter dimension (`kind`, `time`, `actor`, `sources`, `app`, `day`, `text`) lives in its
+//! own typed field. Clicking pills never mutates `text`, and `compile()` is the single conversion
+//! path used by both `MemIndex` (UI thread) and SQLite (`ShelfWorker`).
+//!
+//! `actor` (`ActorScope`) is mutually exclusive and compiles as an AND predicate (`human_only` or
+//! `agent_only`), while `sources` (`SourceMask`) composes via OR union strictly for `Web` and
+//! `OtherDevice`. That keeps `Me + Other device` meaning human copies from the other computer and
+//! `Agents + Other device` meaning remote agent clips.
 
 use shelf_core::{LocalTime, ParsedQuery, SourceFilter};
 
@@ -30,11 +35,30 @@ impl TimeScope {
     }
 }
 
+/// Mutually exclusive actor origin scope, compiled as an AND predicate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ActorScope {
+    #[default]
+    Any,
+    Me,
+    Agent,
+}
+
+impl ActorScope {
+    #[must_use]
+    pub(crate) const fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::Me => Some("Me"),
+            Self::Agent => Some("Agents"),
+        }
+    }
+}
+
 /// Individual source-origin bits that compose via logical OR union.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SourceBit {
     Web,
-    Agents,
     OtherDevice,
 }
 
@@ -42,8 +66,7 @@ impl SourceBit {
     const fn mask(self) -> u8 {
         match self {
             Self::Web => 1 << 0,
-            Self::Agents => 1 << 1,
-            Self::OtherDevice => 1 << 2,
+            Self::OtherDevice => 1 << 1,
         }
     }
 
@@ -51,13 +74,13 @@ impl SourceBit {
     pub(crate) const fn label(self) -> &'static str {
         match self {
             Self::Web => "Web",
-            Self::Agents => "Agents",
             Self::OtherDevice => "Other device",
         }
     }
 }
 
-/// Compact bitset of enabled source-origin filters. Empty means no source restriction.
+/// Compact bitset of enabled source-origin filters (`Web`, `OtherDevice`).
+/// Empty means no source restriction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct SourceMask(u8);
 
@@ -86,7 +109,7 @@ impl SourceMask {
     pub(crate) const fn to_source_filter(self) -> SourceFilter {
         SourceFilter {
             web: self.contains(SourceBit::Web),
-            agent: self.contains(SourceBit::Agents),
+            agent: false,
             other_device: self.contains(SourceBit::OtherDevice),
         }
     }
@@ -97,6 +120,7 @@ impl SourceMask {
 pub(crate) struct FilterState {
     pub(crate) kind: FilterTab,
     pub(crate) time: TimeScope,
+    pub(crate) actor: ActorScope,
     pub(crate) sources: SourceMask,
     /// Exact app name with spaces preserved (for example `"Brave Browser"` or `"T3 Code"`).
     pub(crate) app: Option<String>,
@@ -115,6 +139,7 @@ pub(crate) enum FilterEvent {
         saved_count: usize,
     },
     ToggleTime(TimeScope),
+    ToggleActor(ActorScope),
     ToggleSource(SourceBit),
     ToggleApp(String),
     ToggleDay(String),
@@ -177,6 +202,13 @@ impl FilterState {
                     if scope != TimeScope::Any {
                         self.day = None;
                     }
+                }
+            }
+            FilterEvent::ToggleActor(actor) => {
+                if self.actor == actor {
+                    self.actor = ActorScope::Any;
+                } else {
+                    self.actor = actor;
                 }
             }
             FilterEvent::ToggleSource(bit) => {
@@ -242,15 +274,17 @@ impl FilterState {
 
     fn clear_scopes(&mut self) {
         self.time = TimeScope::Any;
+        self.actor = ActorScope::Any;
         self.sources.clear();
         self.app = None;
         self.day = None;
     }
 
-    /// Returns `true` when any Row 2 scope filter (`time`, `sources`, `app`, `day`) is active.
+    /// Returns `true` when any Row 2 scope filter (`time`, `actor`, `sources`, `app`, `day`) is active.
     #[must_use]
     pub(crate) fn has_scopes(&self) -> bool {
         self.time != TimeScope::Any
+            || self.actor != ActorScope::Any
             || !self.sources.is_empty()
             || self.app.is_some()
             || self.day.is_some()
@@ -274,7 +308,10 @@ impl FilterState {
         } else if let Some(time) = self.time.label() {
             labels.push(time.to_owned());
         }
-        for bit in [SourceBit::Web, SourceBit::Agents, SourceBit::OtherDevice] {
+        if let Some(actor) = self.actor.label() {
+            labels.push(actor.to_owned());
+        }
+        for bit in [SourceBit::Web, SourceBit::OtherDevice] {
             if self.sources.contains(bit) {
                 labels.push(bit.label().to_owned());
             }
@@ -312,6 +349,15 @@ impl FilterState {
                 TimeScope::Week => {
                     parsed.after_ms = ParsedQuery::parse_local("after:7d", local).after_ms;
                 }
+            }
+        }
+        // ActorScope is mutually exclusive and compiles as AND predicates; explicit typed
+        // `from:me` / `from:agent` in `text` wins over the pill.
+        if !parsed.human_only && !parsed.agent_only {
+            match self.actor {
+                ActorScope::Any => {}
+                ActorScope::Me => parsed.human_only = true,
+                ActorScope::Agent => parsed.agent_only = true,
             }
         }
         parsed.sources = parsed.sources.union(self.sources.to_source_filter());
@@ -362,23 +408,78 @@ mod tests {
     }
 
     #[test]
-    fn source_mask_toggles_via_xor_and_builds_union() {
+    fn source_mask_toggles_via_xor_and_builds_union_without_agent() {
         let mut mask = SourceMask::default();
         assert!(mask.is_empty());
         mask.toggle(SourceBit::Web);
         assert!(mask.contains(SourceBit::Web));
-        assert!(!mask.contains(SourceBit::Agents));
-        mask.toggle(SourceBit::Agents);
+        assert!(!mask.contains(SourceBit::OtherDevice));
         mask.toggle(SourceBit::OtherDevice);
         let sf = mask.to_source_filter();
-        assert!(sf.web && sf.agent && sf.other_device);
+        assert!(sf.web && !sf.agent && sf.other_device);
         // Toggling again turns off cleanly with no duplicates.
-        mask.toggle(SourceBit::Agents);
-        assert!(!mask.contains(SourceBit::Agents));
-        assert!(mask.contains(SourceBit::Web));
+        mask.toggle(SourceBit::Web);
+        assert!(!mask.contains(SourceBit::Web));
         assert!(mask.contains(SourceBit::OtherDevice));
         mask.clear();
         assert!(mask.is_empty());
+    }
+
+    #[test]
+    fn actor_scope_is_mutually_exclusive_and_ands_with_sources() {
+        let zero = |_s: i64| 0i64;
+        let loc = local(NOW_MS, &zero);
+
+        let mut state = FilterState::default();
+        assert_eq!(state.actor, ActorScope::Any);
+
+        // Me toggles on.
+        assert!(
+            state
+                .apply(FilterEvent::ToggleActor(ActorScope::Me))
+                .changed
+        );
+        assert_eq!(state.actor, ActorScope::Me);
+        state.apply(FilterEvent::ToggleSource(SourceBit::OtherDevice));
+
+        let parsed = state.compile(&loc);
+        assert!(parsed.human_only);
+        assert!(!parsed.agent_only);
+        assert!(parsed.sources.other_device);
+        assert!(!parsed.sources.agent);
+        assert_eq!(state.summary_labels(), vec!["Me", "Other device"]);
+
+        // Switching to Agent replaces Me cleanly.
+        assert!(
+            state
+                .apply(FilterEvent::ToggleActor(ActorScope::Agent))
+                .changed
+        );
+        assert_eq!(state.actor, ActorScope::Agent);
+        let parsed = state.compile(&loc);
+        assert!(!parsed.human_only);
+        assert!(parsed.agent_only);
+        assert!(parsed.sources.other_device);
+        assert_eq!(state.summary_labels(), vec!["Agents", "Other device"]);
+
+        // Clicking active Agent toggles back to Any.
+        assert!(
+            state
+                .apply(FilterEvent::ToggleActor(ActorScope::Agent))
+                .changed
+        );
+        assert_eq!(state.actor, ActorScope::Any);
+        let parsed = state.compile(&loc);
+        assert!(!parsed.human_only);
+        assert!(!parsed.agent_only);
+        assert!(parsed.sources.other_device);
+
+        // Typed token overrides actor pill identically.
+        state.apply(FilterEvent::ToggleActor(ActorScope::Me));
+        state.apply(FilterEvent::SyncText("from:agent".to_owned()));
+        let parsed = state.compile(&loc);
+        assert!(!parsed.human_only);
+        assert!(parsed.agent_only);
     }
 
     #[test]
@@ -491,11 +592,11 @@ mod tests {
     }
 
     #[test]
-    fn compiles_today_plus_all_sources_union_and_never_mutates_text() {
+    fn compiles_today_actor_and_sources_without_mutating_text() {
         let mut state = FilterState::default();
         state.apply(FilterEvent::ToggleTime(TimeScope::Today));
+        state.apply(FilterEvent::ToggleActor(ActorScope::Agent));
         state.apply(FilterEvent::ToggleSource(SourceBit::Web));
-        state.apply(FilterEvent::ToggleSource(SourceBit::Agents));
         state.apply(FilterEvent::ToggleSource(SourceBit::OtherDevice));
         assert_eq!(state.text, "");
 
@@ -507,12 +608,14 @@ mod tests {
             ParsedQuery::parse_local("after:today", &loc).after_ms
         );
         assert!(parsed.before_ms.is_none());
+        assert!(parsed.agent_only);
+        assert!(!parsed.human_only);
         assert!(parsed.sources.web);
-        assert!(parsed.sources.agent);
+        assert!(!parsed.sources.agent);
         assert!(parsed.sources.other_device);
         assert_eq!(
             state.summary_labels(),
-            vec!["Today", "Web", "Agents", "Other device"]
+            vec!["Today", "Agents", "Web", "Other device"]
         );
     }
 
@@ -531,7 +634,7 @@ mod tests {
         assert_eq!(parsed.before_ms, Some(start + MS_PER_DAY));
         assert_eq!(state.summary_labels(), vec!["24 Dec"]);
 
-        // Explicit typed `app:` and `type:` win over scope/kind defaults while sources union.
+        // Explicit typed `app:`, `type:`, and `from:agent` win over defaults while sources union.
         state.apply(FilterEvent::SetKind(FilterTab::Links));
         state.apply(FilterEvent::ToggleApp("Zed".to_owned()));
         state.apply(FilterEvent::ToggleSource(SourceBit::Web));
@@ -542,7 +645,7 @@ mod tests {
         assert_eq!(parsed.kind, Some(shelf_protocol::ContentKind::Code));
         assert_eq!(parsed.app.as_deref(), Some("safari"));
         assert!(parsed.sources.web);
-        assert!(parsed.sources.agent || parsed.agent_only);
+        assert!(parsed.agent_only);
 
         // Saved tab sets saved_only.
         state.apply(FilterEvent::SetKind(FilterTab::Saved));
@@ -569,6 +672,7 @@ mod tests {
         let mut state = FilterState::default();
         state.apply(FilterEvent::SetKind(FilterTab::Images));
         state.apply(FilterEvent::ToggleTime(TimeScope::Today));
+        state.apply(FilterEvent::ToggleActor(ActorScope::Me));
         state.apply(FilterEvent::ToggleSource(SourceBit::Web));
         state.apply(FilterEvent::ToggleApp("Brave Browser".to_owned()));
         state.apply(FilterEvent::SyncText("diagram".to_owned()));
@@ -586,6 +690,7 @@ mod tests {
         assert_eq!(t.esc, Some(EscStep::Handled));
         assert!(t.changed);
         assert!(!state.has_scopes());
+        assert_eq!(state.actor, ActorScope::Any);
         assert_eq!(state.kind, FilterTab::Images);
 
         // 3. Resets kind to All.
@@ -605,12 +710,13 @@ mod tests {
         let mut state = FilterState::default();
         state.apply(FilterEvent::SetKind(FilterTab::Code));
         state.apply(FilterEvent::ToggleTime(TimeScope::Week));
-        state.apply(FilterEvent::ToggleSource(SourceBit::Agents));
+        state.apply(FilterEvent::ToggleActor(ActorScope::Agent));
         state.apply(FilterEvent::ToggleApp("Zed".to_owned()));
         state.apply(FilterEvent::SyncText("search".to_owned()));
 
         state.apply(FilterEvent::ResetScopes);
         assert!(!state.has_scopes());
+        assert_eq!(state.actor, ActorScope::Any);
         assert_eq!(state.kind, FilterTab::Code);
         assert_eq!(state.text, "search");
 

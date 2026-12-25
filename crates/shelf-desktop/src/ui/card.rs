@@ -9,7 +9,8 @@ use super::words;
 use crate::away::Whereabouts;
 use crate::list::Slot;
 use crate::model::{
-    CardItem, CardPage, file_names, folder_of, is_few_words, merged_highlight_spans,
+    CardItem, CardPage, FooterRow2Input, file_names, folder_of, footer_row2_text, is_few_words,
+    merged_highlight_spans,
 };
 use crate::state::{CardStrings, ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
@@ -117,7 +118,13 @@ pub(super) fn build_card(s: &ShelfState, at: usize, slot: &Slot, width: f32, loo
     frame.child(inner)
 }
 
-/// Where a clip came from and when, or where its content is if that is not here.
+/// Conditional 2-row card footer (zero pills, fills, or rules).
+///
+/// Row 1 (mandatory): `[icon] source [monochrome A glyph for Agent only] ★ age/⌘n`
+/// (source truncates; glyph, star, and age never drop).
+/// Row 2 (tertiary text, collapses completely when empty):
+/// `remote_machine  repo@branch  micro_fact` (strict drop order: `micro_fact` -> `@branch` ->
+/// `repo` -> hide row 2; `remote_machine` NEVER drops).
 fn origin(
     s: &ShelfState,
     item: &CardItem,
@@ -128,74 +135,88 @@ fn origin(
     look: &Look,
 ) -> El {
     let p = look.p;
-    let mut line = row()
-        .w_full()
-        .px(INSET)
-        .pt(NEAR + SNUG)
-        .pb(INSET - SNUG)
-        .gap(NEAR)
-        .center_y();
+    let is_away = away.is_some();
+    let mut first_row = row().w_full().gap(NEAR).center_y();
+    let right_label = {
+        let keys = if cfg!(target_os = "macos") {
+            "⌘"
+        } else {
+            "Ctrl "
+        };
+        match number {
+            Some(n) => format!("{keys}{n}"),
+            None => strings.age.to_string(),
+        }
+    };
     if let Some(away) = away {
-        line = line.child(
+        first_row = first_row.child(
             words(away, look.detail(), p.text)
                 .grow(1.0)
                 .shrink()
                 .truncate(),
         );
     } else {
-        let mut from = row().grow(1.0).shrink().gap(NEAR).center_y();
-        let name = |name: String| words(name, look.detail(), p.secondary).shrink();
-        let mut fact = strings.micro_fact.as_ref();
+        let mut from = row().grow(1.0).shrink().gap(SNUG).center_y();
+        let name = |text: String| words(text, look.detail(), p.secondary).shrink();
         if let Some(page) = item.named_page() {
-            let around = INSET + look.with_text(APP_ICON) + NEAR + NEAR + NEAR + INSET;
+            let around = INSET + look.with_text(APP_ICON) + NEAR + NEAR + INSET;
             let room = card_width - around;
             let letters = (room / look.with_text(DETAIL_CHAR)).max(0.0) as usize;
             let count = |text: &str| text.chars().count();
-            let letters = letters
-                .saturating_sub(count(strings.age.as_ref()) + usize::from(item.is_saved) * 2);
-            // The site matters more than the fact, which the preview says too.
-            let beside_fact = letters.saturating_sub(fact.map_or(0, |fact| count(fact) + 2));
-            let mut short = page.short_name(beside_fact);
-            if fact.is_some() && count(&short) > beside_fact {
-                fact = None;
-                short = page.short_name(letters);
-            }
+            let reserved = count(&right_label)
+                + usize::from(item.is_saved) * 2
+                + usize::from(item.is_agent) * 2;
+            let short = page.short_name(letters.saturating_sub(reserved));
             from = from
                 .child(site_icon(s, page, APP_ICON, look))
                 .child(name(short).truncate_head());
         } else {
             let icon = item.icon_hash.and_then(|h| s.icons.icon(h));
-            let label = match strings.context_label.as_deref() {
-                Some(ctx) => format!("{} · {ctx}", item.source),
-                None => item.source.clone(),
-            };
             from = from
                 .children(icon.map(|icon| icon_of(icon, look.with_text(APP_ICON), look)))
-                .child(name(label).truncate());
+                .child(name(item.source.clone()).truncate());
         }
-        if let Some(fact) = fact {
-            from = from.child(words(fact, look.detail(), p.tertiary).shrink().truncate());
-        } else if let Some(machine) = item.remote_machine() {
-            from = from.child(
-                words(machine, look.detail(), p.tertiary)
-                    .shrink()
-                    .truncate(),
-            );
+        if item.is_agent {
+            // Monochrome A glyph for Agent only — never a pill, fill, or colour.
+            from = from.child(words("A", look.detail_strong(), p.secondary));
         }
-        line = line.child(from);
+        first_row = first_row.child(from);
     }
     if item.is_saved {
-        line = line.child(words("★", look.detail(), p.star));
+        first_row = first_row.child(words("★", look.detail(), p.star));
     }
-    let keys = if cfg!(target_os = "macos") {
-        "⌘"
+    first_row = first_row.child(words(
+        right_label,
+        look.detail(),
+        if number.is_some() { p.text } else { p.tertiary },
+    ));
+
+    let second_row = if is_away {
+        None
     } else {
-        "Ctrl "
+        let inner_px = (card_width - INSET - INSET).max(0.0);
+        let max_chars = (inner_px / look.with_text(DETAIL_CHAR)).floor().max(0.0) as usize;
+        let (repo, branch) = item.repo_branch();
+        footer_row2_text(FooterRow2Input {
+            remote_machine: item.remote_machine(),
+            reply_to_short: item.reply_to_short.as_deref(),
+            repo: repo.as_deref(),
+            branch: branch.as_deref(),
+            micro_fact: strings.micro_fact.as_deref(),
+            max_chars,
+        })
     };
-    line.child(match number {
-        Some(n) => words(format!("{keys}{n}"), look.detail(), p.text),
-        None => words(&strings.age, look.detail(), p.tertiary),
-    })
+
+    let mut footer = col()
+        .w_full()
+        .px(INSET)
+        .pt(NEAR + SNUG)
+        .pb(INSET - SNUG)
+        .child(first_row);
+    if let Some(meta) = second_row {
+        footer = footer.child(words(meta, look.detail(), p.tertiary).w_full().truncate());
+    }
+    footer
 }
 
 /// An icon, on a tile where the card would swallow it.

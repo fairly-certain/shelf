@@ -6,7 +6,7 @@ use shelf_protocol::ItemDetails;
 use super::card::{address_highlighted, icon_of_ref, picture, swatch};
 use super::{nothing_here, words};
 use crate::menu::CardMenu;
-use crate::model::{CardItem, file_names};
+use crate::model::{CardItem, file_names, isolate_ltr, sanitize_label};
 use crate::state::{ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
     APP_ICON, BAR_HEIGHT, CARD_GLOW_ALPHA, CARD_GLOW_HEIGHT, CARD_RADIUS, CHIP_HEIGHT,
@@ -192,14 +192,27 @@ fn compact_row(
             p.tertiary,
         ));
     }
-    inner = inner
-        .child(
-            words(line_text, look.body(), p.text)
-                .grow(1.0)
+    inner = inner.child(
+        words(line_text, look.body(), p.text)
+            .grow(1.0)
+            .shrink()
+            .truncate(),
+    );
+    if item.is_agent {
+        inner = inner.child(words("A", look.detail_strong(), p.secondary));
+    }
+    if let Some(machine) = item
+        .remote_machine()
+        .map(sanitize_label)
+        .filter(|m| !m.is_empty())
+    {
+        inner = inner.child(
+            words(isolate_ltr(&machine), look.detail(), p.tertiary)
                 .shrink()
                 .truncate(),
-        )
-        .child(words(&strings.age, look.detail(), p.tertiary));
+        );
+    }
+    inner = inner.child(words(&strings.age, look.detail(), p.tertiary));
     row()
         .key(id.to_string())
         .role("option")
@@ -301,10 +314,14 @@ fn expanded_row(
             col().w_full().px(NEAR).pt(SNUG).pb(INSET).child(body)
         }
     };
-    let origin = match strings.context_label.as_deref() {
-        Some(ctx) => format!("{} · {ctx}", item.source),
-        None => item.source.clone(),
-    };
+    let mut from = row().grow(1.0).shrink().gap(SNUG).center_y().child(
+        words(item.source.as_str(), look.detail(), p.secondary)
+            .shrink()
+            .truncate(),
+    );
+    if item.is_agent {
+        from = from.child(words("A", look.detail_strong(), p.secondary));
+    }
     let mut footer = row()
         .w_full()
         .px(NEAR)
@@ -312,13 +329,24 @@ fn expanded_row(
         .pb(NEAR)
         .gap(NEAR)
         .center_y()
-        .child(
-            words(origin, look.detail(), p.secondary)
-                .grow(1.0)
+        .child(from);
+    if let Some(machine) = item
+        .remote_machine()
+        .map(sanitize_label)
+        .filter(|m| !m.is_empty())
+    {
+        footer = footer.child(
+            words(isolate_ltr(&machine), look.detail(), p.tertiary)
                 .shrink()
                 .truncate(),
         );
-    if let Some(fact) = strings.micro_fact.as_ref() {
+    } else if let Some(ctx) = strings.context_label.as_deref() {
+        footer = footer.child(
+            words(isolate_ltr(&sanitize_label(ctx)), look.detail(), p.tertiary)
+                .shrink()
+                .truncate(),
+        );
+    } else if let Some(fact) = strings.micro_fact.as_ref() {
         footer = footer.child(words(fact, look.detail(), p.tertiary).shrink().truncate());
     }
     if item.is_saved {
