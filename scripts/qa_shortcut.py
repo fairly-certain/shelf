@@ -26,7 +26,7 @@ from typing import Any
 
 APP_ID = "dev.fairlycertain.shelf"
 PLAIN_APP_FLAG = "--gnome-plain-app"
-SHELF_HEIGHT = 336
+SHELF_HEIGHT = 364
 
 ESCAPE, ENTER, CTRL, SHIFT, ALT, SUPER, B, Z, F9, SPACE = (
     1, 28, 29, 42, 56, 125, 48, 44, 67, 57

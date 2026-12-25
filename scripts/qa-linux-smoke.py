@@ -81,9 +81,9 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
         data_dir = Path(tmp) / "data"
         base = [str(cli_bin), "--data-dir", str(data_dir), "--fake-platform", "--agent", "linux-qa"]
 
-        # 1. Put a Rust snippet and copy to fake clipboard.
+        # 1. Put a Rust snippet via --stdin and copy to fake clipboard.
         put = subprocess.run(
-            [*base, "put", "--copy", "--save", "--title", "Linux QA Snippet", "--json"],
+            [*base, "put", "--stdin", "--copy", "--save", "--title", "Linux QA Snippet", "--json"],
             input="pub fn linux_ok() -> bool { true }\n",
             capture_output=True,
             text=True,
@@ -94,10 +94,11 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
         put_json = json.loads(put.stdout) if put_ok and put.stdout.strip() else {}
         put_item = put_json.get("item") if isinstance(put_json.get("item"), dict) else put_json
         put_kind = put_item.get("kind") if isinstance(put_item, dict) else None
+        put_id = put_item.get("id") if isinstance(put_item, dict) else None
 
-        # 2. Search FTS5 for the inserted clip.
+        # 2. Find and fetch the inserted clip via the Wave 2 surface.
         search = subprocess.run(
-            [*base, "search", "linux_ok", "--json"],
+            [*base, "find", "linux_ok", "--json"],
             capture_output=True,
             text=True,
             timeout=15,
@@ -106,8 +107,18 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
         search_ok = search.returncode == 0
         search_json = json.loads(search.stdout) if search_ok and search.stdout.strip() else {}
         found_count = len(search_json.get("items") or [])
+        get_ok = False
+        if put_id:
+            got = subprocess.run(
+                [*base, "get", str(put_id), "--json"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            get_ok = got.returncode == 0 and "linux_ok" in got.stdout
 
-        # 3. Run stdio MCP initialize + tools/list + shelf_status.
+        # 3. Run stdio MCP initialize + tools/list + shelf_find (5-tool Wave 2 surface).
         mcp_requests = "\n".join(
             [
                 json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}),
@@ -117,7 +128,7 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
                         "jsonrpc": "2.0",
                         "id": 3,
                         "method": "tools/call",
-                        "params": {"name": "shelf_status", "arguments": {}},
+                        "params": {"name": "shelf_find", "arguments": {"query": "linux_ok"}},
                     }
                 ),
             ]
@@ -132,9 +143,16 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
         )
         mcp_lines = [line for line in mcp.stdout.splitlines() if line.strip()]
         mcp_responses = [json.loads(line) for line in mcp_lines] if mcp.returncode == 0 else []
-        tool_count = 0
+        tool_names: list[str] = []
         if len(mcp_responses) >= 2:
-            tool_count = len(((mcp_responses[1].get("result") or {}).get("tools")) or [])
+            tools = ((mcp_responses[1].get("result") or {}).get("tools")) or []
+            tool_names = [t.get("name") for t in tools if isinstance(t, dict)]
+        expected_tools = ["shelf_find", "shelf_get", "shelf_put", "shelf_wait", "shelf_copy"]
+        tool_count = len(tool_names)
+        mcp_find_ok = (
+            len(mcp_responses) >= 3
+            and (mcp_responses[2].get("result") or {}).get("isError") is False
+        )
 
         # 4. Run 1-tick headless watch smoke test.
         watch = subprocess.run(
@@ -207,8 +225,10 @@ def run_cli_and_mcp_smoke(cli_bin: Path) -> dict[str, Any]:
             and put_kind == "code"
             and search_ok
             and found_count == 1
+            and get_ok
             and mcp.returncode == 0
-            and tool_count == 9
+            and tool_names == expected_tools
+            and mcp_find_ok
             and watch.returncode == 0
             and (live_clip.get("skipped") or live_clip.get("passed"))
         )

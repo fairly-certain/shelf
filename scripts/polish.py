@@ -547,10 +547,10 @@ def good_tree() -> dict:
 
     press = ["click"]
     return {
-        "viewport": [900.0, 336.0],
+        "viewport": [900.0, 364.0],
         "warnings": [],
         "elements": [
-            box("root", [0, 0, 900, 336], fill="#ffffffff"),
+            box("root", [0, 0, 900, 364], fill="#ffffffff"),
             box("root/strip", [16, 56, 868, 248], clips=True),
             box(f"root/strip/{a}", [16, 56, 252, 244], clips=True),
             words(f"root/strip/{a}/#0", [26, 66, 200, 36], "two lines\nof text"),
@@ -560,9 +560,9 @@ def good_tree() -> dict:
             words("root/button/#0", [20, 12, 60, 18], "Settings"),
         ],
         "accessibility": node(
-            "window", [0, 0, 900, 336],
+            "window", [0, 0, 900, 364],
             node(
-                "group", [0, 0, 900, 336],
+                "group", [0, 0, 900, 364],
                 node("button", [16, 8, 70, 28], name="Settings", key="button", actions=press),
                 node("button", [96, 8, 70, 28], name="Help", key="help", actions=press),
                 node(
@@ -592,7 +592,7 @@ def self_test() -> None:
     planted("contrast", lambda t: t["elements"][7].update(opacity=0.5))
     planted("cut", lambda t: t["elements"][2].update(rect=[16, 56, 252, 36]))
     planted("cut", lambda t: t["elements"][3].update(inkBounds=[26, 66, 400, 36]))
-    planted("cut", lambda t: t["elements"][7].update(inkBounds=[20, 326, 60, 18]))
+    planted("cut", lambda t: t["elements"][7].update(inkBounds=[20, 354, 60, 18]))
     planted("off-screen", lambda t: controls(t)[0].update(bounds=[874, 8, 67, 28]))
     planted("overlap", lambda t: controls(t)[0].update(bounds=[90, 8, 70, 28]))
     planted("overlap", lambda t: t["elements"][4].update(inkBounds=[26, 90, 60, 18]))
@@ -611,7 +611,7 @@ def self_test() -> None:
     class Blank:
         """A picture with nothing drawn at any edge, as when text fades out before it."""
 
-        width, height = 900, 336
+        width, height = 900, 364
         crop = lambda self, box: self  # noqa: E731
         transpose = lambda self, how: self  # noqa: E731
         tobytes = lambda self: bytes(at // 8 for at in range(900))  # noqa: E731
