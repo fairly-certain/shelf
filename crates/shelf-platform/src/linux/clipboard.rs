@@ -802,7 +802,7 @@ mod tests {
         let (read, revision) = read_board(&desk, &mut None).unwrap();
         assert_eq!(
             read.items,
-            [[rep(UTI_TEXT, b"second"), rep("public.html", b"second")]]
+            [[rep("public.html", b"second"), rep(UTI_TEXT, b"second")]]
         );
         assert_eq!(revision, desk.revision());
     }

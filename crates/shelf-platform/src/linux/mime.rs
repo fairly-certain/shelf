@@ -124,7 +124,15 @@ pub(crate) fn formats_to_read(offered: &[String]) -> Vec<(String, &'static str)>
     }
     // Also preserve exact canonical names for any known custom/metadata format offered by MIME.
     for offer in offered {
-        if is_concealed(offer) || is_internal(offer) || source_url_type(std::slice::from_ref(offer)).is_some() {
+        if is_concealed(offer)
+            || is_internal(offer)
+            || source_url_type(std::slice::from_ref(offer)).is_some()
+            || (offer
+                .split(';')
+                .next()
+                .is_some_and(|base| base.trim().eq_ignore_ascii_case("text/plain"))
+                && !is_plain_text(offer))
+        {
             continue;
         }
         if let Some(uti) = mime_to_uti(offer)
