@@ -51,6 +51,8 @@ pub struct BlobStore {
     blobs_dir: PathBuf,
     thumbs_dir: PathBuf,
     unfinished_dir: PathBuf,
+    /// Whether a written file waits until the drive has it. Always true outside tests.
+    pub(crate) reach_drive: bool,
 }
 
 impl BlobStore {
@@ -66,6 +68,7 @@ impl BlobStore {
             blobs_dir,
             thumbs_dir,
             unfinished_dir,
+            reach_drive: true,
         })
     }
 

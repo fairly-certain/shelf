@@ -20,6 +20,7 @@ disallowed-methods = [
     # sqlite: open through shelf_store so WAL, FTS5, and memory caps are always applied
     { path = "rusqlite::Connection::open", reason = "open SQLite through shelf_store", allow-invalid = true },
     { path = "rusqlite::Connection::open_with_flags", reason = "open SQLite through shelf_store", allow-invalid = true },
+    { path = "shelf_store::ShelfStore::open_for_test_without_drive", reason = "a crash can lose the store; only for a test that throws it away", allow-invalid = true },
     # process & unowned threads
     { path = "std::process::Command::new", reason = "isolate subprocess execution in a bounded owner" },
     { path = "std::thread::spawn", reason = "name the owner that joins or stops this thread" },
