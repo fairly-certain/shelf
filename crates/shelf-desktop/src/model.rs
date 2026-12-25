@@ -206,6 +206,14 @@ pub(crate) struct CardItem {
     pub(crate) code: Option<CodeSpans>,
     /// The app or agent it was copied from.
     pub(crate) source: String,
+    /// True when the clip was authored by an agent (`agent.*` bundle ID or `"Agent · "` prefix).
+    pub(crate) is_agent: bool,
+    /// True when the clip originated on another machine (replaces hardcoded string matching).
+    pub(crate) is_remote: bool,
+    /// Optional plain-text attestation label from backend schema v8.
+    pub(crate) attestation_label: Option<String>,
+    /// Optional short parent item ID for flat reply links (`↳ <short_id>`).
+    pub(crate) reply_to_short: Option<String>,
     pub(crate) page: Option<CardPage>,
     /// The app is a site in a window of its own, so it says more than the site's name would.
     pub(crate) is_site_app: bool,
@@ -220,6 +228,8 @@ pub(crate) struct CardItem {
     pub(crate) is_saved: bool,
     /// It has text, and something besides plain text that "as plain text" would leave behind.
     pub(crate) plain_differs: bool,
+    /// Short human-readable labels for the representations this clip offers (deterministic order).
+    pub(crate) offered_formats: Vec<String>,
     pub(crate) width: CardWidth,
     /// Set when some of its content is on another device.
     pub(crate) away: Option<Away>,
@@ -247,21 +257,33 @@ impl CardItem {
         } else {
             None
         };
+        let is_agent = app.is_some_and(|a| {
+            a.bundle_id.starts_with("agent.") || a.name.starts_with("Agent · ")
+        });
+        let source = app.map_or_else(
+            || "Unknown app".to_owned(),
+            |a| {
+                let raw = a.name.strip_prefix("Agent · ").unwrap_or(&a.name);
+                let clean = sanitize_label(raw);
+                if clean.is_empty() {
+                    "Unknown app".to_owned()
+                } else {
+                    clean
+                }
+            },
+        );
+        let offered_formats = format_labels(&item.representations);
         Self {
             id: item.id,
             kind: item.kind,
             details: item.details.clone(),
             excerpt,
             code,
-            source: app.map_or_else(
-                || "Unknown app".to_owned(),
-                |a| {
-                    a.name
-                        .strip_prefix("Agent · ")
-                        .unwrap_or(&a.name)
-                        .to_owned()
-                },
-            ),
+            source,
+            is_agent,
+            is_remote: away.is_some(),
+            attestation_label: None,
+            reply_to_short: None,
             is_site_app: page
                 .as_ref()
                 .zip(app)
@@ -287,6 +309,7 @@ impl CardItem {
                     .iter()
                     .any(|rep| rep.item_index != text.item_index || !is_plain_text(&rep.uti))
             }),
+            offered_formats,
             width: card_width(item),
             away,
             context: None,
@@ -316,12 +339,58 @@ impl CardItem {
 
     /// Device name for clips synced from another machine while their bytes are already here.
     pub(crate) fn remote_machine(&self) -> Option<&str> {
-        if self.away.is_some() {
+        if self.away.is_some() || !self.is_remote {
             return None;
         }
-        self.machine
+        self.machine.as_deref().filter(|m| !m.is_empty())
+    }
+
+    /// Plain-text attestation line for the preview ("say it once", zero trust shields/colours).
+    pub(crate) fn attestation_text(&self, away: Option<&str>) -> Option<String> {
+        if let Some(label) = self.attestation_label.as_deref().filter(|l| !l.is_empty()) {
+            return Some(sanitize_label(label));
+        }
+        if self.is_remote {
+            if away.is_some() {
+                return Some("peer-reported".to_owned());
+            }
+            let machine = self
+                .machine
+                .as_deref()
+                .map(sanitize_label)
+                .filter(|m| !m.is_empty())?;
+            return Some(format!("reported by {}", isolate_ltr(&machine)));
+        }
+        if self.is_agent {
+            return Some("self-declared".to_owned());
+        }
+        Some("observed on this machine".to_owned())
+    }
+
+    /// Short summary of offered clipboard formats (never claiming a global paste winner).
+    pub(crate) fn offers_summary(&self) -> Option<String> {
+        if self.offered_formats.is_empty() {
+            return None;
+        }
+        Some(format!("Offers {}", self.offered_formats.join(" + ")))
+    }
+
+    /// Sanitised git repo and branch tuple when recorded in local context.
+    pub(crate) fn repo_branch(&self) -> (Option<String>, Option<String>) {
+        let Some(ctx) = self.context.as_ref() else {
+            return (None, None);
+        };
+        let repo = ctx
+            .git_repo
             .as_deref()
-            .filter(|m| !m.is_empty() && *m != "this Mac" && *m != "this computer")
+            .map(sanitize_label)
+            .filter(|s| !s.is_empty());
+        let branch = ctx
+            .git_branch
+            .as_deref()
+            .map(sanitize_label)
+            .filter(|s| !s.is_empty());
+        (repo, branch)
     }
 
     /// Micro-context fact (`JWT`, Unix timestamp, Diff stats, JSON shape) falling back to the
@@ -378,7 +447,24 @@ impl CardItem {
             format!("{age} ago")
         };
         let source = self.named_page().map_or(&self.source, |page| &page.name);
-        let mut said = format!("{content}. {kind} from {source}, {when}");
+        let mut said = if self.is_agent {
+            format!("{content}. {kind} from {source} (agent), {when}")
+        } else {
+            format!("{content}. {kind} from {source}, {when}")
+        };
+        if let Some(machine) = self.remote_machine().map(sanitize_label).filter(|m| !m.is_empty()) {
+            said.push_str(&format!(", from {machine}"));
+        }
+        let (repo, branch) = self.repo_branch();
+        if let Some(repo) = repo {
+            match branch {
+                Some(branch) => said.push_str(&format!(", {repo}@{branch}")),
+                None => said.push_str(&format!(", {repo}")),
+            }
+        }
+        if let Some(reply) = self.reply_to_short.as_deref().map(sanitize_label).filter(|r| !r.is_empty()) {
+            said.push_str(&format!(", reply to {reply}"));
+        }
         if self.is_saved {
             said.push_str(", starred");
         }
@@ -603,6 +689,321 @@ pub(crate) fn merged_highlight_spans(
     Some(out)
 }
 
+/// Strips ASCII C0/DEL, C1, and Unicode bidi/invisible control characters from untrusted
+/// provenance labels (remote device, repo, branch, app, reply ID).
+#[must_use]
+pub(crate) fn sanitize_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\t' | '\n' | '\r') {
+            if !out.ends_with(' ') && !out.is_empty() {
+                out.push(' ');
+            }
+            continue;
+        }
+        if is_control_or_bidi(ch) {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim().to_owned()
+}
+
+/// Wraps a sanitised label in a balanced Unicode LTR Isolate (`U+2066`..`U+2069`) so RTL or
+/// bidi-mixed remote names never reorder neighbouring footer segments.
+#[must_use]
+pub(crate) fn isolate_ltr(sanitized: &str) -> String {
+    if sanitized.is_empty() {
+        return String::new();
+    }
+    format!("\u{2066}{sanitized}\u{2069}")
+}
+
+const fn is_control_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0000}'..='\u{001F}'
+            | '\u{007F}'..='\u{009F}'
+            | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Returns `true` when `text` contains invisible Unicode, bidi overrides/isolates, or terminal
+/// control sequences (such as `ESC[201~`) that warrant an inline `Reveal characters` caution.
+#[must_use]
+pub(crate) fn has_hidden_or_control_chars(text: &str) -> bool {
+    text.chars().any(is_suspicious_char)
+}
+
+const fn is_suspicious_char(ch: char) -> bool {
+    !matches!(ch, '\n' | '\r' | '\t') && is_control_or_bidi(ch)
+}
+
+/// Returns a display-only copy of `text` with invisible Unicode, bidi controls, and C0/ESC
+/// control characters spelled out as visible tokens (`⟨ESC⟩`, `⟨U+202E⟩`, etc.).
+/// Never mutates captured clipboard bytes.
+#[must_use]
+pub(crate) fn reveal_hidden_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if !is_suspicious_char(ch) {
+            out.push(ch);
+            continue;
+        }
+        let label = match ch {
+            '\x1b' => "⟨ESC⟩".to_owned(),
+            '\u{200B}' => "⟨ZWSP⟩".to_owned(),
+            '\u{200C}' => "⟨ZWNJ⟩".to_owned(),
+            '\u{200D}' => "⟨ZWJ⟩".to_owned(),
+            '\u{200E}' => "⟨LRM⟩".to_owned(),
+            '\u{200F}' => "⟨RLM⟩".to_owned(),
+            '\u{202A}' => "⟨LRE⟩".to_owned(),
+            '\u{202B}' => "⟨RLE⟩".to_owned(),
+            '\u{202C}' => "⟨PDF⟩".to_owned(),
+            '\u{202D}' => "⟨LRO⟩".to_owned(),
+            '\u{202E}' => "⟨RLO⟩".to_owned(),
+            '\u{2066}' => "⟨LRI⟩".to_owned(),
+            '\u{2067}' => "⟨RLI⟩".to_owned(),
+            '\u{2068}' => "⟨FSI⟩".to_owned(),
+            '\u{2069}' => "⟨PDI⟩".to_owned(),
+            '\u{FEFF}' => "⟨BOM⟩".to_owned(),
+            _ => format!("⟨U+{:04X}⟩", ch as u32),
+        };
+        out.push_str(&label);
+    }
+    out
+}
+
+/// Counts approximate extended grapheme clusters without pulling in an external crate.
+#[must_use]
+pub(crate) fn grapheme_count(s: &str) -> usize {
+    split_grapheme_boundaries(s).len()
+}
+
+/// Truncates `s` to at most `max` approximate grapheme clusters, appending `…` when shortened.
+#[must_use]
+pub(crate) fn truncate_graphemes(s: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    let clusters = split_grapheme_boundaries(s);
+    if clusters.len() <= max {
+        return s.to_owned();
+    }
+    if max == 1 {
+        return "…".to_owned();
+    }
+    let end = clusters[max - 2].1;
+    let mut out = String::with_capacity(end + '…'.len_utf8());
+    out.push_str(&s[..end]);
+    out.push('…');
+    out
+}
+
+fn is_combining_or_extend(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+    )
+}
+
+fn split_grapheme_boundaries(s: &str) -> Vec<(usize, usize)> {
+    let mut clusters = Vec::new();
+    let mut chars = s.char_indices().peekable();
+    while let Some((start, ch)) = chars.next() {
+        let mut end = start + ch.len_utf8();
+        let mut prev_zwj = ch == '\u{200D}';
+        while let Some(&(next_i, next_ch)) = chars.peek() {
+            if is_combining_or_extend(next_ch) || next_ch == '\u{200D}' || prev_zwj {
+                chars.next();
+                end = next_i + next_ch.len_utf8();
+                prev_zwj = next_ch == '\u{200D}';
+            } else {
+                break;
+            }
+        }
+        clusters.push((start, end));
+    }
+    clusters
+}
+
+/// Deterministic human-readable labels for the representations a clip offers.
+fn format_labels(reps: &[shelf_protocol::RepresentationMeta]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |label: String| {
+        if !out.iter().any(|existing| existing == &label) {
+            out.push(label);
+        }
+    };
+    for rep in reps {
+        let lower = rep.uti.to_ascii_lowercase();
+        if lower.contains("shelf.") || lower.contains("nspasteboard.") {
+            continue;
+        }
+        if is_plain_text(&rep.uti) {
+            push("plain text".to_owned());
+        } else if lower.contains("html") {
+            push("HTML".to_owned());
+        } else if lower.contains("rtf") {
+            push("RTF".to_owned());
+        } else if lower.contains("png") {
+            push("PNG".to_owned());
+        } else if lower.contains("jpeg") || lower.contains("jpg") {
+            push("JPEG".to_owned());
+        } else if lower.contains("tiff") {
+            push("TIFF".to_owned());
+        } else if lower.contains("webp") {
+            push("WebP".to_owned());
+        } else if lower.contains("file-url") || lower.contains("uri-list") {
+            push("files".to_owned());
+        } else if lower.contains("url") {
+            push("URL".to_owned());
+        } else if lower.contains("json") {
+            push("JSON".to_owned());
+        } else if let Some(short) = rep.uti.rsplit(['.', '/']).next().filter(|s| !s.is_empty()) {
+            push(short.to_owned());
+        }
+    }
+    out
+}
+
+/// Inputs for building the conditional Row 2 of a card footer.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FooterRow2Input<'a> {
+    pub(crate) remote_machine: Option<&'a str>,
+    pub(crate) reply_to_short: Option<&'a str>,
+    pub(crate) repo: Option<&'a str>,
+    pub(crate) branch: Option<&'a str>,
+    pub(crate) micro_fact: Option<&'a str>,
+    pub(crate) max_chars: usize,
+}
+
+/// Builds the plain tertiary text for conditional Row 2 of a card footer.
+///
+/// Strict drop order: `micro_fact` -> `@branch` -> `repo` -> hide row 2.
+/// `remote_machine` NEVER drops (and is never hidden behind `micro_fact`); it is only
+/// grapheme-truncated if the remote name alone exceeds `max_chars`.
+/// Dynamic untrusted labels are sanitised and isolated in a balanced LTR context.
+#[must_use]
+pub(crate) fn footer_row2_text(input: FooterRow2Input<'_>) -> Option<String> {
+    let sep = "  ";
+    let sep_len = 2usize;
+
+    let remote_raw = input
+        .remote_machine
+        .map(sanitize_label)
+        .filter(|s| !s.is_empty());
+    let reply_raw = input
+        .reply_to_short
+        .map(sanitize_label)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("↳ {s}"));
+    let repo_raw = input.repo.map(sanitize_label).filter(|s| !s.is_empty());
+    let branch_raw = input.branch.map(sanitize_label).filter(|s| !s.is_empty());
+    let fact_raw = input
+        .micro_fact
+        .map(sanitize_label)
+        .filter(|s| !s.is_empty());
+
+    let repo_branch_raw = match (&reply_raw, &repo_raw, &branch_raw) {
+        (Some(reply), _, _) => Some(reply.clone()),
+        (None, Some(repo), Some(branch)) => Some(format!("{repo}@{branch}")),
+        (None, Some(repo), None) => Some(repo.clone()),
+        (None, None, _) => None,
+    };
+
+    let format_parts = |parts: &[&str]| -> String {
+        parts
+            .iter()
+            .map(|p| isolate_ltr(p))
+            .collect::<Vec<_>>()
+            .join(sep)
+    };
+    let fits = |parts: &[&str]| -> bool {
+        let len = parts.iter().map(|p| grapheme_count(p)).sum::<usize>()
+            + sep_len.saturating_mul(parts.len().saturating_sub(1));
+        len <= input.max_chars
+    };
+
+    if let Some(remote) = remote_raw.as_deref() {
+        let rb = repo_branch_raw.as_deref();
+        let r_only = reply_raw.as_deref().or(repo_raw.as_deref());
+        let fact = fact_raw.as_deref();
+
+        // 1. remote + repo@branch + micro_fact
+        if let (Some(rb), Some(fact)) = (rb, fact)
+            && fits(&[remote, rb, fact])
+        {
+            return Some(format_parts(&[remote, rb, fact]));
+        }
+        // 2. Drop micro_fact -> remote + repo@branch
+        if let Some(rb) = rb
+            && fits(&[remote, rb])
+        {
+            return Some(format_parts(&[remote, rb]));
+        }
+        // 3. Drop @branch -> remote + repo (or reply)
+        if let Some(r_only) = r_only
+            && r_only != rb.unwrap_or("")
+            && fits(&[remote, r_only])
+        {
+            return Some(format_parts(&[remote, r_only]));
+        }
+        // 4. Remote + micro_fact when no repo/reply fits (still never drops remote!)
+        if let Some(fact) = fact
+            && fits(&[remote, fact])
+        {
+            return Some(format_parts(&[remote, fact]));
+        }
+        // 5. Remote machine alone (NEVER drops; only grapheme-truncated if wider than card).
+        let clamped = truncate_graphemes(remote, input.max_chars.max(1));
+        return Some(isolate_ltr(&clamped));
+    }
+
+    // No remote machine: strict drop order micro_fact -> @branch -> repo -> hide row 2.
+    let rb = repo_branch_raw.as_deref();
+    let r_only = reply_raw.as_deref().or(repo_raw.as_deref());
+    let fact = fact_raw.as_deref();
+
+    if let (Some(rb), Some(fact)) = (rb, fact)
+        && fits(&[rb, fact])
+    {
+        return Some(format_parts(&[rb, fact]));
+    }
+    if let Some(rb) = rb
+        && fits(&[rb])
+    {
+        return Some(format_parts(&[rb]));
+    }
+    if let Some(r_only) = r_only
+        && r_only != rb.unwrap_or("")
+        && fits(&[r_only])
+    {
+        return Some(format_parts(&[r_only]));
+    }
+    if let Some(fact) = fact {
+        if fits(&[fact]) {
+            return Some(isolate_ltr(fact));
+        }
+        let clamped = truncate_graphemes(fact, input.max_chars.max(1));
+        return (!clamped.is_empty()).then(|| isolate_ltr(&clamped));
+    }
+    None
+}
+
 fn code_lang_to_rune(lang: CodeLanguage) -> Option<Lang> {
     let name = match lang {
         CodeLanguage::Rust => "rust",
@@ -705,6 +1106,116 @@ mod tests {
         assert!(
             said.ends_with("Code from Zed, 3 min ago, starred"),
             "{said}"
+        );
+    }
+
+    #[test]
+    fn sanitize_and_ltr_isolate_strip_bidi_and_c0_controls() {
+        let dirty = "Mac\u{202E}Book\x1b[201~\nPro\u{200B}";
+        assert_eq!(sanitize_label(dirty), "MacBook[201~ Pro");
+        assert_eq!(isolate_ltr("MacBook"), "\u{2066}MacBook\u{2069}");
+        assert_eq!(isolate_ltr(""), "");
+    }
+
+    #[test]
+    fn hidden_char_detection_and_reveal_preserve_normal_text() {
+        assert!(!has_hidden_or_control_chars("hello\nworld\t!"));
+        assert!(has_hidden_or_control_chars("rm -rf /\x1b[201~"));
+        assert!(has_hidden_or_control_chars("a\u{202E}b"));
+        assert!(has_hidden_or_control_chars("tok\u{200B}en"));
+        assert_eq!(
+            reveal_hidden_chars("hi\x1b[201~\u{202E}!"),
+            "hi⟨ESC⟩[201~⟨RLO⟩!"
+        );
+    }
+
+    #[test]
+    fn truncate_graphemes_keeps_combining_marks_and_zwj_intact() {
+        assert_eq!(truncate_graphemes("cafe\u{0301}s", 5), "cafe\u{0301}s");
+        assert_eq!(truncate_graphemes("cafe\u{0301}s", 4), "caf…");
+        assert_eq!(grapheme_count("👨\u{200D}💻!"), 2);
+        assert_eq!(truncate_graphemes("abcdef", 4), "abc…");
+    }
+
+    #[test]
+    fn footer_row2_follows_strict_drop_order_and_never_drops_remote_machine() {
+        // 148 px River card = 116 px inner width ≈ 20 detail chars.
+        let full = footer_row2_text(FooterRow2Input {
+            remote_machine: Some("MacBook"),
+            repo: Some("shelf"),
+            branch: Some("main"),
+            micro_fact: Some("Rust"),
+            max_chars: 26,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(full.contains("MacBook") && full.contains("shelf@main") && full.contains("Rust"), "{full}");
+
+        // Narrow to drop micro_fact first.
+        let no_fact = footer_row2_text(FooterRow2Input {
+            remote_machine: Some("MacBook"),
+            repo: Some("shelf"),
+            branch: Some("main"),
+            micro_fact: Some("Rust"),
+            max_chars: 20,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(no_fact.contains("MacBook") && no_fact.contains("shelf@main") && !no_fact.contains("Rust"), "{no_fact}");
+
+        // Narrower drops @branch, keeps repo and remote_machine.
+        let no_branch = footer_row2_text(FooterRow2Input {
+            remote_machine: Some("MacBook"),
+            repo: Some("shelf"),
+            branch: Some("main"),
+            micro_fact: Some("Rust"),
+            max_chars: 15,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(no_branch.contains("MacBook") && no_branch.contains("shelf") && !no_branch.contains("@main"), "{no_branch}");
+
+        // Even narrower drops repo, remote_machine NEVER drops.
+        let remote_only = footer_row2_text(FooterRow2Input {
+            remote_machine: Some("MacBook"),
+            repo: Some("shelf"),
+            branch: Some("main"),
+            micro_fact: Some("Rust"),
+            max_chars: 10,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(remote_only.contains("MacBook") && !remote_only.contains("shelf"), "{remote_only}");
+
+        // Remote machine is never hidden behind micro_fact.
+        let remote_beats_fact = footer_row2_text(FooterRow2Input {
+            remote_machine: Some("Linux box"),
+            micro_fact: Some("JWT · 12m"),
+            max_chars: 14,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(remote_beats_fact.contains("Linux box") && !remote_beats_fact.contains("JWT"), "{remote_beats_fact}");
+
+        // Reply link replaces repo@branch cleanly.
+        let reply = footer_row2_text(FooterRow2Input {
+            remote_machine: Some("MacBook"),
+            reply_to_short: Some("7KQ2"),
+            repo: Some("shelf"),
+            branch: Some("main"),
+            max_chars: 20,
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(reply.contains("MacBook") && reply.contains("↳ 7KQ2") && !reply.contains("shelf"), "{reply}");
+
+        // Empty when nothing present.
+        assert_eq!(
+            footer_row2_text(FooterRow2Input {
+                max_chars: 20,
+                ..Default::default()
+            }),
+            None
         );
     }
 }
