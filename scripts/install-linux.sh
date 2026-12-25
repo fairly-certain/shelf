@@ -204,29 +204,6 @@ Categories=Utility;
 StartupNotify=false
 EOF
 
-# Gives a key to `shelf toggle`, unless GNOME Settings already has that shortcut, perhaps with
-# another key by now. $1 is its name in the settings, $2 the key.
-gnome_shortcut() {
-  local keys="org.gnome.settings-daemon.plugins.media-keys"
-  local path="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/$1/"
-  local entry="$keys.custom-keybinding:$path" all
-  all="$(gsettings get "$keys" custom-keybindings)"
-  gsettings set "$entry" command "$BIN_DIR/shelf toggle --spawn"
-  if [[ "$all" != *"'$path'"* ]]; then
-    gsettings set "$entry" name "Shelf"
-    gsettings set "$entry" binding "$2"
-    all="${all#@as }"
-    all="${all%]}"
-    [[ "$all" == "[" ]] || all+=", "
-    gsettings set "$keys" custom-keybindings "$all'$path']"
-  fi
-}
-if gsettings list-schemas 2>/dev/null | grep -qx org.gnome.settings-daemon.plugins.media-keys; then
-  gnome_shortcut shelf "<Control><Shift>b"
-  # Command+Shift+B on a Mac keyboard, whenever no remapper such as Toshy turns it into another.
-  gnome_shortcut shelf-super "<Shift><Super>b"
-fi
-
 # Earlier versions had a unit of another name, a wrapper, and an autostart entry, each of which
 # could start a copy of its own.
 systemctl --user disable --now shelf.service 2>/dev/null || true
@@ -267,17 +244,54 @@ in_order() {
   status="$("$BIN_DIR/shelf" status --json 2>&1)" &&
     [[ "$status" == *"\"program\": \"$LIB_DIR/shelf-desktop\""* ]] &&
     [[ "$status" == *'"outdated": false'* && "$status" == *'"other_copies": []'* ]] &&
-    [[ "$status" != *'"shortcuts": []'* ]]
+    [[ -z "${1:-}" || "$status" != *'"shortcuts": []'* ]]
 }
-for _ in $(seq 50); do
-  if in_order; then
-    "$BIN_DIR/shelf" status
-    echo "Installed Shelf ($PROFILE) and started $UNIT."
-    exit 0
+soon_in_order() {
+  for _ in $(seq 50); do
+    if in_order "$@"; then
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+soon_in_order || true
+
+# Gives a key to `shelf toggle`, unless GNOME Settings already has that shortcut, perhaps with
+# another key by now. $1 is its name in the settings, $2 the key.
+#
+# GNOME asks for a key only when the setting changes, and does not get one that something still
+# holds, as older versions of Shelf did. So this comes last and always changes it.
+gnome_shortcut() {
+  local keys="org.gnome.settings-daemon.plugins.media-keys"
+  local path="/org/gnome/settings-daemon/plugins/media-keys/custom-keybindings/$1/"
+  local entry="$keys.custom-keybinding:$path" all binding
+  all="$(gsettings get "$keys" custom-keybindings)"
+  gsettings set "$entry" command "$BIN_DIR/shelf toggle --spawn"
+  if [[ "$all" != *"'$path'"* ]]; then
+    gsettings set "$entry" name "Shelf"
+    gsettings set "$entry" binding "$2"
+    all="${all#@as }"
+    all="${all%]}"
+    [[ "$all" == "[" ]] || all+=", "
+    gsettings set "$keys" custom-keybindings "$all'$path']"
+  else
+    binding="$(gsettings get "$entry" binding)"
+    gsettings set "$entry" binding ""
+    sleep 0.2
+    gsettings set "$entry" binding "$binding"
   fi
-  sleep 0.2
-done
-echo "Shelf is installed, but not in order:" >&2
-"$BIN_DIR/shelf" status >&2 || true
-echo "See: journalctl --user -u $UNIT" >&2
-exit 1
+}
+if gsettings list-schemas 2>/dev/null | grep -qx org.gnome.settings-daemon.plugins.media-keys; then
+  gnome_shortcut shelf "<Control><Shift>b"
+  # Command+Shift+B on a Mac keyboard, whenever no remapper such as Toshy turns it into another.
+  gnome_shortcut shelf-super "<Shift><Super>b"
+fi
+if ! soon_in_order with-shortcuts; then
+  echo "Shelf is installed, but not in order:" >&2
+  "$BIN_DIR/shelf" status >&2 || true
+  echo "See: journalctl --user -u $UNIT" >&2
+  exit 1
+fi
+"$BIN_DIR/shelf" status
+echo "Installed Shelf ($PROFILE) and started $UNIT."

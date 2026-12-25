@@ -877,6 +877,12 @@ def installing_again_replaces_the_running_one(desk: Desk) -> None:
     own = f"{keys}.custom-keybinding:/{keys.replace('.', '/')}/custom-keybindings/shelf-super/"
     before = set(desk.processes())
     subprocess.run(["gsettings", "set", own, "binding", "<Super>y"], env=desk.env, check=True)
+    # Something else had Ctrl+Shift+B when GNOME last asked for it, and has let go of it since.
+    plain = own.replace("shelf-super", "shelf")
+    for entry, key in ((plain, ""), (own, "<Control><Shift>b"), (plain, "<Control><Shift>b"),
+                       (own, "<Super>y")):
+        subprocess.run(["gsettings", "set", entry, "binding", key], env=desk.env, check=True)
+        time.sleep(0.3)
     command = Path(desk.env["HOME"]) / ".local/bin/shelf"
     server = subprocess.Popen([command, "mcp", "serve"], env=desk.env, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE)
@@ -884,7 +890,8 @@ def installing_again_replaces_the_running_one(desk: Desk) -> None:
            "params": {"name": "shelf_list", "arguments": {}}}
     server.stdin.write(json.dumps(ask).encode() + b"\n")
     server.stdin.flush()
-    server.stdout.readline()
+    if not server.stdout.readline() or server.poll() is not None:
+        raise Failed("`shelf mcp serve` did not start")
     desk.install()
     if server.poll() is None:
         server.kill()
