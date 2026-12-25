@@ -1,6 +1,6 @@
 # Shelf — Native clipboard shelf & cross-device pasteboard engine (Fairly Certain).
 
-.PHONY: run build check fmt fmt-fix clippy test pins path-deps scripts-test hooks climb climb-build climb-log climb-keep climb-budget polish tokens snap qa-linux qa-remote migrate install-cli install install-dev open clean
+.PHONY: run build check fmt fmt-fix clippy test pins path-deps perf-guards scripts-test hooks climb climb-build climb-log climb-keep climb-budget polish tokens snap qa-linux qa-remote migrate install-cli install install-dev open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -9,7 +9,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for pure
 # local development goals. Stock Rust, release/install, hooks, open, clean, and mixed invocations
 # stay isolated from Ohm env vars.
-OHM_DEV_GOALS := run build check fmt fmt-fix clippy test pins path-deps scripts-test climb-budget tokens snap qa-linux migrate
+OHM_DEV_GOALS := run build check fmt fmt-fix clippy test pins path-deps perf-guards scripts-test climb-budget tokens snap qa-linux migrate
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -59,13 +59,17 @@ pins:
 path-deps:
 	python3 scripts/check-path-deps.py
 
+perf-guards:
+	python3 scripts/check-perf-guards.py --self-test
+	python3 scripts/check-perf-guards.py
+
 scripts-test:
 	python3 scripts/climb.py --self-test
 	python3 scripts/polish.py --self-test
 	python3 scripts/check-design-tokens.py --self-test
 
 # Work budgets (`perf/budget.json`) are ordinary tests in crates/shelf-climb, so `test` holds them.
-check: pins path-deps scripts-test fmt clippy test
+check: pins path-deps perf-guards scripts-test fmt clippy test
 
 # Speed, one area at a time. The rules are at the top of scripts/climb.py.
 #   make climb AREA=search                    this build against the baseline

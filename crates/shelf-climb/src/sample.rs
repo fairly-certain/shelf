@@ -582,6 +582,7 @@ fn memory_mib() -> Result<f64, Failure> {
 fn two_machines(place: &Place, fetching: bool) -> Result<Round, Failure> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
+        .max_blocking_threads(4)
         .enable_all()
         .build()?;
     runtime.block_on(async {

@@ -142,6 +142,7 @@ impl SiteIcons {
 )]
 fn start(net: Net, mut asks: UnboundedReceiver<Ask>, on_answer: Arc<OnAnswer>) -> io::Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
         .enable_all()
         .build()?;
     std::thread::Builder::new()

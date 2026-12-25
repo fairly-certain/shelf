@@ -24,4 +24,9 @@ disallowed-methods = [
     { path = "std::process::Command::new", reason = "isolate subprocess execution in a bounded owner" },
     { path = "std::thread::spawn", reason = "name the owner that joins or stops this thread" },
     { path = "std::thread::Builder::spawn", reason = "name the owner that joins or stops this thread" },
+    # performance ratchet: keep runtimes lean, disk flushes counted, and capture image decodes streaming
+    { path = "tokio::runtime::Runtime::new", reason = "build a lean current_thread or bounded-worker runtime with explicit max_blocking_threads", allow-invalid = true },
+    { path = "std::fs::File::sync_all", reason = "route fsync through shelf_store::durable so capture disk-flush budgets stay exact" },
+    { path = "std::fs::File::sync_data", reason = "route fsync through shelf_store::durable so capture disk-flush budgets stay exact" },
+    { path = "image::load_from_memory", reason = "use header-only image_header::image_dimensions or streaming decode; annotate fallback with home(image-decode)", allow-invalid = true },
 ]

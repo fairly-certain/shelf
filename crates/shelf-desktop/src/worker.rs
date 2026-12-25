@@ -948,6 +948,7 @@ impl Worker {
                     }
                 }
                 let cards = self.build_cards(&items);
+                self.highlighter.shrink_idle();
                 if !unread.is_empty() {
                     self.read_later(WorkerCommand::LoadCards { ids: unread });
                 }
@@ -1079,7 +1080,11 @@ impl Worker {
                 self.emit_status();
                 self.read_key_repeat();
             }
-            WorkerCommand::TrimMemory => drop(self.store.trim_memory()),
+            WorkerCommand::TrimMemory => {
+                drop(self.store.trim_memory());
+                self.highlighter.shrink_idle();
+                shelf_platform::memory::release_unused_heap();
+            }
             WorkerCommand::SaveTimings(text) => {
                 let file = self.data_dir.join(crate::timings::TIMINGS_FILE);
                 drop(shelf_store::durable::write_atomic(&file, text.as_bytes()));

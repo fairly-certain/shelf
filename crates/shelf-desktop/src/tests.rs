@@ -2203,8 +2203,15 @@ fn mem_index_drives_instant_search_facets_and_chips() {
     assert_eq!(rig.rt.state.match_count, Some(3));
     assert!(!rig.rt.state.top_apps.is_empty());
     assert!(!rig.rt.state.top_sites.is_empty());
-    assert!(!rig.rt.state.day_histogram.is_empty());
+    // Strip mode skips building the River day histogram until River view is opened.
+    assert!(rig.rt.state.day_histogram.is_empty());
     assert!(rig.rt.state.invoked_app_name.is_some());
+
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::River, tx));
+    assert!(!rig.rt.state.day_histogram.is_empty());
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Strip, tx));
 
     // Search executes synchronously on the UI thread with zero SQLite round-trip.
     rig.rt.update(|s, tx| {

@@ -19,7 +19,7 @@ use shelf_protocol::{
     ClipTrailSummary, CodeLanguage, ContentHash, ContentKind, FetchState, ItemId,
 };
 
-use shelf_store::{MemIndex, SearchCursor};
+use shelf_store::{MemIndex, SearchCursor, SearchOptions};
 use shelf_sync::PairingRequest;
 
 use crate::aim::{Act, Aim, Pointer, SEEN_MS, Seen};
@@ -1501,7 +1501,16 @@ impl ShelfState {
                 Err(std::sync::TryLockError::WouldBlock) => return,
             };
             let parsed = self.parse_local_search(&search);
-            let res = guard.search(&parsed, None, how_many, offset);
+            let res = guard.search_with_options(
+                &parsed,
+                None,
+                how_many,
+                offset,
+                SearchOptions {
+                    include_facets: false,
+                    include_day_histogram: false,
+                },
+            );
             drop(guard);
             let (rows, cached, missing) = self.build_mem_rows(&res.ids, how_many == PAGE);
             self.list.append(rows, None);
@@ -1608,7 +1617,16 @@ impl ShelfState {
             if let Some(guard) = guard {
                 let parsed = self.parse_local_search(&search);
                 self.has_other_device_clips = guard.has_other_device_clips();
-                let res = guard.search(&parsed, None, PAGE, 0);
+                let res = guard.search_with_options(
+                    &parsed,
+                    None,
+                    PAGE,
+                    0,
+                    SearchOptions {
+                        include_facets: true,
+                        include_day_histogram: self.view_mode == ViewMode::River,
+                    },
+                );
                 drop(guard);
                 self.match_count = Some(res.total_matches);
                 self.match_oldest_ms = res.oldest_ms;
@@ -1816,6 +1834,9 @@ impl ShelfState {
         if mode == ViewMode::Stack {
             self.preview_open = false;
             self.settings_open = false;
+        }
+        if mode == ViewMode::River && self.day_histogram.is_empty() && !self.list.is_empty() {
+            self.search();
         }
         self.place_panel();
         if let Some(id) = self.list.selected() {
@@ -3110,8 +3131,13 @@ impl ShelfState {
                 volatile: 0,
             }));
         }
+        if let Some(idx) = &self.mem_index
+            && let Ok(guard) = idx.try_read()
+        {
+            guard.clear_search_cache();
+        }
         self.send(WorkerCommand::TrimMemory);
-        // Lane 1 hook: call release_unused_heap() and unload_idle() here once exposed.
+        shelf_platform::memory::release_unused_heap();
     }
 
     /// A frame of this state is on its way to the screen.

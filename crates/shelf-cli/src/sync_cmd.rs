@@ -634,6 +634,7 @@ fn sync_serve(
 
 fn build_sync_runtime() -> Result<tokio::runtime::Runtime, CmdError> {
     tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
         .enable_all()
         .build()
         .map_err(|e| CmdError::new(WireErrorCode::Internal, format!("sync runtime error: {e}")))

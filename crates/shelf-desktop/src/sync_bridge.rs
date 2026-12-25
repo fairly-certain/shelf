@@ -122,6 +122,7 @@ fn run_sync_thread(
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
         .enable_all()
         .build()
     {

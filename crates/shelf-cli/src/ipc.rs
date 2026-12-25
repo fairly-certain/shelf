@@ -371,6 +371,7 @@ impl IpcListener {
         // Keep a single current-thread runtime (zero worker/blocking threads) because `rustix`
         // lacks macOS `getpeereid`/`LOCAL_PEERCRED` and `shelf-cli` forbids unsafe code.
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(2)
             .enable_io()
             .enable_time()
             .build()?;

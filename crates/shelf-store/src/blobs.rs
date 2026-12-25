@@ -334,6 +334,10 @@ impl BlobStore {
         Ok(self.stage_scaled(raw_icon, ICON_EDGE_PX)?.0)
     }
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(image-decode): fallback when streaming PNG downscaler does not handle format"
+    )]
     fn stage_scaled(
         &self,
         raw_image: &[u8],
@@ -511,6 +515,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test: verifies WebP thumbnail decodes cleanly"
+    )]
     fn thumbnailer_downscales_large_png_to_compact_webp() {
         let dir = tempfile::tempdir().unwrap();
         let store = BlobStore::open(dir.path()).unwrap();

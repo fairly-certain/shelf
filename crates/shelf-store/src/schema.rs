@@ -239,6 +239,8 @@ pub(crate) fn apply_step_7(tx: &Transaction<'_>) -> Result<(), StoreError> {
              (recency, deleted_at_ms, is_local_only, kind, is_saved, source_bundle_id, site, lang, origin_device);
 
          -- Local-only capture context (never synced, never exposed to agents by default).
+         -- Kept as a standard rowid table (`INTEGER PRIMARY KEY` aliases rowid) so deletes
+         -- zero pages cleanly under `PRAGMA secure_delete = ON`.
          CREATE TABLE IF NOT EXISTS item_context (
              item_seq      INTEGER PRIMARY KEY REFERENCES items(seq) ON DELETE CASCADE,
              window_title  TEXT,
@@ -246,7 +248,7 @@ pub(crate) fn apply_step_7(tx: &Transaction<'_>) -> Result<(), StoreError> {
              git_repo      TEXT,
              git_branch    TEXT,
              page_title    TEXT
-         ) WITHOUT ROWID;
+         );
 
          -- Local append-only lifecycle trail for paste counts, destinations, and search misses.
          CREATE TABLE IF NOT EXISTS clip_events (

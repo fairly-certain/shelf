@@ -30,7 +30,7 @@ pub use erase::{EraseReport, Unfinished};
 pub use ingest::{
     IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
 };
-pub use mem_index::{MemIndex, MemSearchResult, highlight_ranges};
+pub use mem_index::{MemIndex, MemIndexStats, MemSearchResult, SearchOptions, highlight_ranges};
 pub use search::{SearchCursor, SearchPage, SearchWork, WallTime};
 pub use site_icons::{MAX_SITE_ICON_BYTES, SiteIcon, Wait, clean_icon, dots_of};
 pub use transfer::{

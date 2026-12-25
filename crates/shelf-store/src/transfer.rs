@@ -872,6 +872,10 @@ impl Partial {
 
     /// Syncs a complete transfer and readies it for [`ShelfStore::publish`]. The caller has already
     /// compared [`Self::hash`]. Blobs are compressed here, from disk, as the blob store expects.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(files): streaming remote transfer flushes received file before atomic publish"
+    )]
     pub fn finish(mut self) -> io::Result<Received> {
         let (path, raw) = match self.packed {
             None => {

@@ -14,10 +14,12 @@ use shelf_climb::build::{DEVICE, build, open};
 use shelf_climb::dice::Dice;
 use shelf_climb::history::{Maker, NOW_MS, TUNING_SEED, picture, plain};
 use shelf_climb::queries::{PAGE, cases};
-use shelf_core::{FakeClock, PrivacyPolicy};
+use shelf_core::{FakeClock, ParsedQuery, PrivacyPolicy};
 use shelf_protocol::DeviceId;
 use shelf_store::durable::{flushes, write_atomic};
-use shelf_store::{IngestOptions, RawRepresentation, ShelfStore, ingest_clipboard_items};
+use shelf_store::{
+    IngestOptions, RawRepresentation, SearchOptions, ShelfStore, ingest_clipboard_items,
+};
 use stats_alloc::{INSTRUMENTED_SYSTEM, Region, StatsAlloc};
 
 #[global_allocator]
@@ -130,6 +132,35 @@ fn measure_folds(dir: &Path, store: &mut ShelfStore, work: &mut Work) {
     );
 }
 
+/// Memory footprint and allocation budgets for the tiered in-memory search index.
+fn measure_mem_index(store: &ShelfStore, work: &mut Work) {
+    let index = store.build_mem_index().unwrap();
+    work.insert(
+        "mem_index, 4k clips: KiB heap".to_owned(),
+        kib(index.estimated_heap_bytes()),
+    );
+    let q1 = ParsedQuery::parse("th");
+    let q2 = ParsedQuery::parse("the");
+    let lean = SearchOptions {
+        include_facets: true,
+        include_day_histogram: false,
+    };
+    let cold_region = Region::new(ALLOCATOR);
+    let r1 = index.search_with_options(&q1, None, PAGE, 0, lean);
+    std::hint::black_box(&r1);
+    work.insert(
+        "mem_index, search cold: KiB allocated".to_owned(),
+        kib(cold_region.change().bytes_allocated),
+    );
+    let inc_region = Region::new(ALLOCATOR);
+    let r2 = index.search_with_options(&q2, None, PAGE, 0, lean);
+    std::hint::black_box(&r2);
+    work.insert(
+        "mem_index, search incremental: KiB allocated".to_owned(),
+        kib(inc_region.change().bytes_allocated),
+    );
+}
+
 #[test]
 fn work_stays_within_budget() {
     let dir = tempfile::tempdir().unwrap();
@@ -140,6 +171,7 @@ fn work_stays_within_budget() {
     // Statements are prepared once per connection. Do that before counting.
     measure_searches(&store, &mut Work::new());
     measure_searches(&store, &mut work);
+    measure_mem_index(&store, &mut work);
     measure_captures(&mut store, &mut work);
     measure_folds(dir.path(), &mut store, &mut work);
 

@@ -158,6 +158,10 @@ fn row(
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(image-decode): synthetic benchmark corpus generator"
+)]
 fn webp(png: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut out = std::io::Cursor::new(Vec::new());
     image::load_from_memory(png)?.write_to(&mut out, image::ImageFormat::WebP)?;
