@@ -11,7 +11,7 @@ use crate::address::{SOURCE_URL_UTI, digest_without_address};
 use crate::blobs::StagedFile;
 use crate::db::{
     RemoteApplyOutcome, RemoteBatchOutcome, ShelfStore, insert_item_row, item_seq, read_item,
-    set_used, to_i64,
+    record_occurrence_in_tx, set_used, to_i64,
 };
 use crate::erase::{erase_in_tx, is_erased, remember_tombstone};
 use crate::landing::{self, Landing};
@@ -213,7 +213,30 @@ fn apply_in_tx(
                 item.content_hash = digest;
                 formats.retain(|rep| rep.uti != SOURCE_URL_UTI);
             }
-            insert_item_row(tx, &item, true)?;
+            let seq = insert_item_row(tx, &item, true)?;
+            let peer_actor = shelf_protocol::ActorMeta {
+                kind: if item
+                    .source_app
+                    .as_ref()
+                    .is_some_and(|a| a.bundle_id.starts_with("agent."))
+                {
+                    shelf_protocol::ActorKind::Agent
+                } else {
+                    shelf_protocol::ActorKind::Human
+                },
+                attestation: shelf_protocol::ActorAttestation::PeerAsserted,
+                name: item.source_app.as_ref().map(|a| a.name.clone()),
+                bundle_id: item.source_app.as_ref().map(|a| a.bundle_id.clone()),
+            };
+            record_occurrence_in_tx(
+                tx,
+                seq,
+                item.id,
+                item.updated_at_ms,
+                &item.origin_device,
+                &peer_actor,
+                None,
+            )?;
             Ok(true)
         }
         // Kept until the clip itself arrives.

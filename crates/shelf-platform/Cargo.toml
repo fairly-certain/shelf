@@ -14,6 +14,7 @@ name = "mac_pasteboard"
 harness = false
 
 [dependencies]
+shelf-protocol.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

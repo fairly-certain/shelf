@@ -8,5 +8,6 @@ pub mod files;
 pub mod ipc;
 pub mod mcp;
 pub mod ops;
+pub mod provenance;
 pub mod sync_cmd;
 pub mod watch;

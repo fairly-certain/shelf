@@ -20,7 +20,7 @@ use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
-pub(crate) const SCHEMA_VERSION: i64 = 7;
+pub(crate) const SCHEMA_VERSION: i64 = 8;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
@@ -90,6 +90,9 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         }
         if found < 7 {
             apply_step_7(&tx)?;
+        }
+        if found < 8 {
+            apply_step_8(&tx)?;
         }
         tx.commit()?;
     } else if is_any_left_behind(conn)? || has_missing_filter_indexes(conn)? {
@@ -272,6 +275,48 @@ pub(crate) fn apply_step_7(tx: &Transaction<'_>) -> Result<(), StoreError> {
          );",
     )?;
     ensure_filter_indexes(tx)?;
+    tx.pragma_update(None, "user_version", 7)?;
+    Ok(())
+}
+
+/// Applies schema step 8 idempotently inside `tx`: adds rowid-safe honest provenance and versioned
+/// digest columns to `items`, plus the append-only rowid `item_occurrences` table so a second actor
+/// never overwrites the first actor's provenance while sharing content-addressed blobs.
+pub(crate) fn apply_step_8(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    let existing_cols: HashSet<String> = tx
+        .prepare("SELECT name FROM pragma_table_info('items')")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    for (col, decl) in [
+        ("actor_kind", "TEXT"),
+        ("actor_attestation", "TEXT"),
+        ("actor_name", "TEXT"),
+        ("provenance_json", "TEXT"),
+        ("primary_digest", "TEXT"),
+        ("rep_set_hash", "TEXT"),
+    ] {
+        if !existing_cols.contains(col) {
+            tx.execute_batch(&format!("ALTER TABLE items ADD COLUMN {col} {decl};"))?;
+        }
+    }
+    tx.execute_batch(
+        "-- Append-only provenance occurrences (rowid table, never WITHOUT ROWID, so deletes
+         -- zero pages cleanly under PRAGMA secure_delete = ON).
+         CREATE TABLE IF NOT EXISTS item_occurrences (
+             seq               INTEGER PRIMARY KEY AUTOINCREMENT,
+             item_seq          INTEGER NOT NULL REFERENCES items(seq) ON DELETE CASCADE,
+             item_id           TEXT NOT NULL,
+             at_ms             INTEGER NOT NULL,
+             origin_device     TEXT NOT NULL,
+             actor_kind        TEXT NOT NULL,
+             actor_attestation TEXT NOT NULL,
+             actor_name        TEXT,
+             actor_bundle_id   TEXT,
+             provenance_json   TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_item_occurrences_item
+             ON item_occurrences (item_id, at_ms DESC, seq DESC);",
+    )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
 }
@@ -1680,7 +1725,7 @@ mod tests {
         drop(conn);
 
         let store = open(dir.path());
-        assert_eq!(user_version(&store.conn).unwrap(), 7);
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
         assert_eq!(dump_v4_columns(&store.conn), before);
         let peers_after: i64 = store
             .conn
@@ -1720,6 +1765,58 @@ mod tests {
             assert!(exists, "{table} missing");
         }
         assert!(!has_missing_filter_indexes(&store.conn).unwrap());
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn upgrading_from_schema_7_to_8_adds_provenance_columns_and_occurrences_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        build_v4(dir.path(), 10);
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
+        apply_step_6(&tx, &blobs).unwrap();
+        apply_step_7(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 7);
+        drop(conn);
+
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), 8);
+        for col in [
+            "actor_kind",
+            "actor_attestation",
+            "actor_name",
+            "provenance_json",
+            "primary_digest",
+            "rep_set_hash",
+        ] {
+            let exists: bool = store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = ?1)",
+                    [col],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(exists, "column {col} missing");
+        }
+        let has_occurrences: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'item_occurrences')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_occurrences);
+
+        // Re-running step 8 directly is idempotent.
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        apply_step_8(&tx).unwrap();
+        tx.commit().unwrap();
         check_index(&store.conn);
     }
 }

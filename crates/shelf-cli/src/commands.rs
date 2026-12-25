@@ -78,7 +78,9 @@ pub fn try_socket_query(
     let fake_platform = std::env::args_os().any(|a| a == "--fake-platform");
     let agent = agent.map(ToOwned::to_owned);
     match command.name {
-        "put" if !fake_platform => return try_socket_put(data_dir, args, agent),
+        "put" if !fake_platform && args.text("in-reply-to").is_none() => {
+            return try_socket_put(data_dir, args, agent);
+        }
         "copy" if !fake_platform => return try_socket_copy(data_dir, args, agent),
         "get"
             if args.switch("meta")
@@ -412,16 +414,34 @@ pub fn run(
                 "nothing captured: the clipboard is empty, marked private, or was filled by Shelf",
             )),
         },
-        "list" => find(ops, args, AgentAction::List, now),
-        "search" => find(ops, args, AgentAction::Search, now),
+        "list" => find(ops, args, AgentAction::List, asked_by, now),
+        "search" => find(ops, args, AgentAction::Search, asked_by, now),
         "get" if args.switch("meta") => {
             let item = ops.describe(id)?;
             let mut reply = Reply::new(&item, String::new())?;
+            if let Ok(parsed_id) = ItemId::from_str(&item.id)
+                && let Ok((actor, provenance)) = ops.store.item_provenance(parsed_id)
+            {
+                if let Some(actor) = actor
+                    && let Ok(val) = serde_json::to_value(&actor)
+                {
+                    reply.json["actor"] = val;
+                }
+                if let Some(prov) = provenance {
+                    if let Some(sref) = &prov.source_ref {
+                        let verdict = crate::provenance::verify_source_ref(sref, None);
+                        reply.json["staleness_verdict"] = serde_json::json!(verdict);
+                    }
+                    if let Ok(val) = serde_json::to_value(&prov) {
+                        reply.json["provenance"] = val;
+                    }
+                }
+            }
             reply.body = Some(format!("{}\n", reply.json));
             Ok(reply)
         }
         "get" => get(ops, args, id),
-        "put" => put(ops, args),
+        "put" => put(ops, args, asked_by),
         "copy" => {
             let done = ops.copy(id, args.switch("plain"))?;
             Reply::new(&done, format!("copied {}\n", done.item_id))
@@ -485,10 +505,13 @@ pub fn run(
 }
 
 /// The one way a list or search is asked for, from flags or from MCP.
+const AGENT_DEFAULT_WINDOW_MS: u64 = 24 * 60 * 60 * 1_000;
+
 fn find(
     ops: &mut ShelfOps<'_>,
     args: &Args,
     action: AgentAction,
+    asked_by: Surface,
     now: u64,
 ) -> Result<Reply, CmdError> {
     let words = args.text("query").unwrap_or_default();
@@ -521,6 +544,16 @@ fn find(
             WireErrorCode::InvalidArgument,
             "search needs a word or a filter; list shows everything",
         ));
+    }
+    // Narrow default MCP reads to the recent 24h window unless the caller opts into full history
+    // or supplies an explicit date/saved scope.
+    if asked_by == Surface::Mcp
+        && !args.switch("all-history")
+        && !query.saved_only
+        && query.after_ms.is_none()
+        && query.before_ms.is_none()
+    {
+        query.after_ms = Some(now.saturating_sub(AGENT_DEFAULT_WINDOW_MS));
     }
     let count =
         |name, default| usize::try_from(args.count(name).unwrap_or(default)).unwrap_or(usize::MAX);
@@ -585,11 +618,16 @@ fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError>
             ));
         }
     }
+    for warning in
+        crate::provenance::scan_secret_warnings(got.text.as_deref(), got.item.source_url.as_deref())
+    {
+        reply.notes.push(warning);
+    }
     reply.body = got.text;
     Ok(reply)
 }
 
-fn put(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
+fn put(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Reply, CmdError> {
     let bad = |message: &str| CmdError::new(WireErrorCode::InvalidArgument, message);
     let declared = args.text("type").map(resolve_type).transpose()?;
     let given = ["text", "file", "path", "base64"]
@@ -607,11 +645,12 @@ fn put(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
         _ if declared.is_none() => return Err(bad("base64 needs type, such as image/png")),
         _ => decode_base64(value)?,
     };
-    put_bytes(
+    put_bytes_with_surface(
         ops,
         args,
         bytes,
         matches!(source, "file" | "path").then_some(path),
+        asked_by,
     )
 }
 
@@ -622,15 +661,42 @@ pub fn put_bytes(
     bytes: Vec<u8>,
     path: Option<&Path>,
 ) -> Result<Reply, CmdError> {
+    put_bytes_with_surface(ops, args, bytes, path, Surface::Cli)
+}
+
+fn put_bytes_with_surface(
+    ops: &mut ShelfOps<'_>,
+    args: &Args,
+    bytes: Vec<u8>,
+    path: Option<&Path>,
+    asked_by: Surface,
+) -> Result<Reply, CmdError> {
     let file_name = path
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned());
     let declared = args.text("type").map(resolve_type).transpose()?;
+    let in_reply_to = args
+        .text("in-reply-to")
+        .map(|raw| {
+            ItemId::from_str(raw.trim()).map_err(|_| {
+                CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    format!("--in-reply-to must be a full clip UUID; got {raw}"),
+                )
+            })
+        })
+        .transpose()?;
+    let explicit_agent = args.text("agent").is_some()
+        || std::env::var("SHELF_AGENT").is_ok_and(|v| !v.trim().is_empty());
     let done = ops.put(Offer {
         representations: representations(bytes, declared, file_name.as_deref())?,
         title: args.text("title").map(str::to_owned).or(file_name),
         save: args.switch("save"),
         copy: args.switch("copy"),
+        source_path: path.map(Path::to_path_buf),
+        in_reply_to,
+        explicit_agent,
+        is_mcp: asked_by == Surface::Mcp,
     })?;
     let mut reply = Reply::new(&done, format!("{}\n", done.item.id))?;
     if done.deduplicated {
@@ -965,6 +1031,39 @@ fn why_text(why: &WhyResult, now: u64) -> String {
             .map(|t| clean_field(t))
             .collect();
         out.push_str(&format!("targets    {}\n", targets.join(", ")));
+    }
+    if let Some(actor) = &why.actor {
+        let label = actor.attestation.plain_label(Some(&why.origin_device));
+        out.push_str(&format!("actor      {} ({label})\n", actor.kind.as_str()));
+    }
+    if let Some(prov) = &why.provenance {
+        if let Some(repo) = &prov.repo {
+            let branch = prov.branch.as_deref().unwrap_or("-");
+            let commit = prov.commit_short.as_deref().unwrap_or("-");
+            let dirty = match prov.dirty {
+                Some(true) => " dirty",
+                _ => "",
+            };
+            out.push_str(&format!(
+                "git        {}@{branch} ({commit}{dirty})\n",
+                clean_field(repo)
+            ));
+        }
+        if let Some(parent) = prov.in_reply_to {
+            out.push_str(&format!("reply-to   {parent}\n"));
+        }
+    }
+    if let Some(verdict) = why.staleness_verdict {
+        out.push_str(&format!("freshness  {verdict}\n"));
+    }
+    if why.occurrences.len() > 1 {
+        out.push_str(&format!(
+            "seen       {} occurrences\n",
+            why.occurrences.len()
+        ));
+    }
+    for warning in &why.warnings {
+        out.push_str(&format!("caution    {warning}\n"));
     }
     for check in &why.staleness {
         out.push_str(&staleness_line(check));

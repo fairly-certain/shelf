@@ -172,6 +172,12 @@ const AWAY: Param = param(
     "only clips whose full content lives on another device",
 );
 const SAVED: Param = param("saved", Accepts::Switch, Surface::Both, "only saved clips");
+const ALL_HISTORY: Param = param(
+    "all-history",
+    Accepts::Switch,
+    Surface::Both,
+    "include clips older than 24h (agent default reads recent 24h + saved)",
+);
 const LIMIT: Param = param(
     "limit",
     Accepts::Count {
@@ -227,7 +233,18 @@ pub const COMMANDS: &[Command] = &[
             "Recent clips, newest first. One line each: ID, age, kind (* = saved), app, preview.",
         ),
         params: &[
-            KIND, LANG, APP, SITE, DEVICE, SAVED, FROM_AGENT, HAS_PAGE, AWAY, LIMIT, OFFSET,
+            KIND,
+            LANG,
+            APP,
+            SITE,
+            DEVICE,
+            SAVED,
+            FROM_AGENT,
+            HAS_PAGE,
+            AWAY,
+            ALL_HISTORY,
+            LIMIT,
+            OFFSET,
         ],
     },
     Command {
@@ -253,6 +270,7 @@ pub const COMMANDS: &[Command] = &[
             FROM_AGENT,
             HAS_PAGE,
             AWAY,
+            ALL_HISTORY,
             LIMIT,
             OFFSET,
         ],
@@ -325,6 +343,12 @@ pub const COMMANDS: &[Command] = &[
             ),
             TYPE,
             param("title", Accepts::Text, Surface::Both, "short label"),
+            param(
+                "in-reply-to",
+                Accepts::Text,
+                Surface::Both,
+                "parent clip ID when this clip replies to another",
+            ),
             param("save", Accepts::Switch, Surface::Both, "mark as saved"),
             param(
                 "copy",

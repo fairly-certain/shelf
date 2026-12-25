@@ -41,11 +41,38 @@ pub(crate) fn content(
     formats.iter().filter(|rep| rep.uti != SOURCE_URL_UTI)
 }
 
-/// Whether two clips are made of the same bytes.
+/// Metadata representations excluded from payload identity comparisons.
+pub(crate) fn is_metadata_uti(uti: &str) -> bool {
+    uti == SOURCE_URL_UTI
+        || uti == shelf_protocol::formats::PASTEBOARD_SOURCE_UTI
+        || shelf_protocol::formats::is_internal_format(uti)
+}
+
+/// Content representations (excluding page URL, pasteboard source marker, and internal marker).
+pub(crate) fn payload_reps(
+    formats: &[RepresentationMeta],
+) -> impl Iterator<Item = &RepresentationMeta> + Clone {
+    formats.iter().filter(|rep| !is_metadata_uti(&rep.uti))
+}
+
+/// Whether two clips are made of the same payload bytes, independent of arrival order or
+/// non-payload metadata markers.
 pub(crate) fn is_same_content(a: &[RepresentationMeta], b: &[RepresentationMeta]) -> bool {
-    content(a)
-        .map(|rep| rep.blob_hash)
-        .eq(content(b).map(|rep| rep.blob_hash))
+    let mut ha = payload_reps(a).map(|rep| rep.blob_hash);
+    let mut hb = payload_reps(b).map(|rep| rep.blob_hash);
+    let (a0, b0) = (ha.next(), hb.next());
+    let (a1, b1) = (ha.next(), hb.next());
+    if a1.is_none() && b1.is_none() {
+        return a0 == b0;
+    }
+    let mut va: Vec<ContentHash> = a0.into_iter().chain(a1).chain(ha).collect();
+    let mut vb: Vec<ContentHash> = b0.into_iter().chain(b1).chain(hb).collect();
+    if va.len() != vb.len() {
+        return false;
+    }
+    va.sort_unstable();
+    vb.sort_unstable();
+    va == vb
 }
 
 /// The digest to know a clip by when `old` counted the address in. `None` when it did not, or counted
