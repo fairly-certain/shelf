@@ -5,8 +5,8 @@
 //! fetches concurrently without blocking `Shutdown`, and joins cleanly on `Drop`.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -27,21 +27,30 @@ enum SyncRequest {
 /// Owned handle to Shelf's embedded P2P sync thread.
 pub(crate) struct SyncBridge {
     tx: async_mpsc::UnboundedSender<SyncRequest>,
+    alive: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for SyncBridge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SyncBridge")
-            .field("running", &self.thread.is_some())
+            .field("running", &self.is_alive())
             .finish_non_exhaustive()
+    }
+}
+
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
     }
 }
 
 impl SyncBridge {
     /// Spawns the named `shelf-sync` thread running a single-threaded Tokio runtime hosting a
-    /// [`SyncNode`] with this `cfg`. Returns `Ok(SyncBridge)` once the endpoint has bound, or `Err`
-    /// if binding fails.
+    /// [`SyncNode`] with this `cfg`. Returns immediately without blocking the caller on Iroh
+    /// endpoint binding so `ShelfWorker` and desktop shortcuts stay responsive even under load.
     #[expect(
         clippy::disallowed_methods,
         reason = "home(spawn): SyncBridge owns and cleanly joins its single shelf-sync thread on Drop"
@@ -51,30 +60,27 @@ impl SyncBridge {
         on_fetch_update: FetchCallback,
     ) -> Result<Self, String> {
         let (tx, rx) = async_mpsc::unbounded_channel::<SyncRequest>();
-        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+        let alive = Arc::new(AtomicBool::new(true));
+        let thread_alive = Arc::clone(&alive);
 
         let handle = std::thread::Builder::new()
             .name("shelf-sync".into())
             .spawn(move || {
-                run_sync_thread(cfg, on_fetch_update, rx, ready_tx);
+                let _guard = AliveGuard(thread_alive);
+                run_sync_thread(cfg, on_fetch_update, rx);
             })
             .map_err(|e| format!("failed to spawn shelf-sync thread: {e}"))?;
 
-        match ready_rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(Ok(())) => Ok(Self {
-                tx,
-                thread: Some(handle),
-            }),
-            Ok(Err(err)) => {
-                drop(handle.join());
-                Err(err)
-            }
-            Err(_) => {
-                drop(tx.send(SyncRequest::Shutdown));
-                drop(handle.join());
-                Err("timed out starting shelf-sync node".into())
-            }
-        }
+        Ok(Self {
+            tx,
+            alive,
+            thread: Some(handle),
+        })
+    }
+
+    /// Returns `true` while the background `shelf-sync` thread is starting or running.
+    pub(crate) fn is_alive(&self) -> bool {
+        self.thread.is_some() && self.alive.load(Ordering::Acquire)
     }
 
     /// Non-blockingly nudges the background [`SyncNode`] to push newly captured local ops right
@@ -119,7 +125,6 @@ fn run_sync_thread(
     cfg: SyncNodeConfig,
     on_fetch_update: FetchCallback,
     mut rx: async_mpsc::UnboundedReceiver<SyncRequest>,
-    ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
     let rt = match tokio::runtime::Builder::new_current_thread()
         .max_blocking_threads(4)
@@ -128,20 +133,37 @@ fn run_sync_thread(
     {
         Ok(rt) => rt,
         Err(err) => {
-            drop(ready_tx.send(Err(format!("tokio runtime error: {err}"))));
+            eprintln!("shelf-desktop: could not start sync runtime ({err})");
             return;
         }
     };
 
     rt.block_on(async move {
-        let node = match SyncNode::start(cfg).await {
-            Ok(n) => {
-                drop(ready_tx.send(Ok(())));
-                Arc::new(n)
-            }
-            Err(err) => {
-                drop(ready_tx.send(Err(err.to_string())));
-                return;
+        let mut pending_sync = false;
+        let mut pending_fetches: Vec<ItemId> = Vec::new();
+        let start_fut = SyncNode::start(cfg);
+        tokio::pin!(start_fut);
+        let node = loop {
+            tokio::select! {
+                res = &mut start_fut => match res {
+                    Ok(n) => break Arc::new(n),
+                    Err(err) => {
+                        eprintln!("shelf-desktop: could not start sync node ({err})");
+                        return;
+                    }
+                },
+                req = rx.recv() => match req {
+                    Some(SyncRequest::Shutdown) | None => return,
+                    Some(SyncRequest::SyncNow) => pending_sync = true,
+                    Some(SyncRequest::StartFetch(id)) => {
+                        if !pending_fetches.contains(&id) {
+                            pending_fetches.push(id);
+                        }
+                    }
+                    Some(SyncRequest::CancelFetch(id)) => {
+                        pending_fetches.retain(|existing| *existing != id);
+                    }
+                },
             }
         };
 
@@ -169,6 +191,19 @@ fn run_sync_thread(
 
         let mut fetches: HashMap<ItemId, (tokio::task::JoinHandle<()>, Arc<Notify>)> =
             HashMap::new();
+        if pending_sync {
+            sync_notify.notify_one();
+        }
+        for id in pending_fetches {
+            let node_fetch = Arc::clone(&node);
+            let on_update = Arc::clone(&on_fetch_update);
+            let again = Arc::new(Notify::new());
+            let asked = Arc::clone(&again);
+            let task = tokio::spawn(async move {
+                fetch_until_settled(&node_fetch, id, on_update, &asked).await;
+            });
+            fetches.insert(id, (task, again));
+        }
 
         while let Some(req) = rx.recv().await {
             match req {
@@ -285,7 +320,7 @@ mod tests {
             .apply_remote_sync_ops_batch(&[(1, told)], &[], &clock)
             .unwrap();
 
-        let (said, heard) = mpsc::channel();
+        let (said, heard) = std::sync::mpsc::channel();
         let on_fetch: FetchCallback = Arc::new(move |_, state| drop(said.send(state)));
         let cfg = SyncNodeConfig::loopback(dir.path().into(), device, "test");
         let bridge = SyncBridge::start(cfg, on_fetch).unwrap();
@@ -297,5 +332,17 @@ mod tests {
         bridge.cancel_fetch(item.id);
         bridge.start_fetch(item.id);
         assert!(matches!(next(), FetchState::Fetching { .. }));
+    }
+
+    #[test]
+    fn start_returns_non_blockingly_and_shutdown_cancels_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = DeviceId::new("local:test-fast");
+        let on_fetch: FetchCallback = Arc::new(|_, _| {});
+        let cfg = SyncNodeConfig::loopback(dir.path().into(), device, "test");
+        let mut bridge = SyncBridge::start(cfg, on_fetch).unwrap();
+        assert!(bridge.is_alive());
+        bridge.shutdown();
+        assert!(!bridge.is_alive());
     }
 }

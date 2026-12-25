@@ -641,7 +641,21 @@ impl Worker {
             drop(answers.send(WorkerCommand::SiteAnswered { site, answer }));
         });
         let event_inbox = inbox.clone();
-        let to_inbox = move |event| drop(event_inbox.send(WorkerCommand::FromSocket(event)));
+        let toggle_out = out.clone();
+        let to_inbox = move |event| match event {
+            ShelfNotifyEvent::ToggleShelf {
+                activation_token,
+                pressed_at_ms,
+            } => {
+                // Wake the UI thread directly from `shelf-ipc-events` so desktop shortcuts never
+                // queue behind SQLite, thumbnailing, or sync startup on `ShelfWorker`.
+                toggle_out.send(WorkerEvent::ToggleRequested {
+                    activation_token,
+                    pressed_at_ms,
+                });
+            }
+            other => drop(event_inbox.send(WorkerCommand::FromSocket(other))),
+        };
         let query_inbox = inbox.clone();
         let on_query = move |query: SocketQuery| {
             let wait = match &query {
@@ -2156,6 +2170,9 @@ impl Worker {
     }
 
     fn reconcile_sync(&mut self) {
+        if self.sync.as_ref().is_some_and(|bridge| !bridge.is_alive()) {
+            self.sync = None;
+        }
         self.sync_peers = self.store.list_sync_peers(false).unwrap_or_default();
         let peers = self.sync_peers.len();
         if peers > 0 && self.sync.is_none() {
@@ -2330,7 +2347,7 @@ mod tests {
     fn with_nothing_to_do_the_worker_sleeps_for_good() {
         let dir = tempfile::tempdir().unwrap();
         let clock = Arc::new(FakeClock::new(1_000_000));
-        let (tx, _events) = mpsc::channel();
+        let (tx, events) = mpsc::channel();
         let (inbox, commands) = mpsc::channel();
         let out = Outbox {
             tx,
@@ -2366,12 +2383,36 @@ mod tests {
         worker.do_what_is_due(clock.now_unix_ms());
         assert_eq!(worker.next_deadline(), None);
 
-        // The socket wakes it without being polled.
-        let event = ShelfNotifyEvent::ToggleShelf {
-            activation_token: None,
-            pressed_at_ms: None,
+        // Toggle shortcuts wake the UI directly without queuing behind the worker.
+        let toggle = ShelfNotifyEvent::ToggleShelf {
+            activation_token: Some("tok".to_owned()),
+            pressed_at_ms: Some(42),
         };
-        assert!(shelf_cli::ipc::notify_listener(dir.path(), &event));
+        assert!(shelf_cli::ipc::notify_listener(dir.path(), &toggle));
+        let mut saw_toggle = false;
+        while let Ok(ev) = events.recv_timeout(Duration::from_secs(5)) {
+            if matches!(
+                ev,
+                WorkerEvent::ToggleRequested {
+                    activation_token: Some(ref tok),
+                    pressed_at_ms: Some(42),
+                } if tok == "tok"
+            ) {
+                saw_toggle = true;
+                break;
+            }
+        }
+        assert!(saw_toggle, "ToggleShelf must wake UI outbox directly");
+        assert!(
+            commands.try_recv().is_err(),
+            "ToggleShelf must not queue in ShelfWorker inbox"
+        );
+
+        // Non-toggle socket events still wake the worker without polling.
+        assert!(shelf_cli::ipc::notify_listener(
+            dir.path(),
+            &ShelfNotifyEvent::SyncUpdated
+        ));
         let woken = commands.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(woken, WorkerCommand::FromSocket(_)), "{woken:?}");
     }
