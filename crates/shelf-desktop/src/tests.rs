@@ -3154,7 +3154,15 @@ fn phase2_latency_benchmarks() {
         rig.settle();
         let before = rig.desk.paste_count();
         let t0 = real_time();
-        rig.key(Key::Enter, Mods::default());
+        rig.rt.update(|s, tx| {
+            s.handle_key_capture(
+                &KeyEvent {
+                    key: Key::Enter,
+                    mods: Mods::default(),
+                },
+                tx,
+            );
+        });
         rig.lose_focus();
         paste_samples.push(t0.elapsed());
         assert_eq!(rig.desk.paste_count(), before + 1);
