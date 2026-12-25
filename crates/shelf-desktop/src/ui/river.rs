@@ -5,14 +5,14 @@ use std::borrow::Cow;
 use rune::{El, Tx, col, el, row};
 
 use super::card::{build_card, session_divider};
-use super::{nothing_here, words};
+use super::{nothing_here, should_show_session_gap, words};
 use crate::filters::FilterEvent;
 use crate::state::ShelfState;
 use crate::theme::{
     CARD_GAP, EDGE, Look, MICRO_GAP, NEAR, RING, RING_GAP, RIVER_BAR_BUCKET_WIDTH,
     RIVER_BAR_MAX_HEIGHT, RIVER_BAR_MIN_HEIGHT, RIVER_BAR_RADIUS, RIVER_BAR_WIDTH,
     RIVER_CARD_MAX_WIDTH, RIVER_CARD_MIN_WIDTH, RIVER_SPARKLINE_HEIGHT, SESSION_DIVIDER_WIDTH,
-    SESSION_GAP_MS, SNUG, STRIP_FADE, format_count, format_session_gap,
+    SNUG, STRIP_FADE, format_count, format_session_gap,
 };
 use crate::time::civil_from_days;
 
@@ -72,8 +72,7 @@ fn river_strip(s: &ShelfState, look: Look) -> El {
                 .virtual_row_heights(move |st: &ShelfState, i| {
                     let slots = st.list.slots();
                     let gap = if i > 0
-                        && slots[i - 1].recency_ms.saturating_sub(slots[i].recency_ms)
-                            >= SESSION_GAP_MS
+                        && should_show_session_gap(slots[i - 1].recency_ms, slots[i].recency_ms)
                     {
                         SESSION_DIVIDER_WIDTH + CARD_GAP
                     } else {
@@ -95,7 +94,7 @@ fn river_card(s: &ShelfState, at: usize, look: Look) -> El {
     let slot = &slots[at];
     let width = compact_width(&look, slot.width.points);
     let built = build_card(s, at, slot, width, look);
-    if at > 0 && slots[at - 1].recency_ms.saturating_sub(slot.recency_ms) >= SESSION_GAP_MS {
+    if at > 0 && should_show_session_gap(slots[at - 1].recency_ms, slot.recency_ms) {
         let gap_label = format_session_gap(slots[at - 1].recency_ms, slot.recency_ms);
         return row()
             .h_full()

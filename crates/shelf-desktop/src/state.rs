@@ -34,9 +34,9 @@ use crate::notice::{Notice, UNDO_WINDOW_MS, WhyNot};
 use crate::pictures::Pictures;
 use crate::press::Commands;
 use crate::theme::{
-    CARD_READING_WIDTH, CardWidth, Faint, Look, NOTICE_HEIGHT, NOTICE_WIDTH, PREVIEW_CHROME_HEIGHT,
-    PREVIEW_HEIGHT, PREVIEW_LINE_HEIGHT, PREVIEW_LINK_HEIGHT, PREVIEW_MIN_HEIGHT,
-    PREVIEW_WRAP_CHARS, SHELF_HEIGHT, STACK_HEIGHT, STACK_WIDTH, format_age,
+    CARD_READING_WIDTH, CARET_GAP, CardWidth, Faint, Look, NOTICE_HEIGHT, NOTICE_WIDTH,
+    PREVIEW_CHROME_HEIGHT, PREVIEW_HEIGHT, PREVIEW_LINE_HEIGHT, PREVIEW_LINK_HEIGHT,
+    PREVIEW_MIN_HEIGHT, PREVIEW_WRAP_CHARS, SHELF_HEIGHT, STACK_HEIGHT, STACK_WIDTH, format_age,
 };
 use crate::timings::{Timings, Wait};
 #[cfg(debug_assertions)]
@@ -138,6 +138,22 @@ impl ViewMode {
             Self::Strip => "Strip",
             Self::Stack => "Stack",
             Self::River => "River",
+        }
+    }
+
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strip => "strip",
+            Self::Stack => "stack",
+            Self::River => "river",
+        }
+    }
+
+    pub(crate) fn from_setting(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "stack" => Self::Stack,
+            "river" => Self::River,
+            _ => Self::Strip,
         }
     }
 
@@ -1335,6 +1351,7 @@ impl ShelfState {
                 peers,
                 sync_active,
                 show_site_icons,
+                view_mode,
                 pairing,
                 agent_reads_1h,
                 active_waiters,
@@ -1348,6 +1365,20 @@ impl ShelfState {
                 self.pairing = pairing;
                 self.agent_reads_1h = agent_reads_1h;
                 self.active_waiters = active_waiters;
+                if self.view_mode != view_mode {
+                    self.view_mode = view_mode;
+                    if view_mode == ViewMode::Stack {
+                        self.preview_open = false;
+                        self.settings_open = false;
+                    }
+                    if view_mode == ViewMode::River
+                        && self.day_histogram.is_empty()
+                        && !self.list.is_empty()
+                    {
+                        self.search();
+                    }
+                    self.place_panel();
+                }
                 true
             }
             WorkerEvent::WaitersUpdated(waiters) => {
@@ -1589,7 +1620,7 @@ impl ShelfState {
         search.0.compile(&local)
     }
 
-    fn build_mem_rows(
+    pub(crate) fn build_mem_rows(
         &mut self,
         ids: &[ItemId],
         recencies_ms: &[u64],
@@ -1606,7 +1637,7 @@ impl ShelfState {
             let recency_ms = recencies_ms
                 .get(idx)
                 .copied()
-                .unwrap_or_else(|| id.timestamp_ms());
+                .unwrap_or_else(|| id.checked_timestamp_ms().unwrap_or(0));
             if let Some(card) = self
                 .card_cache
                 .get(id)
@@ -1870,6 +1901,7 @@ impl ShelfState {
             return;
         }
         self.view_mode = mode;
+        self.send(WorkerCommand::SetViewMode(mode));
         if mode == ViewMode::Stack {
             self.preview_open = false;
             self.settings_open = false;
@@ -3728,19 +3760,18 @@ impl ShelfState {
             return;
         }
         if self.view_mode == ViewMode::Stack {
-            let Some(bounds) = active_bounds(STACK_HEIGHT) else {
+            let Some(work) = active_work_area() else {
                 return;
             };
-            let width = STACK_WIDTH.min(bounds.width);
-            let height = STACK_HEIGHT.min(bounds.height.max(STACK_HEIGHT));
-            let (x, y) = if let Some(caret) = self.last_caret_bounds {
-                let max_x = bounds.x + (bounds.width - width).max(0.0);
-                let cx = caret.x.clamp(bounds.x, max_x);
-                let cy = (caret.y + caret.height).clamp(bounds.y, bounds.y);
-                (cx, cy)
-            } else {
-                (bounds.x + (bounds.width - width) * 0.5, bounds.y)
-            };
+            let (x, y, width, height) = stack_placement_rect(work, self.last_caret_bounds);
+            #[cfg(target_os = "linux")]
+            shelf_platform::linux::dock(shelf_platform::ShelfBounds {
+                x,
+                y,
+                width,
+                height,
+                scale_factor: work.scale_factor,
+            });
             handle.place(
                 DisplayTarget::Primary,
                 OverlayPlacement::Rect {
@@ -3780,6 +3811,32 @@ impl ShelfState {
     }
 }
 
+/// Computes the clamped `(x, y, width, height)` rectangle for `ViewMode::Stack` inside `work`.
+pub(crate) fn stack_placement_rect(
+    work: shelf_platform::ShelfBounds,
+    caret: Option<CaretBounds>,
+) -> (f32, f32, f32, f32) {
+    let width = STACK_WIDTH.min(work.width);
+    let height = STACK_HEIGHT.min(work.height);
+    let max_x = work.x + (work.width - width).max(0.0);
+    let max_y = work.y + (work.height - height).max(0.0);
+    let (x, y) = if let Some(c) = caret {
+        let x = c.x.clamp(work.x, max_x);
+        let below = c.y + c.height + CARET_GAP;
+        let y = if below + height <= work.y + work.height {
+            below
+        } else if c.y - CARET_GAP - height >= work.y {
+            c.y - CARET_GAP - height
+        } else {
+            below.clamp(work.y, max_y)
+        };
+        (x, y)
+    } else {
+        (work.x + (work.width - width).max(0.0) * 0.5, max_y)
+    };
+    (x, y, width, height)
+}
+
 /// Where a bar of `height` docks on the display in use.
 pub(crate) fn active_bounds(height: f32) -> Option<shelf_platform::ShelfBounds> {
     #[cfg(target_os = "macos")]
@@ -3796,6 +3853,25 @@ pub(crate) fn active_bounds(height: f32) -> Option<shelf_platform::ShelfBounds> 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = height;
+        None
+    }
+}
+
+/// Full visible work area of the active display in top-left logical coordinates matching Rune.
+pub(crate) fn active_work_area() -> Option<shelf_platform::ShelfBounds> {
+    #[cfg(target_os = "macos")]
+    {
+        use shelf_platform::DisplayGeometryBackend;
+        Some(shelf_platform::MacDisplayGeometry.active_work_area())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use shelf_platform::DisplayGeometryBackend;
+        let scale = rune::primary_display_scale().unwrap_or(1.0);
+        Some(shelf_platform::LinuxDisplayGeometry { scale }.active_work_area())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
         None
     }
 }

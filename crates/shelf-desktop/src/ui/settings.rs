@@ -6,7 +6,7 @@ use super::{word_button, words};
 use crate::state::{ShelfState, ViewMode};
 use crate::theme::{
     APART, BAR_HEIGHT, CONTROL_RADIUS, EDGE, Look, NEAR, RING, SETTING_HEIGHT, SETTINGS_WIDTH,
-    SNUG, SWITCH_HEIGHT, SWITCH_WIDTH, TIGHT, pill,
+    SNUG, SWITCH_HEIGHT, SWITCH_WIDTH, TEXT_FADE, TIGHT, pill,
 };
 
 pub(super) fn bar(look: &Look) -> El {
@@ -40,6 +40,7 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
         .grow(1.0)
         .min_h(0.0)
         .scroll(rune::ScrollSpec::default())
+        .scroll_edge_fade(TEXT_FADE)
         .child(
             col()
                 .w_full()

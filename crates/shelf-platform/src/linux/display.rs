@@ -20,19 +20,36 @@ impl Default for LinuxDisplayGeometry {
     }
 }
 
-impl DisplayGeometryBackend for LinuxDisplayGeometry {
-    fn active_shelf_bounds(&self, shelf_height: f32) -> ShelfBounds {
-        let (width, height) = x11::with(x11::X11::main_monitor)
+impl LinuxDisplayGeometry {
+    fn main_monitor_size(self) -> (f32, f32) {
+        x11::with(x11::X11::main_monitor)
             .filter(|m| m.width > 0 && m.height > 0)
             .map_or((1440.0, 900.0), |m| {
                 let points = |pixels: u16| f32::from(pixels) / self.scale;
                 (points(m.width), points(m.height))
-            });
+            })
+    }
+}
+
+impl DisplayGeometryBackend for LinuxDisplayGeometry {
+    fn active_shelf_bounds(&self, shelf_height: f32) -> ShelfBounds {
+        let (width, height) = self.main_monitor_size();
         ShelfBounds {
             x: 0.0,
             y: (height - shelf_height).max(0.0),
             width,
             height: shelf_height,
+            scale_factor: self.scale,
+        }
+    }
+
+    fn active_work_area(&self) -> ShelfBounds {
+        let (width, height) = self.main_monitor_size();
+        ShelfBounds {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
             scale_factor: self.scale,
         }
     }

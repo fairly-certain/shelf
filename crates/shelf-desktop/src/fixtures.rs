@@ -70,6 +70,9 @@ pub(crate) const SCENES: &[Scene] = &[
     ("context-rich", |s| *s = scene_context_rich()),
     ("stack", |s| *s = scene_stack()),
     ("river", |s| *s = scene_river()),
+    ("river-provenance", |s| *s = scene_river_provenance()),
+    ("object-shadow", |s| *s = scene_object_shadow()),
+    ("hidden-chars", |s| *s = scene_hidden_chars()),
 ];
 
 /// Puts `cards` on the strip, newest first.
@@ -293,11 +296,24 @@ fn scene_context_rich() -> ShelfState {
     state
 }
 
-/// Compact vertical Caret Stack mode.
+/// Compact vertical Caret Stack mode with a remote agent clip carrying `SourceContext`.
 #[must_use]
 fn scene_stack() -> ShelfState {
     let mut state = scene_default();
     state.view_mode = ViewMode::Stack;
+    let second = state.list.slots()[1].id;
+    state.list.edit_card(second, |card| {
+        card.is_agent = true;
+        card.is_remote = true;
+        card.machine = Some("Linux box".to_owned());
+        card.context = Some(shelf_protocol::SourceContext {
+            git_repo: Some("shelf".to_owned()),
+            git_branch: Some("main".to_owned()),
+            document_path: Some("/repo/crates/shelf-desktop/src/state.rs".to_owned()),
+            window_title: Some("state.rs — shelf".to_owned()),
+            page_title: None,
+        });
+    });
     state
 }
 
@@ -314,6 +330,84 @@ fn scene_river() -> ShelfState {
             (day, count)
         })
         .collect();
+    state
+}
+
+/// River mode stress-testing remote machine + agent + `repo@branch` truncation on 148 px cards.
+#[must_use]
+fn scene_river_provenance() -> ShelfState {
+    let mut state = scene_river();
+    let slots: Vec<ItemId> = state.list.slots().iter().take(3).map(|s| s.id).collect();
+    if let Some(&first) = slots.first() {
+        state.list.edit_card(first, |card| {
+            card.is_agent = true;
+            card.is_remote = true;
+            card.machine = Some("actuallymaybe-linux-workstation".to_owned());
+            card.context = Some(shelf_protocol::SourceContext {
+                git_repo: Some("fairly-certain-platform".to_owned()),
+                git_branch: Some("feat/post-wave-2-provenance".to_owned()),
+                document_path: None,
+                window_title: None,
+                page_title: None,
+            });
+            card.attestation_label = Some("reported by actuallymaybe-linux-workstation".to_owned());
+        });
+    }
+    if let Some(&second) = slots.get(1) {
+        state.list.edit_card(second, |card| {
+            card.is_remote = true;
+            card.machine = Some("MacBook Pro 16".to_owned());
+            card.context = Some(shelf_protocol::SourceContext {
+                git_repo: Some("shelf".to_owned()),
+                git_branch: Some("fix/post-w2-polish".to_owned()),
+                document_path: None,
+                window_title: None,
+                page_title: None,
+            });
+        });
+    }
+    state
+}
+
+/// Strip with active `object_shadow_row` in preview and `active_waiter_line` in the scope bar.
+#[must_use]
+fn scene_object_shadow() -> ShelfState {
+    let mut state = scene_default();
+    let first = state.list.slots()[0].id;
+    state.on_clipboard_id = Some(first);
+    state.list.edit_card(first, |card| {
+        card.plain_differs = true;
+        card.offered_formats = vec!["text/plain".to_owned(), "text/html".to_owned()];
+        card.reply_to_short = Some("7KQ2".to_owned());
+        card.attestation_label = Some("observed on this machine".to_owned());
+    });
+    state.preview_open = true;
+    state.active_waiters.push(shelf_cli::ipc::ActiveWaiter {
+        id: 1,
+        agent: Some("Codex".to_owned()),
+        label: Some("claimed".to_owned()),
+        kind_filter: Some("trigger".to_owned()),
+        connected_at_ms: FIXTURE_NOW_MS - 12_000,
+    });
+    state
+}
+
+/// Preview open on a clip with invisible/bidi Unicode and terminal escape sequences.
+#[must_use]
+fn scene_hidden_chars() -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    let payload = "echo ok\x1b[201~\u{202E}!\nprintf done";
+    let clip = make_fixture_card(
+        1,
+        FIXTURE_NOW_MS - 45_000,
+        payload,
+        app("com.apple.Terminal", "Terminal"),
+        false,
+    );
+    show(&mut state, vec![clip]);
+    state.preview_open = true;
+    state.preview_full_text = Some(payload.into());
+    state.total_active = 1;
     state
 }
 

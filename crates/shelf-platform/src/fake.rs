@@ -29,6 +29,7 @@ struct FakeState {
     paste_count: u64,
     asked_to_paste: u64,
     bounds: ShelfBounds,
+    work_area: ShelfBounds,
     key_moves: Vec<KeyMove>,
 }
 
@@ -58,6 +59,13 @@ impl Default for FakeState {
                 y: 0.0,
                 width: 1440.0,
                 height: 332.0,
+                scale_factor: 2.0,
+            },
+            work_area: ShelfBounds {
+                x: 0.0,
+                y: 0.0,
+                width: 1440.0,
+                height: 900.0,
                 scale_factor: 2.0,
             },
             key_moves: Vec::new(),
@@ -175,6 +183,11 @@ impl FakePlatform {
     /// Configures simulated active display bounds.
     pub fn set_bounds(&self, bounds: ShelfBounds) {
         self.lock().bounds = bounds;
+    }
+
+    /// Configures simulated full screen work-area bounds.
+    pub fn set_work_area(&self, work_area: ShelfBounds) {
+        self.lock().work_area = work_area;
     }
 
     /// Returns how many times `send_paste_shortcut` successfully pasted.
@@ -350,6 +363,10 @@ impl DisplayGeometryBackend for FakePlatform {
         let mut b = self.lock().bounds;
         b.height = shelf_height;
         b
+    }
+
+    fn active_work_area(&self) -> ShelfBounds {
+        self.lock().work_area
     }
 }
 

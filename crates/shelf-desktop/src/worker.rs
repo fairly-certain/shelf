@@ -51,6 +51,7 @@ use crate::filters::FilterState;
 use crate::model::{CardItem, CodeSpans, Row, card_width, highlight_code};
 use crate::notice::UNDO_WINDOW_MS;
 use crate::site_icons::{Answer, Ask, Net, SiteIcons};
+use crate::state::ViewMode;
 use crate::sync_bridge::SyncBridge;
 use crate::theme::{Faint, format_when, in_a_sentence};
 use crate::time::{offset_secs_from_wall, parse_query_with_offset, wall_time_with_offset};
@@ -66,6 +67,8 @@ const NO_ICON_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const NO_ANSWER_MS: u64 = 60 * 60 * 1_000;
 /// Settings key for whether websites are asked for their icons.
 const SETTING_SITE_ICONS: &str = "show_site_icons";
+/// Settings key for persisted layout mode (`"strip" | "stack" | "river"`).
+const SETTING_VIEW_MODE: &str = "ui.view_mode";
 /// How soon to try again when another program was using the history.
 const RETRY_MS: u64 = 2_000;
 /// Tries to write what still waits when Shelf quits. SQLite waits a few seconds at each.
@@ -188,6 +191,8 @@ pub(crate) enum WorkerCommand {
     SiteAnswered { site: String, answer: Answer },
     /// Whether to show and ask for the icons of sites.
     ShowSiteIcons(bool),
+    /// Persist the active layout mode (`strip`, `stack`, or `river`).
+    SetViewMode(ViewMode),
     /// Work out the address that leads back to the page `id` was copied from.
     LoadPage { id: ItemId },
     /// Ingest a raw clipboard snapshot.
@@ -405,6 +410,7 @@ pub(crate) enum WorkerEvent {
         peers: Vec<Peer>,
         sync_active: bool,
         show_site_icons: bool,
+        view_mode: ViewMode,
         pairing: Vec<PairingRequest>,
         agent_reads_1h: u64,
         active_waiters: Vec<ActiveWaiter>,
@@ -608,6 +614,7 @@ struct Worker {
     sync: Option<SyncBridge>,
     site_icons: SiteIcons,
     show_site_icons: bool,
+    view_mode: ViewMode,
     highlighter: Highlighter,
     /// When each is due and how long that was from when it was set.
     timers: Vec<(u64, u64, Timer)>,
@@ -752,6 +759,14 @@ impl Worker {
                 Err(err) => {
                     eprintln!("shelf-desktop: could not read a setting, so no icons ({err})");
                     false
+                }
+            },
+            view_mode: match store.get_setting::<String>(SETTING_VIEW_MODE) {
+                Ok(Some(raw)) => ViewMode::from_setting(&raw),
+                Ok(None) => ViewMode::default(),
+                Err(err) => {
+                    eprintln!("shelf-desktop: could not read view_mode setting ({err})");
+                    ViewMode::default()
                 }
             },
             site_icons,
@@ -1074,6 +1089,15 @@ impl Worker {
                     Err(err) => {
                         eprintln!("shelf-desktop: could not keep a setting ({err})");
                         // The switch goes back to what is so.
+                        self.emit_status();
+                    }
+                }
+            }
+            WorkerCommand::SetViewMode(mode) => {
+                match self.store.set_setting(SETTING_VIEW_MODE, &mode.as_str()) {
+                    Ok(()) => self.view_mode = mode,
+                    Err(err) => {
+                        eprintln!("shelf-desktop: could not keep view_mode ({err})");
                         self.emit_status();
                     }
                 }
@@ -2572,6 +2596,7 @@ impl Worker {
                 .collect(),
             sync_active: self.sync.is_some(),
             show_site_icons: self.show_site_icons,
+            view_mode: self.view_mode,
             pairing: pending_pairings(&self.store, &self.data_dir).unwrap_or_default(),
             agent_reads_1h,
             active_waiters,

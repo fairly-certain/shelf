@@ -356,6 +356,10 @@ pub trait KeyWatchBackend: Send {
 pub trait DisplayGeometryBackend: Send {
     /// Computes the full-width bottom shelf bounds on the active display containing the cursor.
     fn active_shelf_bounds(&self, shelf_height: f32) -> ShelfBounds;
+
+    /// Returns the full visible work area of the active display in top-left logical coordinates
+    /// matching Rune (`x`, `y`, `width`, `height`, `scale_factor`).
+    fn active_work_area(&self) -> ShelfBounds;
 }
 
 /// Local file status and thumbnail/icon lookup contract.

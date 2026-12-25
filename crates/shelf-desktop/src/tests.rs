@@ -3276,3 +3276,194 @@ fn p2_active_waiter_line_and_aggregated_agent_reads_render_without_toasts() {
     assert!(s.active_waiter_line().is_none());
     assert!(s.notice.is_none());
 }
+
+#[test]
+fn scroll_back_page_2_with_non_uuidv7_ids_keeps_real_recencies() {
+    use shelf_core::ParsedQuery;
+    use shelf_protocol::{ClipItem, ContentKind, DeviceId, ItemDetails, ItemId, TextMeta};
+    use shelf_store::{MemIndex, SearchOptions};
+    use std::sync::{Arc, RwLock};
+
+    let mut idx = MemIndex::default();
+    let base_ms = 1_766_586_000_000u64;
+    let mut real_ts = std::collections::HashMap::new();
+    for i in 0..80u64 {
+        let ts = base_ms - i * 60_000;
+        let mut raw = [0u8; 16];
+        // Random-looking first 48 bits that would read as ~41617mo if treated as UUIDv7.
+        let bogus_ts = (0x6239_4500_0000u64 + i * 0x10_000).to_be_bytes();
+        raw[0..6].copy_from_slice(&bogus_ts[2..8]);
+        raw[6] = 0x40 | (i as u8 & 0x0f);
+        raw[7] = i as u8;
+        raw[8] = 0x80;
+        raw[15] = i as u8;
+        let id = ItemId(raw);
+        let text = format!("paste migrated clip {i}");
+        let item = ClipItem {
+            id,
+            created_at_ms: ts,
+            updated_at_ms: ts,
+            origin_device: DeviceId::new("local:mac"),
+            kind: ContentKind::Text,
+            details: ItemDetails::Text(TextMeta {
+                char_count: text.len() as u32,
+                word_count: 4,
+                line_count: 1,
+                token_hint: None,
+            }),
+            title: None,
+            preview_text: text.clone(),
+            search_text: text.clone(),
+            content_hash: shelf_core::hash_bytes(text.as_bytes()),
+            source_app: None,
+            source_url: None,
+            representations: Vec::new(),
+            is_saved: false,
+            is_local_only: false,
+            deleted_at_ms: None,
+        };
+        real_ts.insert(id, ts);
+        idx.upsert(&item, 1, None, false);
+    }
+
+    // Prime exact cache via page 1 (offset 0, full options).
+    let q = ParsedQuery::default();
+    let p1 = idx.search_with_options(&q, None, 60, 0, SearchOptions::default());
+    assert_eq!(p1.ids.len(), 60);
+
+    // Fetch page 2 through the exact-cache fast path (like ShelfState::load_more).
+    let p2 = idx.search_with_options(
+        &q,
+        None,
+        60,
+        60,
+        SearchOptions {
+            include_facets: false,
+            include_day_histogram: false,
+        },
+    );
+    assert_eq!(p2.ids.len(), 20);
+    assert_eq!(p2.recencies_ms.len(), p2.ids.len());
+
+    let mut state = ShelfState::headless_base();
+    state.mem_index = Some(Arc::new(RwLock::new(idx)));
+    // Feed both pages through build_mem_rows -> ResultList.
+    let (rows1, _, _) = state.build_mem_rows(&p1.ids, &p1.recencies_ms, false);
+    let (rows2, _, _) = state.build_mem_rows(&p2.ids, &p2.recencies_ms, false);
+    state.list.replace(rows1, None);
+    state.list.append(rows2, None);
+
+    for slot in state.list.slots() {
+        assert_eq!(slot.recency_ms, real_ts[&slot.id]);
+    }
+    let slots = state.list.slots();
+    for pair in slots.windows(2) {
+        let gap = crate::theme::format_session_gap(pair[0].recency_ms, pair[1].recency_ms);
+        assert!(!gap.contains("41617"), "absurd session gap: {gap}");
+    }
+}
+
+#[test]
+fn stack_placement_rect_handles_caret_edges_and_tiny_display() {
+    use crate::state::stack_placement_rect;
+    use crate::theme::{CARET_GAP, STACK_HEIGHT, STACK_WIDTH};
+    use shelf_platform::{CaretBounds, CaretSource, ShelfBounds};
+
+    let work = ShelfBounds {
+        x: 0.0,
+        y: 25.0,
+        width: 1440.0,
+        height: 875.0,
+        scale_factor: 2.0,
+    };
+
+    // Caret in upper half -> below caret with CARET_GAP.
+    let upper = CaretBounds {
+        x: 300.0,
+        y: 120.0,
+        width: 2.0,
+        height: 18.0,
+        source: CaretSource::SelectedRange,
+    };
+    assert_eq!(
+        stack_placement_rect(work, Some(upper)),
+        (300.0, 120.0 + 18.0 + CARET_GAP, STACK_WIDTH, STACK_HEIGHT)
+    );
+
+    // Caret near bottom -> flips above caret.
+    let bottom = CaretBounds {
+        x: 300.0,
+        y: 800.0,
+        width: 2.0,
+        height: 18.0,
+        source: CaretSource::SelectedRange,
+    };
+    assert_eq!(
+        stack_placement_rect(work, Some(bottom)),
+        (
+            300.0,
+            800.0 - CARET_GAP - STACK_HEIGHT,
+            STACK_WIDTH,
+            STACK_HEIGHT
+        )
+    );
+
+    // Caret near right edge -> clamps X within work area.
+    let right = CaretBounds {
+        x: 1420.0,
+        y: 120.0,
+        width: 2.0,
+        height: 18.0,
+        source: CaretSource::SelectedRange,
+    };
+    assert_eq!(
+        stack_placement_rect(work, Some(right)),
+        (
+            1440.0 - STACK_WIDTH,
+            120.0 + 18.0 + CARET_GAP,
+            STACK_WIDTH,
+            STACK_HEIGHT
+        )
+    );
+
+    // Tiny display shorter than STACK_HEIGHT and narrower than STACK_WIDTH -> clamps both.
+    let tiny = ShelfBounds {
+        x: 0.0,
+        y: 0.0,
+        width: 320.0,
+        height: 400.0,
+        scale_factor: 1.0,
+    };
+    assert_eq!(
+        stack_placement_rect(tiny, Some(upper)),
+        (0.0, 0.0, 320.0, 400.0)
+    );
+
+    // No caret -> centred horizontally, anchored at bottom.
+    assert_eq!(
+        stack_placement_rect(work, None),
+        (
+            (1440.0 - STACK_WIDTH) * 0.5,
+            25.0 + 875.0 - STACK_HEIGHT,
+            STACK_WIDTH,
+            STACK_HEIGHT
+        )
+    );
+}
+
+#[test]
+fn view_mode_persists_across_relaunch() {
+    use crate::state::ViewMode;
+
+    let mut rig = Elsewhere::new().open_shelf();
+    assert_eq!(rig.rt.state.view_mode, ViewMode::Strip);
+    rig.rt.update(|s, tx| s.set_view_mode(ViewMode::River, tx));
+    rig.settle();
+    let saved: Option<String> = rig.other.store.get_setting("ui.view_mode").unwrap();
+    assert_eq!(saved.as_deref(), Some("river"));
+
+    // Simulate relaunch against the same SQLite store.
+    let mut relaunched = rig.other.open_shelf();
+    relaunched.settle();
+    assert_eq!(relaunched.rt.state.view_mode, ViewMode::River);
+}

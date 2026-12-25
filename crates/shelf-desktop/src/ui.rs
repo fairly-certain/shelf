@@ -26,6 +26,10 @@ use crate::theme::{
     SESSION_GAP_MS, SHELF_HEIGHT, SNUG, STRIP_FADE, TIGHT, format_count, format_span, pill,
 };
 
+pub(super) const fn should_show_session_gap(prev_ms: u64, curr_ms: u64) -> bool {
+    prev_ms > 0 && curr_ms > 0 && prev_ms.saturating_sub(curr_ms) >= SESSION_GAP_MS
+}
+
 fn words(content: impl IntoTextStr, style: TextStyle, color: Color) -> El {
     text(content).font(style).color(color)
 }
@@ -610,8 +614,7 @@ fn strip(s: &ShelfState, look: Look) -> El {
                 .virtual_row_heights(move |st: &ShelfState, i| {
                     let slots = st.list.slots();
                     let gap = if i > 0
-                        && slots[i - 1].recency_ms.saturating_sub(slots[i].recency_ms)
-                            >= SESSION_GAP_MS
+                        && should_show_session_gap(slots[i - 1].recency_ms, slots[i].recency_ms)
                     {
                         SESSION_DIVIDER_WIDTH + CARD_GAP
                     } else {

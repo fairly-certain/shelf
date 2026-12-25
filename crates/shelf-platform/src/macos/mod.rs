@@ -103,6 +103,10 @@ impl DisplayGeometryBackend for MacPlatform {
     fn active_shelf_bounds(&self, shelf_height: f32) -> ShelfBounds {
         self.display.active_shelf_bounds(shelf_height)
     }
+
+    fn active_work_area(&self) -> ShelfBounds {
+        self.display.active_work_area()
+    }
 }
 
 impl FilePreviewBackend for MacPlatform {

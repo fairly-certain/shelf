@@ -44,8 +44,21 @@ use shelf_store::default_data_dir;
 
 use crate::site_icons::Net;
 use crate::state::ShelfState;
-use crate::theme::{DEFAULT_WIDTH, PANEL_RADIUS, SHELF_HEIGHT};
+use crate::theme::{DEFAULT_WIDTH, PANEL_RADIUS, SHELF_HEIGHT, STACK_HEIGHT, STACK_WIDTH};
 use crate::worker::ShelfWorker;
+
+fn requested_headless_scene() -> Option<String> {
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--scene" {
+            return args.next();
+        }
+        if let Some(value) = arg.strip_prefix("--scene=") {
+            return Some(value.to_owned());
+        }
+    }
+    None
+}
 
 fn spec() -> AppSpec<ShelfState> {
     let mut spec = AppSpec::new(
@@ -126,6 +139,9 @@ fn main() {
 
     let mut spec = spec();
     if rune::is_headless() {
+        if requested_headless_scene().as_deref() == Some("stack") {
+            spec.size = (STACK_WIDTH, STACK_HEIGHT);
+        }
         // The system draws menus outside the window, where a snapshot cannot see them.
         app(spec).in_window_popup_menus(true).run();
         return;

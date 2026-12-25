@@ -5,7 +5,7 @@ use std::f32::consts::FRAC_PI_2;
 use rune::{El, HasPopup, Image, ScrollSpec, SurfaceFit, TextStyle, Tx, col, el, row};
 use shelf_protocol::{ColourMeta, FileMeta, ImageMeta, ItemDetails, LinkMeta};
 
-use super::words;
+use super::{should_show_session_gap, words};
 use crate::away::Whereabouts;
 use crate::list::Slot;
 use crate::model::{
@@ -15,9 +15,8 @@ use crate::model::{
 use crate::state::{CardStrings, ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
     APP_ICON, APP_ICON_RADIUS, AWAY_DIM, CARD_GAP, CARD_GLOW_ALPHA, CARD_GLOW_HEIGHT, CARD_RADIUS,
-    DETAIL_CHAR, Faint, HAIRLINE, INSET, Look, NEAR, RING, RING_GAP, SESSION_DIVIDER_WIDTH,
-    SESSION_GAP_MS, SNUG, TEXT_FADE, TILE_INSET, format_bytes, format_session_gap, swatch_fill,
-    swatch_wash, text_on,
+    DETAIL_CHAR, Faint, HAIRLINE, INSET, Look, NEAR, RING, RING_GAP, SESSION_DIVIDER_WIDTH, SNUG,
+    TEXT_FADE, TILE_INSET, format_bytes, format_session_gap, swatch_fill, swatch_wash, text_on,
 };
 
 /// Files named on a card before the rest are counted.
@@ -28,7 +27,7 @@ pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
     let slot = &slots[at];
     let session_gap = (at > 0).then(|| {
         let prev = slots[at - 1].recency_ms;
-        (prev.saturating_sub(slot.recency_ms) >= SESSION_GAP_MS)
+        should_show_session_gap(prev, slot.recency_ms)
             .then(|| format_session_gap(prev, slot.recency_ms))
     });
     let session_label = session_gap.flatten();

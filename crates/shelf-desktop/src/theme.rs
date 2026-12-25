@@ -77,6 +77,7 @@ pub(crate) const PREVIEW_FORMAT_HEIGHT: f32 = 24.0;
 /// Caret Stack compact vertical mode.
 pub(crate) const STACK_WIDTH: f32 = 400.0;
 pub(crate) const STACK_HEIGHT: f32 = 520.0;
+pub(crate) const CARET_GAP: f32 = 6.0;
 pub(crate) const STACK_ROW_HEIGHT: f32 = 32.0;
 pub(crate) const STACK_EXPANDED_MAX_HEIGHT: f32 = 172.0;
 pub(crate) const STACK_CODE_LINES: usize = 7;
@@ -460,7 +461,8 @@ pub(crate) fn format_session_gap(newer_ms: u64, older_ms: u64) -> String {
         60..1_440 => format!("{}h", mins / 60),
         1_440..10_080 => format!("{}d", mins / 1_440),
         10_080..43_200 => format!("{}w", mins / 10_080),
-        _ => format!("{}mo", (mins / 43_200).max(1)),
+        43_200..525_600 => format!("{}mo", (mins / 43_200).max(1)),
+        _ => format!("{}y", (mins / 525_600).max(1)),
     }
 }
 
@@ -764,5 +766,22 @@ mod tests {
         assert_eq!(ago(7_200), "2 hr");
         assert_eq!(ago(86_400), "1 day");
         assert_eq!(ago(86_400 * 400), "1 year");
+    }
+
+    #[test]
+    fn format_session_gap_covers_all_units_including_years() {
+        const MIN: u64 = 60_000;
+        let base = 2_000_000_000_000u64;
+        assert_eq!(format_session_gap(base, base - 25 * MIN), "25m");
+        assert_eq!(format_session_gap(base, base - 3 * 60 * MIN), "3h");
+        assert_eq!(format_session_gap(base, base - 2 * 1_440 * MIN), "2d");
+        assert_eq!(format_session_gap(base, base - 3 * 10_080 * MIN), "3w");
+        assert_eq!(format_session_gap(base, base - 5 * 43_200 * MIN), "5mo");
+        assert_eq!(format_session_gap(base, base - 2 * 525_600 * MIN), "2y");
+        // Huge multi-century delta formats in years rather than absurd months (e.g. 41617mo).
+        assert_eq!(
+            format_session_gap(3_468 * 525_600 * MIN + 1, 1),
+            "3468y"
+        );
     }
 }
