@@ -2,11 +2,14 @@
 //! headless runs and tests use [`FakePlatform`] and never touch the real clipboard or keyboard.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 
 use shelf_platform::{
     ActiveAppBackend, CaretBounds, ClipboardBackend, ClipboardRepresentation, FakePlatform,
     KeyMove, KeyWatchBackend, PasteInjectorBackend, PasteOutcome,
 };
+
+const APP_CACHE_CAP: usize = 16;
 
 pub(crate) struct Desktop {
     clipboard: Box<dyn ClipboardBackend>,
@@ -14,8 +17,10 @@ pub(crate) struct Desktop {
     keys: Box<dyn PasteInjectorBackend>,
     /// Only where a shortcut is a command that the desktop runs.
     key_watch: Option<Box<dyn KeyWatchBackend>>,
-    /// Cached `(pid, bundle_id, name)` so repeated opens from the same app skip icon loading.
-    last_app: RefCell<Option<(i32, Option<String>, String)>>,
+    /// Bounded LRU cache of `(pid, bundle_id, name)` so repeated opens skip icon/app lookups.
+    app_cache: RefCell<VecDeque<(i32, Option<String>, String)>>,
+    /// Whether `app_identity_for_pid` may call the native icon-free workspace lookup.
+    native_identity: bool,
     /// Whether no answer about the front app means Shelf itself is in front. On Linux it means
     /// nobody can tell: Wayland does not say.
     pub(crate) knows_front_app: bool,
@@ -36,7 +41,8 @@ impl Desktop {
             apps: Box::new(shelf_platform::MacWorkspace),
             keys: Box::new(shelf_platform::MacPasteInjector),
             key_watch: None,
-            last_app: RefCell::new(None),
+            app_cache: RefCell::new(VecDeque::new()),
+            native_identity: true,
             knows_front_app: true,
         };
         (desktop, Box::new(shelf_platform::MacClipboard::general()))
@@ -50,7 +56,8 @@ impl Desktop {
             apps: Box::new(shelf_platform::LinuxWorkspace),
             keys: Box::new(shelf_platform::LinuxPasteInjector),
             key_watch: Some(Box::new(shelf_platform::linux::LinuxKeyWatch)),
-            last_app: RefCell::new(None),
+            app_cache: RefCell::new(VecDeque::new()),
+            native_identity: true,
             knows_front_app: false,
         };
         (desktop, Box::new(clipboard))
@@ -68,7 +75,8 @@ impl Desktop {
             apps: Box::new(platform.clone()),
             keys: Box::new(platform.clone()),
             key_watch: None,
-            last_app: RefCell::new(None),
+            app_cache: RefCell::new(VecDeque::new()),
+            native_identity: false,
             knows_front_app: true,
         }
     }
@@ -122,17 +130,44 @@ impl Desktop {
             .filter(|pid| *pid > 0 && *pid != me)
     }
 
-    /// Cached `(bundle_id, name)` for `pid`, skipping repeated icon extraction on macOS.
+    /// Cached `(bundle_id, name)` for `pid`, using the icon-free native lookup on cache miss.
     pub(crate) fn app_identity_for_pid(&self, pid: i32) -> Option<(Option<String>, String)> {
-        if let Some((cached_pid, bundle_id, name)) = self.last_app.borrow().as_ref()
-            && *cached_pid == pid
         {
-            return Some((bundle_id.clone(), name.clone()));
+            let mut cache = self.app_cache.borrow_mut();
+            if let Some(pos) = cache
+                .iter()
+                .position(|(cached_pid, _, _)| *cached_pid == pid)
+                && let Some(entry) = cache.remove(pos)
+            {
+                let result = (entry.1.clone(), entry.2.clone());
+                cache.push_front(entry);
+                return Some(result);
+            }
         }
-        let app = self.apps.frontmost_app().filter(|a| a.pid == pid)?;
-        let bundle = (!app.bundle_id.is_empty()).then_some(app.bundle_id);
-        *self.last_app.borrow_mut() = Some((pid, bundle.clone(), app.name.clone()));
-        Some((bundle, app.name))
+        let (bundle, name) = if self.native_identity {
+            #[cfg(target_os = "macos")]
+            {
+                shelf_platform::MacWorkspace::app_identity_for_pid(pid)?
+            }
+            #[cfg(target_os = "linux")]
+            {
+                shelf_platform::LinuxWorkspace::app_identity_for_pid(pid)?
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+            {
+                let app = self.apps.frontmost_app().filter(|a| a.pid == pid)?;
+                let bundle = (!app.bundle_id.is_empty()).then_some(app.bundle_id);
+                (bundle, app.name)
+            }
+        } else {
+            let app = self.apps.frontmost_app().filter(|a| a.pid == pid)?;
+            let bundle = (!app.bundle_id.is_empty()).then_some(app.bundle_id);
+            (bundle, app.name)
+        };
+        let mut cache = self.app_cache.borrow_mut();
+        cache.truncate(APP_CACHE_CAP - 1);
+        cache.push_front((pid, bundle.clone(), name.clone()));
+        Some((bundle, name))
     }
 
     /// Name of the frontmost non-Shelf app, cached by PID so repeated opens avoid icon decoding.

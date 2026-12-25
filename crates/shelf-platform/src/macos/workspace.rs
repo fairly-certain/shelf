@@ -27,6 +27,15 @@ const NS_APPLICATION_ACTIVATE_DEFAULT: NSUInteger = 0;
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacWorkspace;
 
+impl MacWorkspace {
+    /// Fast, icon-free `(bundle_id, name)` lookup for a running `pid` (never spawns an icon helper).
+    pub fn app_identity_for_pid(pid: i32) -> Option<(Option<String>, String)> {
+        let info = app_info_for_pid(pid)?;
+        let bundle = (!info.bundle_id.is_empty()).then_some(info.bundle_id);
+        Some((bundle, info.name))
+    }
+}
+
 impl ActiveAppBackend for MacWorkspace {
     /// Starts a helper process to draw the icon of an app not seen before, which takes about
     /// 70 ms. Use [`Self::frontmost_pid`] where someone is waiting.

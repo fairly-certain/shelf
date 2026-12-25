@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::git::resolve_git_context;
 use crate::macos::inject::{Owned, is_ax_trusted};
@@ -13,8 +14,10 @@ use crate::traits::{CaretBounds, CaretSource, WindowContext};
 
 /// Hard messaging timeout for window/document context reads (50 ms).
 const CONTEXT_TIMEOUT_SECS: f32 = 0.05;
-/// Hard messaging timeout for caret bounds probes on panel open (12 ms).
-const CARET_TIMEOUT_SECS: f32 = 0.012;
+/// Hard messaging timeout for caret bounds probes on panel open (3 ms).
+const CARET_TIMEOUT_SECS: f32 = 0.003;
+/// Hard total wall-clock budget for all caret bounds AX IPC steps combined (3 ms).
+const CARET_TOTAL_BUDGET: Duration = Duration::from_millis(3);
 /// Maximum UTF-8 bytes copied from any single AX string attribute.
 const MAX_ATTR_BYTES: usize = 4096;
 
@@ -192,19 +195,30 @@ pub(crate) fn frontmost_context(pid: i32) -> WindowContext {
     ctx
 }
 
-/// Probes screen-space caret bounds in `pid` with a hard 12 ms messaging timeout.
+/// Probes screen-space caret bounds in `pid` with a hard 3 ms total wall-clock budget and
+/// per-call messaging timeout.
 ///
 /// Fallback order: `SelectedRange` -> `AdjacentChar` -> `FocusedElement` -> `Window`.
 pub(crate) fn focused_caret_bounds(pid: i32) -> Option<CaretBounds> {
     if pid <= 0 || !is_ax_trusted() {
         return None;
     }
+    let deadline = caret_deadline();
     let app_el = create_app_element(pid, CARET_TIMEOUT_SECS)?;
 
+    if deadline_reached(deadline) {
+        return None;
+    }
     if let Some(focused_el) =
         copy_element_attr(&app_el, attr_focused_ui_element(), CARET_TIMEOUT_SECS)
     {
+        if deadline_reached(deadline) {
+            return None;
+        }
         if let Some(range) = copy_range_attr(&focused_el, attr_selected_text_range()) {
+            if deadline_reached(deadline) {
+                return None;
+            }
             if let Some(rect) = copy_bounds_for_range(&focused_el, range)
                 && is_valid_caret_rect(rect)
             {
@@ -222,6 +236,9 @@ pub(crate) fn focused_caret_bounds(pid: i32) -> Option<CaretBounds> {
                     }),
                 ];
                 for candidate in candidates.into_iter().flatten() {
+                    if deadline_reached(deadline) {
+                        return None;
+                    }
                     if let Some(rect) = copy_bounds_for_range(&focused_el, candidate)
                         && is_valid_box_rect(rect)
                     {
@@ -231,16 +248,41 @@ pub(crate) fn focused_caret_bounds(pid: i32) -> Option<CaretBounds> {
             }
         }
 
-        if let Some(rect) = copy_element_rect(&focused_el)
+        if deadline_reached(deadline) {
+            return None;
+        }
+        if let Some(rect) = copy_element_rect(&focused_el, deadline)
             && is_valid_box_rect(rect)
         {
             return Some(to_caret_bounds(rect, CaretSource::FocusedElement));
         }
     }
 
+    if deadline_reached(deadline) {
+        return None;
+    }
     let window_el = copy_element_attr(&app_el, attr_focused_window(), CARET_TIMEOUT_SECS)?;
-    let rect = copy_element_rect(&window_el)?;
+    if deadline_reached(deadline) {
+        return None;
+    }
+    let rect = copy_element_rect(&window_el, deadline)?;
     is_valid_box_rect(rect).then(|| to_caret_bounds(rect, CaretSource::Window))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): enforces hard 3 ms wall-clock budget across AX IPC calls"
+)]
+fn caret_deadline() -> Instant {
+    Instant::now() + CARET_TOTAL_BUDGET
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): checks hard 3 ms wall-clock budget before each AX IPC step"
+)]
+fn deadline_reached(deadline: Instant) -> bool {
+    Instant::now() >= deadline
 }
 
 fn create_app_element(pid: i32, timeout_secs: f32) -> Option<Owned> {
@@ -427,8 +469,14 @@ fn copy_bounds_for_range(el: &Owned, range: CFRange) -> Option<CGRect> {
     }
 }
 
-fn copy_element_rect(el: &Owned) -> Option<CGRect> {
+fn copy_element_rect(el: &Owned, deadline: Instant) -> Option<CGRect> {
+    if deadline_reached(deadline) {
+        return None;
+    }
     let pos_val = copy_attr(el, attr_position())?;
+    if deadline_reached(deadline) {
+        return None;
+    }
     let size_val = copy_attr(el, attr_size())?;
     // SAFETY: Verify both are `AXValueRef` with the expected value types before unboxing.
     unsafe {
