@@ -19,8 +19,9 @@ A browser says which page something was copied on. Shelf keeps that address besi
 - A site on a private network is asked only right after you copied something there on this machine. To find out that a name is private, Shelf has to look it up. So your name server hears the name of each older site once, and again after a week if it leads nowhere and you look at the clip again.
 - Nothing is asked where the system or `HTTPS_PROXY` names a proxy. Shelf cannot see a proxy chosen by a script (PAC) or in GNOME's settings, or a VPN inside a browser. If you use one of those, switch the icons off.
 
-## Architecture & Plan
-See [shelf-plan.md](shelf-plan.md) for the crate dependency graph, memory budget, Paste.app lossless migration pipeline, and phased roadmap.
+## Architecture & Documentation
+- **Crate layout & invariants:** see [AGENTS.md](AGENTS.md) for the crate DAG (`shelf-protocol`, `shelf-core`, `shelf-store`, `shelf-platform`, `shelf-sync`, `shelf-cli`, `shelf-migrate`, `shelf-desktop`), performance ratchets, and privacy guarantees.
+- **Sync & Agent CLI:** see [docs/sync.md](docs/sync.md) for peer-to-peer sync details and [docs/agent-skill.md](docs/agent-skill.md) for the agent CLI skill.
 
 ## Development
 

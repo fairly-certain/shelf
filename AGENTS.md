@@ -2,7 +2,7 @@
 
 ## Shared Working Tree & Orientation
 - Run `git rev-parse --show-toplevel && git status -sb` before editing. Stage only explicit paths you touched; never run `git add -A`, `git stash`, or revert another agent's dirty files.
-- Read [shelf-plan.md](shelf-plan.md) and [hill-climb-plan.md](hill-climb-plan.md) for the active architecture, crate dependency rules, and performance targets. Reference the phase in commits (`feat(phase-1): ...`, `perf(phase-1): ...`).
+- Follow the crate boundaries, performance ratchets, and architectural invariants below. Internal roadmaps and phase plans live outside this repository (in the sibling `../fairly-certain-internal/products/shelf/` checkout when working inside the Fairly Certain workspace). Reference the phase in commits (`feat(phase-1): ...`, `perf(phase-1): ...`).
 - Never commit personal clipboard history, Paste database backups, or private user payloads into Git.
 
 ## Crate Boundaries (Strict DAG)
@@ -26,7 +26,7 @@
 - **Zero-sort SQLite search & tiered `MemIndex`:** keep partial covering indexes (`WHERE deleted_at_ms IS NULL`) and `SELECT {order} AS recency` so SQLite search stays at `0` temp sorts. Keep `MemIndex` hot/cold Zstd compression, dense `Vec<u32>` facets, incremental prefix-narrowing cache, and `SearchOptions` (skip `day_histogram` outside River mode and skip facets on pagination).
 - **Capture hot path:** parse image dimensions from `< 1 KiB` headers (`image_header.rs`) and downscale PNG thumbnails via the streaming inflater before falling back to `image::load_from_memory`. Keep regenerable thumbnails off `fsync` while keeping irreplaceable blobs on full `shelf_store::durable` atomic durability.
 - **Privacy & erasure:** `inline_blobs`, `items`, `item_context`, and `clip_events` must stay standard rowid tables (never `WITHOUT ROWID`) so erased clip bytes never survive in SQLite B-tree page gaps. `item_context` and `clip_events` are local-only, never synced, and never returned under an `AgentPolicy`.
-- **Open/close & idle memory:** never block panel open on unbounded AX IPC or icon helpers (`CARET_TOTAL_BUDGET = 3 ms`, icon-free `app_identity_for_pid`, caret skipped in Strip/River). Hide the panel before cleanup, evict decoded textures + caches on hide-idle (`evict_idle_caches`), shrink `Highlighter` after card builds/trims, and call `shelf_platform::memory::release_unused_heap()`.
+- **Open/close & idle memory:** never block panel open on unbounded AX IPC or icon helpers (`CARET_TOTAL_BUDGET = 3 ms`, icon-free `app_identity_for_pid`, caret skipped in Strip/River). Hide the panel before cleanup, evict decoded textures + caches on hide-idle (`evict_idle_caches`), shrink `Highlighter` after card builds/trims, and call `shelf_platform::memory::release_unused_heap()`. Route `ToggleShelf` straight from `shelf-ipc-events` to the UI outbox (never through `ShelfWorker.inbox`), and keep `SyncBridge::start` strictly non-blocking so keyboard shortcuts never stall behind sync or SQLite.
 - **Sync & Agent RPC:** keep warm pooled QUIC sessions with 1-RTT pipelining and wire v3 compatibility in `shelf-sync`, lean `new_current_thread().max_blocking_threads(4)` in `sync_bridge.rs`, and route agent `shelf search`/`latest`/`get --meta`/`put`/`copy` through `shelf.sock` when available.
 
 ## Local & Remote Builds (Ohm + Linux Offload)
