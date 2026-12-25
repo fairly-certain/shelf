@@ -845,7 +845,6 @@ pub enum FetchState {
     Failed { message: String },
 }
 
-
 /// Who produced a clipboard entry or occurrence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

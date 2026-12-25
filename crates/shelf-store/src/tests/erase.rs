@@ -211,7 +211,13 @@ fn a_file_two_clips_share_goes_with_the_last_of_them() {
         &clock,
     );
     let shared = plain.representations[0].blob_hash;
-    assert_eq!(rich.representations[0].blob_hash, shared);
+    let rich_plain = rich
+        .representations
+        .iter()
+        .find(|r| r.uti == "public.utf8-plain-text")
+        .unwrap()
+        .blob_hash;
+    assert_eq!(rich_plain, shared);
 
     erase(&mut store, plain.id, &clock);
     assert!(store.has_stored_blob(shared).unwrap());

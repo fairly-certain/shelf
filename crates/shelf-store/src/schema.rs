@@ -279,7 +279,6 @@ pub(crate) fn apply_step_7(tx: &Transaction<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
-
 /// Applies schema step 8 idempotently inside `tx`: adds rowid-safe honest provenance and versioned
 /// digest columns to `items`, plus the append-only rowid `item_occurrences` table so a second actor
 /// never overwrites the first actor's provenance while sharing content-addressed blobs.

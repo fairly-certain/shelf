@@ -49,7 +49,10 @@ const DOCUMENTS: &[(&str, &str)] = &[
     ("application/xml", "public.xml"),
     ("text/markdown", "net.daringfireball.markdown"),
     ("text/csv", "public.comma-separated-values-text"),
-    ("text/tab-separated-values", "public.tab-separated-values-text"),
+    (
+        "text/tab-separated-values",
+        "public.tab-separated-values-text",
+    ),
     (WEB_CUSTOM_DATA_MIME, WEB_CUSTOM_DATA_UTI),
     (PASTEBOARD_SOURCE_MIME, PASTEBOARD_SOURCE_UTI),
 ];
@@ -295,7 +298,10 @@ mod tests {
         assert_eq!(mime_for_uti("org.chromium.source-url"), None);
         assert_eq!(mime_for_uti("com.apple.webarchive"), None);
         assert_eq!(mime_for_uti("public.html"), Some("text/html"));
-        assert_eq!(mime_for_uti(WEB_CUSTOM_DATA_UTI), Some(WEB_CUSTOM_DATA_MIME));
+        assert_eq!(
+            mime_for_uti(WEB_CUSTOM_DATA_UTI),
+            Some(WEB_CUSTOM_DATA_MIME)
+        );
         assert_eq!(
             mime_for_uti(PASTEBOARD_SOURCE_UTI),
             Some(PASTEBOARD_SOURCE_MIME)

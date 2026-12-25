@@ -618,10 +618,9 @@ fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError>
             ));
         }
     }
-    for warning in crate::provenance::scan_secret_warnings(
-        got.text.as_deref(),
-        got.item.source_url.as_deref(),
-    ) {
+    for warning in
+        crate::provenance::scan_secret_warnings(got.text.as_deref(), got.item.source_url.as_deref())
+    {
         reply.notes.push(warning);
     }
     reply.body = got.text;
@@ -1035,10 +1034,7 @@ fn why_text(why: &WhyResult, now: u64) -> String {
     }
     if let Some(actor) = &why.actor {
         let label = actor.attestation.plain_label(Some(&why.origin_device));
-        out.push_str(&format!(
-            "actor      {} ({label})\n",
-            actor.kind.as_str()
-        ));
+        out.push_str(&format!("actor      {} ({label})\n", actor.kind.as_str()));
     }
     if let Some(prov) = &why.provenance {
         if let Some(repo) = &prov.repo {
@@ -1061,7 +1057,10 @@ fn why_text(why: &WhyResult, now: u64) -> String {
         out.push_str(&format!("freshness  {verdict}\n"));
     }
     if why.occurrences.len() > 1 {
-        out.push_str(&format!("seen       {} occurrences\n", why.occurrences.len()));
+        out.push_str(&format!(
+            "seen       {} occurrences\n",
+            why.occurrences.len()
+        ));
     }
     for warning in &why.warnings {
         out.push_str(&format!("caution    {warning}\n"));

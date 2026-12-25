@@ -28,7 +28,8 @@ pub use db::{
 };
 pub use erase::{EraseReport, Unfinished};
 pub use ingest::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, ingest_clipboard_items,
+    IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation,
+    ingest_clipboard_items, ingest_clipboard_items_with_provenance,
 };
 pub use mem_index::{MemIndex, MemIndexStats, MemSearchResult, SearchOptions, highlight_ranges};
 pub use search::{SearchCursor, SearchPage, SearchWork, WallTime};

@@ -242,7 +242,10 @@ fn preserves_pasteboard_source_orders_formats_and_splits_versioned_digests() {
     let mut store = open(dir.path(), "mac");
     let plain = capture(
         &mut store,
-        &[vec![text("hello world"), rep("org.nspasteboard.source", "com.zed.Zed")]],
+        &[vec![
+            text("hello world"),
+            rep("org.nspasteboard.source", "com.zed.Zed"),
+        ]],
         None,
         &clock,
     );
@@ -263,12 +266,25 @@ fn preserves_pasteboard_source_orders_formats_and_splits_versioned_digests() {
         None,
         &clock,
     );
-    let rich_kept: Vec<&str> = rich.representations.iter().map(|r| r.uti.as_str()).collect();
-    assert_eq!(rich_kept, ["public.html", "public.utf8-plain-text", "public.png"]);
+    let rich_kept: Vec<&str> = rich
+        .representations
+        .iter()
+        .map(|r| r.uti.as_str())
+        .collect();
+    assert_eq!(
+        rich_kept,
+        ["public.html", "public.utf8-plain-text", "public.png"]
+    );
 
     let d_plain = store.item_digests(plain.id).unwrap();
     let d_rich = store.item_digests(rich.id).unwrap();
-    assert!(d_plain.primary_digest.as_deref().unwrap().starts_with("v2:"));
+    assert!(
+        d_plain
+            .primary_digest
+            .as_deref()
+            .unwrap()
+            .starts_with("v2:")
+    );
     assert_eq!(d_plain.primary_digest, d_rich.primary_digest);
     assert_ne!(d_plain.rep_set_hash, d_rich.rep_set_hash);
 }
@@ -291,17 +307,19 @@ fn dedup_preserves_first_actor_and_appends_second_occurrence_and_erases_cleanly(
         branch: Some("main".into()),
         ..Default::default()
     };
-    let opts1 = IngestOptions {
-        actor: Some(first_actor.clone()),
-        provenance: Some(first_prov.clone()),
-        ..Default::default()
-    };
-    let IngestOutcome::Stored { item: first, .. } = try_capture(
+    let opts1 = IngestOptions::default();
+    let IngestOutcome::Stored { item: first, .. } = crate::ingest_clipboard_items_with_provenance(
         &mut store,
         &[vec![text("shared snippet")]],
         None,
+        &shelf_core::PrivacyPolicy::default(),
+        &shelf_protocol::DeviceId::new("mac"),
         &clock,
-        &opts1,
+        &crate::IngestMeta {
+            options: &opts1,
+            actor: Some(&first_actor),
+            provenance: Some(&first_prov),
+        },
     )
     .unwrap() else {
         panic!("expected stored");
@@ -319,23 +337,26 @@ fn dedup_preserves_first_actor_and_appends_second_occurrence_and_erases_cleanly(
         branch: Some("feat/p1".into()),
         ..Default::default()
     };
-    let opts2 = IngestOptions {
-        actor: Some(second_actor.clone()),
-        provenance: Some(second_prov.clone()),
-        ..Default::default()
-    };
+    let opts2 = IngestOptions::default();
     let IngestOutcome::Stored {
         item: second,
         deduplicated,
         ..
-    } = try_capture(
+    } = crate::ingest_clipboard_items_with_provenance(
         &mut store,
         &[vec![text("shared snippet")]],
         None,
+        &shelf_core::PrivacyPolicy::default(),
+        &shelf_protocol::DeviceId::new("mac"),
         &clock,
-        &opts2,
+        &crate::IngestMeta {
+            options: &opts2,
+            actor: Some(&second_actor),
+            provenance: Some(&second_prov),
+        },
     )
-    .unwrap() else {
+    .unwrap()
+    else {
         panic!("expected stored");
     };
     assert!(deduplicated);
@@ -350,9 +371,15 @@ fn dedup_preserves_first_actor_and_appends_second_occurrence_and_erases_cleanly(
     let occs = store.item_occurrences(first.id).unwrap();
     assert_eq!(occs.len(), 2);
     assert_eq!(occs[0].actor.name.as_deref(), Some("claude-code"));
-    assert_eq!(occs[0].provenance.as_ref().unwrap().branch.as_deref(), Some("feat/p1"));
+    assert_eq!(
+        occs[0].provenance.as_ref().unwrap().branch.as_deref(),
+        Some("feat/p1")
+    );
     assert_eq!(occs[1].actor.name.as_deref(), Some("codex"));
-    assert_eq!(occs[1].provenance.as_ref().unwrap().branch.as_deref(), Some("main"));
+    assert_eq!(
+        occs[1].provenance.as_ref().unwrap().branch.as_deref(),
+        Some("main")
+    );
 
     // Erasing cascades cleanly to `item_occurrences`.
     super::erase(&mut store, first.id, &clock);

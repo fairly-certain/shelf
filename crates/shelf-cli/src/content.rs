@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 
 use shelf_core::WireErrorCode;
 use shelf_platform::{ClipboardRepresentation, SHELF_INTERNAL_UTI};
-use shelf_protocol::formats::{CANONICAL_FORMATS, extension_for_uti, known_format_name, mime_to_uti};
+use shelf_protocol::formats::{
+    CANONICAL_FORMATS, extension_for_uti, known_format_name, mime_to_uti,
+};
 use shelf_protocol::{ClipItem, ItemDetails, ItemPresence, RepresentationMeta};
 use shelf_store::{RawRepresentation, SOURCE_URL_UTI, ShelfStore, StoreError, ingest::decode_text};
 
@@ -16,7 +18,6 @@ pub(crate) const PLAIN_TEXT: &str = "public.utf8-plain-text";
 pub(crate) const FILE_URL: &str = "public.file-url";
 const UTF16_TEXT: &str = "public.utf16-plain-text";
 const BINARY: &str = "public.data";
-
 
 const PLAIN_TEXTS: [&str; 5] = [
     PLAIN_TEXT,

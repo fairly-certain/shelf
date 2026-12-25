@@ -18,8 +18,9 @@ use shelf_protocol::{
     SourceContext, StalenessVerdict,
 };
 use shelf_store::{
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SOURCE_URL_UTI, ShelfStore,
-    StoreError, StoreStats, Unfinished, ingest::decode_text, ingest_clipboard_items,
+    IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SOURCE_URL_UTI,
+    ShelfStore, StoreError, StoreStats, Unfinished, ingest::decode_text, ingest_clipboard_items,
+    ingest_clipboard_items_with_provenance,
 };
 
 use crate::content::{
@@ -591,25 +592,26 @@ impl ShelfOps<'_> {
             offer.is_mcp,
             Some(source.bundle_id.clone()),
         );
-        let prov = crate::provenance::collect_provenance(
-            offer.source_path.as_deref(),
-            offer.in_reply_to,
-        );
-        let outcome = ingest_clipboard_items(
+        let prov =
+            crate::provenance::collect_provenance(offer.source_path.as_deref(), offer.in_reply_to);
+        let ingest_options = IngestOptions {
+            title_override: offer.title.clone(),
+            mark_saved: offer.save,
+            force_local_only: false,
+            bypass_privacy_policy: true,
+            defer_thumbnail: false,
+        };
+        let outcome = ingest_clipboard_items_with_provenance(
             self.store,
             &pasteboard_items,
             Some(&source),
             &PrivacyPolicy::default(),
             &self.device_id,
             self.clock,
-            &IngestOptions {
-                title_override: offer.title.clone(),
-                mark_saved: offer.save,
-                force_local_only: false,
-                bypass_privacy_policy: true,
-                defer_thumbnail: false,
-                actor: Some(actor),
-                provenance: prov,
+            &IngestMeta {
+                options: &ingest_options,
+                actor: Some(&actor),
+                provenance: prov.as_ref(),
             },
         )?;
         let IngestOutcome::Stored {

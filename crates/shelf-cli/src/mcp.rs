@@ -617,7 +617,15 @@ mod tests {
         assert!(!listed.to_string().contains("hunter2"));
         let id = &id.items[0].id;
         let read = talk(&mut ops, &[call("shelf_get", &json!({"id": id}))]);
-        assert_eq!(text(&read[0]), "mine");
+        let read_blocks = read[0]["result"]["content"].as_array().unwrap();
+        assert_eq!(read_blocks.len(), 2);
+        assert!(
+            read_blocks[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("sensitive query parameter")
+        );
+        assert_eq!(read_blocks[1]["text"].as_str().unwrap(), "mine");
         let asked = talk(
             &mut ops,
             &[call("shelf_get", &json!({"id": id, "meta": true}))],
@@ -690,13 +698,19 @@ mod tests {
         // Advance 3 days so the first clip falls outside the default 24h window.
         bench.clock.advance(3 * 24 * 60 * 60 * 1_000);
         let mut ops = bench.ops(DEFAULT_AGENT);
-        talk(&mut ops, &[call("shelf_put", &json!({"text": "fresh note"}))]);
+        talk(
+            &mut ops,
+            &[call("shelf_put", &json!({"text": "fresh note"}))],
+        );
 
         let recent = talk(&mut ops, &[call("shelf_list", &json!({}))]);
         assert!(text(&recent[0]).contains("fresh note"));
         assert!(!text(&recent[0]).contains("old note"));
 
-        let all = talk(&mut ops, &[call("shelf_list", &json!({"all-history": true}))]);
+        let all = talk(
+            &mut ops,
+            &[call("shelf_list", &json!({"all-history": true}))],
+        );
         assert!(text(&all[0]).contains("fresh note"));
         assert!(text(&all[0]).contains("old note"));
     }

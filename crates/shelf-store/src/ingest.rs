@@ -4,10 +4,10 @@
 use std::borrow::Cow;
 
 use rusqlite::{OptionalExtension, params};
+use shelf_core::Page;
 use shelf_core::{
     CaptureDecision, ClassificationInput, Clock, PrivacyPolicy, classify, hash_bytes,
 };
-use shelf_core::Page;
 use shelf_protocol::formats::{
     PASTEBOARD_SOURCE_UTI, canonical_rep_rank, is_internal_format, uti_to_mime,
 };
@@ -47,10 +47,15 @@ pub struct IngestOptions {
     /// When `true`, skips generating WebP image thumbnails during ingest so the row commits
     /// immediately; call [`ShelfStore::attach_thumbnail`] on a background worker afterwards.
     pub defer_thumbnail: bool,
-    /// Optional honest actor attribution recorded on new rows and append-only `item_occurrences`.
-    pub actor: Option<ActorMeta>,
-    /// Optional sync-safe provenance recorded on new rows and append-only `item_occurrences`.
-    pub provenance: Option<ClipProvenance>,
+}
+
+/// Optional honest actor and sync-safe provenance bundled with [`IngestOptions`] so existing
+/// `IngestOptions` struct literals keep compiling untouched.
+#[derive(Debug, Clone)]
+pub struct IngestMeta<'a> {
+    pub options: &'a IngestOptions,
+    pub actor: Option<&'a ActorMeta>,
+    pub provenance: Option<&'a ClipProvenance>,
 }
 
 /// What became of a capture. Anything that went wrong instead is a [`StoreError`], and then nothing
@@ -84,6 +89,33 @@ pub fn ingest_clipboard_items(
     clock: &dyn Clock,
     options: &IngestOptions,
 ) -> Result<IngestOutcome, StoreError> {
+    ingest_clipboard_items_with_provenance(
+        store,
+        pasteboard_items,
+        source_app,
+        privacy,
+        device_id,
+        clock,
+        &IngestMeta {
+            options,
+            actor: None,
+            provenance: None,
+        },
+    )
+}
+
+/// Like [`ingest_clipboard_items`], plus optional honest actor and sync-safe provenance persisted
+/// on new rows and append-only `item_occurrences` (never overwriting the first actor on dedup).
+pub fn ingest_clipboard_items_with_provenance(
+    store: &mut ShelfStore,
+    pasteboard_items: &[Vec<RawRepresentation>],
+    source_app: Option<&IngestSourceApp>,
+    privacy: &PrivacyPolicy,
+    device_id: &DeviceId,
+    clock: &dyn Clock,
+    meta: &IngestMeta<'_>,
+) -> Result<IngestOutcome, StoreError> {
+    let options = meta.options;
     let total_reps: usize = pasteboard_items.iter().map(Vec::len).sum();
     if total_reps == 0 {
         return Ok(IngestOutcome::Empty);
@@ -285,20 +317,18 @@ pub fn ingest_clipboard_items(
     let mut search_text = cls.search_text;
     // Index the site host (never path/query tokens) on text clips so host searches find them.
     if cls.kind == ContentKind::Text
-        && let Some(site) = source_url
-            .as_deref()
-            .and_then(Page::parse)
-            .map(|p| p.site())
-        && !search_text.contains(site)
+        && let Some(page) = source_url.as_deref().and_then(Page::parse)
     {
-        search_text.push(' ');
-        search_text.push_str(site);
+        let site = page.site();
+        if !search_text.contains(site) {
+            search_text.push(' ');
+            search_text.push_str(site);
+        }
     }
 
     let now_ms = clock.now_unix_ms();
-    let content_hash = if representations.len() == 1 && !matches!(&cls.details, ItemDetails::File(_)) {
-        hash_bytes(&hash_inputs)
-    } else if matches!(&cls.details, ItemDetails::File(_)) {
+    let content_hash = if representations.len() == 1 || matches!(&cls.details, ItemDetails::File(_))
+    {
         hash_bytes(&hash_inputs)
     } else {
         let mut h = blake3::Hasher::new();
@@ -343,10 +373,12 @@ pub fn ingest_clipboard_items(
         &candidate,
         &files,
         clock,
-        options.actor.as_ref(),
-        options.provenance.as_ref(),
-        Some(&primary_digest),
-        Some(&rep_set_hash),
+        &crate::db::CaptureMeta {
+            actor: meta.actor,
+            provenance: meta.provenance,
+            primary_digest: Some(&primary_digest),
+            rep_set_hash: Some(&rep_set_hash),
+        },
     )?;
     let stored = if !deduplicated && stored_id == candidate.id {
         let id_str = candidate.id.to_string();

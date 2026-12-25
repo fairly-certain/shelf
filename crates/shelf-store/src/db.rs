@@ -96,6 +96,15 @@ pub struct ItemDigests {
     pub rep_set_hash: Option<String>,
 }
 
+/// Optional provenance and versioned-digest metadata passed to `ShelfStore::insert_capture`.
+#[derive(Debug, Default)]
+pub(crate) struct CaptureMeta<'a> {
+    pub(crate) actor: Option<&'a ActorMeta>,
+    pub(crate) provenance: Option<&'a ClipProvenance>,
+    pub(crate) primary_digest: Option<&'a str>,
+    pub(crate) rep_set_hash: Option<&'a str>,
+}
+
 /// Resolves Shelf's canonical local data directory (`SHELF_DATA_DIR` env override, else
 /// `~/Library/Application Support/dev.fairlycertain.shelf` on macOS or `$XDG_DATA_HOME/shelf` on
 /// Linux/Unix).
@@ -370,11 +379,14 @@ impl ShelfStore {
         item: &ClipItem,
         files: &[StagedFile],
         clock: &dyn Clock,
-        actor: Option<&ActorMeta>,
-        provenance: Option<&ClipProvenance>,
-        primary_digest: Option<&str>,
-        rep_set_hash: Option<&str>,
+        meta: &CaptureMeta<'_>,
     ) -> Result<(ItemId, bool), StoreError> {
+        let CaptureMeta {
+            actor,
+            provenance,
+            primary_digest,
+            rep_set_hash,
+        } = *meta;
         let tx = schema::begin_capture(&self.conn)?;
         let mut landing = Landing::plan(&tx, files)?;
         let mode = DedupeMode::BumpExisting;
@@ -619,7 +631,15 @@ impl ShelfStore {
         let Some(seq) = item_seq(&self.conn, &item_id.to_string())? else {
             return Ok(false);
         };
-        record_occurrence_in_tx(&self.conn, seq, item_id, at_ms, origin_device, actor, provenance)?;
+        record_occurrence_in_tx(
+            &self.conn,
+            seq,
+            item_id,
+            at_ms,
+            origin_device,
+            actor,
+            provenance,
+        )?;
         Ok(true)
     }
 
@@ -670,23 +690,37 @@ impl ShelfStore {
         &self,
         id: ItemId,
     ) -> Result<(Option<ActorMeta>, Option<ClipProvenance>), StoreError> {
-        let row: Option<(
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-        )> = self
+        struct ProvRow {
+            kind_s: Option<String>,
+            att_s: Option<String>,
+            name: Option<String>,
+            bundle_id: Option<String>,
+            prov_json: Option<String>,
+        }
+        let row: Option<ProvRow> = self
             .conn
             .prepare_cached(
                 "SELECT actor_kind, actor_attestation, actor_name, source_bundle_id, provenance_json
                  FROM items WHERE id = ?1",
             )?
             .query_row(params![id.to_string()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                Ok(ProvRow {
+                    kind_s: r.get(0)?,
+                    att_s: r.get(1)?,
+                    name: r.get(2)?,
+                    bundle_id: r.get(3)?,
+                    prov_json: r.get(4)?,
+                })
             })
             .optional()?;
-        let Some((kind_s, att_s, name, bundle_id, prov_json)) = row else {
+        let Some(ProvRow {
+            kind_s,
+            att_s,
+            name,
+            bundle_id,
+            prov_json,
+        }) = row
+        else {
             return Ok((None, None));
         };
         let actor = match (kind_s, att_s) {
