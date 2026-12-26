@@ -16,6 +16,7 @@ pub mod engine;
 pub mod error;
 mod fetch;
 pub mod identity;
+pub mod inbox_rpc;
 pub mod node;
 pub mod pairing;
 pub mod ticket;
@@ -27,6 +28,10 @@ pub use error::SyncError;
 pub use identity::{
     DEFAULT_SYNC_PORT, SYNC_IDENTITY_FILENAME, default_device_label, detect_direct_addrs,
     device_id_for_data_dir, identity_key_path, load_or_create_secret_key,
+};
+pub use inbox_rpc::{
+    InboxHostStatus, InboxProbeCallback, InboxRpcRequest, InboxRpcResponse, InboxTokenSummary,
+    handle_local_inbox_rpc,
 };
 pub use node::{SyncNode, SyncNodeConfig};
 pub use pairing::{PairingRequest, code_matches, pairing_code, pending_pairings, request_pairing};

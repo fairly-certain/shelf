@@ -62,7 +62,7 @@ use self::routes::{
 use self::sse::handle_events;
 
 /// Default loopback bind address (`shelf-sync` uses `47831`; inbox uses `47832`).
-pub const DEFAULT_INBOX_PORT: u16 = 47832;
+pub use shelf_store::DEFAULT_INBOX_PORT;
 /// Hard cap on concurrent non-SSE HTTP connections accepted by `shelf inbox serve`.
 const MAX_CONCURRENT_CONNS: usize = 32;
 /// Dedicated cap on concurrent long-lived SSE `GET /events` streams.
@@ -184,7 +184,7 @@ pub fn run_inbox_command(store: &mut ShelfStore, args: &[String]) -> Result<Valu
 fn usage_error() -> CmdError {
     CmdError::new(
         WireErrorCode::InvalidArgument,
-        "usage: shelf inbox <serve [--bind ADDR] [--allow-insecure-http] [--duration-secs N] | token <create|list|revoke> | audit [--token ID] [--limit N] | handoff [list [--to DEVICE] [--all]]>",
+        "usage: shelf inbox <serve [--bind ADDR] [--public-url HTTPS_URL | --clear-public-url] [--allow-insecure-http] [--duration-secs N] | token <create|list|revoke> | audit [--token ID] [--limit N] | handoff [list [--to DEVICE] [--all]]>",
     )
 }
 
@@ -539,12 +539,29 @@ impl From<InboxTokenRecord> for PublicTokenView {
     }
 }
 
+pub(super) fn persist_bound_inbox_settings(
+    store: &ShelfStore,
+    public_url: Option<&str>,
+    clear_public_url: bool,
+    bound_port: u16,
+) -> Result<(), shelf_store::StoreError> {
+    if clear_public_url {
+        store.set_inbox_public_url(None)?;
+    } else if let Some(url) = public_url {
+        store.set_inbox_public_url(Some(url))?;
+    }
+    store.set_inbox_listen_port(Some(bound_port))?;
+    Ok(())
+}
+
 pub(super) fn run_serve(
     data_dir: &Path,
     device_id: &DeviceId,
     args: &[String],
 ) -> Result<Value, CmdError> {
     let mut bind = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), DEFAULT_INBOX_PORT);
+    let mut public_url: Option<String> = None;
+    let mut clear_public_url = false;
     let mut allow_insecure_http = false;
     let mut duration_secs: Option<u64> = None;
 
@@ -563,6 +580,25 @@ pub(super) fn run_serve(
                         format!("invalid --bind address: {raw}"),
                     )
                 })?;
+            }
+            "--public-url" => {
+                i += 1;
+                let raw = args.get(i).ok_or_else(|| {
+                    CmdError::new(
+                        WireErrorCode::InvalidArgument,
+                        "--public-url requires an https:// URL",
+                    )
+                })?;
+                let clean = shelf_store::validate_inbox_public_url(raw).ok_or_else(|| {
+                    CmdError::new(
+                        WireErrorCode::InvalidArgument,
+                        "--public-url must be a valid https:// base URL without credentials, query, or fragment",
+                    )
+                })?;
+                public_url = Some(clean);
+            }
+            "--clear-public-url" => {
+                clear_public_url = true;
             }
             "--allow-insecure-http" => {
                 allow_insecure_http = true;
@@ -591,6 +627,13 @@ pub(super) fn run_serve(
             }
         }
         i += 1;
+    }
+
+    if public_url.is_some() && clear_public_url {
+        return Err(CmdError::new(
+            WireErrorCode::InvalidArgument,
+            "--public-url and --clear-public-url cannot be used together",
+        ));
     }
 
     if !bind.ip().is_loopback() && !allow_insecure_http {
@@ -632,6 +675,20 @@ pub(super) fn run_serve(
         let local_addr = listener.local_addr().map_err(|e| {
             CmdError::new(WireErrorCode::Internal, format!("local_addr failed: {e}"))
         })?;
+        // Persist URL and actually bound port strictly after bind succeeds so failed starts
+        // never corrupt SQLite state for an already-running instance.
+        {
+            let guard = state
+                .store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            persist_bound_inbox_settings(
+                &guard,
+                public_url.as_deref(),
+                clear_public_url,
+                local_addr.port(),
+            )?;
+        }
         if !local_addr.ip().is_loopback() {
             eprintln!(
                 "shelf inbox: WARNING serving plaintext HTTP on {local_addr} (--allow-insecure-http)"

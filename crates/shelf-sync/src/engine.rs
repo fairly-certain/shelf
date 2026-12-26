@@ -14,6 +14,7 @@ use shelf_core::{Clock, SystemClock};
 use shelf_protocol::{DeviceId, FetchState, ItemId, RepresentationMeta, SyncOp, SyncOpKind};
 use shelf_store::{
     ContentPart, MissingPart, ShareState, ShelfStore, StagedFile, StoreError, SyncPeerRecord,
+    detect_tailscale_serve_url, is_local_inbox_listening, local_inbox_port,
 };
 
 use crate::SyncError;
@@ -22,6 +23,10 @@ use crate::endpoint::{
     ALPN_SHELF_SYNC, APP_ERR_PROTOCOL, APP_ERR_UNAUTHORIZED, APP_ERR_ZERO_RTT_REJECTED,
 };
 use crate::fetch::{PartEnd, receive_part, serve_fetch};
+use crate::inbox_rpc::{
+    INBOX_RPC_MAX_FRAME_BYTES, InboxProbeCallback, InboxRpcRequest, InboxRpcResponse,
+    handle_local_inbox_rpc,
+};
 use crate::ticket::endpoint_addr_from_parts;
 use crate::wire::{
     EAGER_MAX_BYTES, EAGER_TEXT_MAX_BYTES, InlineBlob, MAX_BATCH_PAYLOAD_BYTES, MAX_FRAME_BYTES,
@@ -31,6 +36,8 @@ use crate::wire::{
 pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long either side waits for the other's next frame or bytes.
 pub(crate) const RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Timeout for one authenticated peer inbox RPC round trip.
+const INBOX_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum encoded `PushOps` size eligible to be pipelined immediately after `PullOps` on the
 /// same bidi stream (well below QUIC's ~1.2 MiB initial stream receive window).
 const PIPELINE_MAX_BYTES: u64 = 64 * 1024;
@@ -49,7 +56,9 @@ pub type FetchCallback = Arc<dyn Fn(ItemId, FetchState) + Send + Sync>;
 pub struct SyncContext {
     pub store: Arc<Mutex<ShelfStore>>,
     pub device_id: DeviceId,
+    pub device_name: String,
     pub on_remote_mutation: Option<MutationCallback>,
+    pub inbox_probe: Option<InboxProbeCallback>,
     pub(crate) limits: Limits,
 }
 
@@ -448,6 +457,11 @@ async fn handle_bidi_stream(
                 }
                 serve_fetch(remote_id, send, ctx, &req).await?;
             }
+            SyncFrame::InboxRequest(req) => {
+                let resp = run_inbox_rpc_off_executor(ctx, req).await?;
+                write_frame(send, &SyncFrame::InboxResponse(resp)).await?;
+                return Ok(());
+            }
             _ => return Err(SyncError::Wire("unexpected request frame".into())),
         }
     }
@@ -525,6 +539,152 @@ pub(crate) async fn sync_with_peer_pooled(
             Ok(outcome)
         }
         Err(err) => Err(session.explain(err.into_sync_error())),
+    }
+}
+
+async fn run_inbox_rpc_off_executor(
+    ctx: &SyncContext,
+    request: InboxRpcRequest,
+) -> Result<InboxRpcResponse, SyncError> {
+    let store = Arc::clone(&ctx.store);
+    let device_name = ctx.device_name.clone();
+    let probe_cb = ctx.inbox_probe.clone();
+    tokio::task::spawn_blocking(move || {
+        let probe = if matches!(request, InboxRpcRequest::RevokeToken { .. }) {
+            (false, None)
+        } else if let Some(cb) = probe_cb {
+            let guard = store
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cb(&guard)
+        } else {
+            // Read persisted URL and listen port briefly under the store lock, then run TCP /
+            // subprocess probes outside the lock so SQLite writers never block. Skip the 2 s
+            // `tailscale` subprocess completely when the local inbox is not listening.
+            let (configured_url, listen_port) = {
+                let guard = store
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let url = guard.get_inbox_public_url().ok().flatten();
+                let port = local_inbox_port(&guard);
+                (url, port)
+            };
+            let running = is_local_inbox_listening(listen_port);
+            let public_url = if running && configured_url.is_none() {
+                detect_tailscale_serve_url(listen_port)
+            } else {
+                configured_url
+            };
+            (running, public_url)
+        };
+        let mut guard = store
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        handle_local_inbox_rpc(&mut guard, &device_name, request, &probe)
+    })
+    .await
+    .map_err(|e| SyncError::Wire(format!("blocking inbox RPC task panicked: {e}")))
+}
+
+struct CloseOnDrop {
+    conn: Connection,
+    reason: &'static [u8],
+}
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        self.conn.close(VarInt::from_u32(0), self.reason);
+    }
+}
+
+fn unsupported_inbox_peer_error(peer_name: &str) -> SyncError {
+    SyncError::Wire(format!(
+        "{peer_name} runs an older version of Shelf that does not support phone setup over sync. Update Shelf on {peer_name}"
+    ))
+}
+
+fn friendly_inbox_peer_error(peer_name: &str, err: SyncError) -> SyncError {
+    match &err {
+        SyncError::Wire(msg)
+            if msg.contains("decode failed")
+                || msg.contains("unexpected request frame")
+                || msg.contains("unknown variant") =>
+        {
+            unsupported_inbox_peer_error(peer_name)
+        }
+        _ => err,
+    }
+}
+
+/// Sends a single [`InboxRpcRequest`] to an authorized peer over a dedicated, unpooled,
+/// short-lived QUIC connection bounded by [`INBOX_RPC_TIMEOUT`] and [`INBOX_RPC_MAX_FRAME_BYTES`].
+///
+/// Never touches [`SessionPool`] and never retries after writing the request, so mutating calls
+/// (`CreateToken`, `RevokeToken`) are strictly single-attempt and cannot disrupt warm clip sync.
+pub(crate) async fn call_peer_inbox_direct(
+    endpoint: &Endpoint,
+    peer: &SyncPeerRecord,
+    request: InboxRpcRequest,
+) -> Result<InboxRpcResponse, SyncError> {
+    if !peer.is_active() {
+        return Err(SyncError::UnauthorizedPeer {
+            peer_id: peer.endpoint_id.clone(),
+        });
+    }
+    let conn = connect_to_peer(endpoint, peer).await?;
+    let guard = CloseOnDrop {
+        conn,
+        reason: b"inbox-rpc-done",
+    };
+    let (mut send, mut recv) = guard.conn.open_bi().await.map_err(|err| {
+        if close_code(&guard.conn) == Some(APP_ERR_PROTOCOL) {
+            return unsupported_inbox_peer_error(&peer.name);
+        }
+        explain_close(&guard.conn, &peer.name)
+            .unwrap_or_else(|| SyncError::Connection(format!("open_bi failed: {err}")))
+    })?;
+
+    let frame = SyncFrame::InboxRequest(request);
+    tokio::time::timeout(INBOX_RPC_TIMEOUT, write_frame(&mut send, &frame))
+        .await
+        .map_err(|_| {
+            explain_close(&guard.conn, &peer.name)
+                .unwrap_or_else(|| SyncError::Wire("inbox RPC write timed out".into()))
+        })?
+        .map_err(|err| explain_close(&guard.conn, &peer.name).unwrap_or(err))?;
+    drop(send.finish());
+
+    let reply = tokio::time::timeout(
+        INBOX_RPC_TIMEOUT,
+        read_frame(&mut recv, INBOX_RPC_MAX_FRAME_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        explain_close(&guard.conn, &peer.name)
+            .unwrap_or_else(|| SyncError::Wire("inbox RPC timed out waiting for response".into()))
+    })?
+    .map_err(|err| {
+        if close_code(&guard.conn) == Some(APP_ERR_PROTOCOL) {
+            return unsupported_inbox_peer_error(&peer.name);
+        }
+        explain_close(&guard.conn, &peer.name).unwrap_or(err)
+    })?
+    .ok_or_else(|| {
+        if close_code(&guard.conn) == Some(APP_ERR_PROTOCOL) {
+            return unsupported_inbox_peer_error(&peer.name);
+        }
+        explain_close(&guard.conn, &peer.name).unwrap_or_else(|| {
+            SyncError::Wire("peer closed stream before answering inbox RPC".into())
+        })
+    })?;
+
+    match reply {
+        SyncFrame::InboxResponse(resp) => Ok(resp),
+        SyncFrame::Error { message } => Err(friendly_inbox_peer_error(
+            &peer.name,
+            SyncError::Wire(message),
+        )),
+        _ => Err(SyncError::Wire("expected InboxResponse".into())),
     }
 }
 

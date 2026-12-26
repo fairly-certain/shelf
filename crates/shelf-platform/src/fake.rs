@@ -399,6 +399,27 @@ mod tests {
         assert_eq!(fake.paste_count(), 1);
     }
 
+    #[test]
+    fn write_concealed_plain_text_marks_concealed_and_internal() {
+        let fake = FakePlatform::new();
+        let c1 = fake
+            .write_concealed_plain_text("https://shelf-host.example.ts.net/#token=demo")
+            .unwrap();
+        let snap = fake.read_snapshot().unwrap();
+        assert_eq!(snap.change_count, c1);
+        assert!(snap.is_concealed && snap.is_internal);
+        assert!(snap.all_utis().contains(&"org.nspasteboard.ConcealedType"));
+        assert!(snap.all_utis().contains(&SHELF_INTERNAL_UTI));
+        assert!(snap.items.iter().flatten().all(|r| r.bytes.is_empty()));
+
+        // The actual clipboard still carries the text for the user to paste manually.
+        let raw = fake.clipboard_items();
+        assert!(raw.iter().flatten().any(|r| {
+            r.uti == "public.utf8-plain-text"
+                && r.bytes == b"https://shelf-host.example.ts.net/#token=demo"
+        }));
+    }
+
     fn text(s: &str) -> ClipboardRepresentation {
         ClipboardRepresentation {
             uti: "public.utf8-plain-text".into(),

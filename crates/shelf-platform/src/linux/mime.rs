@@ -189,9 +189,14 @@ pub(crate) fn kept_type(offered: &[String]) -> Option<&String> {
         })
 }
 
-/// The type Linux apps know a stored UTI by. `None` for formats that only mean something on
-/// macOS, and for files, links and plain text, which are assembled separately.
+/// The type Linux apps know a stored UTI by. `org.nspasteboard.ConcealedType` maps to KDE's
+/// password-manager hint so Wayland/X11 clipboard managers suppress the write. Returns `None` for
+/// other markers and formats that only mean something on macOS, and for files, links and plain text,
+/// which are assembled separately.
 pub(crate) fn mime_for_uti(uti: &str) -> Option<&str> {
+    if uti.eq_ignore_ascii_case(CONCEALED_UTI) {
+        return Some("x-kde-passwordManagerHint");
+    }
     if is_concealed(uti) || is_internal(uti) {
         return None;
     }
@@ -291,6 +296,20 @@ mod tests {
     fn a_type_name_with_a_space_gives_way_to_one_without() {
         let html = formats_to_read(&offered(&["text/html; charset=utf-8", "text/html"]));
         assert_eq!(html, [("text/html".to_owned(), "public.html")]);
+    }
+
+    #[test]
+    fn concealed_uti_maps_to_kde_password_manager_hint() {
+        assert_eq!(
+            mime_for_uti("org.nspasteboard.ConcealedType"),
+            Some("x-kde-passwordManagerHint")
+        );
+        assert_eq!(
+            mime_for_uti("org.nspasteboard.concealedtype"),
+            Some("x-kde-passwordManagerHint")
+        );
+        assert_eq!(mime_for_uti("org.nspasteboard.TransientType"), None);
+        assert_eq!(mime_for_uti(SHELF_INTERNAL_UTI), None);
     }
 
     #[test]

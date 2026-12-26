@@ -6,7 +6,11 @@
 //! Tokens never grant delete, unpair, or settings permissions.
 
 use std::fmt;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
+use std::process::{Child, Command, Stdio};
 use std::str::FromStr;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -20,6 +24,12 @@ use crate::db::{lossy_text, to_i64};
 use crate::events::{EVENT_KIND_HANDOFF, record_event_in_tx};
 use crate::{ShelfStore, StoreError};
 
+/// Default loopback port for `shelf inbox serve` (`shelf-sync` uses `47831`).
+pub const DEFAULT_INBOX_PORT: u16 = 47832;
+/// Settings key holding a validated `https://` base URL advertised for phone pairing QR codes.
+pub const SETTING_INBOX_PUBLIC_URL: &str = "inbox_public_url";
+/// Settings key holding the local TCP port bound by `shelf inbox serve`.
+pub const SETTING_INBOX_LISTEN_PORT: &str = "inbox_listen_port";
 /// Settings key holding serialized [`InboxTokenRecord`] entries.
 pub const SETTING_INBOX_TOKENS: &str = "inbox_tokens";
 /// Prefix on every generated `shelf inbox` bearer token.
@@ -52,6 +62,23 @@ const HANDOFF_MAX_ROWS: i64 = 500;
 const HANDOFF_LIST_LIMIT: i64 = 200;
 /// Maximum character length stored for sanitised audit route paths.
 const MAX_AUDIT_ROUTE_CHARS: usize = 128;
+/// Maximum byte length accepted for a persisted or discovered `https://` inbox public URL.
+const MAX_INBOX_PUBLIC_URL_BYTES: usize = 2_048;
+/// Timeout for probing whether the local `shelf inbox serve` loopback port is listening.
+const LOCAL_INBOX_PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+/// Maximum bytes read from the local `GET /health` HTTP probe response.
+const MAX_HEALTH_PROBE_BYTES: usize = 4096;
+/// Raw HTTP/1.1 probe sent to verify a local listener is actually `shelf inbox serve`.
+const HEALTH_PROBE_REQUEST: &[u8] =
+    b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+/// Hard timeout for `tailscale serve status --json` discovery.
+const TAILSCALE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum stdout bytes read from `tailscale serve status --json` (256 KiB).
+const MAX_TAILSCALE_OUTPUT_BYTES: usize = 256 * 1024;
+/// Initial polling cadence while waiting for the `tailscale` subprocess.
+const TAILSCALE_FAST_POLL: Duration = Duration::from_millis(2);
+/// Backing-off polling cadence after the initial 20 ms wait.
+const TAILSCALE_SLOW_POLL: Duration = Duration::from_millis(10);
 
 /// Allowed coarse capability preset of an inbox device token.
 ///
@@ -469,6 +496,363 @@ pub struct HandoffOfferRecord {
     pub expires_at_ms: u64,
 }
 
+/// Validates an `https://` public base URL for phone pairing QR codes.
+///
+/// Strictly requires `https://`, a non-empty host (valid hostname, IPv4, or bracketed IPv6),
+/// optional non-zero port, no embedded credentials (`@` in authority), no query (`?`), no fragment
+/// (`#`), no backslashes, and no whitespace or control characters. Trailing slashes are trimmed.
+#[must_use]
+pub fn validate_inbox_public_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_INBOX_PUBLIC_URL_BYTES {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_ascii_control() || c.is_control())
+    {
+        return None;
+    }
+    if trimmed.contains('?') || trimmed.contains('#') || trimmed.contains('\\') {
+        return None;
+    }
+    let clean = trimmed.trim_end_matches('/');
+    let rest = clean.strip_prefix("https://")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let authority = rest.split('/').next()?;
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (addr_str, port_part) = after_bracket.split_once(']')?;
+        addr_str.parse::<Ipv6Addr>().ok()?;
+        if !port_part.is_empty() {
+            let port_str = port_part.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+        }
+    } else {
+        let host = if let Some((host, port_str)) = authority.split_once(':') {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port: u16 = port_str.parse().ok()?;
+            if port == 0 {
+                return None;
+            }
+            host
+        } else {
+            authority
+        };
+        if host.is_empty()
+            || host.starts_with('.')
+            || host.ends_with('.')
+            || host.contains("..")
+            || !host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        {
+            return None;
+        }
+    }
+    Some(clean.to_owned())
+}
+
+/// Parses `tailscale serve status --json` output to find an HTTPS `"Web"` entry proxying `/`
+/// to `http://127.0.0.1:<local_port>` or `http://localhost:<local_port>` (accepting trailing `/`).
+///
+/// Strips `:443` cleanly and preserves non-default ports such as `:8445`.
+#[must_use]
+pub fn parse_tailscale_serve_url(json_str: &str, local_port: u16) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let web = parsed.get("Web")?.as_object()?;
+    let tcp = parsed.get("TCP").and_then(serde_json::Value::as_object);
+    let target_ip = format!("http://127.0.0.1:{local_port}");
+    let target_localhost = format!("http://localhost:{local_port}");
+
+    for (host_port, entry) in web {
+        let Some(handlers) = entry.get("Handlers").and_then(serde_json::Value::as_object) else {
+            continue;
+        };
+        let Some(proxy) = handlers
+            .get("/")
+            .and_then(|root| root.get("Proxy"))
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        let normalized_proxy = proxy.trim().trim_end_matches('/');
+        if normalized_proxy != target_ip && normalized_proxy != target_localhost {
+            continue;
+        }
+        // If TCP metadata explicitly says this listener port is not HTTPS, skip it.
+        if let Some(tcp_map) = tcp
+            && let Some(port_key) = host_port.rsplit_once(':').map(|(_, p)| p)
+            && let Some(is_https) = tcp_map
+                .get(port_key)
+                .and_then(|cfg| cfg.get("HTTPS"))
+                .and_then(serde_json::Value::as_bool)
+            && !is_https
+        {
+            continue;
+        }
+        let clean_host = host_port.strip_suffix(":443").unwrap_or(host_port);
+        if let Some(url) = validate_inbox_public_url(&format!("https://{clean_host}")) {
+            return Some(url);
+        }
+    }
+    None
+}
+
+/// Runs `tailscale serve status --json` with a hard 2 s timeout (falling back to the macOS app
+/// bundle binary when `tailscale` is absent from `PATH`) and extracts the HTTPS URL fronting
+/// `local_port`.
+#[must_use]
+pub fn detect_tailscale_serve_url(local_port: u16) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    ];
+    #[cfg(not(target_os = "macos"))]
+    let candidates = ["tailscale"];
+
+    for bin in candidates {
+        match run_tailscale_serve_status(bin, TAILSCALE_PROBE_TIMEOUT) {
+            TailscaleRun::Output(stdout) => return parse_tailscale_serve_url(&stdout, local_port),
+            TailscaleRun::NotFound => continue,
+            TailscaleRun::Failed => return None,
+        }
+    }
+    None
+}
+
+enum TailscaleRun {
+    Output(String),
+    NotFound,
+    Failed,
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): bounded 2s tailscale serve status probe with clean reap"
+)]
+fn run_tailscale_serve_status(bin: &str, timeout: Duration) -> TailscaleRun {
+    let mut child = match Command::new(bin)
+        .args(["serve", "status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(err) if err.kind() == ErrorKind::NotFound => return TailscaleRun::NotFound,
+        Err(_) => return TailscaleRun::Failed,
+    };
+
+    let Some(stdout) = child.stdout.take() else {
+        reap_child(&mut child);
+        return TailscaleRun::Failed;
+    };
+    let mut buf = Vec::new();
+    let ok = read_child_stdout_bounded(&mut child, stdout, timeout, &mut buf);
+    if !ok {
+        return TailscaleRun::Failed;
+    }
+    String::from_utf8(buf).map_or(TailscaleRun::Failed, TailscaleRun::Output)
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(time): enforces hard deadline while polling bounded subprocess output"
+)]
+fn read_child_stdout_bounded(
+    child: &mut Child,
+    mut stdout: std::process::ChildStdout,
+    timeout: Duration,
+    out: &mut Vec<u8>,
+) -> bool {
+    let Ok(orig_flags) = rustix::fs::fcntl_getfl(&stdout) else {
+        reap_child(child);
+        return false;
+    };
+    if rustix::fs::fcntl_setfl(&stdout, orig_flags | rustix::fs::OFlags::NONBLOCK).is_err() {
+        reap_child(child);
+        return false;
+    }
+
+    let started = Instant::now();
+    let deadline = started + timeout;
+    let mut tmp = [0u8; 4096];
+    let mut eof = false;
+
+    loop {
+        if !eof {
+            loop {
+                match std::io::Read::read(&mut stdout, &mut tmp) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        if out.len().saturating_add(n) > MAX_TAILSCALE_OUTPUT_BYTES {
+                            reap_child(child);
+                            return false;
+                        }
+                        out.extend_from_slice(&tmp[..n]);
+                    }
+                    Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(_) => {
+                        reap_child(child);
+                        return false;
+                    }
+                }
+            }
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                // Drain any bytes that arrived right as the child exited.
+                if !eof {
+                    while let Ok(n) = std::io::Read::read(&mut stdout, &mut tmp) {
+                        if n == 0 {
+                            break;
+                        }
+                        if out.len().saturating_add(n) > MAX_TAILSCALE_OUTPUT_BYTES {
+                            return false;
+                        }
+                        out.extend_from_slice(&tmp[..n]);
+                    }
+                }
+                return status.success();
+            }
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    reap_child(child);
+                    return false;
+                }
+                let elapsed = now.saturating_duration_since(started);
+                let step = if elapsed < Duration::from_millis(20) {
+                    TAILSCALE_FAST_POLL
+                } else {
+                    TAILSCALE_SLOW_POLL
+                };
+                let wait_for = step.min(deadline.saturating_duration_since(now));
+                std::thread::sleep(wait_for);
+            }
+            Err(_) => {
+                reap_child(child);
+                return false;
+            }
+        }
+    }
+}
+
+fn reap_child(child: &mut Child) {
+    drop(child.kill());
+    drop(child.wait());
+}
+
+/// Returns the persisted `inbox_listen_port` when valid, or [`DEFAULT_INBOX_PORT`] otherwise.
+#[must_use]
+pub fn local_inbox_port(store: &ShelfStore) -> u16 {
+    store
+        .get_inbox_listen_port()
+        .ok()
+        .flatten()
+        .filter(|&p| p > 0)
+        .unwrap_or(DEFAULT_INBOX_PORT)
+}
+
+/// Checks whether a local `shelf inbox serve` HTTP listener responds with a valid Shelf `/health`
+/// reply on `127.0.0.1:local_port` within 150 ms.
+#[must_use]
+pub fn is_local_inbox_listening(local_port: u16) -> bool {
+    if local_port == 0 {
+        return false;
+    }
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, local_port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&addr, LOCAL_INBOX_PROBE_TIMEOUT) else {
+        return false;
+    };
+    if stream
+        .set_read_timeout(Some(LOCAL_INBOX_PROBE_TIMEOUT))
+        .is_err()
+        || stream
+            .set_write_timeout(Some(LOCAL_INBOX_PROBE_TIMEOUT))
+            .is_err()
+    {
+        return false;
+    }
+    if std::io::Write::write_all(&mut stream, HEALTH_PROBE_REQUEST).is_err() {
+        return false;
+    }
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 512];
+    while buf.len() < MAX_HEALTH_PROBE_BYTES {
+        let want = (MAX_HEALTH_PROBE_BYTES - buf.len()).min(tmp.len());
+        match std::io::Read::read(&mut stream, &mut tmp[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => {
+                if buf.is_empty() {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    is_shelf_health_response(&buf)
+}
+
+fn is_shelf_health_response(raw: &[u8]) -> bool {
+    let Some(split) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let Ok(head) = std::str::from_utf8(&raw[..split]) else {
+        return false;
+    };
+    let Some(status_line) = head.lines().next() else {
+        return false;
+    };
+    let is_200 = status_line == "HTTP/1.1 200"
+        || status_line == "HTTP/1.0 200"
+        || status_line.starts_with("HTTP/1.1 200 ")
+        || status_line.starts_with("HTTP/1.0 200 ");
+    if !is_200 {
+        return false;
+    }
+    let Ok(body) = std::str::from_utf8(&raw[split + 4..]) else {
+        return false;
+    };
+    body.contains("\"service\":\"shelf-inbox\"") || body.contains("\"ok\":true")
+}
+
+/// Returns the persisted `inbox_public_url` if valid, otherwise probes `tailscale serve status`
+/// for `local_port` (falling back to [`local_inbox_port`] when `local_port` is `0`).
+#[must_use]
+pub fn discover_local_inbox_url(store: &ShelfStore, local_port: u16) -> Option<String> {
+    if let Ok(Some(url)) = store.get_inbox_public_url() {
+        return Some(url);
+    }
+    let port = if local_port > 0 {
+        local_port
+    } else {
+        local_inbox_port(store)
+    };
+    detect_tailscale_serve_url(port)
+}
+
 /// Validates and trims a device name for an inbox token.
 pub fn validate_token_name(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -772,6 +1156,61 @@ fn prune_handoff_offers_in_tx(
 }
 
 impl ShelfStore {
+    /// Returns the persisted, validated `https://` public inbox URL, if configured.
+    pub fn get_inbox_public_url(&self) -> Result<Option<String>, StoreError> {
+        let raw = self.get_setting::<String>(SETTING_INBOX_PUBLIC_URL)?;
+        Ok(raw.and_then(|s| validate_inbox_public_url(&s)))
+    }
+
+    /// Persists or clears the `https://` public inbox URL advertised for phone pairing QR codes.
+    pub fn set_inbox_public_url(&self, url: Option<&str>) -> Result<(), StoreError> {
+        match url {
+            Some(raw) => {
+                let clean = validate_inbox_public_url(raw).ok_or_else(|| {
+                    StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "inbox public URL must be a valid https:// base URL without credentials, query, or fragment",
+                    ))
+                })?;
+                self.set_setting(SETTING_INBOX_PUBLIC_URL, &clean)
+            }
+            None => {
+                self.conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    params![SETTING_INBOX_PUBLIC_URL],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
+    /// Returns the persisted non-zero local TCP port bound by `shelf inbox serve`, if recorded.
+    pub fn get_inbox_listen_port(&self) -> Result<Option<u16>, StoreError> {
+        let raw = self.get_setting::<serde_json::Value>(SETTING_INBOX_LISTEN_PORT)?;
+        Ok(raw
+            .and_then(|v| v.as_u64())
+            .and_then(|n| u16::try_from(n).ok())
+            .filter(|&p| p > 0))
+    }
+
+    /// Persists or clears the local TCP port bound by `shelf inbox serve`.
+    pub fn set_inbox_listen_port(&self, port: Option<u16>) -> Result<(), StoreError> {
+        match port {
+            Some(0) => Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "inbox listen port must be non-zero",
+            ))),
+            Some(p) => self.set_setting(SETTING_INBOX_LISTEN_PORT, &p),
+            None => {
+                self.conn.execute(
+                    "DELETE FROM settings WHERE key = ?1",
+                    params![SETTING_INBOX_LISTEN_PORT],
+                )?;
+                Ok(())
+            }
+        }
+    }
+
     /// Creates and persists a new revocable inbox device token inside an immediate SQLite
     /// transaction using default scope-derived capabilities and the default 24h read window.
     pub fn create_inbox_token(
@@ -1979,5 +2418,249 @@ mod tests {
             .unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].offer_id, fresh.offer_id);
+    }
+
+    #[test]
+    fn validate_inbox_public_url_accepts_clean_https_and_rejects_unsafe_forms() {
+        assert_eq!(
+            validate_inbox_public_url("https://shelf-host.example.ts.net"),
+            Some("https://shelf-host.example.ts.net".to_owned())
+        );
+        assert_eq!(
+            validate_inbox_public_url("  https://shelf-host.example.ts.net:8445///  "),
+            Some("https://shelf-host.example.ts.net:8445".to_owned())
+        );
+        assert_eq!(
+            validate_inbox_public_url("https://shelf-host.example.ts.net/inbox/"),
+            Some("https://shelf-host.example.ts.net/inbox".to_owned())
+        );
+        assert_eq!(
+            validate_inbox_public_url("https://[::1]:8445/"),
+            Some("https://[::1]:8445".to_owned())
+        );
+
+        for rejected in [
+            "",
+            "   ",
+            "http://shelf-host.example.ts.net",
+            "http://127.0.0.1:47832",
+            "ftp://shelf-host.example.ts.net",
+            "https://",
+            "https:///path",
+            "https://user:pass@shelf-host.example.ts.net",
+            "https://user@shelf-host.example.ts.net:8445",
+            "https://shelf-host.example.ts.net?a=1",
+            "https://shelf-host.example.ts.net#token=abc",
+            "https://shelf-host.example.ts.net/path\nnewline",
+            "https://shelf-host.example.ts.net/path\0nul",
+            "https://shelf host.example.ts.net",
+            "https://shelf-host.example.ts.net:0",
+            "https://shelf-host.example.ts.net:99999",
+            "https://shelf-host.example.ts.net\\@evil.example",
+            "https://..example.ts.net",
+            "https://.example.ts.net",
+            "https://example.ts.net.",
+            "https://[::1]:0",
+            "https://[not-ipv6]:8445",
+        ] {
+            assert_eq!(
+                validate_inbox_public_url(rejected),
+                None,
+                "expected rejection for {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inbox_public_url_persists_validates_and_clears() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        assert_eq!(store.get_inbox_public_url().unwrap(), None);
+
+        store
+            .set_inbox_public_url(Some("https://shelf-host.example.ts.net:8445/"))
+            .unwrap();
+        assert_eq!(
+            store.get_inbox_public_url().unwrap(),
+            Some("https://shelf-host.example.ts.net:8445".to_owned())
+        );
+
+        // Rejects insecure or malformed URLs without mutating the stored value.
+        assert!(
+            store
+                .set_inbox_public_url(Some("http://shelf-host.example.ts.net:8445"))
+                .is_err()
+        );
+        assert_eq!(
+            store.get_inbox_public_url().unwrap(),
+            Some("https://shelf-host.example.ts.net:8445".to_owned())
+        );
+
+        // Clearing removes the setting.
+        store.set_inbox_public_url(None).unwrap();
+        assert_eq!(store.get_inbox_public_url().unwrap(), None);
+
+        // Tampered non-https setting is ignored on read.
+        store
+            .set_setting(SETTING_INBOX_PUBLIC_URL, &"http://evil.example")
+            .unwrap();
+        assert_eq!(store.get_inbox_public_url().unwrap(), None);
+    }
+
+    #[test]
+    fn parse_tailscale_serve_url_matches_local_port_in_multi_handler_json() {
+        let fixture = r#"{
+            "TCP": {
+                "443": { "HTTPS": true },
+                "8445": { "HTTPS": true },
+                "9000": { "HTTPS": false }
+            },
+            "Web": {
+                "other-app.example.ts.net:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://127.0.0.1:3000" }
+                    }
+                },
+                "plain-http.example.ts.net:9000": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://127.0.0.1:47832" }
+                    }
+                },
+                "shelf-host.example.ts.net:8445": {
+                    "Handlers": {
+                        "/health": { "Proxy": "http://127.0.0.1:9999" },
+                        "/": { "Proxy": "http://127.0.0.1:47832/" }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_tailscale_serve_url(fixture, DEFAULT_INBOX_PORT),
+            Some("https://shelf-host.example.ts.net:8445".to_owned())
+        );
+        assert_eq!(
+            parse_tailscale_serve_url(fixture, 3000),
+            Some("https://other-app.example.ts.net".to_owned())
+        );
+        assert_eq!(parse_tailscale_serve_url(fixture, 12345), None);
+
+        let localhost_fixture = r#"{
+            "Web": {
+                "shelf-host.example.ts.net:443": {
+                    "Handlers": {
+                        "/": { "Proxy": "http://localhost:47832" }
+                    }
+                }
+            }
+        }"#;
+        assert_eq!(
+            parse_tailscale_serve_url(localhost_fixture, DEFAULT_INBOX_PORT),
+            Some("https://shelf-host.example.ts.net".to_owned())
+        );
+        assert_eq!(
+            parse_tailscale_serve_url("not json", DEFAULT_INBOX_PORT),
+            None
+        );
+        assert_eq!(parse_tailscale_serve_url("{}", DEFAULT_INBOX_PORT), None);
+    }
+
+    #[test]
+    fn discover_local_inbox_url_prefers_persisted_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        store
+            .set_inbox_public_url(Some("https://shelf-host.example.ts.net:8445"))
+            .unwrap();
+        assert_eq!(
+            discover_local_inbox_url(&store, DEFAULT_INBOX_PORT),
+            Some("https://shelf-host.example.ts.net:8445".to_owned())
+        );
+    }
+
+    #[test]
+    fn inbox_listen_port_persists_validates_and_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path());
+        assert_eq!(store.get_inbox_listen_port().unwrap(), None);
+        assert_eq!(local_inbox_port(&store), DEFAULT_INBOX_PORT);
+
+        store.set_inbox_listen_port(Some(49123)).unwrap();
+        assert_eq!(store.get_inbox_listen_port().unwrap(), Some(49123));
+        assert_eq!(local_inbox_port(&store), 49123);
+
+        // Zero is rejected without mutating the persisted port.
+        assert!(store.set_inbox_listen_port(Some(0)).is_err());
+        assert_eq!(store.get_inbox_listen_port().unwrap(), Some(49123));
+
+        // Clearing falls back to DEFAULT_INBOX_PORT.
+        store.set_inbox_listen_port(None).unwrap();
+        assert_eq!(store.get_inbox_listen_port().unwrap(), None);
+        assert_eq!(local_inbox_port(&store), DEFAULT_INBOX_PORT);
+
+        // Tampered zero or non-numeric values are ignored safely on read.
+        store.set_setting(SETTING_INBOX_LISTEN_PORT, &0u16).unwrap();
+        assert_eq!(store.get_inbox_listen_port().unwrap(), None);
+        assert_eq!(local_inbox_port(&store), DEFAULT_INBOX_PORT);
+        store
+            .set_setting(SETTING_INBOX_LISTEN_PORT, &"not-a-port")
+            .unwrap();
+        assert_eq!(store.get_inbox_listen_port().unwrap(), None);
+        assert_eq!(local_inbox_port(&store), DEFAULT_INBOX_PORT);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test spawns and joins a one-shot loopback TCP responder"
+    )]
+    fn is_local_inbox_listening_verifies_shelf_health_response() {
+        fn spawn_responder(reply: &'static [u8]) -> (u16, std::thread::JoinHandle<()>) {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let handle = std::thread::spawn(move || {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut req = [0u8; 256];
+                    drop(std::io::Read::read(&mut stream, &mut req));
+                    drop(std::io::Write::write_all(&mut stream, reply));
+                    drop(std::io::Write::flush(&mut stream));
+                }
+            });
+            (port, handle)
+        }
+
+        assert!(!is_local_inbox_listening(0));
+
+        let (ok_v11, h1) = spawn_responder(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"ok\":true,\"service\":\"shelf-inbox\"}",
+        );
+        assert!(is_local_inbox_listening(ok_v11));
+        h1.join().unwrap();
+
+        let (ok_v10, h2) =
+            spawn_responder(b"HTTP/1.0 200 OK\r\n\r\n{\"ok\":true,\"service\":\"shelf-inbox\"}");
+        assert!(is_local_inbox_listening(ok_v10));
+        h2.join().unwrap();
+
+        let (not_found, h3) = spawn_responder(
+            b"HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n{\"service\":\"shelf-inbox\"}",
+        );
+        assert!(!is_local_inbox_listening(not_found));
+        h3.join().unwrap();
+
+        let (random_bytes, h4) = spawn_responder(b"\x01\x02\x03not http at all\r\n");
+        assert!(!is_local_inbox_listening(random_bytes));
+        h4.join().unwrap();
+
+        let (wrong_service, h5) = spawn_responder(
+            b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{\"status\":\"healthy\",\"service\":\"other\"}",
+        );
+        assert!(!is_local_inbox_listening(wrong_service));
+        h5.join().unwrap();
+
+        // Spoofed 2001 status code or header-only token must not pass.
+        let (spoof_code, h6) =
+            spawn_responder(b"HTTP/1.1 2001 Weird\r\nConnection: close\r\n\r\n{\"ok\":true}");
+        assert!(!is_local_inbox_listening(spoof_code));
+        h6.join().unwrap();
     }
 }

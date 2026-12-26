@@ -9,6 +9,7 @@ use shelf_protocol::{ContentHash, DeviceId, ItemId};
 use shelf_store::{ContentPart, Unavailable};
 
 use crate::SyncError;
+use crate::inbox_rpc::{InboxRpcRequest, InboxRpcResponse};
 
 /// Sync wire protocol version.
 pub const WIRE_PROTOCOL_VERSION: u16 = 3;
@@ -110,6 +111,10 @@ pub enum SyncFrame {
     End {
         hash: ContentHash,
     },
+    /// Authenticated peer request querying or managing the host's `shelf inbox` tokens.
+    InboxRequest(InboxRpcRequest),
+    /// Host reply to [`SyncFrame::InboxRequest`].
+    InboxResponse(InboxRpcResponse),
 }
 
 /// Serialises and writes a single length-prefixed `postcard` frame onto `send`.

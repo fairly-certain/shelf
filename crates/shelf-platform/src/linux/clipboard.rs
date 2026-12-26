@@ -448,7 +448,7 @@ fn formats_to_write<T: AsRef<[ClipboardRepresentation]>>(
     for rep in items
         .iter()
         .flat_map(AsRef::as_ref)
-        .filter(|rep| !rep.bytes.is_empty())
+        .filter(|rep| !rep.bytes.is_empty() || rep.uti.eq_ignore_ascii_case(CONCEALED_UTI))
     {
         match rep.uti.as_str() {
             UTI_FILE => files.extend(parse_uri_list(&rep.bytes)),
@@ -465,8 +465,13 @@ fn formats_to_write<T: AsRef<[ClipboardRepresentation]>>(
                 if let Some(mime) = mime_for_uti(uti)
                     && !formats.iter().any(|(seen, _)| seen == mime)
                 {
-                    check_format_size(mime, rep.bytes.len())?;
-                    formats.push((mime.to_owned(), rep.bytes.clone()));
+                    let bytes = if uti.eq_ignore_ascii_case(CONCEALED_UTI) && rep.bytes.is_empty() {
+                        b"secret".to_vec()
+                    } else {
+                        check_format_size(mime, rep.bytes.len())?;
+                        rep.bytes.clone()
+                    };
+                    formats.push((mime.to_owned(), bytes));
                 }
             }
         }
@@ -1123,5 +1128,29 @@ mod tests {
             Some("copy\nfile:///tmp/a\nfile:///tmp/b")
         );
         assert_eq!(find(MIME_TEXT).as_deref(), Some("first\nsecond"));
+    }
+
+    #[test]
+    fn concealed_plain_text_writes_kde_password_manager_hint() {
+        let items = [vec![
+            rep(UTI_TEXT, b"https://shelf-host.example.ts.net/#token=demo"),
+            rep(CONCEALED_UTI, b""),
+        ]];
+        let formats = formats_to_write(&items, true).unwrap();
+        let find = |mime: &str| {
+            formats
+                .iter()
+                .find(|(m, _)| m == mime)
+                .map(|(_, b)| b.as_slice())
+        };
+        assert_eq!(
+            find("x-kde-passwordManagerHint"),
+            Some(b"secret".as_slice())
+        );
+        assert_eq!(
+            find(MIME_TEXT),
+            Some(b"https://shelf-host.example.ts.net/#token=demo".as_slice())
+        );
+        assert_eq!(find(SHELF_INTERNAL_MIME), Some(b"1".as_slice()));
     }
 }

@@ -41,10 +41,13 @@ pub use events::{
     EVENT_KIND_PASTED, EVENT_KIND_SEARCH_MISS, EVENT_KIND_STORED, EVENT_KIND_TRIGGER,
 };
 pub use inbox::{
-    CreatedInboxToken, DEFAULT_HANDOFF_TTL_SECS, DEFAULT_INBOX_MAX_AGE_SECS, HandoffOfferRecord,
-    HandoffStatus, INBOX_TOKEN_PREFIX, InboxAuditEntry, InboxCapability, InboxIdempotencyLookup,
-    InboxIdempotencyRecord, InboxTokenRecord, InboxTokenScope, MAX_HANDOFF_TTL_SECS,
-    MIN_HANDOFF_TTL_SECS, RevokeInboxOutcome, SETTING_INBOX_TOKENS, validate_token_name,
+    CreatedInboxToken, DEFAULT_HANDOFF_TTL_SECS, DEFAULT_INBOX_MAX_AGE_SECS, DEFAULT_INBOX_PORT,
+    HandoffOfferRecord, HandoffStatus, INBOX_TOKEN_PREFIX, InboxAuditEntry, InboxCapability,
+    InboxIdempotencyLookup, InboxIdempotencyRecord, InboxTokenRecord, InboxTokenScope,
+    MAX_HANDOFF_TTL_SECS, MIN_HANDOFF_TTL_SECS, RevokeInboxOutcome, SETTING_INBOX_LISTEN_PORT,
+    SETTING_INBOX_PUBLIC_URL, SETTING_INBOX_TOKENS, detect_tailscale_serve_url,
+    discover_local_inbox_url, is_local_inbox_listening, local_inbox_port,
+    parse_tailscale_serve_url, validate_inbox_public_url, validate_token_name,
 };
 pub use ingest::{
     AtomicInboxIngestOutcome, BatchEntryOutcome, BatchHandfulOutcome, BatchHandfulSpec,

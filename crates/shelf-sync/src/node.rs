@@ -19,12 +19,13 @@ use crate::budget::Limits;
 use crate::endpoint::{EndpointOptions, RelayPolicy, bind_sovereign_endpoint};
 use crate::engine::{
     CONNECT_TIMEOUT, FetchCallback, MutationCallback, PeerSyncReport, SessionPool, SyncContext,
-    SyncOutcome, handle_incoming_connection_tracked, sync_with_peer_pooled,
+    SyncOutcome, call_peer_inbox_direct, handle_incoming_connection_tracked, sync_with_peer_pooled,
 };
 use crate::fetch;
 use crate::identity::{
     DEFAULT_SYNC_PORT, default_device_label, detect_direct_addrs, load_or_create_secret_key,
 };
+use crate::inbox_rpc::{InboxProbeCallback, InboxRpcRequest, InboxRpcResponse};
 use crate::ticket::PairingTicket;
 
 /// Hard ceiling on simultaneous inbound peer connections.
@@ -48,6 +49,7 @@ pub struct SyncNodeConfig {
     pub relay_policy: RelayPolicy,
     pub sync_interval: Option<Duration>,
     pub on_remote_mutation: Option<MutationCallback>,
+    pub inbox_probe: Option<InboxProbeCallback>,
 }
 
 impl std::fmt::Debug for SyncNodeConfig {
@@ -76,6 +78,7 @@ impl SyncNodeConfig {
             relay_policy: RelayPolicy::Disabled,
             sync_interval: Some(Duration::from_secs(3)),
             on_remote_mutation: None,
+            inbox_probe: None,
         }
     }
 
@@ -91,6 +94,7 @@ impl SyncNodeConfig {
             relay_policy: RelayPolicy::Disabled,
             sync_interval: None,
             on_remote_mutation: None,
+            inbox_probe: None,
         }
     }
 }
@@ -168,7 +172,9 @@ impl SyncNode {
         let ctx = SyncContext {
             store: Arc::new(Mutex::new(store)),
             device_id: config.device_id,
+            device_name: config.device_name.clone(),
             on_remote_mutation: config.on_remote_mutation,
+            inbox_probe: config.inbox_probe,
             limits,
         };
         let pool = SessionPool::new();
@@ -398,6 +404,24 @@ impl SyncNode {
             return Err(err);
         }
         Ok(reports)
+    }
+
+    /// Sends an authenticated inbox management RPC to an active paired peer over a dedicated
+    /// unpooled connection so warm clip-sync sessions are never disrupted.
+    pub async fn call_peer_inbox(
+        &self,
+        endpoint_id: &str,
+        request: InboxRpcRequest,
+    ) -> Result<InboxRpcResponse, SyncError> {
+        let target_id = endpoint_id.to_owned();
+        let peer = self
+            .ctx
+            .with_store(move |store| match store.get_sync_peer(&target_id)? {
+                Some(p) if p.is_active() => Ok(p),
+                _ => Err(SyncError::UnauthorizedPeer { peer_id: target_id }),
+            })
+            .await?;
+        call_peer_inbox_direct(&self.endpoint, &peer, request).await
     }
 
     /// Pulls everything `id` is missing from whichever paired device has it, reporting progress

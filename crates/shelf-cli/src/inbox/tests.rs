@@ -1277,6 +1277,150 @@ fn non_loopback_bind_refuses_without_explicit_insecure_flag() {
 }
 
 #[test]
+fn failed_bind_leaves_existing_public_url_and_listen_port_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = DeviceId::new("box");
+    let store =
+        ShelfStore::open(&StoreConfig::new(dir.path().to_path_buf()), device.clone()).unwrap();
+    store
+        .set_inbox_public_url(Some("https://existing.example.ts.net:8445"))
+        .unwrap();
+    store.set_inbox_listen_port(Some(47832)).unwrap();
+    drop(store);
+
+    // Occupy a loopback port so `run_serve` fails during `TcpListener::bind`.
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_addr = occupied.local_addr().unwrap();
+
+    let err_set = run_serve(
+        dir.path(),
+        &device,
+        &[
+            "--bind".to_owned(),
+            occupied_addr.to_string(),
+            "--public-url".to_owned(),
+            "https://replacement.example.ts.net:9443".to_owned(),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(err_set.code, WireErrorCode::Internal);
+
+    let err_clear = run_serve(
+        dir.path(),
+        &device,
+        &[
+            "--bind".to_owned(),
+            occupied_addr.to_string(),
+            "--clear-public-url".to_owned(),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(err_clear.code, WireErrorCode::Internal);
+
+    let verify = ShelfStore::open(&StoreConfig::new(dir.path().to_path_buf()), device).unwrap();
+    assert_eq!(
+        verify.get_inbox_public_url().unwrap().as_deref(),
+        Some("https://existing.example.ts.net:8445")
+    );
+    assert_eq!(verify.get_inbox_listen_port().unwrap(), Some(47832));
+}
+
+#[test]
+fn clear_public_url_clears_after_bind_and_rejects_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let device = DeviceId::new("box");
+    let store =
+        ShelfStore::open(&StoreConfig::new(dir.path().to_path_buf()), device.clone()).unwrap();
+    store
+        .set_inbox_public_url(Some("https://existing.example.ts.net:8445"))
+        .unwrap();
+    drop(store);
+
+    // Mutual exclusion with `--public-url` fails before mutating SQLite.
+    let conflict = run_serve(
+        dir.path(),
+        &device,
+        &[
+            "--bind".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "--public-url".to_owned(),
+            "https://other.example.ts.net:8445".to_owned(),
+            "--clear-public-url".to_owned(),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(conflict.code, WireErrorCode::InvalidArgument);
+
+    let check =
+        ShelfStore::open(&StoreConfig::new(dir.path().to_path_buf()), device.clone()).unwrap();
+    assert_eq!(
+        check.get_inbox_public_url().unwrap().as_deref(),
+        Some("https://existing.example.ts.net:8445")
+    );
+    drop(check);
+
+    // Once bound, `--clear-public-url` clears the URL and persists the bound port.
+    let served = run_serve(
+        dir.path(),
+        &device,
+        &[
+            "--bind".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "--clear-public-url".to_owned(),
+            "--duration-secs".to_owned(),
+            "0".to_owned(),
+        ],
+    )
+    .unwrap();
+    let bound_port = served["bind"]
+        .as_str()
+        .unwrap()
+        .parse::<SocketAddr>()
+        .unwrap()
+        .port();
+
+    let after_clear =
+        ShelfStore::open(&StoreConfig::new(dir.path().to_path_buf()), device.clone()).unwrap();
+    assert_eq!(after_clear.get_inbox_public_url().unwrap(), None);
+    assert_eq!(
+        after_clear.get_inbox_listen_port().unwrap(),
+        Some(bound_port)
+    );
+    drop(after_clear);
+
+    // Setting `--public-url` on a succeeding bind persists both URL and new bound port.
+    let served2 = run_serve(
+        dir.path(),
+        &device,
+        &[
+            "--bind".to_owned(),
+            "127.0.0.1:0".to_owned(),
+            "--public-url".to_owned(),
+            "https://fresh.example.ts.net:8445/".to_owned(),
+            "--duration-secs".to_owned(),
+            "0".to_owned(),
+        ],
+    )
+    .unwrap();
+    let bound_port2 = served2["bind"]
+        .as_str()
+        .unwrap()
+        .parse::<SocketAddr>()
+        .unwrap()
+        .port();
+
+    let after_set = ShelfStore::open(&StoreConfig::new(dir.path().to_path_buf()), device).unwrap();
+    assert_eq!(
+        after_set.get_inbox_public_url().unwrap().as_deref(),
+        Some("https://fresh.example.ts.net:8445")
+    );
+    assert_eq!(
+        after_set.get_inbox_listen_port().unwrap(),
+        Some(bound_port2)
+    );
+}
+
+#[test]
 fn multipart_parser_handles_rfc2046_edge_cases() {
     // 1. Quoted boundary containing a space.
     let boundary =

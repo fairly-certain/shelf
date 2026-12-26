@@ -279,6 +279,22 @@ pub trait ClipboardBackend: Send {
         };
         self.write_representations(&[rep], mark_internal)
     }
+
+    /// Writes sensitive UTF-8 text (such as a one-time pairing URL) marked both concealed and
+    /// internal so Shelf and third-party clipboard managers skip recording it.
+    fn write_concealed_plain_text(&self, text: &str) -> Result<i64, PlatformError> {
+        let reps = [
+            ClipboardRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: text.as_bytes().to_vec(),
+            },
+            ClipboardRepresentation {
+                uti: "org.nspasteboard.ConcealedType".to_owned(),
+                bytes: Vec::new(),
+            },
+        ];
+        self.write_representations(&reps, true)
+    }
 }
 
 /// Active application inspection and focus restoration contract.
