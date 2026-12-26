@@ -28,6 +28,10 @@ deprecated crypto dependencies) and fails loudly with `path:line: reason` on reg
    (including `test/`, `androidTest/`, and Gradle configs). No live Shelf tokens
    (`shf_[A-Za-z0-9_-]{6,}`) in `src/{main,play,personal,release}/` (tests excluded so fake
    test tokens remain allowed).
+8. R8 full-mode keep rules in `mobile/android/app/proguard-rules.pro`:
+   - Must keep `<init>()` on `extends androidx.room.RoomDatabase` (required under AGP 9 R8 full
+     mode because `room-runtime:2.6.1` pulled in by WorkManager omits `{ <init>(); }`).
+   - Must keep `dev.fairlycertain.shelf.data.ClipUploadWorker`.
 """
 
 from __future__ import annotations
@@ -579,7 +583,45 @@ def run_all(root: pathlib.Path) -> tuple[list[str], int]:
             errors.extend(check_no_plaintext_pending_intent(text, rel))
             errors.extend(check_no_live_tokens(text, rel))
 
+    # Check R8 full-mode ProGuard rules when present (required in real repo).
+    proguard_path = android_root / "app/proguard-rules.pro"
+    if proguard_path.is_file():
+        errors.extend(
+            check_proguard_r8_rules(
+                proguard_path.read_text(encoding="utf-8"),
+                proguard_path.relative_to(root).as_posix(),
+            )
+        )
+
     return errors, scanned
+
+
+def _strip_proguard_comments(text: str) -> str:
+    return "\n".join(re.sub(r"#.*$", "", line) for line in text.splitlines())
+
+
+def check_proguard_r8_rules(text: str, rel: str) -> list[str]:
+    """Verify R8 full-mode keep rules for Room/WorkManager and ClipUploadWorker."""
+    errors: list[str] = []
+    cleaned = _strip_proguard_comments(text)
+    room_keep_re = re.compile(
+        r"-keep\s+class\s+\*\s+extends\s+androidx\.room\.RoomDatabase\s*\{[^}]*<init>\s*\(\s*\)\s*;[^}]*\}",
+        re.DOTALL,
+    )
+    if not room_keep_re.search(cleaned):
+        errors.append(
+            f"{rel}:1: missing `-keep class * extends androidx.room.RoomDatabase {{ <init>(); }}` "
+            "(required under AGP 9 R8 full mode so WorkManager WorkDatabase_Impl does not crash on startup)"
+        )
+    worker_keep_re = re.compile(
+        r"-keep\s+class\s+dev\.fairlycertain\.shelf\.data\.ClipUploadWorker\s*\{[^}]*<init>\s*\([^)]*\)[^}]*\}",
+        re.DOTALL,
+    )
+    if not worker_keep_re.search(cleaned):
+        errors.append(
+            f"{rel}:1: missing `-keep class dev.fairlycertain.shelf.data.ClipUploadWorker` constructor rule"
+        )
+    return errors
 
 
 def self_test() -> None:
@@ -808,6 +850,19 @@ def self_test() -> None:
     assert check_no_personal_strings_or_secrets('val tok = "shf_ab-cd_ef12"', "A.kt") != []
     assert check_no_personal_strings_or_secrets('val hint = "shf_..."', "A.kt") == []
 
+    # 8. R8 full-mode ProGuard keep rules
+    good_pg = (
+        "-keep class dev.fairlycertain.shelf.data.ClipUploadWorker {\n"
+        "    public <init>(android.content.Context, androidx.work.WorkerParameters);\n"
+        "}\n"
+        "-keep class * extends androidx.room.RoomDatabase {\n"
+        "    <init>();\n"
+        "}\n"
+    )
+    assert check_proguard_r8_rules(good_pg, "proguard-rules.pro") == []
+    assert check_proguard_r8_rules("-keep class * extends androidx.room.RoomDatabase\n", "proguard-rules.pro") != []
+    assert check_proguard_r8_rules("# -keep class * extends androidx.room.RoomDatabase { <init>(); }\n", "proguard-rules.pro") != []
+
     # End-to-end clean fixture via run_all()
     with tempfile.TemporaryDirectory() as tmp:
         tmp_root = pathlib.Path(tmp)
@@ -886,6 +941,14 @@ def self_test() -> None:
         assert any(
             "build.gradle.kts" in e and "tailnet suffix" in e for e in errs
         ), f"expected tailnet hostname in build.gradle.kts to be caught: {errs}"
+
+        # Missing RoomDatabase <init>() in proguard-rules.pro is caught by run_all().
+        pg_file = tmp_root / "mobile/android/app/proguard-rules.pro"
+        pg_file.write_text("-keep class * extends androidx.room.RoomDatabase\n", encoding="utf-8")
+        errs, _ = run_all(tmp_root)
+        assert any(
+            "proguard-rules.pro" in e and "RoomDatabase" in e for e in errs
+        ), f"expected missing RoomDatabase <init>() to be caught: {errs}"
 
     print("check-android-guards: self-test ok")
 

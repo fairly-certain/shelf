@@ -14,3 +14,10 @@
 -keep class dev.fairlycertain.shelf.data.ClipUploadWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
+
+# R8 full mode (AGP 9+) strips default constructors on RoomDatabase subclasses
+# because room-runtime:2.6.1 (used by WorkManager) ships only a bare
+# `-keep class * extends androidx.room.RoomDatabase` without `{ <init>(); }`.
+-keep class * extends androidx.room.RoomDatabase {
+    <init>();
+}
