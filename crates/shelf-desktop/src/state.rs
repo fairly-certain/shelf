@@ -19,7 +19,7 @@ use shelf_protocol::{
     ClipTrailSummary, CodeLanguage, ContentHash, ContentKind, FetchState, ItemId,
 };
 
-use shelf_store::{MemIndex, SearchCursor, SearchOptions};
+use shelf_store::{HistoryRetention, MemIndex, SearchCursor, SearchOptions};
 use shelf_sync::PairingRequest;
 
 use crate::aim::{Act, Aim, Pointer, SEEN_MS, Seen};
@@ -136,13 +136,12 @@ pub(crate) enum Panel {
     NoticeBar,
 }
 
-/// How Shelf arranges clips on screen (`⌘\` cycles).
+/// How Shelf arranges clips on screen (`⌘\` toggles between Strip and Stack).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ViewMode {
     #[default]
     Strip,
     Stack,
-    River,
 }
 
 impl ViewMode {
@@ -150,7 +149,6 @@ impl ViewMode {
         match self {
             Self::Strip => "Strip",
             Self::Stack => "Stack",
-            Self::River => "River",
         }
     }
 
@@ -158,14 +156,13 @@ impl ViewMode {
         match self {
             Self::Strip => "strip",
             Self::Stack => "stack",
-            Self::River => "river",
         }
     }
 
     pub(crate) fn from_setting(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "stack" => Self::Stack,
-            "river" => Self::River,
+            // Legacy `"river"` settings migrate cleanly to `Strip`.
             _ => Self::Strip,
         }
     }
@@ -173,8 +170,7 @@ impl ViewMode {
     pub(crate) const fn next(self) -> Self {
         match self {
             Self::Strip => Self::Stack,
-            Self::Stack => Self::River,
-            Self::River => Self::Strip,
+            Self::Stack => Self::Strip,
         }
     }
 }
@@ -864,7 +860,6 @@ pub(crate) struct ShelfState {
     pub(crate) top_sites: Vec<(String, usize)>,
     pub(crate) top_langs: Vec<(CodeLanguage, usize)>,
     pub(crate) top_devices: Vec<(String, usize)>,
-    pub(crate) day_histogram: Vec<(u32, u16)>,
     pub(crate) highlight_terms: Vec<String>,
     /// True when the indexed history contains at least one clip originating on another device.
     pub(crate) has_other_device_clips: bool,
@@ -872,7 +867,7 @@ pub(crate) struct ShelfState {
     pub(crate) invoked_app_name: Option<String>,
     /// Focused text caret bounds captured on open (for Wave 3B's Caret Stack).
     pub(crate) last_caret_bounds: Option<CaretBounds>,
-    /// Active layout mode (`Strip`, `Stack`, or `River`), cycled with `⌘\`.
+    /// Active layout mode (`Strip` or `Stack`), toggled with `⌘\`.
     pub(crate) view_mode: ViewMode,
     /// Monotonic generation bumped on each local `set_view_mode` so stale `StatusUpdated` events
     /// never clobber a newer user toggle.
@@ -887,6 +882,23 @@ pub(crate) struct ShelfState {
     pub(crate) sync_active: bool,
     /// Websites are asked for their icons, and the icons are shown.
     pub(crate) show_site_icons: bool,
+    /// Local-only retention window for unsaved clips (starred clips always stay).
+    pub(crate) history_retention: HistoryRetention,
+    /// Monotonic generation guarding persisted `ApplyRetention` / `StatusUpdated` replies.
+    retention_gen: u64,
+    /// Monotonic generation guarding in-flight `PreviewRetention` replies, separate from
+    /// `retention_gen` so cancelling a preview never suppresses legitimate `StatusUpdated` events.
+    retention_preview_gen: u64,
+    /// Pending inline confirmation `(target_retention, expired_count)` when shortening retention.
+    pub(crate) pending_retention_confirm: Option<(HistoryRetention, u64)>,
+    /// Whether gentle AC-power screenshot OCR indexing is enabled.
+    pub(crate) sense_ocr_enabled: bool,
+    sense_ocr_gen: u64,
+    /// Whether local semantic meaning search is enabled.
+    pub(crate) sense_meaning_search: bool,
+    sense_meaning_gen: u64,
+    /// Number of clips currently cached in local `item_vectors`.
+    pub(crate) vectors_indexed: u64,
     pub(crate) notice: Option<Notice>,
     pub(crate) worker: Option<ShelfWorker>,
     capture: Option<Capture>,
@@ -974,7 +986,7 @@ pub(crate) struct ShelfState {
     /// Set when a query clear, reorder, new copy while hidden, or >= 60 s hide must reset the
     /// active scroll viewport back to the newest clip on next open.
     scroll_reset_pending: bool,
-    /// Set when `evict_idle_caches` cleared facet/histogram caches while within the 60 s window so
+    /// Set when `evict_idle_caches` cleared facet caches while within the 60 s window so
     /// reopening restores facets without losing the user's scrolled list position.
     facets_evicted_while_hidden: bool,
     /// Unix ms timestamp when idle caches should be evicted while hidden.
@@ -1045,7 +1057,6 @@ impl ShelfState {
             top_sites: Vec::new(),
             top_langs: Vec::new(),
             top_devices: Vec::new(),
-            day_histogram: Vec::new(),
             highlight_terms: Vec::new(),
             has_other_device_clips: false,
             invoked_app_name: None,
@@ -1061,6 +1072,15 @@ impl ShelfState {
             peers: Vec::new(),
             sync_active: false,
             show_site_icons: true,
+            history_retention: HistoryRetention::Forever,
+            retention_gen: 0,
+            retention_preview_gen: 0,
+            pending_retention_confirm: None,
+            sense_ocr_enabled: true,
+            sense_ocr_gen: 0,
+            sense_meaning_search: true,
+            sense_meaning_gen: 0,
+            vectors_indexed: 0,
             notice: None,
             worker: None,
             capture: None,
@@ -1353,6 +1373,8 @@ impl ShelfState {
                 self.clear_derived_caches();
                 self.thumbs.clear_absent();
                 self.icons.clear_absent();
+                let had_meaning = !self.meaning_hits.is_empty();
+                self.reset_meaning_results();
                 if !self.is_open() {
                     if self.mem_index.is_some() {
                         self.start_search();
@@ -1363,7 +1385,9 @@ impl ShelfState {
                 }
                 self.order_changed = true;
                 self.refresh();
-                false
+                let parsed = self.parse_local_search(&self.current_search());
+                self.schedule_meaning_search(&parsed);
+                had_meaning
             }
             WorkerEvent::ClipCaptured { id, created_at_ms } => {
                 self.check_search_miss_on_capture(id, created_at_ms);
@@ -1518,6 +1542,13 @@ impl ShelfState {
                 show_site_icons,
                 view_mode,
                 view_mode_gen,
+                history_retention,
+                history_retention_gen,
+                sense_ocr_enabled,
+                sense_ocr_gen,
+                sense_meaning_search,
+                sense_meaning_gen,
+                vectors_indexed,
                 pairing,
                 agent_reads_1h,
                 active_waiters,
@@ -1531,8 +1562,44 @@ impl ShelfState {
                 self.pairing = pairing;
                 self.agent_reads_1h = agent_reads_1h;
                 self.active_waiters = active_waiters;
+                self.vectors_indexed = vectors_indexed;
                 if view_mode_gen == self.view_mode_gen && self.view_mode != view_mode {
                     self.apply_view_mode(view_mode, Some(tx));
+                }
+                if history_retention_gen == self.retention_gen {
+                    self.history_retention = history_retention;
+                }
+                if sense_ocr_gen == self.sense_ocr_gen {
+                    self.sense_ocr_enabled = sense_ocr_enabled;
+                }
+                if sense_meaning_gen == self.sense_meaning_gen {
+                    self.sense_meaning_search = sense_meaning_search;
+                    if !sense_meaning_search {
+                        self.reset_meaning_results();
+                    }
+                }
+                true
+            }
+            WorkerEvent::RetentionPreview {
+                retention,
+                expired_count,
+                generation,
+            } => {
+                if !self.settings_open || generation != self.retention_preview_gen {
+                    return false;
+                }
+                if expired_count == 0 {
+                    self.pending_retention_confirm = None;
+                    self.history_retention = retention;
+                    self.retention_gen = self.retention_gen.wrapping_add(1);
+                    self.send(WorkerCommand::ApplyRetention {
+                        retention,
+                        generation: self.retention_gen,
+                        confirmed: false,
+                        preview_gen: generation,
+                    });
+                } else {
+                    self.pending_retention_confirm = Some((retention, expired_count));
                 }
                 true
             }
@@ -1856,16 +1923,7 @@ impl ShelfState {
         let search = self.current_search();
         let parsed = self.parse_local_search(&search);
         self.reset_meaning_results();
-        let embed_query = embedding_query_text(&parsed);
-        if self.is_open() && embed_query.chars().count() >= MIN_MEANING_QUERY_CHARS {
-            self.pending_meaning_query = Some(PendingMeaningQuery {
-                generation: self.meaning_gen,
-                query: embed_query,
-                filter: Box::new(parsed.clone()),
-                timer_fired: false,
-            });
-            self.start_timer(Timer::MeaningSearch(self.meaning_gen), MEANING_DEBOUNCE_MS);
-        }
+        self.schedule_meaning_search(&parsed);
         // A context menu opened in this same turn anchors to its card's key at the end of the
         // frame, so let the worker answer on the next tick instead of removing the anchor now.
         if self.menu.is_none()
@@ -1885,7 +1943,7 @@ impl ShelfState {
                     0,
                     SearchOptions {
                         include_facets: true,
-                        include_day_histogram: self.view_mode == ViewMode::River,
+                        include_day_histogram: false,
                     },
                 );
                 drop(guard);
@@ -1897,7 +1955,6 @@ impl ShelfState {
                 self.top_sites = res.top_sites;
                 self.top_langs = res.top_langs;
                 self.top_devices = res.top_devices;
-                self.day_histogram = res.day_histogram;
                 let next_terms = parsed.highlight_terms();
                 if next_terms != self.highlight_terms {
                     self.highlight_terms = next_terms;
@@ -2083,7 +2140,7 @@ impl ShelfState {
         self.dispatch_filter(FilterEvent::ClearText, tx);
     }
 
-    /// Cycles view layout mode (`Strip` -> `Stack` -> `River` -> `Strip`).
+    /// Toggles view layout mode (`Strip` <-> `Stack`).
     pub(crate) fn cycle_view_mode(&mut self, tx: &mut Tx) {
         self.set_view_mode(self.view_mode.next(), tx);
     }
@@ -2105,9 +2162,7 @@ impl ShelfState {
         if mode == ViewMode::Stack {
             self.preview_open = false;
             self.settings_open = false;
-        }
-        if mode == ViewMode::River && self.day_histogram.is_empty() && !self.list.is_empty() {
-            self.search();
+            self.cancel_retention_preview();
         }
         self.place_panel();
         if let (Some(tx), Some(id)) = (tx, self.list.selected()) {
@@ -2127,7 +2182,26 @@ impl ShelfState {
         self.list.clear_meaning_cards();
     }
 
+    fn schedule_meaning_search(&mut self, parsed: &ParsedQuery) {
+        let embed_query = embedding_query_text(parsed);
+        if self.is_open()
+            && self.sense_meaning_search
+            && embed_query.chars().count() >= MIN_MEANING_QUERY_CHARS
+        {
+            self.pending_meaning_query = Some(PendingMeaningQuery {
+                generation: self.meaning_gen,
+                query: embed_query,
+                filter: Box::new(parsed.clone()),
+                timer_fired: false,
+            });
+            self.start_timer(Timer::MeaningSearch(self.meaning_gen), MEANING_DEBOUNCE_MS);
+        }
+    }
+
     fn dispatch_meaning_search(&self, pending: PendingMeaningQuery) {
+        if !self.sense_meaning_search {
+            return;
+        }
         let exact_len = self.list.exact_len();
         let exclude: Vec<ItemId> = self.list.slots()[..exact_len]
             .iter()
@@ -3327,7 +3401,7 @@ impl ShelfState {
             ViewMode::Stack => self
                 .previous_app_pid
                 .and_then(|pid| self.desktop.focused_caret_bounds(pid)),
-            ViewMode::Strip | ViewMode::River => None,
+            ViewMode::Strip => None,
         };
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
@@ -3437,6 +3511,7 @@ impl ShelfState {
         self.fetches.retain(|_, state| !has_failed(state));
         self.clear_preview_state();
         self.settings_open = false;
+        self.cancel_retention_preview();
         self.take_notice_down();
 
         // Cheap query/filter clear now so hidden-store mutations match against the clean view.
@@ -3498,7 +3573,7 @@ impl ShelfState {
         }
     }
 
-    /// Restores facet/histogram metadata from `MemIndex` after idle cache eviction without
+    /// Restores facet metadata from `MemIndex` after idle cache eviction without
     /// replacing `self.list` or disturbing the user's preserved scroll position.
     fn refresh_facets_from_mem_index(&mut self) {
         let Some(idx) = self.mem_index.clone() else {
@@ -3523,7 +3598,7 @@ impl ShelfState {
             0,
             SearchOptions {
                 include_facets: true,
-                include_day_histogram: self.view_mode == ViewMode::River,
+                include_day_histogram: false,
             },
         );
         drop(guard);
@@ -3535,7 +3610,6 @@ impl ShelfState {
         self.top_sites = res.top_sites;
         self.top_langs = res.top_langs;
         self.top_devices = res.top_devices;
-        self.day_histogram = res.day_histogram;
         let next_terms = parsed.highlight_terms();
         if next_terms != self.highlight_terms {
             self.highlight_terms = next_terms;
@@ -3601,8 +3675,6 @@ impl ShelfState {
         self.top_langs.shrink_to_fit();
         self.top_devices.clear();
         self.top_devices.shrink_to_fit();
-        self.day_histogram.clear();
-        self.day_histogram.shrink_to_fit();
         if !self.highlight_terms.is_empty() {
             self.terms_rev = self.terms_rev.wrapping_add(1);
         }
@@ -3729,6 +3801,7 @@ impl ShelfState {
         self.chose = true;
         self.preview_open = true;
         self.settings_open = false;
+        self.cancel_retention_preview();
         let complete = self.restore_preview_from_cache(id);
         self.place_panel();
         if self.preview_needs_bytes(id)
@@ -3952,6 +4025,7 @@ impl ShelfState {
             self.send(WorkerCommand::RefreshStatus);
             tx.focus("open-at-login", false);
         } else {
+            self.cancel_retention_preview();
             tx.focus("search-input", false);
         }
     }
@@ -4170,6 +4244,70 @@ impl ShelfState {
         self.show_site_icons = !self.show_site_icons;
         self.send(WorkerCommand::ShowSiteIcons(self.show_site_icons));
         self.look_again();
+    }
+
+    fn cancel_retention_preview(&mut self) {
+        self.pending_retention_confirm = None;
+        self.retention_preview_gen = self.retention_preview_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn request_history_retention(&mut self, retention: HistoryRetention, _tx: &mut Tx) {
+        if retention == self.history_retention {
+            self.cancel_retention_preview();
+            return;
+        }
+        self.pending_retention_confirm = None;
+        self.retention_preview_gen = self.retention_preview_gen.wrapping_add(1);
+        self.send(WorkerCommand::PreviewRetention {
+            retention,
+            generation: self.retention_preview_gen,
+        });
+    }
+
+    pub(crate) fn confirm_history_retention(&mut self, _tx: &mut Tx) {
+        let Some((retention, _)) = self.pending_retention_confirm.take() else {
+            return;
+        };
+        self.retention_preview_gen = self.retention_preview_gen.wrapping_add(1);
+        self.history_retention = retention;
+        self.retention_gen = self.retention_gen.wrapping_add(1);
+        self.send(WorkerCommand::ApplyRetention {
+            retention,
+            generation: self.retention_gen,
+            confirmed: true,
+            preview_gen: self.retention_preview_gen,
+        });
+    }
+
+    pub(crate) fn cancel_history_retention(&mut self, _tx: &mut Tx) {
+        self.cancel_retention_preview();
+    }
+
+    pub(crate) fn toggle_sense_ocr(&mut self, _tx: &mut Tx) {
+        self.sense_ocr_enabled = !self.sense_ocr_enabled;
+        self.sense_ocr_gen = self.sense_ocr_gen.wrapping_add(1);
+        self.send(WorkerCommand::SetSenseOcrEnabled {
+            enabled: self.sense_ocr_enabled,
+            generation: self.sense_ocr_gen,
+        });
+    }
+
+    pub(crate) fn toggle_sense_meaning_search(&mut self, _tx: &mut Tx) {
+        self.sense_meaning_search = !self.sense_meaning_search;
+        self.sense_meaning_gen = self.sense_meaning_gen.wrapping_add(1);
+        if !self.sense_meaning_search {
+            self.reset_meaning_results();
+        }
+        self.send(WorkerCommand::SetSenseMeaningSearch {
+            enabled: self.sense_meaning_search,
+            generation: self.sense_meaning_gen,
+        });
+    }
+
+    pub(crate) fn clear_vector_index(&mut self, _tx: &mut Tx) {
+        self.vectors_indexed = 0;
+        self.reset_meaning_results();
+        self.send(WorkerCommand::ClearVectorIndex);
     }
 
     /// Docks the window at the bottom of the active display. The shelf takes the whole width and

@@ -1168,7 +1168,7 @@ mod tests {
 
     #[test]
     fn footer_row2_follows_strict_drop_order_and_never_drops_remote_machine() {
-        // 148 px River card = 116 px inner width ≈ 20 detail chars.
+        // Compact card footer with ~20 detail chars available.
         let full = footer_row2_text(FooterRow2Input {
             remote_machine: Some("MacBook"),
             repo: Some("shelf"),

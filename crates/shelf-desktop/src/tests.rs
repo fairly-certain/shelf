@@ -1243,10 +1243,7 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                         continue;
                     }
                     // Horizontally scrolled filter chips may sit past the viewport until scrolled.
-                    if e.path.contains("filter-scroll")
-                        || e.path.contains("scope-scroll")
-                        || e.path.contains("river-sparkline")
-                    {
+                    if e.path.contains("filter-scroll") || e.path.contains("scope-scroll") {
                         continue;
                     }
                     let (x, w, h) = (e.rect[0], e.rect[2], e.rect[3]);
@@ -2280,15 +2277,7 @@ fn mem_index_drives_instant_search_facets_and_chips() {
     assert_eq!(rig.rt.state.match_count, Some(3));
     assert!(!rig.rt.state.top_apps.is_empty());
     assert!(!rig.rt.state.top_sites.is_empty());
-    // Strip mode skips building the River day histogram until River view is opened.
-    assert!(rig.rt.state.day_histogram.is_empty());
     assert!(rig.rt.state.invoked_app_name.is_some());
-
-    rig.rt
-        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::River, tx));
-    assert!(!rig.rt.state.day_histogram.is_empty());
-    rig.rt
-        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Strip, tx));
 
     // Search executes synchronously on the UI thread with zero SQLite round-trip.
     rig.rt.update(|s, tx| {
@@ -2824,7 +2813,6 @@ fn hide_idle_timer_evicts_caches_and_cancels_on_reopen() {
     assert!(rig.rt.state.top_sites.is_empty());
     assert!(rig.rt.state.top_langs.is_empty());
     assert!(rig.rt.state.top_devices.is_empty());
-    assert!(rig.rt.state.day_histogram.is_empty());
     assert!(rig.rt.state.highlight_terms.is_empty());
     assert_eq!(rig.rt.state.thumbs.len(), 0);
     assert_eq!(rig.rt.state.icons.len(), 0);
@@ -3570,12 +3558,17 @@ fn stack_placement_rect_handles_caret_edges_and_tiny_display() {
 fn view_mode_persists_across_relaunch() {
     use crate::state::ViewMode;
 
+    assert_eq!(ViewMode::Strip.next(), ViewMode::Stack);
+    assert_eq!(ViewMode::Stack.next(), ViewMode::Strip);
+    assert_eq!(ViewMode::from_setting("river"), ViewMode::Strip);
+
     let mut rig = Elsewhere::new().open_shelf();
     assert_eq!(rig.rt.state.view_mode, ViewMode::Strip);
-    rig.rt.update(|s, tx| s.set_view_mode(ViewMode::River, tx));
+    rig.rt.update(|s, tx| s.cycle_view_mode(tx));
+    assert_eq!(rig.rt.state.view_mode, ViewMode::Stack);
     rig.settle();
     let saved: Option<String> = rig.other.store.get_setting("ui.view_mode").unwrap();
-    assert_eq!(saved.as_deref(), Some("river"));
+    assert_eq!(saved.as_deref(), Some("stack"));
 
     // A stale StatusUpdated carrying generation 0 must not clobber a newer local view_mode toggle.
     rig.rt.update(|s, tx| {
@@ -3589,6 +3582,13 @@ fn view_mode_persists_across_relaunch() {
                 show_site_icons: s.show_site_icons,
                 view_mode: ViewMode::Strip,
                 view_mode_gen: 0,
+                history_retention: s.history_retention,
+                history_retention_gen: 0,
+                sense_ocr_enabled: s.sense_ocr_enabled,
+                sense_ocr_gen: 0,
+                sense_meaning_search: s.sense_meaning_search,
+                sense_meaning_gen: 0,
+                vectors_indexed: s.vectors_indexed,
                 pairing: Vec::new(),
                 agent_reads_1h: 0,
                 active_waiters: Vec::new(),
@@ -3596,12 +3596,22 @@ fn view_mode_persists_across_relaunch() {
             tx,
         );
     });
-    assert_eq!(rig.rt.state.view_mode, ViewMode::River);
+    assert_eq!(rig.rt.state.view_mode, ViewMode::Stack);
 
     // Simulate relaunch against the same SQLite store.
     let mut relaunched = rig.other.open_shelf();
     relaunched.settle();
-    assert_eq!(relaunched.rt.state.view_mode, ViewMode::River);
+    assert_eq!(relaunched.rt.state.view_mode, ViewMode::Stack);
+
+    // Legacy `"river"` setting gracefully migrates to `Strip` on relaunch.
+    relaunched
+        .other
+        .store
+        .set_setting("ui.view_mode", &"river")
+        .unwrap();
+    let mut migrated = relaunched.other.open_shelf();
+    migrated.settle();
+    assert_eq!(migrated.rt.state.view_mode, ViewMode::Strip);
 }
 
 #[test]
@@ -4114,6 +4124,435 @@ fn worker_meaning_search_queries_sense_sock_and_hydrates_ranked_cards() {
     assert_eq!(rig.rt.state.list.meaning_divider(), Some(1));
     assert_eq!(rig.selected(), Some(doc_exact));
     server.join().unwrap();
+}
+
+#[test]
+fn history_retention_confirms_cancels_and_erases_locally_only() {
+    use shelf_store::HistoryRetention;
+
+    const DAY_MS: u64 = 86_400_000;
+    let mut other = Elsewhere::new();
+    let now = other.clock.now_unix_ms();
+
+    // Two old unsaved clips, one old starred clip, and one recent clip.
+    other.clock.set(now - 45 * DAY_MS);
+    let old_a = other.copy_text("old unsaved alpha");
+    let old_b = other.copy_text("old unsaved bravo");
+    let old_starred = other.copy_text("old starred keep");
+    other
+        .store
+        .set_saved(old_starred, true, other.clock.as_ref())
+        .unwrap();
+    other.clock.set(now - 2 * DAY_MS);
+    let recent = other.copy_text("recent clip keep");
+    other.clock.set(now);
+
+    let sync_ops_before = other.store.sync_ops_for_peer_since(0, None, 100).unwrap();
+    let tombstones_before = sync_ops_before
+        .iter()
+        .filter(|(_, op)| matches!(op.kind, shelf_protocol::SyncOpKind::TombstoneItem { .. }))
+        .count();
+    assert_eq!(tombstones_before, 0);
+
+    let mut rig = other.open_shelf();
+    rig.command(',');
+    rig.settle();
+    assert_eq!(rig.rt.state.history_retention, HistoryRetention::Forever);
+    assert_eq!(rig.rt.state.pending_retention_confirm, None);
+
+    // Selecting 1 month triggers inline confirmation for exactly the 2 old unsaved clips.
+    rig.rt
+        .update(|s, tx| s.request_history_retention(HistoryRetention::Month, tx));
+    rig.until("retention preview arrives", |r| {
+        r.rt.state.pending_retention_confirm.is_some()
+    });
+    assert_eq!(
+        rig.rt.state.pending_retention_confirm,
+        Some((HistoryRetention::Month, 2))
+    );
+    assert_eq!(rig.rt.state.history_retention, HistoryRetention::Forever);
+    assert!(rig.other.is_listed(old_a));
+    assert!(rig.other.is_listed(old_b));
+    assert!(rig.other.is_listed(old_starred));
+    assert!(rig.other.is_listed(recent));
+
+    // Inline confirmation bar renders cleanly and passes accessibility audit.
+    rig.turns(3);
+    assert!(rig.rt.find("retention-confirm").is_some());
+    assert!(rig.rt.find("retention-erase").is_some());
+    assert!(rig.rt.find("retention-cancel").is_some());
+    assert!(
+        rig.rt.a11y_audit().is_empty(),
+        "strip settings confirm a11y audit: {:?}",
+        rig.rt.a11y_audit()
+    );
+
+    // Cancel clears confirmation and leaves all 4 clips intact.
+    rig.rt.update(|s, tx| s.cancel_history_retention(tx));
+    rig.settle();
+    assert_eq!(rig.rt.state.pending_retention_confirm, None);
+    assert_eq!(rig.rt.state.history_retention, HistoryRetention::Forever);
+    assert!(rig.other.is_listed(old_a));
+    assert!(rig.other.is_listed(old_b));
+    assert!(rig.other.is_listed(old_starred));
+    assert!(rig.other.is_listed(recent));
+
+    // Closing Settings also clears any pending confirmation without erasing.
+    rig.rt
+        .update(|s, tx| s.request_history_retention(HistoryRetention::Month, tx));
+    rig.until("retention preview arrives again", |r| {
+        r.rt.state.pending_retention_confirm.is_some()
+    });
+    rig.rt.update(|s, tx| s.toggle_settings(tx));
+    assert_eq!(rig.rt.state.pending_retention_confirm, None);
+
+    // Re-open Settings, pick 1 month, and confirm Erase.
+    rig.command(',');
+    rig.settle();
+    rig.rt
+        .update(|s, tx| s.request_history_retention(HistoryRetention::Month, tx));
+    rig.until("retention preview ready to confirm", |r| {
+        r.rt.state.pending_retention_confirm == Some((HistoryRetention::Month, 2))
+    });
+    rig.rt.update(|s, tx| s.confirm_history_retention(tx));
+    rig.settle();
+
+    assert_eq!(rig.rt.state.history_retention, HistoryRetention::Month);
+    assert_eq!(rig.rt.state.pending_retention_confirm, None);
+    assert_eq!(
+        rig.other.store.load_history_retention().unwrap(),
+        HistoryRetention::Month
+    );
+    assert_eq!(
+        rig.other
+            .store
+            .get_setting::<String>(shelf_store::SETTING_HISTORY_RETENTION)
+            .unwrap()
+            .as_deref(),
+        Some("1m")
+    );
+    assert!(rig.other.store.get_item(old_a).unwrap().is_none());
+    assert!(rig.other.store.get_item(old_b).unwrap().is_none());
+    assert!(rig.other.is_listed(old_starred));
+    assert!(rig.other.is_listed(recent));
+
+    // Local-only retention pruning emits zero TombstoneItem sync ops.
+    let sync_ops_after = rig
+        .other
+        .store
+        .sync_ops_for_peer_since(0, None, 100)
+        .unwrap();
+    let tombstones_after = sync_ops_after
+        .iter()
+        .filter(|(_, op)| matches!(op.kind, shelf_protocol::SyncOpKind::TombstoneItem { .. }))
+        .count();
+    assert_eq!(tombstones_after, 0);
+}
+
+#[test]
+fn retention_cancel_and_close_ignore_stale_previews_and_allow_status_updates() {
+    use shelf_store::HistoryRetention;
+
+    const DAY_MS: u64 = 86_400_000;
+    let mut other = Elsewhere::new();
+    let now = other.clock.now_unix_ms();
+    other.clock.set(now - 20 * DAY_MS);
+    let old = other.copy_text("twenty day old clip");
+    other.clock.set(now);
+
+    let mut rig = other.open_shelf();
+    rig.command(',');
+    rig.settle();
+    assert_eq!(rig.rt.state.history_retention, HistoryRetention::Forever);
+
+    // Select 1 week, then immediately click back to Forever before preview reply arrives.
+    rig.rt
+        .update(|s, tx| s.request_history_retention(HistoryRetention::Week, tx));
+    rig.rt
+        .update(|s, tx| s.request_history_retention(HistoryRetention::Forever, tx));
+    rig.settle();
+    assert_eq!(rig.rt.state.history_retention, HistoryRetention::Forever);
+    assert_eq!(rig.rt.state.pending_retention_confirm, None);
+    assert!(rig.other.is_listed(old));
+    assert_eq!(
+        rig.other.store.load_history_retention().unwrap(),
+        HistoryRetention::Forever
+    );
+
+    // Legitimate StatusUpdated must still update history_retention after cancelling a preview.
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::StatusUpdated {
+                agent_policy: shelf_core::AgentPolicy::default(),
+                accessibility_granted: true,
+                login_item_enabled: false,
+                peers: Vec::new(),
+                sync_active: false,
+                show_site_icons: true,
+                view_mode: crate::state::ViewMode::Strip,
+                view_mode_gen: 0,
+                history_retention: HistoryRetention::SixMonths,
+                history_retention_gen: 0,
+                sense_ocr_enabled: true,
+                sense_ocr_gen: 0,
+                sense_meaning_search: true,
+                sense_meaning_gen: 0,
+                vectors_indexed: 0,
+                pairing: Vec::new(),
+                agent_reads_1h: 0,
+                active_waiters: Vec::new(),
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.rt.state.history_retention, HistoryRetention::SixMonths);
+
+    // Selecting 1 week and closing Settings before preview reply also ignores the preview.
+    rig.rt
+        .update(|s, tx| s.request_history_retention(HistoryRetention::Week, tx));
+    rig.rt.update(|s, tx| s.toggle_settings(tx));
+    rig.settle();
+    assert!(!rig.rt.state.settings_open);
+    assert_eq!(rig.rt.state.pending_retention_confirm, None);
+    assert_eq!(
+        rig.other.store.load_history_retention().unwrap(),
+        HistoryRetention::Forever
+    );
+    assert!(rig.other.is_listed(old));
+}
+
+#[test]
+fn settings_retention_confirm_and_clear_vectors_audit_clean_at_strip_and_stack_width() {
+    use crate::theme::{STACK_HEIGHT, STACK_WIDTH};
+    use shelf_store::{HistoryRetention, embed_input_for_item, embed_text_hash, quantise_int8};
+
+    const DAY_MS: u64 = 86_400_000;
+    let mut other = Elsewhere::new();
+    let now = other.clock.now_unix_ms();
+    other.clock.set(now - 45 * DAY_MS);
+    let old = other.copy_text("old clip for stack confirm audit");
+    other.clock.set(now);
+    let vec = {
+        let mut v = vec![0.0f32; 64];
+        v[0] = 1.0;
+        v
+    };
+    let (scale, bytes) = quantise_int8(&vec, 64).unwrap();
+    let item = other.item(old);
+    let hash = embed_text_hash(&embed_input_for_item(
+        item.title.as_deref(),
+        &item.search_text,
+    ));
+    other
+        .store
+        .set_item_vector(old, &hash, "mock-sense", "v1", 64, scale, &bytes, now)
+        .unwrap();
+
+    // Strip width check.
+    let desk = FakePlatform::new();
+    let (worker, fake, clock) = (other.worker(), desk.clone(), other.clock.clone());
+    let rt = crate::turns::report_slow_ones(crate::app(crate::spec()))
+        .init(move || {
+            let mut state = ShelfState::headless_base();
+            state.panel = Panel::Closed;
+            state.desktop = Desktop::fake(&fake);
+            state.clock = clock;
+            state.start_capture(Box::new(fake), &worker);
+            state.worker = Some(worker);
+            state.start_search();
+            state
+        })
+        .headless_runtime((STACK_WIDTH, STACK_HEIGHT), Env::default());
+    let mut rig = Rig { rt, desk, other };
+    rig.settle();
+    rig.toggle();
+    rig.settle();
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.command(',');
+    rig.settle();
+    rig.rt
+        .update(|s, tx| s.request_history_retention(HistoryRetention::Month, tx));
+    rig.until("stack retention preview arrives", |r| {
+        r.rt.state.pending_retention_confirm == Some((HistoryRetention::Month, 1))
+    });
+    rig.turns(3);
+
+    assert!(rig.rt.find("retention-confirm").is_some());
+    assert!(rig.rt.find("clear-vectors").is_some());
+    let issues = rig.rt.a11y_audit();
+    assert!(issues.is_empty(), "stack settings a11y audit: {issues:?}");
+
+    for label in [
+        "Keep history for 1 week",
+        "Keep history for 1 month",
+        "Keep history for 6 months",
+        "Keep history for 1 year",
+        "Keep history for Forever",
+        "Cancel",
+        "Erase",
+        "Clear search index",
+    ] {
+        let node = rig
+            .rt
+            .find_by_role("button", label)
+            .unwrap_or_else(|e| panic!("missing button {label:?}: {e:?}"));
+        assert!(
+            node.rect[0] >= 0.0 && node.rect[0] + node.rect[2] <= STACK_WIDTH + 0.5,
+            "{label} overflows {STACK_WIDTH}px stack width: {:?}",
+            node.rect
+        );
+    }
+}
+
+#[test]
+fn store_mutated_clears_stale_meaning_hits_and_reschedules_search() {
+    let mut other = Elsewhere::new();
+    let doc_exact = other.copy_text("exact invoice alpha");
+    let doc_semantic = other.copy_text("lodging receipt beta");
+    let mut rig = other.open_shelf();
+
+    let card = (**rig
+        .rt
+        .state
+        .list
+        .card(doc_semantic)
+        .expect("semantic card loaded"))
+    .clone();
+    rig.rt.state.search_edit = rune::TextEdit::new("exact");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    assert_eq!(rig.order(), vec![doc_exact]);
+
+    let gen_before = rig.rt.state.meaning_gen;
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::MeaningResults {
+                generation: gen_before,
+                cards: vec![card],
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.rt.state.meaning_hits.len(), 1);
+    assert_eq!(rig.order(), vec![doc_exact, doc_semantic]);
+
+    let mut redraw = false;
+    rig.rt.update(|s, tx| {
+        redraw = s.on_event(WorkerEvent::StoreMutated, tx);
+    });
+    assert!(redraw);
+    assert!(rig.rt.state.meaning_gen > gen_before);
+    assert!(rig.rt.state.meaning_hits.is_empty());
+    assert_eq!(rig.rt.state.list.meaning_divider(), None);
+    assert_eq!(rig.order(), vec![doc_exact]);
+}
+
+#[test]
+fn sense_meaning_toggle_and_clear_vectors_persist_and_gate_search() {
+    use shelf_store::{embed_input_for_item, embed_text_hash, quantise_int8};
+
+    let mut other = Elsewhere::new();
+    let doc_exact = other.copy_text("exact match alpha");
+    let doc_semantic = other.copy_text("lodging invoice summary");
+
+    let mut vec = vec![0.0f32; 64];
+    vec[0] = 1.0;
+    let (scale, bytes) = quantise_int8(&vec, 64).unwrap();
+    let item = other.item(doc_semantic);
+    let input = embed_input_for_item(item.title.as_deref(), &item.search_text);
+    let hash = embed_text_hash(&input);
+    other
+        .store
+        .set_item_vector(
+            doc_semantic,
+            &hash,
+            "mock-sense",
+            "v1",
+            64,
+            scale,
+            &bytes,
+            other.clock.now_unix_ms(),
+        )
+        .unwrap();
+    assert_eq!(other.store.vector_revision().unwrap().0, 1);
+
+    let mut rig = other.open_shelf();
+    rig.command(',');
+    rig.settle();
+    assert!(rig.rt.state.sense_meaning_search);
+    assert_eq!(rig.rt.state.vectors_indexed, 1);
+    assert!(rig.rt.find("clear-vectors").is_some());
+
+    // Filter to doc_exact so doc_semantic is not already an exact match when appended as a
+    // meaning hit, then toggle Search by meaning OFF.
+    let card = (**rig
+        .rt
+        .state
+        .list
+        .card(doc_semantic)
+        .expect("semantic card loaded"))
+    .clone();
+    rig.rt.state.search_edit = rune::TextEdit::new("exact");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    assert_eq!(rig.order(), vec![doc_exact]);
+
+    let meaning_gen = rig.rt.state.meaning_gen;
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::MeaningResults {
+                generation: meaning_gen,
+                cards: vec![card],
+            },
+            tx,
+        );
+    });
+    assert_eq!(rig.rt.state.meaning_hits.len(), 1);
+    assert_eq!(rig.order(), vec![doc_exact, doc_semantic]);
+
+    rig.rt.update(|s, tx| s.toggle_sense_meaning_search(tx));
+    rig.settle();
+    assert!(!rig.rt.state.sense_meaning_search);
+    assert!(rig.rt.state.meaning_hits.is_empty());
+
+    // Typing a query while meaning search is OFF must not arm a pending MeaningSearch query.
+    rig.rt.state.search_edit = rune::TextEdit::new("lodging receipt");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    assert!(rig.rt.state.meaning_hits.is_empty());
+
+    // Even a direct MeaningSearch command must be ignored while meaning search is OFF.
+    let meaning_gen_off = rig.rt.state.meaning_gen;
+    rig.rt
+        .state
+        .worker
+        .as_ref()
+        .unwrap()
+        .send(WorkerCommand::MeaningSearch {
+            generation: meaning_gen_off,
+            query: "lodging invoice".to_owned(),
+            filter: Box::new(shelf_core::ParsedQuery::default()),
+            exclude: vec![doc_exact],
+            limit: 8,
+        });
+    rig.settle();
+    assert!(rig.rt.state.meaning_hits.is_empty());
+
+    // Verify exact item IDs stay visible and setting persists across relaunch.
+    let saved: Option<bool> = rig.other.store.get_setting("sense_meaning_search").unwrap();
+    assert_eq!(saved, Some(false));
+    let mut relaunched = rig.other.open_shelf();
+    relaunched.settle();
+    assert!(!relaunched.rt.state.sense_meaning_search);
+    assert_eq!(relaunched.rt.state.vectors_indexed, 1);
+
+    // Clearing vector cache deletes rows and resets vectors_indexed to 0.
+    relaunched.rt.update(|s, tx| s.clear_vector_index(tx));
+    relaunched.settle();
+    assert_eq!(relaunched.rt.state.vectors_indexed, 0);
+    assert_eq!(relaunched.other.store.vector_revision().unwrap().0, 0);
+    assert!(relaunched.order().contains(&doc_exact));
 }
 
 #[test]

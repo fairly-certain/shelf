@@ -1,6 +1,6 @@
 //! Pure, orthogonal filter state machine for Shelf's desktop top bar and search pipeline.
 //!
-//! Every filter dimension (`kind`, `time`, `actor`, `sources`, `app`, `day`, `text`) lives in its
+//! Every filter dimension (`kind`, `time`, `actor`, `sources`, `app`, `text`) lives in its
 //! own typed field. Clicking pills never mutates `text`, and `compile()` is the single conversion
 //! path used by both `MemIndex` (UI thread) and SQLite (`ShelfWorker`).
 //!
@@ -12,8 +12,6 @@
 use shelf_core::{LocalTime, ParsedQuery, SourceFilter};
 
 use crate::model::FilterTab;
-
-const MS_PER_DAY: u64 = 86_400_000;
 
 /// Mutually exclusive quick temporal scope pills.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,8 +122,6 @@ pub(crate) struct FilterState {
     pub(crate) sources: SourceMask,
     /// Exact app name with spaces preserved (for example `"Brave Browser"` or `"T3 Code"`).
     pub(crate) app: Option<String>,
-    /// Exact ISO day (`"YYYY-MM-DD"`) chosen from the River activity sparkline.
-    pub(crate) day: Option<String>,
     /// Strictly what the person typed in the search box.
     pub(crate) text: String,
 }
@@ -142,7 +138,6 @@ pub(crate) enum FilterEvent {
     ToggleActor(ActorScope),
     ToggleSource(SourceBit),
     ToggleApp(String),
-    ToggleDay(String),
     SyncText(String),
     ClearText,
     #[cfg_attr(
@@ -199,9 +194,6 @@ impl FilterState {
                     self.time = TimeScope::Any;
                 } else {
                     self.time = scope;
-                    if scope != TimeScope::Any {
-                        self.day = None;
-                    }
                 }
             }
             FilterEvent::ToggleActor(actor) => {
@@ -225,17 +217,6 @@ impl FilterState {
                         self.app = None;
                     } else {
                         self.app = Some(trimmed.to_owned());
-                    }
-                }
-            }
-            FilterEvent::ToggleDay(day) => {
-                let trimmed = day.trim();
-                if !trimmed.is_empty() {
-                    if self.day.as_deref() == Some(trimmed) {
-                        self.day = None;
-                    } else {
-                        self.day = Some(trimmed.to_owned());
-                        self.time = TimeScope::Any;
                     }
                 }
             }
@@ -277,17 +258,15 @@ impl FilterState {
         self.actor = ActorScope::Any;
         self.sources.clear();
         self.app = None;
-        self.day = None;
     }
 
-    /// Returns `true` when any Row 2 scope filter (`time`, `actor`, `sources`, `app`, `day`) is active.
+    /// Returns `true` when any Row 2 scope filter (`time`, `actor`, `sources`, `app`) is active.
     #[must_use]
     pub(crate) fn has_scopes(&self) -> bool {
         self.time != TimeScope::Any
             || self.actor != ActorScope::Any
             || !self.sources.is_empty()
             || self.app.is_some()
-            || self.day.is_some()
     }
 
     /// Returns `true` when any filter, scope, or non-whitespace search text narrows results.
@@ -303,9 +282,7 @@ impl FilterState {
         if self.kind != FilterTab::All {
             labels.push(self.kind.label().to_owned());
         }
-        if let Some(day) = &self.day {
-            labels.push(format_day_label(day));
-        } else if let Some(time) = self.time.label() {
+        if let Some(time) = self.time.label() {
             labels.push(time.to_owned());
         }
         if let Some(actor) = self.actor.label() {
@@ -331,16 +308,7 @@ impl FilterState {
         } else if parsed.kind.is_none() {
             parsed.kind = self.kind.content_kind();
         }
-        if let Some(day) = &self.day {
-            if parsed.after_ms.is_none()
-                && parsed.before_ms.is_none()
-                && let Some(start) =
-                    ParsedQuery::parse_local(&format!("after:{day}"), local).after_ms
-            {
-                parsed.after_ms = Some(start);
-                parsed.before_ms = Some(start.saturating_add(MS_PER_DAY));
-            }
-        } else if parsed.after_ms.is_none() {
+        if parsed.after_ms.is_none() {
             match self.time {
                 TimeScope::Any => {}
                 TimeScope::Today => {
@@ -368,30 +336,6 @@ impl FilterState {
         }
         parsed
     }
-}
-
-/// Formats an ISO day (`"2025-12-24"`) as `"24 Dec"`, falling back to `iso` if malformed.
-#[must_use]
-pub(crate) fn format_day_label(iso: &str) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let mut parts = iso.split('-');
-    let (Some(_year), Some(month), Some(day), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return iso.to_owned();
-    };
-    let Ok(month_idx) = month.parse::<usize>() else {
-        return iso.to_owned();
-    };
-    let Ok(day_num) = day.parse::<u32>() else {
-        return iso.to_owned();
-    };
-    let Some(name) = month_idx.checked_sub(1).and_then(|i| MONTHS.get(i)) else {
-        return iso.to_owned();
-    };
-    format!("{day_num} {name}")
 }
 
 #[cfg(test)]
@@ -544,19 +488,6 @@ mod tests {
                 .changed
         );
         assert_eq!(state.time, TimeScope::Any);
-
-        // Selecting a day clears time; selecting Today clears day.
-        state.apply(FilterEvent::ToggleTime(TimeScope::Today));
-        state.apply(FilterEvent::ToggleDay("2025-12-20".to_owned()));
-        assert_eq!(state.day.as_deref(), Some("2025-12-20"));
-        assert_eq!(state.time, TimeScope::Any);
-        state.apply(FilterEvent::ToggleDay("2025-12-20".to_owned()));
-        assert_eq!(state.day, None);
-
-        state.apply(FilterEvent::ToggleDay("2025-12-20".to_owned()));
-        state.apply(FilterEvent::ToggleTime(TimeScope::Today));
-        assert_eq!(state.time, TimeScope::Today);
-        assert_eq!(state.day, None);
     }
 
     #[test]
@@ -620,20 +551,11 @@ mod tests {
     }
 
     #[test]
-    fn compiles_exact_day_window_and_respects_typed_overrides() {
+    fn compiles_typed_overrides_and_saved_tab() {
         let zero = |_s: i64| 0i64;
         let loc = local(NOW_MS, &zero);
 
         let mut state = FilterState::default();
-        state.apply(FilterEvent::ToggleDay("2025-12-24".to_owned()));
-        let parsed = state.compile(&loc);
-        let start = ParsedQuery::parse_local("after:2025-12-24", &loc)
-            .after_ms
-            .unwrap();
-        assert_eq!(parsed.after_ms, Some(start));
-        assert_eq!(parsed.before_ms, Some(start + MS_PER_DAY));
-        assert_eq!(state.summary_labels(), vec!["24 Dec"]);
-
         // Explicit typed `app:`, `type:`, and `from:agent` win over defaults while sources union.
         state.apply(FilterEvent::SetKind(FilterTab::Links));
         state.apply(FilterEvent::ToggleApp("Zed".to_owned()));
@@ -728,13 +650,5 @@ mod tests {
         state.apply(FilterEvent::ResetAll);
         assert_eq!(state, FilterState::default());
         assert!(!state.is_narrowed());
-    }
-
-    #[test]
-    fn format_day_label_handles_valid_and_invalid_strings() {
-        assert_eq!(format_day_label("2025-12-24"), "24 Dec");
-        assert_eq!(format_day_label("2026-01-05"), "5 Jan");
-        assert_eq!(format_day_label("bad-date"), "bad-date");
-        assert_eq!(format_day_label("2025-13-01"), "2025-13-01");
     }
 }

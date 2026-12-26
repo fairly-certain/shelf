@@ -38,6 +38,8 @@ const MAX_SPAWN_RETRIES: usize = 30;
 const CHILD_REAP_POLL: Duration = Duration::from_secs(5);
 /// Idle timeout passed to spawned `shelf-sense serve` helpers (seconds).
 const HELPER_IDLE_EXIT_SECS: &str = "30";
+/// Minimum interval between detached `shelf-sense watch` auto-indexing spawns.
+const WATCH_SPAWN_THROTTLE_MS: u64 = 5 * 60 * 1_000;
 
 /// Validated embedding reply returned by `sense.sock`.
 #[derive(Debug, Clone, PartialEq)]
@@ -433,4 +435,174 @@ fn try_spawn_sense_serve(data_dir: &Path) -> Option<Child> {
         .stderr(Stdio::null())
         .spawn()
         .ok()
+}
+
+/// Tracks the single gentle AC-only background `shelf-sense watch` child process.
+#[derive(Debug, Default)]
+pub(crate) struct BackgroundIndexer {
+    child: Option<Child>,
+    last_spawn_ms: Option<u64>,
+}
+
+impl BackgroundIndexer {
+    /// Returns true when a watch child handle is currently tracked.
+    pub(crate) const fn has_child(&self) -> bool {
+        self.child.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_child_for_test(&mut self, child: Child) {
+        self.child = Some(child);
+        self.last_spawn_ms = Some(1);
+    }
+
+    /// Reaps the previous watch helper if it has already exited so no zombie lingers.
+    pub(crate) fn reap(&mut self) {
+        reap_child(&mut self.child);
+    }
+
+    /// Terminates and synchronously reaps an active watch helper, resetting spawn throttling so
+    /// re-enabling later can launch cleanly.
+    pub(crate) fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            drop(child.kill());
+            drop(child.wait());
+        }
+        self.last_spawn_ms = None;
+    }
+
+    /// Wakes `shelf-sense watch --data-dir <dir> --idle-exit 30 --require-ac [--no-ocr] [--embed]`
+    /// gently when enabled, no previous watch child is alive, and at least 5 minutes have elapsed.
+    pub(crate) fn maybe_spawn(
+        &mut self,
+        data_dir: &Path,
+        ocr: bool,
+        embed: bool,
+        clock: &dyn Clock,
+    ) {
+        self.reap();
+        if (!ocr && !embed) || cfg!(test) || !should_auto_spawn() || self.child.is_some() {
+            return;
+        }
+        let now_ms = clock.now_unix_ms();
+        if self
+            .last_spawn_ms
+            .is_some_and(|prev| now_ms.saturating_sub(prev) < WATCH_SPAWN_THROTTLE_MS)
+        {
+            return;
+        }
+        self.last_spawn_ms = Some(now_ms);
+        self.child = maybe_spawn_background_indexer(data_dir, ocr, embed);
+    }
+}
+
+impl Drop for BackgroundIndexer {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+
+/// Builds the CLI arguments for `shelf-sense watch`.
+fn background_indexer_args(data_dir: &Path, ocr: bool, embed: bool) -> Vec<std::ffi::OsString> {
+    let mut args = vec![
+        std::ffi::OsString::from("watch"),
+        std::ffi::OsString::from("--data-dir"),
+        data_dir.as_os_str().to_owned(),
+        std::ffi::OsString::from("--idle-exit"),
+        std::ffi::OsString::from(HELPER_IDLE_EXIT_SECS),
+        std::ffi::OsString::from("--require-ac"),
+    ];
+    if !ocr {
+        args.push(std::ffi::OsString::from("--no-ocr"));
+    }
+    if embed {
+        args.push(std::ffi::OsString::from("--embed"));
+    }
+    args
+}
+
+/// Spawns a detached `shelf-sense watch` helper gated to mains power (`--require-ac`) with null
+/// stdio and a 30 s idle exit.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(process): launches detached shelf-sense watch helper on mains power with bounded 30 s idle exit"
+)]
+pub(crate) fn maybe_spawn_background_indexer(
+    data_dir: &Path,
+    ocr: bool,
+    embed: bool,
+) -> Option<Child> {
+    if (!ocr && !embed) || cfg!(test) || !should_auto_spawn() {
+        return None;
+    }
+    let bin = find_shelf_sense_binary()?;
+    let mut cmd = Command::new(bin);
+    cmd.args(background_indexer_args(data_dir, ocr, embed))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_indexer_args_reflect_ocr_and_embed_flags() {
+        let dir = Path::new("/tmp/shelf-test");
+        let base = vec![
+            "watch",
+            "--data-dir",
+            "/tmp/shelf-test",
+            "--idle-exit",
+            "30",
+            "--require-ac",
+        ];
+        let to_strs = |v: Vec<std::ffi::OsString>| -> Vec<String> {
+            v.into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect()
+        };
+
+        let mut expected_embed_no_ocr = base.clone();
+        expected_embed_no_ocr.extend(["--no-ocr", "--embed"]);
+        assert_eq!(
+            to_strs(background_indexer_args(dir, false, true)),
+            expected_embed_no_ocr
+        );
+
+        let mut expected_both = base.clone();
+        expected_both.push("--embed");
+        assert_eq!(
+            to_strs(background_indexer_args(dir, true, true)),
+            expected_both
+        );
+
+        assert_eq!(to_strs(background_indexer_args(dir, true, false)), base);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns a trivial sleep child to verify BackgroundIndexer::stop kills and reaps it"
+    )]
+    fn background_indexer_stop_kills_reaps_and_resets_throttle() {
+        let child = Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut indexer = BackgroundIndexer {
+            child: Some(child),
+            last_spawn_ms: Some(123_456),
+        };
+        assert!(indexer.has_child());
+        indexer.stop();
+        assert!(!indexer.has_child());
+        assert_eq!(indexer.last_spawn_ms, None);
+    }
 }

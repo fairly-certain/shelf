@@ -341,7 +341,7 @@ fn content(
     }
 }
 
-/// Optional compact icon for Stack rows and River cards.
+/// Optional compact icon for Stack rows.
 pub(super) fn icon_of_ref(s: &ShelfState, item: &CardItem, size: f32, look: &Look) -> Option<El> {
     if let Some(page) = item.named_page() {
         return Some(site_icon(s, page, size, look));

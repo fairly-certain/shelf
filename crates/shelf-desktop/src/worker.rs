@@ -38,10 +38,11 @@ use shelf_protocol::{
     ItemDetails, ItemId, ItemPresence, SourceContext,
 };
 use shelf_store::{
-    DEFAULT_MEANING_MIN_SCORE, DurableEvent, EVENT_KIND_COPIED_OUT, IngestMeta, IngestOptions,
-    IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation, SOURCE_URL_UTI, SearchCursor,
-    ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord, Unfinished, VectorIndex, Wait,
-    WallTime, copied_from, dots_of, ingest_clipboard_items, ingest_clipboard_items_with_provenance,
+    DEFAULT_MEANING_MIN_SCORE, DurableEvent, EVENT_KIND_COPIED_OUT, HistoryRetention, IngestMeta,
+    IngestOptions, IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation, SOURCE_URL_UTI,
+    SearchCursor, ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord, Unfinished,
+    VectorIndex, Wait, WallTime, copied_from, dots_of, ingest_clipboard_items,
+    ingest_clipboard_items_with_provenance,
 };
 
 use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
@@ -50,7 +51,7 @@ use crate::away::Away;
 use crate::filters::FilterState;
 use crate::model::{CardItem, CodeSpans, Row, card_width, highlight_code};
 use crate::notice::UNDO_WINDOW_MS;
-use crate::sense_client::{EmbedQueryReply, SenseClient, SenseQueryJob};
+use crate::sense_client::{BackgroundIndexer, EmbedQueryReply, SenseClient, SenseQueryJob};
 use crate::site_icons::{Answer, Ask, Net, SiteIcons};
 use crate::state::ViewMode;
 use crate::sync_bridge::SyncBridge;
@@ -61,6 +62,8 @@ use crate::time::{offset_secs_from_wall, parse_query_with_offset, wall_time_with
 const WATCH_STORE_MS: u64 = 1_000;
 /// Quiet time before old files are swept and SQLite is asked to give memory back.
 const HOUSEKEEP_MS: u64 = 60_000;
+/// Interval between recurring retention checks when a finite retention window is active.
+const RETENTION_CHECK_MS: u64 = 3_600_000;
 /// Retention period for local `search_miss` rows pruned at startup (90 days).
 const SEARCH_MISS_RETENTION_MS: u64 = 90 * 86_400_000;
 /// Grace after the undo window, so a last-moment ⌘Z always wins.
@@ -70,8 +73,16 @@ const NO_ICON_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const NO_ANSWER_MS: u64 = 60 * 60 * 1_000;
 /// Settings key for whether websites are asked for their icons.
 const SETTING_SITE_ICONS: &str = "show_site_icons";
-/// Settings key for persisted layout mode (`"strip" | "stack" | "river"`).
+/// Settings key for persisted layout mode (`"strip" | "stack"`).
 const SETTING_VIEW_MODE: &str = "ui.view_mode";
+/// Settings key for whether local screenshot OCR auto-indexing is enabled.
+const SETTING_SENSE_OCR_ENABLED: &str = "sense_ocr_enabled";
+/// Settings key for whether local semantic meaning search is enabled.
+const SETTING_SENSE_MEANING_SEARCH: &str = "sense_meaning_search";
+/// Bounded retention pruning batch when the user applies a shorter retention window.
+const RETENTION_APPLY_BATCH: usize = 500;
+/// Bounded retention pruning batch on startup and periodic housekeeping ticks.
+const RETENTION_HOUSEKEEP_BATCH: usize = 200;
 /// How soon to try again when another program was using the history.
 const RETRY_MS: u64 = 2_000;
 /// Tries to write what still waits when Shelf quits. SQLite waits a few seconds at each.
@@ -196,8 +207,27 @@ pub(crate) enum WorkerCommand {
     SiteAnswered { site: String, answer: Answer },
     /// Whether to show and ask for the icons of sites.
     ShowSiteIcons(bool),
-    /// Persist the active layout mode (`strip`, `stack`, or `river`) with a monotonic generation.
+    /// Persist the active layout mode (`strip` or `stack`) with a monotonic generation.
     SetViewMode { mode: ViewMode, generation: u64 },
+    /// Count active unsaved clips that would be locally erased under `retention`.
+    PreviewRetention {
+        retention: HistoryRetention,
+        generation: u64,
+    },
+    /// Persist `retention` and immediately prune a bounded batch of expired unsaved clips.
+    /// When `confirmed` is false, revalidates that zero expired clips exist before saving/erasing.
+    ApplyRetention {
+        retention: HistoryRetention,
+        generation: u64,
+        confirmed: bool,
+        preview_gen: u64,
+    },
+    /// Persist whether screenshot OCR background indexing is enabled.
+    SetSenseOcrEnabled { enabled: bool, generation: u64 },
+    /// Persist whether local semantic meaning search is enabled.
+    SetSenseMeaningSearch { enabled: bool, generation: u64 },
+    /// Delete all cached local embedding vectors and drop `VectorIndex` from memory.
+    ClearVectorIndex,
     /// Work out the address that leads back to the page `id` was copied from.
     LoadPage { id: ItemId },
     /// Ingest a raw clipboard snapshot.
@@ -445,9 +475,22 @@ pub(crate) enum WorkerEvent {
         show_site_icons: bool,
         view_mode: ViewMode,
         view_mode_gen: u64,
+        history_retention: HistoryRetention,
+        history_retention_gen: u64,
+        sense_ocr_enabled: bool,
+        sense_ocr_gen: u64,
+        sense_meaning_search: bool,
+        sense_meaning_gen: u64,
+        vectors_indexed: u64,
         pairing: Vec<PairingRequest>,
         agent_reads_1h: u64,
         active_waiters: Vec<ActiveWaiter>,
+    },
+    /// Count of active unsaved clips that would be locally pruned for `retention`.
+    RetentionPreview {
+        retention: HistoryRetention,
+        expired_count: u64,
+        generation: u64,
     },
     /// Live push subscriber list changed.
     WaitersUpdated(Vec<ActiveWaiter>),
@@ -650,9 +693,16 @@ struct Worker {
     vector_index: Option<VectorIndex>,
     vector_revision: (u64, u64),
     sense_client: SenseClient,
+    background_indexer: BackgroundIndexer,
     show_site_icons: bool,
     view_mode: ViewMode,
     view_mode_gen: u64,
+    history_retention: HistoryRetention,
+    history_retention_gen: u64,
+    sense_ocr_enabled: bool,
+    sense_ocr_gen: u64,
+    sense_meaning_search: bool,
+    sense_meaning_gen: u64,
     highlighter: Highlighter,
     /// When each is due and how long that was from when it was set.
     timers: Vec<(u64, u64, Timer)>,
@@ -668,6 +718,7 @@ struct Worker {
     erase_at: Vec<u64>,
     next_store_check: u64,
     housekeep_at: Option<u64>,
+    next_retention_check_ms: Option<u64>,
     last_counts: Option<(u64, u64)>,
 }
 
@@ -711,8 +762,29 @@ impl Worker {
         let site_icons = SiteIcons::new(net, move |site, answer| {
             drop(answers.send(WorkerCommand::SiteAnswered { site, answer }));
         });
+        let sense_ocr_enabled = match store.get_setting::<bool>(SETTING_SENSE_OCR_ENABLED) {
+            Ok(chosen) => chosen.unwrap_or(true),
+            Err(err) => {
+                eprintln!("shelf-desktop: could not read sense_ocr_enabled setting ({err})");
+                true
+            }
+        };
+        let sense_meaning_search = match store.get_setting::<bool>(SETTING_SENSE_MEANING_SEARCH) {
+            Ok(chosen) => chosen.unwrap_or(true),
+            Err(err) => {
+                eprintln!("shelf-desktop: could not read sense_meaning_search setting ({err})");
+                true
+            }
+        };
+        let history_retention = match store.load_history_retention() {
+            Ok(retention) => retention,
+            Err(err) => {
+                eprintln!("shelf-desktop: could not read history_retention setting ({err})");
+                HistoryRetention::Forever
+            }
+        };
         let vector_revision = store.vector_revision().unwrap_or((0, 0));
-        let vector_index = if vector_revision.0 > 0 {
+        let vector_index = if sense_meaning_search && vector_revision.0 > 0 {
             VectorIndex::load_active(&store, None, None).ok().flatten()
         } else {
             None
@@ -826,10 +898,17 @@ impl Worker {
                 }
             },
             view_mode_gen: 0,
+            history_retention,
+            history_retention_gen: 0,
+            sense_ocr_enabled,
+            sense_ocr_gen: 0,
+            sense_meaning_search,
+            sense_meaning_gen: 0,
             site_icons,
             vector_index,
             vector_revision,
             sense_client,
+            background_indexer: BackgroundIndexer::default(),
             store,
             mem_index,
             local_utc_offset_secs,
@@ -852,9 +931,11 @@ impl Worker {
             erase_at: Vec::new(),
             next_store_check: 0,
             housekeep_at: None,
+            next_retention_check_ms: None,
         };
         // What was deleted before the app last quit, once that is long enough ago.
         worker.erase_hidden();
+        worker.prune_expired_retention(RETENTION_HOUSEKEEP_BATCH);
         worker
             .out
             .send(WorkerEvent::UtcOffset(worker.local_utc_offset_secs));
@@ -884,7 +965,9 @@ impl Worker {
                 if matches!(cmd, WorkerCommand::Shutdown) {
                     break;
                 }
-                self.housekeep_at = Some(self.clock.now_unix_ms().saturating_add(HOUSEKEEP_MS));
+                self.schedule_housekeep_earliest(
+                    self.clock.now_unix_ms().saturating_add(HOUSEKEEP_MS),
+                );
                 if !is_overtaken(&cmd, &waiting) {
                     self.handle(cmd);
                 }
@@ -912,6 +995,7 @@ impl Worker {
         }
         self.site_icons.stop();
         self.sense_client.stop();
+        self.background_indexer.reap();
         drop(self.store.trim_memory());
     }
 
@@ -924,6 +1008,10 @@ impl Worker {
         inbox.recv_timeout(Duration::from_millis(at.saturating_sub(now)))
     }
 
+    fn schedule_housekeep_earliest(&mut self, at_ms: u64) {
+        self.housekeep_at = Some(self.housekeep_at.map_or(at_ms, |cur| cur.min(at_ms)));
+    }
+
     fn next_deadline(&self) -> Option<u64> {
         let watch = self.socket.is_none().then_some(self.next_store_check);
         self.timers
@@ -931,6 +1019,7 @@ impl Worker {
             .map(|(at, ..)| *at)
             .chain(self.erase_at.iter().copied())
             .chain(self.housekeep_at)
+            .chain(self.next_retention_check_ms)
             .chain(self.write_at)
             .chain(self.unread.iter().map(|(at, _)| *at))
             .chain(watch)
@@ -969,11 +1058,27 @@ impl Worker {
             self.erase_hidden();
         }
 
+        self.background_indexer.reap();
+
+        let mut ran_retention = false;
         if self.housekeep_at.is_some_and(|at| at <= now) {
             self.housekeep_at = None;
             self.erase_hidden();
+            self.prune_expired_retention(RETENTION_HOUSEKEEP_BATCH);
+            ran_retention = true;
+            self.background_indexer.reap();
+            if self.background_indexer.has_child() {
+                self.schedule_housekeep_earliest(now.saturating_add(HOUSEKEEP_MS));
+            }
             sweep_exports(&self.store, &self.data_dir, now);
             drop(self.store.trim_memory());
+        }
+
+        if self.next_retention_check_ms.is_some_and(|at| at <= now) {
+            self.next_retention_check_ms = None;
+            if !ran_retention {
+                self.prune_expired_retention(RETENTION_HOUSEKEEP_BATCH);
+            }
         }
 
         if self.socket.is_none() && self.next_store_check <= now {
@@ -1168,6 +1273,142 @@ impl Worker {
                     }
                 }
             }
+            WorkerCommand::PreviewRetention {
+                retention,
+                generation,
+            } => {
+                let now = self.clock.now_unix_ms();
+                let expired_count = match retention.cutoff_ms(now) {
+                    Some(cutoff) => match self.store.count_expired_for_retention(cutoff) {
+                        Ok(count) => count,
+                        Err(err) => {
+                            eprintln!(
+                                "shelf-desktop: could not count clips for retention preview ({err})"
+                            );
+                            return;
+                        }
+                    },
+                    None => 0,
+                };
+                self.out.send(WorkerEvent::RetentionPreview {
+                    retention,
+                    expired_count,
+                    generation,
+                });
+            }
+            WorkerCommand::ApplyRetention {
+                retention,
+                generation,
+                confirmed,
+                preview_gen,
+            } => {
+                if generation < self.history_retention_gen {
+                    return;
+                }
+                if !confirmed {
+                    let now = self.clock.now_unix_ms();
+                    if let Some(cutoff) = retention.cutoff_ms(now) {
+                        match self.store.count_expired_for_retention(cutoff) {
+                            Ok(expired) if expired > 0 => {
+                                self.history_retention_gen = generation;
+                                self.out.send(WorkerEvent::RetentionPreview {
+                                    retention,
+                                    expired_count: expired,
+                                    generation: preview_gen,
+                                });
+                                self.emit_status();
+                                return;
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                eprintln!("shelf-desktop: could not revalidate retention ({err})");
+                                self.history_retention_gen = generation;
+                                self.emit_status();
+                                return;
+                            }
+                        }
+                    }
+                }
+                self.history_retention_gen = generation;
+                match self.store.save_history_retention(retention) {
+                    Ok(()) => self.history_retention = retention,
+                    Err(err) => {
+                        eprintln!("shelf-desktop: could not save history_retention ({err})");
+                        self.emit_status();
+                        return;
+                    }
+                }
+                self.prune_expired_retention(RETENTION_APPLY_BATCH);
+                self.emit_status();
+            }
+            WorkerCommand::SetSenseOcrEnabled {
+                enabled,
+                generation,
+            } => {
+                if generation < self.sense_ocr_gen {
+                    return;
+                }
+                self.sense_ocr_gen = generation;
+                if !enabled {
+                    self.background_indexer.stop();
+                }
+                match self.store.set_setting(SETTING_SENSE_OCR_ENABLED, &enabled) {
+                    Ok(()) => self.sense_ocr_enabled = enabled,
+                    Err(err) => {
+                        eprintln!("shelf-desktop: could not save sense_ocr_enabled ({err})");
+                    }
+                }
+                self.emit_status();
+            }
+            WorkerCommand::SetSenseMeaningSearch {
+                enabled,
+                generation,
+            } => {
+                if generation < self.sense_meaning_gen {
+                    return;
+                }
+                self.sense_meaning_gen = generation;
+                if !enabled {
+                    self.background_indexer.stop();
+                }
+                match self
+                    .store
+                    .set_setting(SETTING_SENSE_MEANING_SEARCH, &enabled)
+                {
+                    Ok(()) => {
+                        self.sense_meaning_search = enabled;
+                        if !enabled {
+                            self.vector_index = None;
+                        } else {
+                            self.vector_revision = self.store.vector_revision().unwrap_or((0, 0));
+                            self.vector_index = if self.vector_revision.0 > 0 {
+                                VectorIndex::load_active(&self.store, None, None)
+                                    .ok()
+                                    .flatten()
+                            } else {
+                                None
+                            };
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("shelf-desktop: could not save sense_meaning_search ({err})");
+                    }
+                }
+                self.emit_status();
+            }
+            WorkerCommand::ClearVectorIndex => {
+                self.background_indexer.stop();
+                match self.store.clear_vector_cache(None) {
+                    Ok(_) => {
+                        self.vector_index = None;
+                        self.vector_revision = self.store.vector_revision().unwrap_or((0, 0));
+                    }
+                    Err(err) => {
+                        eprintln!("shelf-desktop: could not clear vector cache ({err})");
+                    }
+                }
+                self.emit_status();
+            }
             WorkerCommand::LoadPage { id } => {
                 if let Some(address) = self.way_back(id) {
                     self.out.send(WorkerEvent::Page { address });
@@ -1313,7 +1554,7 @@ impl Worker {
                 limit,
             } => {
                 let trimmed = query.trim();
-                if self.vector_index.is_none() || trimmed.is_empty() {
+                if !self.sense_meaning_search || self.vector_index.is_none() || trimmed.is_empty() {
                     return;
                 }
                 self.sense_client.submit(SenseQueryJob {
@@ -1331,6 +1572,9 @@ impl Worker {
                 limit,
                 reply,
             } => {
+                if !self.sense_meaning_search {
+                    return;
+                }
                 let Some(ref index) = self.vector_index else {
                     return;
                 };
@@ -1541,6 +1785,11 @@ impl Worker {
         let Ok(rev) = self.store.vector_revision() else {
             return;
         };
+        if !self.sense_meaning_search {
+            self.vector_revision = rev;
+            self.vector_index = None;
+            return;
+        }
         if rev == self.vector_revision {
             return;
         }
@@ -1699,6 +1948,60 @@ impl Worker {
             if self.erase_at.iter().all(|at| *at > again) {
                 self.erase_at.push(again);
             }
+        }
+    }
+
+    fn prune_expired_retention(&mut self, batch_limit: usize) {
+        let now = self.clock.now_unix_ms();
+        let Some(cutoff) = self.history_retention.cutoff_ms(now) else {
+            self.next_retention_check_ms = None;
+            return;
+        };
+        if let Some(at) = self.write_at {
+            self.schedule_housekeep_earliest(at);
+            return;
+        }
+        let report =
+            match self
+                .store
+                .erase_expired_locally(cutoff, batch_limit, self.clock.as_ref())
+            {
+                Ok(report) => report,
+                Err(err) => {
+                    eprintln!("shelf-desktop: could not prune expired clips ({err})");
+                    self.next_retention_check_ms = Some(now.saturating_add(RETENTION_CHECK_MS));
+                    return;
+                }
+            };
+        if report.erased > 0 {
+            self.refresh_vector_index_if_changed();
+            if self.rebuild_mem_index().is_err() {
+                self.read_later(WorkerCommand::RebuildIndex);
+            }
+            self.out.send(WorkerEvent::StoreMutated);
+        }
+        let more_due = report.erased > 0
+            && self
+                .store
+                .count_expired_for_retention(cutoff)
+                .is_ok_and(|remaining| remaining > 0);
+        if more_due {
+            self.schedule_housekeep_earliest(now.saturating_add(RETRY_MS));
+        } else if let Some(unfinished) = report.unfinished {
+            let wait = match unfinished {
+                Unfinished::InUse => RETRY_MS,
+                Unfinished::Failed(reason) => {
+                    eprintln!("shelf-desktop: could not finish retention erase ({reason})");
+                    HOUSEKEEP_MS
+                }
+            };
+            let again = now.saturating_add(wait);
+            if self.erase_at.iter().all(|at| *at > again) {
+                self.erase_at.push(again);
+            }
+            self.schedule_housekeep_earliest(again);
+        } else {
+            self.next_retention_check_ms = Some(now.saturating_add(RETENTION_CHECK_MS));
         }
     }
 
@@ -1984,7 +2287,25 @@ impl Worker {
                 if let Some(ref ctx) = ctx {
                     drop(self.store.set_item_context(item.id, ctx));
                 }
-                let _ = deduplicated;
+                if !deduplicated {
+                    let want_ocr = self.sense_ocr_enabled && item.kind == ContentKind::Image;
+                    let want_embed = self.sense_meaning_search
+                        && matches!(
+                            item.kind,
+                            ContentKind::Text
+                                | ContentKind::Code
+                                | ContentKind::Link
+                                | ContentKind::Image
+                        );
+                    if want_ocr || want_embed {
+                        self.background_indexer.maybe_spawn(
+                            &self.data_dir,
+                            self.sense_ocr_enabled,
+                            self.sense_meaning_search,
+                            self.clock.as_ref(),
+                        );
+                    }
+                }
                 self.drain_and_broadcast_events();
                 self.upsert_mem_index(&item, ctx.as_ref());
                 if matches!(
@@ -2838,6 +3159,10 @@ impl Worker {
             .broadcaster
             .as_ref()
             .map_or_else(Vec::new, EventBroadcaster::active_waiters);
+        let vectors_indexed = self
+            .store
+            .vector_revision()
+            .map_or(self.vector_revision.0, |(count, _)| count);
         self.out.send(WorkerEvent::StatusUpdated {
             agent_policy: self.store.load_agent_policy().unwrap_or_default(),
             accessibility_granted: check_accessibility(),
@@ -2854,6 +3179,13 @@ impl Worker {
             show_site_icons: self.show_site_icons,
             view_mode: self.view_mode,
             view_mode_gen: self.view_mode_gen,
+            history_retention: self.history_retention,
+            history_retention_gen: self.history_retention_gen,
+            sense_ocr_enabled: self.sense_ocr_enabled,
+            sense_ocr_gen: self.sense_ocr_gen,
+            sense_meaning_search: self.sense_meaning_search,
+            sense_meaning_gen: self.sense_meaning_gen,
+            vectors_indexed,
             pairing: pending_pairings(&self.store, &self.data_dir).unwrap_or_default(),
             agent_reads_1h,
             active_waiters,
@@ -3702,5 +4034,129 @@ mod tests {
         assert_eq!(ev.kind, "trigger");
         assert_eq!(ev.event_id, trig.event_id);
         assert_eq!(ev.source.as_deref(), Some("popclip"));
+    }
+
+    #[test]
+    fn apply_retention_unconfirmed_reprompts_when_expired_clips_appear() {
+        const DAY_MS: u64 = 86_400_000;
+        let (_dir, clock, mut worker, events) = test_worker();
+        let now = clock.now_unix_ms();
+
+        // Drain initial events from Worker::open.
+        while events.try_recv().is_ok() {}
+
+        // An old clip arrives between the 0-count preview and the unconfirmed apply.
+        clock.set(now - 20 * DAY_MS);
+        let outcome = ingest_clipboard_items(
+            &mut worker.store,
+            &[vec![RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"late arriving old clip".to_vec(),
+            }]],
+            None,
+            &PrivacyPolicy::default(),
+            &worker.device_id,
+            clock.as_ref(),
+            &IngestOptions::default(),
+        )
+        .unwrap();
+        let IngestOutcome::Stored { item: old_item, .. } = outcome else {
+            panic!("expected stored item");
+        };
+        clock.set(now);
+
+        worker.handle(WorkerCommand::ApplyRetention {
+            retention: HistoryRetention::Week,
+            generation: 1,
+            confirmed: false,
+            preview_gen: 7,
+        });
+
+        let mut saw_reprompt = false;
+        let mut saw_status_forever = false;
+        while let Ok(ev) = events.try_recv() {
+            match ev {
+                WorkerEvent::RetentionPreview {
+                    retention: HistoryRetention::Week,
+                    expired_count: 1,
+                    generation: 7,
+                } => saw_reprompt = true,
+                WorkerEvent::StatusUpdated {
+                    history_retention: HistoryRetention::Forever,
+                    history_retention_gen: 1,
+                    ..
+                } => saw_status_forever = true,
+                _ => {}
+            }
+        }
+        assert!(saw_reprompt, "must re-prompt instead of deleting silently");
+        assert!(saw_status_forever, "must emit persisted Forever status");
+        assert_eq!(
+            worker.store.load_history_retention().unwrap(),
+            HistoryRetention::Forever
+        );
+        assert!(worker.store.get_item(old_item.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn retention_schedule_keeps_earliest_and_sets_recurring_check() {
+        let (_dir, clock, mut worker, _events) = test_worker();
+        let now = clock.now_unix_ms();
+
+        // Routine 60s housekeeping must never postpone an earlier 2s continuation.
+        worker.schedule_housekeep_earliest(now + RETRY_MS);
+        worker.schedule_housekeep_earliest(now + HOUSEKEEP_MS);
+        assert_eq!(worker.housekeep_at, Some(now + RETRY_MS));
+
+        // Clean pass with finite retention sets a recurring 1h check and no 2s retry loop.
+        worker.history_retention = HistoryRetention::Week;
+        worker.housekeep_at = None;
+        worker.prune_expired_retention(RETENTION_HOUSEKEEP_BATCH);
+        assert_eq!(worker.housekeep_at, None);
+        assert_eq!(
+            worker.next_retention_check_ms,
+            Some(now + RETENTION_CHECK_MS)
+        );
+
+        // Switching back to Forever clears the recurring check.
+        worker.history_retention = HistoryRetention::Forever;
+        worker.prune_expired_retention(RETENTION_HOUSEKEEP_BATCH);
+        assert_eq!(worker.next_retention_check_ms, None);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "unit test spawns trivial sleep children to verify worker stops and reaps BackgroundIndexer"
+    )]
+    fn disabling_sense_or_clearing_vectors_stops_background_indexer() {
+        let (_dir, _clock, mut worker, _events) = test_worker();
+        let spawn_sleep = || {
+            std::process::Command::new("sleep")
+                .arg("30")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+
+        worker.background_indexer.set_child_for_test(spawn_sleep());
+        worker.handle(WorkerCommand::SetSenseOcrEnabled {
+            enabled: false,
+            generation: 1,
+        });
+        assert!(!worker.background_indexer.has_child());
+
+        worker.background_indexer.set_child_for_test(spawn_sleep());
+        worker.handle(WorkerCommand::SetSenseMeaningSearch {
+            enabled: false,
+            generation: 1,
+        });
+        assert!(!worker.background_indexer.has_child());
+
+        worker.background_indexer.set_child_for_test(spawn_sleep());
+        worker.handle(WorkerCommand::ClearVectorIndex);
+        assert!(!worker.background_indexer.has_child());
     }
 }

@@ -1,12 +1,13 @@
 //! Settings: a few switches in plain words.
 
 use rune::{El, Tx, col, el, row};
+use shelf_store::HistoryRetention;
 
 use super::{word_button, words};
 use crate::state::{ShelfState, ViewMode};
 use crate::theme::{
     APART, BAR_HEIGHT, CONTROL_RADIUS, EDGE, Look, NEAR, RING, SETTING_HEIGHT, SETTINGS_WIDTH,
-    SNUG, SWITCH_HEIGHT, SWITCH_WIDTH, TEXT_FADE, TIGHT, pill,
+    SNUG, SWITCH_HEIGHT, SWITCH_WIDTH, TEXT_FADE, TIGHT, format_count, pill,
 };
 
 pub(super) fn bar(look: &Look) -> El {
@@ -97,6 +98,17 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                 ))
                 .child(pasting(s, look))
                 .child(view_mode_row(s, look))
+                .child(history_retention_row(s, look))
+                .children(retention_confirm_row(s, look))
+                .child(setting(
+                    "sense-ocr",
+                    "Read text in screenshots",
+                    s.sense_ocr_enabled,
+                    look,
+                    ShelfState::toggle_sense_ocr,
+                    Some("Runs on mains power"),
+                ))
+                .child(sense_meaning_row(s, look))
                 .child(line(
                     "other-computers",
                     "Shares clips with",
@@ -109,7 +121,7 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
 fn view_mode_row(s: &ShelfState, look: &Look) -> El {
     let p = look.p;
     let mut group = row().gap(SNUG).center_y();
-    for mode in [ViewMode::Strip, ViewMode::Stack, ViewMode::River] {
+    for mode in [ViewMode::Strip, ViewMode::Stack] {
         let active = s.view_mode == mode;
         let key = format!("layout-{}", mode.label().to_lowercase());
         let label = format!("{} layout", mode.label());
@@ -140,6 +152,171 @@ fn view_mode_row(s: &ShelfState, look: &Look) -> El {
         group = group.child(btn);
     }
     line("view-layout", "Layout (⌘\\)", group, look)
+}
+
+fn history_retention_row(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let selected = s
+        .pending_retention_confirm
+        .map_or(s.history_retention, |(target, _)| target);
+    let mut group = row().gap(SNUG).center_y();
+    for option in HistoryRetention::ALL {
+        let active = selected == option;
+        let key = format!("retention-{}", option.as_str());
+        let label = format!("Keep history for {}", option.label());
+        let mut btn = row()
+            .key(key)
+            .label(label)
+            .h(look.with_text(BAR_HEIGHT))
+            .px(TIGHT)
+            .radius(CONTROL_RADIUS)
+            .center()
+            .checked(active)
+            .focusable(true)
+            .press_on_return()
+            .hover_fill(p.control_hover)
+            .press_fill(p.control)
+            .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                st.request_history_retention(option, tx);
+            })
+            .child(
+                words(
+                    option.label(),
+                    look.body(),
+                    if active { p.text } else { p.secondary },
+                )
+                .a11y_hidden(),
+            );
+        if active {
+            btn = btn.fill(p.control);
+        }
+        group = group.child(btn);
+    }
+    if s.view_mode == ViewMode::Stack {
+        return col()
+            .key("history-retention")
+            .w_full()
+            .py(SNUG)
+            .gap(SNUG)
+            .child(words("Keep history", look.body(), p.text))
+            .child(group);
+    }
+    line("history-retention", "Keep history", group, look)
+}
+
+fn retention_confirm_row(s: &ShelfState, look: &Look) -> Option<El> {
+    let (retention, count) = s.pending_retention_confirm?;
+    let p = look.p;
+    let noun = if count == 1 { "clip" } else { "clips" };
+    let message = format!(
+        "Erase {} {noun} older than {} on this computer? Starred clips stay.",
+        format_count(count),
+        retention.label()
+    );
+    let cancel = word_button("retention-cancel", "Cancel", p.secondary, look)
+        .on_press(ShelfState::cancel_history_retention);
+    let erase = word_button("retention-erase", "Erase", p.accent, look)
+        .mr(-NEAR)
+        .on_press(ShelfState::confirm_history_retention);
+    if s.view_mode == ViewMode::Stack {
+        return Some(
+            col()
+                .key("retention-confirm")
+                .w_full()
+                .py(SNUG)
+                .gap(SNUG)
+                .child(words(message, look.detail(), p.secondary))
+                .child(
+                    row()
+                        .w_full()
+                        .justify_end()
+                        .gap(NEAR)
+                        .child(cancel)
+                        .child(erase),
+                ),
+        );
+    }
+    Some(
+        row()
+            .key("retention-confirm")
+            .w_full()
+            .min_h(look.with_text(SETTING_HEIGHT))
+            .py(SNUG)
+            .gap(NEAR)
+            .center_y()
+            .child(
+                words(message, look.detail(), p.secondary)
+                    .grow(1.0)
+                    .shrink(),
+            )
+            .child(cancel)
+            .child(erase),
+    )
+}
+
+fn sense_meaning_row(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let also =
+        (s.vectors_indexed > 0).then(|| format!("{} indexed", format_count(s.vectors_indexed)));
+    let (wide, high) = (look.with_text(SWITCH_WIDTH), look.with_text(SWITCH_HEIGHT));
+    let knob = high - RING - RING;
+    let on = s.sense_meaning_search;
+    let mut track = row()
+        .size(wide, high)
+        .px(RING)
+        .radius(pill(high))
+        .center_y()
+        .fill(if on { p.switch_on } else { p.switch_off });
+    if on {
+        track = track.justify_end();
+    }
+    let track = track.child(el().size(knob, knob).radius(pill(knob)).fill(p.knob));
+    let mut value = row().shrink().gap(APART).center_y().a11y_hidden();
+    if let Some(ref text) = also {
+        value = value.child(
+            words(text.as_str(), look.body(), p.tertiary)
+                .shrink()
+                .truncate(),
+        );
+    }
+    let switch = row()
+        .key("sense-meaning")
+        .grow(1.0)
+        .shrink()
+        .h(look.with_text(SETTING_HEIGHT))
+        .gap(APART)
+        .center_y()
+        .role("switch")
+        .description(also.unwrap_or_default())
+        .label("Search by meaning")
+        .checked(on)
+        .focusable(true)
+        .press_on_return()
+        .radius(SNUG)
+        .on_press(ShelfState::toggle_sense_meaning_search)
+        .child(
+            words("Search by meaning", look.body(), p.text)
+                .grow(1.0)
+                .shrink()
+                .truncate(),
+        )
+        .child(value.child(track));
+    let mut outer = row()
+        .key("sense-meaning-row")
+        .w_full()
+        .h(look.with_text(SETTING_HEIGHT))
+        .gap(NEAR)
+        .center_y()
+        .child(switch);
+    if s.vectors_indexed > 0 {
+        outer = outer.child(
+            word_button("clear-vectors", "Clear", p.secondary, look)
+                .mr(-NEAR)
+                .label("Clear search index")
+                .on_press(ShelfState::clear_vector_index),
+        );
+    }
+    outer
 }
 
 fn peers(s: &ShelfState) -> String {

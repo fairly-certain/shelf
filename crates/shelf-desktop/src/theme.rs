@@ -83,15 +83,6 @@ pub(crate) const CARET_GAP: f32 = 6.0;
 pub(crate) const STACK_ROW_HEIGHT: f32 = 32.0;
 pub(crate) const STACK_EXPANDED_MAX_HEIGHT: f32 = 172.0;
 pub(crate) const STACK_CODE_LINES: usize = 7;
-/// River mode bottom activity sparkline and compact card widths.
-pub(crate) const RIVER_SPARKLINE_HEIGHT: f32 = 28.0;
-pub(crate) const RIVER_BAR_BUCKET_WIDTH: f32 = 24.0;
-pub(crate) const RIVER_BAR_WIDTH: f32 = 8.0;
-pub(crate) const RIVER_BAR_MIN_HEIGHT: f32 = 3.0;
-pub(crate) const RIVER_BAR_MAX_HEIGHT: f32 = 18.0;
-pub(crate) const RIVER_CARD_MIN_WIDTH: f32 = 148.0;
-pub(crate) const RIVER_CARD_MAX_WIDTH: f32 = 220.0;
-pub(crate) const RIVER_BAR_RADIUS: f32 = 2.0;
 pub(crate) const SETTINGS_WIDTH: f32 = 520.0;
 pub(crate) const SETTING_HEIGHT: f32 = 40.0;
 pub(crate) const MENU_WIDTH: f32 = 230.0;
@@ -241,11 +232,8 @@ pub(crate) struct Palette {
     /// Search term match highlights inside cards and preview.
     pub(crate) match_bg: Color,
     pub(crate) match_text: Color,
-    /// Vertical session gap rule in the strip and river.
+    /// Vertical session gap rule in the strip.
     pub(crate) session_rule: Color,
-    /// Activity sparkline bars in River mode.
-    pub(crate) spark_bar: Color,
-    pub(crate) spark_bar_active: Color,
     pub(crate) text: Color,
     pub(crate) secondary: Color,
     pub(crate) tertiary: Color,
@@ -278,8 +266,6 @@ impl Palette {
                 match_bg: Color::srgb(0x4E_3D_12),
                 match_text: Color::srgb(0xFF_E0_82),
                 session_rule: white(0.14),
-                spark_bar: white(0.24),
-                spark_bar_active: Color::srgb(0x7F_B4_FF),
                 text: Color::srgb(0xF2_F2_F0),
                 secondary: Color::srgb(0xB9_BA_BB),
                 tertiary: Color::srgb(0xA6_A8_AB),
@@ -307,8 +293,6 @@ impl Palette {
                 match_bg: Color::srgb(0xFF_EC_9E),
                 match_text: Color::srgb(0x1A_1B_1C),
                 session_rule: black(0.14),
-                spark_bar: black(0.22),
-                spark_bar_active: Color::srgb(0x15_4B_AC),
                 text: Color::srgb(0x1A_1B_1C),
                 secondary: Color::srgb(0x4C_4E_51),
                 tertiary: Color::srgb(0x5B_5E_62),
@@ -733,7 +717,6 @@ mod tests {
             include_str!("ui/card.rs"),
             include_str!("ui/menu.rs"),
             include_str!("ui/preview.rs"),
-            include_str!("ui/river.rs"),
             include_str!("ui/settings.rs"),
             include_str!("ui/stack.rs"),
         ];

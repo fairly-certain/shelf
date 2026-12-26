@@ -69,8 +69,6 @@ pub(crate) const SCENES: &[Scene] = &[
     ("filtered", |s| *s = scene_filtered()),
     ("context-rich", |s| *s = scene_context_rich()),
     ("stack", |s| *s = scene_stack()),
-    ("river", |s| *s = scene_river()),
-    ("river-provenance", |s| *s = scene_river_provenance()),
     ("object-shadow", |s| *s = scene_object_shadow()),
     ("active-waiter", |s| *s = scene_active_waiter()),
     ("hidden-chars", |s| *s = scene_hidden_chars()),
@@ -315,58 +313,6 @@ fn scene_stack() -> ShelfState {
             page_title: None,
         });
     });
-    state
-}
-
-/// Horizontal River mode with clickable daily activity sparkline.
-#[must_use]
-fn scene_river() -> ShelfState {
-    let mut state = scene_default();
-    state.view_mode = ViewMode::River;
-    let today = u32::try_from(FIXTURE_NOW_MS / 86_400_000).unwrap_or(20_446);
-    state.day_histogram = (0..14u32)
-        .map(|offset| {
-            let day = today.saturating_sub(13 - offset);
-            let count = ((offset * 7 + 5) % 23 + 2) as u16;
-            (day, count)
-        })
-        .collect();
-    state
-}
-
-/// River mode stress-testing remote machine + agent + `repo@branch` truncation on 148 px cards.
-#[must_use]
-fn scene_river_provenance() -> ShelfState {
-    let mut state = scene_river();
-    let slots: Vec<ItemId> = state.list.slots().iter().take(3).map(|s| s.id).collect();
-    if let Some(&first) = slots.first() {
-        state.list.edit_card(first, |card| {
-            card.is_agent = true;
-            card.is_remote = true;
-            card.machine = Some("actuallymaybe-linux-workstation".to_owned());
-            card.context = Some(shelf_protocol::SourceContext {
-                git_repo: Some("fairly-certain-platform".to_owned()),
-                git_branch: Some("feat/post-wave-2-provenance".to_owned()),
-                document_path: None,
-                window_title: None,
-                page_title: None,
-            });
-            card.attestation_label = Some("reported by actuallymaybe-linux-workstation".to_owned());
-        });
-    }
-    if let Some(&second) = slots.get(1) {
-        state.list.edit_card(second, |card| {
-            card.is_remote = true;
-            card.machine = Some("MacBook Pro 16".to_owned());
-            card.context = Some(shelf_protocol::SourceContext {
-                git_repo: Some("shelf".to_owned()),
-                git_branch: Some("fix/post-w2-polish".to_owned()),
-                document_path: None,
-                window_title: None,
-                page_title: None,
-            });
-        });
-    }
     state
 }
 

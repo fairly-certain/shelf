@@ -3,7 +3,6 @@
 mod card;
 mod menu;
 mod preview;
-mod river;
 mod settings;
 mod stack;
 
@@ -14,7 +13,7 @@ use rune::{
     row, text, text_input,
 };
 
-use crate::filters::{ActorScope, FilterEvent, SourceBit, TimeScope, format_day_label};
+use crate::filters::{ActorScope, FilterEvent, SourceBit, TimeScope};
 use crate::menu::CardMenu;
 use crate::model::FilterTab;
 use crate::notice::Notice;
@@ -139,11 +138,6 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
         shelf
             .child(bar(s, &look))
             .child(preview::pane(s, card, &look).grow(1.0).pt(APART - RING))
-    } else if s.view_mode == ViewMode::River {
-        shelf
-            .child(bar(s, &look))
-            .child(scope_bar(s, &look))
-            .child(river::body(s, look))
     } else {
         shelf
             .child(bar(s, &look))
@@ -507,21 +501,6 @@ fn scope_bar(s: &ShelfState, look: &Look) -> El {
                     tx.focus("search-input", false);
                 },
             ),
-        );
-    }
-
-    // Active River day pill.
-    if let Some(day) = f.day.clone() {
-        let short = format_day_label(&day);
-        let text_label = format!("{short} ×");
-        let spoken = format!("Remove date filter {short}");
-        scopes = scopes.child(scope_divider(look)).child(
-            scope_button("scope-day", &text_label, true, look)
-                .label(spoken)
-                .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
-                    st.dispatch_filter(FilterEvent::ToggleDay(day.clone()), tx);
-                    tx.focus("search-input", false);
-                }),
         );
     }
 
