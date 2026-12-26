@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Shelf</string>
+    <string name="channel_sync_name">Shelf Live Sync</string>
+    <string name="channel_sync_desc">Connection status and silent clipboard sync updates</string>
+    <string name="channel_handoff_name">Clipboard Handoffs</string>
+    <string name="channel_handoff_desc">Confirm before replacing sensitive or recent clipboard items, and offer 1-tap Undo</string>
+    <string name="channel_screenshots_name">Screenshot Capture</string>
+    <string name="channel_screenshots_desc">Optional private prompt to send new screenshots to Shelf</string>
+
+    <string name="tile_send_to_shelf">Send to Shelf</string>
+    <string name="process_text_shelf">Shelf</string>
+    <string name="process_text_ask_agent">Ask Agent</string>
+
+    <string name="shortcut_shelf_short">Shelf</string>
+    <string name="shortcut_shelf_long">Send to Shelf</string>
+    <string name="shortcut_mac_short">Hand to Mac</string>
+    <string name="shortcut_mac_long">Hand off to MacBook</string>
+    <string name="shortcut_agent_short">Send to Agent</string>
+    <string name="shortcut_agent_long">Send to Shelf and ask agent</string>
+
+    <string name="camera_permission_title">Camera access needed</string>
+    <string name="qr_permission_body">Allow camera access to scan the Shelf setup QR code from your computer.</string>
+    <string name="snap_permission_body">Allow camera access to snap a photo and send it straight to Shelf.</string>
+    <string name="camera_permission_allow">Allow camera</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_retry">Try again</string>
+    <string name="action_shutter">Capture photo</string>
+    <string name="qr_title">Scan setup QR code</string>
+    <string name="qr_hint">Point at the QR code shown by Shelf on your computer.</string>
+    <string name="qr_invalid">Not a valid Shelf pairing QR code.</string>
+    <string name="snap_title">Snap &amp; Paste</string>
+    <string name="snap_capturing">Sending photo…</string>
+
+    <string name="toast_copied">Copied to clipboard</string>
+    <string name="toast_undo_ok">Restored previous clipboard</string>
+    <string name="toast_undo_stale">Clipboard already changed</string>
+    <string name="toast_sent">Sent to Shelf</string>
+    <string name="toast_queued">Queued for Shelf</string>
+    <string name="toast_photo_sent">Sent photo to Shelf</string>
+    <string name="toast_photo_queued">Queued photo for Shelf</string>
+    <string name="toast_sensitive_skipped">Sensitive clipboard skipped</string>
+    <string name="toast_already_on_shelf">Already on Shelf</string>
+    <string name="toast_clipboard_empty">Clipboard is empty</string>
+    <string name="toast_not_connected">Connect Shelf first</string>
+    <string name="toast_handed_off">Handed off to Mac</string>
+    <string name="toast_asked_agent">Sent to agent</string>
+    <string name="toast_share_too_large">Item exceeds 16 MiB limit</string>
+    <string name="toast_text_too_large">Text exceeds 1 MiB limit</string>
+    <string name="toast_clipboard_write_failed">Clip too large for Android clipboard (max 256 KB)</string>
+    <string name="toast_clip_fetch_failed">Could not load clip from Shelf</string>
+    <string name="toast_share_failed">Could not read shared item</string>
+    <string name="toast_nothing_to_send">Nothing supported to send</string>
+    <string name="toast_camera_error">Could not start camera</string>
+    <string name="toast_media_permission_needed">Allow photo access to watch screenshots</string>
+    <string name="toast_media_permission_partial">Limited photo access may miss new screenshots</string>
+    <string name="handoff_target_label">Handoff target device</string>
+</resources>
