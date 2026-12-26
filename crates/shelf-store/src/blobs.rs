@@ -1,6 +1,7 @@
 //! Content-addressed Zstd blob store (`blobs/<2>/<62>.zst`) and pre-sized WebP thumbnail cache
 //! (`thumbs/<2>/<62>.webp`).
 
+use std::borrow::Cow;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
@@ -78,6 +79,82 @@ impl StagedFile {
     #[must_use]
     pub fn stored_bytes(&self) -> &[u8] {
         &self.bytes
+    }
+}
+
+/// Borrowed or owned staged payload used by `ingest` so inline clips and incompressible media
+/// (PNG, JPEG, WebP, GIF, ZIP, HEIC) write directly from caller buffers with zero copy.
+#[derive(Debug)]
+pub(crate) struct StagedBorrow<'a> {
+    pub(crate) hash: ContentHash,
+    pub(crate) role: i64,
+    pub(crate) path: PathBuf,
+    pub(crate) bytes: Cow<'a, [u8]>,
+    pub(crate) inline: bool,
+}
+
+impl From<StagedFile> for StagedBorrow<'static> {
+    fn from(file: StagedFile) -> Self {
+        Self {
+            hash: file.hash,
+            role: file.role,
+            path: file.path,
+            bytes: Cow::Owned(file.bytes),
+            inline: file.inline,
+        }
+    }
+}
+
+/// Read-only view implemented by owned [`StagedFile`] and zero-copy [`StagedBorrow`].
+pub(crate) trait StagedView {
+    fn hash(&self) -> ContentHash;
+    fn role(&self) -> i64;
+    fn path(&self) -> &Path;
+    fn bytes(&self) -> &[u8];
+    fn inline(&self) -> bool;
+}
+
+impl StagedView for StagedFile {
+    fn hash(&self) -> ContentHash {
+        self.hash
+    }
+
+    fn role(&self) -> i64 {
+        self.role
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    fn inline(&self) -> bool {
+        self.inline
+    }
+}
+
+impl StagedView for StagedBorrow<'_> {
+    fn hash(&self) -> ContentHash {
+        self.hash
+    }
+
+    fn role(&self) -> i64 {
+        self.role
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+
+    fn inline(&self) -> bool {
+        self.inline
     }
 }
 
@@ -228,9 +305,34 @@ impl BlobStore {
         self.stage_blob_inner(raw, false)
     }
 
-    /// Like [`Self::stage_blob`], but skips building an unused filesystem path for inline blobs.
-    pub(crate) fn stage_blob_for_ingest(&self, raw: &[u8]) -> Result<StagedFile, StoreError> {
-        self.stage_blob_inner(raw, true)
+    /// Like [`Self::stage_blob`], but borrows inline and incompressible media payloads directly
+    /// without cloning them and skips building an unused filesystem path for inline blobs.
+    pub(crate) fn stage_blob_for_ingest<'a>(
+        &self,
+        raw: &'a [u8],
+    ) -> Result<StagedBorrow<'a>, StoreError> {
+        let hash = hash_bytes(raw);
+        let inline = raw.len() <= INLINE_BLOB_MAX_BYTES;
+        let bytes = if inline || is_incompressible_media(raw) {
+            Cow::Borrowed(raw)
+        } else {
+            Cow::Owned(
+                zstd::bulk::compress(raw, ZSTD_LEVEL)
+                    .map_err(|e| StoreError::Compression(e.to_string()))?,
+            )
+        };
+        let path = if inline {
+            PathBuf::new()
+        } else {
+            self.blob_path(hash)
+        };
+        Ok(StagedBorrow {
+            hash,
+            role: ROLE_BLOB,
+            path,
+            bytes,
+            inline,
+        })
     }
 
     fn stage_blob_inner(
@@ -405,9 +507,9 @@ impl BlobStore {
                 (resized, width, height)
             };
         let cap = if u64::from(resized.width()) * u64::from(resized.height()) > 64 * 64 {
-            256 * 1024
+            64 * 1024
         } else {
-            32 * 1024
+            8 * 1024
         };
         let mut buf = Cursor::new(Vec::with_capacity(cap));
         resized

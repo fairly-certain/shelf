@@ -24,7 +24,7 @@ use shelf_protocol::{
 
 use crate::StoreError;
 use crate::address::{self, site_of};
-use crate::blobs::{BlobStore, StagedFile};
+use crate::blobs::{BlobStore, StagedBorrow, StagedFile, StagedView};
 use crate::erase::is_erased;
 use crate::events;
 use crate::landing::{self, Landing};
@@ -405,7 +405,7 @@ impl ShelfStore {
     pub(crate) fn insert_capture(
         &mut self,
         item: &ClipItem,
-        files: &[StagedFile],
+        files: &[StagedBorrow<'_>],
         clock: &dyn Clock,
         meta: &CaptureMeta<'_>,
     ) -> Result<(ItemId, bool), StoreError> {
@@ -2124,11 +2124,11 @@ fn introduce_app(
     Ok(())
 }
 
-fn insert_item_in_tx(
+fn insert_item_in_tx<T: StagedView>(
     tx: &Transaction<'_>,
     device: &DeviceId,
     item: &ClipItem,
-    landing: &Landing<'_>,
+    landing: &Landing<'_, T>,
     mode: DedupeMode,
     clock: &dyn Clock,
 ) -> Result<(ItemId, bool), StoreError> {
@@ -2221,10 +2221,10 @@ enum Placed {
     Known,
 }
 
-fn insert_item_no_op_in_tx(
+fn insert_item_no_op_in_tx<T: StagedView>(
     tx: &Transaction<'_>,
     item: &ClipItem,
-    landing: &Landing<'_>,
+    landing: &Landing<'_, T>,
     mode: DedupeMode,
     now_ms: u64,
 ) -> Result<(ItemId, Placed), StoreError> {

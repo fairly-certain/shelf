@@ -16,7 +16,7 @@ use shelf_protocol::{
 };
 
 use crate::address::{SOURCE_URL_UTI, copied_from};
-use crate::blobs::StagedFile;
+use crate::blobs::StagedBorrow;
 use crate::{ShelfStore, StoreError};
 
 /// Borrowed pasteboard representation slice supplied by a platform capture or agent put.
@@ -145,7 +145,7 @@ pub fn ingest_clipboard_items_with_provenance(
     let mut image_prio: u8 = 0;
     let mut html_bytes: Option<&[u8]> = None;
     let mut representations: Vec<RepresentationMeta> = Vec::with_capacity(total_reps);
-    let mut files: Vec<StagedFile> = Vec::with_capacity(total_reps);
+    let mut files: Vec<StagedBorrow<'_>> = Vec::with_capacity(total_reps);
     let mut unreadable: Vec<String> = Vec::new();
     let mut hash_inputs: Vec<u8> = Vec::with_capacity(total_reps * 32 + 32);
 
@@ -250,7 +250,7 @@ pub fn ingest_clipboard_items_with_provenance(
         && let ItemDetails::Image(meta) = &mut cls.details
     {
         meta.thumb_hash = Some(thumb.hash);
-        files.push(thumb);
+        files.push(thumb.into());
         if meta.width == 0 {
             meta.width = orig_w;
         }
@@ -301,7 +301,7 @@ pub fn ingest_clipboard_items_with_provenance(
             .and_then(|png| store.blobs().stage_app_icon(png).ok())
             .map(|icon| {
                 let hash = icon.hash;
-                files.push(icon);
+                files.push(icon.into());
                 hash
             });
         SourceAppMeta {

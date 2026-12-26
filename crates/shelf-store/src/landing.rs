@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::StoreError;
-use crate::blobs::{BlobStore, StagedFile};
+use crate::blobs::{BlobStore, StagedFile, StagedView};
 use crate::durable::write_all_atomic;
 use crate::erase::is_referenced;
 use crate::schema::{ROLE_BLOB, ROLE_THUMB};
@@ -22,10 +22,10 @@ static LANDING_MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Files on their way to disk in one transaction. Dropped before [`commit`], it takes back what it
 /// wrote. Declare it after the transaction, so that this happens while the lock is still held.
-#[derive(Debug, Default)]
-pub(crate) struct Landing<'a> {
-    files: &'a [StagedFile],
-    wanted: Vec<&'a StagedFile>,
+#[derive(Debug)]
+pub(crate) struct Landing<'a, T: StagedView = StagedFile> {
+    files: &'a [T],
+    wanted: Vec<&'a T>,
     written: Vec<PathBuf>,
     /// Intent breadcrumb in `unfinished/` listing new on-disk `(role, hash)` entries until
     /// `COMMIT` finishes, so a `SIGKILL` after `rename` and before `COMMIT` never strands an
@@ -33,11 +33,22 @@ pub(crate) struct Landing<'a> {
     marker: Option<PathBuf>,
 }
 
-impl<'a> Landing<'a> {
+impl Default for Landing<'_, StagedFile> {
+    fn default() -> Self {
+        Self {
+            files: &[],
+            wanted: Vec::new(),
+            written: Vec::new(),
+            marker: None,
+        }
+    }
+}
+
+impl<'a, T: StagedView> Landing<'a, T> {
     /// Picks the files that are not already safely stored. Call it before the transaction adds rows
     /// that refer to them: only a file that a committed row relies on is known to have reached the
     /// drive. One that has been damaged since is replaced, so copying a thing again repairs it.
-    pub(crate) fn plan(conn: &Connection, files: &'a [StagedFile]) -> Result<Self, StoreError> {
+    pub(crate) fn plan(conn: &Connection, files: &'a [T]) -> Result<Self, StoreError> {
         if files.is_empty() {
             return Ok(Self {
                 files,
@@ -46,27 +57,27 @@ impl<'a> Landing<'a> {
                 marker: None,
             });
         }
-        let mut wanted: Vec<&StagedFile> = Vec::new();
+        let mut wanted: Vec<&T> = Vec::new();
         for file in files {
-            let settled = if file.inline {
-                is_referenced(conn, file.hash, file.role)?
+            let settled = if file.inline() {
+                is_referenced(conn, file.hash(), file.role())?
                     && conn
                         .prepare_cached("SELECT bytes FROM inline_blobs WHERE hash = ?1")?
-                        .query_row(params![file.hash.0], |r| {
+                        .query_row(params![file.hash().0], |r| {
                             Ok(r.get_ref(0)?
                                 .as_bytes()
-                                .is_ok_and(|stored| stored == file.bytes.as_slice()))
+                                .is_ok_and(|stored| stored == file.bytes()))
                         })
                         .optional()?
                         .unwrap_or(false)
             } else {
-                is_referenced(conn, file.hash, file.role)?
-                    && std::fs::read(&file.path).is_ok_and(|stored| stored == file.bytes)
+                is_referenced(conn, file.hash(), file.role())?
+                    && std::fs::read(file.path()).is_ok_and(|stored| stored == file.bytes())
             };
             if !settled
                 && wanted
                     .iter()
-                    .all(|other| other.hash != file.hash || other.role != file.role)
+                    .all(|other| other.hash() != file.hash() || other.role() != file.role())
             {
                 wanted.push(file);
             }
@@ -83,7 +94,7 @@ impl<'a> Landing<'a> {
     pub(crate) fn brings(&self, hash: ContentHash, role: i64) -> bool {
         self.files
             .iter()
-            .any(|file| file.hash == hash && file.role == role)
+            .any(|file| file.hash() == hash && file.role() == role)
     }
 
     /// Writes the planned files that a clip or an app now refers to. Inline blobs land directly in
@@ -95,24 +106,24 @@ impl<'a> Landing<'a> {
         let mut thumb_files: Vec<(&Path, &[u8])> = Vec::new();
         let mut marker_entries: Vec<(i64, ContentHash)> = Vec::new();
         for file in &self.wanted {
-            if !is_referenced(conn, file.hash, file.role)? {
+            if !is_referenced(conn, file.hash(), file.role())? {
                 continue;
             }
-            if file.inline {
+            if file.inline() {
                 conn.prepare_cached(
                     "INSERT OR REPLACE INTO inline_blobs (hash, bytes) VALUES (?1, ?2)",
                 )?
-                .execute(params![file.hash.0, file.bytes])?;
-            } else if file.role == ROLE_BLOB {
-                if !file.path.exists() {
-                    marker_entries.push((ROLE_BLOB, file.hash));
+                .execute(params![file.hash().0, file.bytes()])?;
+            } else if file.role() == ROLE_BLOB {
+                if !file.path().exists() {
+                    marker_entries.push((ROLE_BLOB, file.hash()));
                 }
-                blob_files.push((&file.path, &file.bytes));
+                blob_files.push((file.path(), file.bytes()));
             } else {
-                if !file.path.exists() {
-                    marker_entries.push((ROLE_THUMB, file.hash));
+                if !file.path().exists() {
+                    marker_entries.push((ROLE_THUMB, file.hash()));
                 }
-                thumb_files.push((&file.path, &file.bytes));
+                thumb_files.push((file.path(), file.bytes()));
             }
         }
         if !marker_entries.is_empty() {
@@ -149,7 +160,7 @@ impl<'a> Landing<'a> {
     }
 }
 
-impl Drop for Landing<'_> {
+impl<T: StagedView> Drop for Landing<'_, T> {
     fn drop(&mut self) {
         for path in &self.written {
             drop(std::fs::remove_file(path));
@@ -225,7 +236,10 @@ fn write_thumbs_atomic(files: &[(&Path, &[u8])], temp_dir: &Path) -> io::Result<
 }
 
 /// Commits the rows and keeps the files. If the commit fails, the files go before the lock does.
-pub(crate) fn commit(tx: Transaction<'_>, mut landing: Landing<'_>) -> Result<(), StoreError> {
+pub(crate) fn commit<T: StagedView>(
+    tx: Transaction<'_>,
+    mut landing: Landing<'_, T>,
+) -> Result<(), StoreError> {
     tx.execute_batch("COMMIT")?;
     landing.written.clear();
     Ok(())
