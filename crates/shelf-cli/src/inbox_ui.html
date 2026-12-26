@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#141414" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f7f7f5" media="(prefers-color-scheme: light)">
+  <title>Shelf</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="app">
+    <header class="topbar">
+      <div class="brand">
+        <span class="title">Shelf</span>
+        <span id="device-meta" class="meta" hidden></span>
+      </div>
+      <div class="topbar-actions">
+        <button id="refresh-btn" class="btn ghost" type="button" hidden>Refresh</button>
+        <button id="disconnect-btn" class="btn ghost" type="button" hidden>Disconnect</button>
+      </div>
+    </header>
+
+    <section id="auth-view" class="panel" aria-label="Connect device">
+      <h1>Connect this phone</h1>
+      <p class="hint">Paste a device token from <code>shelf inbox token create --name "Phone"</code>.</p>
+      <form id="auth-form" class="stack">
+        <label class="sr-only" for="token-input">Device token</label>
+        <input
+          id="token-input"
+          class="input mono"
+          type="password"
+          autocomplete="off"
+          autocapitalize="off"
+          spellcheck="false"
+          placeholder="shf_..."
+          required
+        >
+        <button id="connect-btn" class="btn primary" type="submit">Connect</button>
+      </form>
+      <p id="auth-error" class="status error" role="alert" hidden></p>
+    </section>
+
+    <div id="main-view" class="stack" hidden>
+      <section id="now-section" class="panel" aria-label="Latest clip">
+        <div class="row-between">
+          <h2>Now</h2>
+          <span id="now-meta" class="meta"></span>
+        </div>
+        <div id="now-body" class="now-body">Loading…</div>
+        <img id="now-thumb" class="thumb" alt="Latest image clip" hidden>
+        <div class="actions">
+          <button id="now-copy-btn" class="btn primary" type="button" disabled>Copy</button>
+          <a id="now-open-link" class="btn secondary" target="_blank" rel="noopener noreferrer" hidden>Open link</a>
+          <button id="now-download-btn" class="btn secondary" type="button" hidden>Download</button>
+        </div>
+      </section>
+
+      <section id="send-section" class="panel" aria-label="Send clip">
+        <h2>Send to Shelf</h2>
+        <div class="stack">
+          <label class="sr-only" for="send-text">Clip text</label>
+          <textarea
+            id="send-text"
+            class="textarea"
+            rows="3"
+            placeholder="Type or paste a clip…"
+          ></textarea>
+          <div class="actions wrap">
+            <button id="paste-send-btn" class="btn primary" type="button">Paste &amp; Send</button>
+            <button id="send-btn" class="btn secondary" type="button">Send text</button>
+            <label class="btn secondary file-btn" for="photo-input">Photo</label>
+            <input id="photo-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+          </div>
+          <p id="send-status" class="status" role="status" aria-live="polite" hidden></p>
+        </div>
+      </section>
+
+      <section id="history-section" class="panel" aria-label="Search history">
+        <div class="stack">
+          <label class="sr-only" for="search-input">Search clips</label>
+          <input
+            id="search-input"
+            class="input"
+            type="search"
+            autocomplete="off"
+            placeholder="Search clips…"
+          >
+          <div id="kind-bar" class="kinds" role="tablist" aria-label="Filter by kind">
+            <button class="kind active" type="button" data-kind="">All</button>
+            <button class="kind" type="button" data-kind="text">Text</button>
+            <button class="kind" type="button" data-kind="code">Code</button>
+            <button class="kind" type="button" data-kind="link">Links</button>
+            <button class="kind" type="button" data-kind="image">Images</button>
+          </div>
+        </div>
+        <p id="list-status" class="meta" hidden></p>
+        <ul id="clip-list" class="clip-list"></ul>
+        <button id="load-more-btn" class="btn secondary full" type="button" hidden>Load more</button>
+      </section>
+    </div>
+  </main>
+  <script src="/app.js" defer></script>
+</body>
+</html>

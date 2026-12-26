@@ -7,6 +7,7 @@ pub mod commands;
 pub mod content;
 pub mod events_cmd;
 pub mod files;
+pub mod inbox;
 pub mod ipc;
 pub mod mcp;
 pub mod meaning;

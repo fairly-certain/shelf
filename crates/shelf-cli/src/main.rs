@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 use shelf_cli::args::{Args, Command, Globals, Invocation, Surface, parse_cli};
 use shelf_cli::commands::{Reply, put_bytes, run, try_socket_query};
 use shelf_cli::files::write_out;
+use shelf_cli::inbox::{run_inbox_command, run_standalone_inbox_command};
 use shelf_cli::ipc::{ShelfNotifyEvent, notify_listener};
 use shelf_cli::mcp::{DEFAULT_AGENT, serve_stdio};
 use shelf_cli::ops::{CmdError, ShelfOps, tidy};
@@ -159,10 +160,16 @@ fn execute(
     {
         return print_json(&run_standalone_sync_command(&data_dir, &device_id, raw)?);
     }
+    if command.name == "inbox" && raw.first().map(String::as_str) == Some("serve") {
+        return print_json(&run_standalone_inbox_command(&data_dir, &device_id, raw)?);
+    }
 
     let mut store = ShelfStore::open(&StoreConfig::new(data_dir.clone()), device_id.clone())?;
     if command.name == "sync" {
         return print_json(&run_sync_command(&store, &data_dir, &device_id, raw)?);
+    }
+    if command.name == "inbox" {
+        return print_json(&run_inbox_command(&mut store, raw)?);
     }
     if command.name == "agents" {
         return run_agents(&store, raw);

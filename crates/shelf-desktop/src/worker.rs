@@ -1122,6 +1122,7 @@ impl Worker {
             }
             ShelfNotifyEvent::ItemStored { .. } => {
                 self.drain_and_broadcast_events();
+                self.sync_soon();
             }
             ShelfNotifyEvent::SyncUpdated => {
                 self.refresh_vector_index_if_changed();

@@ -887,6 +887,13 @@ pub const COMMANDS: &[Command] = &[
         params: &[],
     },
     Command {
+        name: "inbox",
+        words: Words::Raw("serve | token create|list|revoke"),
+        about: "HTTPS-ready phone inbox server and per-device tokens (F7 Stage 1)",
+        tool: None,
+        params: &[],
+    },
+    Command {
         name: "mcp",
         words: Words::One("serve"),
         about: "`shelf mcp serve` runs the MCP server on stdin and stdout",
