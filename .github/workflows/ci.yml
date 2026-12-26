@@ -69,3 +69,99 @@ jobs:
 
       - name: Run make check
         run: make check
+
+  check-android:
+    name: check (android)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run Android static security guards
+        run: python3 scripts/check-android-guards.py --self-test && python3 scripts/check-android-guards.py
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Android SDK platform 37 and build-tools 37.0.0
+        run: |
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
+            echo "Android SDK root not found (ANDROID_HOME=${ANDROID_HOME:-}, ANDROID_SDK_ROOT=${ANDROID_SDK_ROOT:-})" >&2
+            exit 1
+          fi
+          export ANDROID_HOME="$SDK_ROOT"
+          export ANDROID_SDK_ROOT="$SDK_ROOT"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+
+          resolve_sdkmanager() {
+            if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+              printf '%s\n' "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+              return 0
+            fi
+            for cand in "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager; do
+              if [ -x "$cand" ]; then
+                printf '%s\n' "$cand"
+                return 0
+              fi
+            done
+            return 1
+          }
+
+          run_sdkmanager_yes() {
+            local quiet=0
+            if [ "${1:-}" = "--quiet" ]; then
+              quiet=1
+              shift
+            fi
+            set +eo pipefail
+            if [ "$quiet" -eq 1 ]; then
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "$@" >/dev/null
+            else
+              yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" "$@"
+            fi
+            local rc=${PIPESTATUS[1]}
+            set -eo pipefail
+            if [ "$rc" -ne 0 ]; then
+              echo "sdkmanager failed (exit $rc): $*" >&2
+              exit "$rc"
+            fi
+          }
+
+          SDKMANAGER="$(resolve_sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "sdkmanager not found or not executable under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+
+          run_sdkmanager_yes "cmdline-tools;latest"
+
+          SDKMANAGER="$(resolve_sdkmanager || true)"
+          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+            echo "sdkmanager not found after installing cmdline-tools;latest under $SDK_ROOT/cmdline-tools" >&2
+            exit 1
+          fi
+
+          run_sdkmanager_yes --quiet --licenses
+
+          PACKAGES=()
+          [ -d "$SDK_ROOT/platforms/android-37.0" ] || PACKAGES+=("platforms;android-37.0")
+          [ -d "$SDK_ROOT/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
+          if [ "${#PACKAGES[@]}" -gt 0 ]; then
+            run_sdkmanager_yes "${PACKAGES[@]}"
+          fi
+
+      - name: Run Android JVM unit tests and lint
+        working-directory: mobile/android
+        run: ./gradlew :app:testPlayDebugUnitTest :app:testPersonalDebugUnitTest :app:lintPlayDebug :app:lintPersonalDebug --console=plain

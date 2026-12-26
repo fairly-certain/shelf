@@ -61,6 +61,12 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = false
+        unitTests.all {
+            it.systemProperty(
+                "shelf.contractsDir",
+                rootProject.file("../../contracts/inbox-v2").absolutePath,
+            )
+        }
     }
 }
 
@@ -99,4 +105,9 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
     testImplementation(libs.kotlinx.coroutines.test)
+}
+
+tasks.withType<Test>().configureEach {
+    inputs.dir(rootProject.file("../../contracts/inbox-v2"))
+        .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
 }
