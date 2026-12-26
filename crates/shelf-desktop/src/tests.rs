@@ -4781,3 +4781,569 @@ fn a_remote_copy_arriving_after_reopen_keeps_the_panel_open() {
         "stale remote copy from an earlier open must not close the reopened panel"
     );
 }
+
+#[test]
+fn phone_pairing_flow_selects_ready_peer_builds_qr_and_wipes_secret_on_close_and_hide() {
+    use shelf_sync::InboxTokenSummary;
+
+    use crate::worker::{PhoneHostTarget, PhoneHostView};
+
+    let mut rig = Elsewhere::new().open_shelf();
+
+    // Opening Settings triggers RefreshPhonePairing and sets phone_loading.
+    rig.rt.update(|s, tx| s.toggle_settings(tx));
+    assert!(rig.rt.state.settings_open);
+    rig.settle();
+    assert!(
+        rig.rt
+            .state
+            .phone_hosts
+            .iter()
+            .any(|h| h.target == PhoneHostTarget::Local),
+        "opening Settings must probe local phone host"
+    );
+
+    // Local is not ready; a ready remote peer arrives and is auto-selected.
+    let refresh_gen = rig.rt.state.phone_refresh_gen;
+    let peer_target = PhoneHostTarget::Peer {
+        endpoint_id: "peer-1".to_owned(),
+        name: "home-linux".to_owned(),
+    };
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::PhoneHostsReset {
+                refresh_gen,
+                targets: vec![PhoneHostTarget::Local, peer_target.clone()],
+            },
+            tx,
+        );
+        s.on_event(
+            WorkerEvent::PhoneHostUpdated {
+                refresh_gen,
+                view: PhoneHostView {
+                    target: PhoneHostTarget::Local,
+                    host_name: "This computer".to_owned(),
+                    inbox_running: false,
+                    public_url: None,
+                    tokens: Vec::new(),
+                    error: None,
+                },
+            },
+            tx,
+        );
+        s.on_event(
+            WorkerEvent::PhoneHostUpdated {
+                refresh_gen,
+                view: PhoneHostView {
+                    target: peer_target.clone(),
+                    host_name: "home-linux".to_owned(),
+                    inbox_running: true,
+                    public_url: Some("https://shelf-host.example.ts.net:8445".to_owned()),
+                    tokens: Vec::new(),
+                    error: None,
+                },
+            },
+            tx,
+        );
+    });
+    assert_eq!(
+        rig.rt.state.phone_selected_target.as_ref(),
+        Some(&peer_target)
+    );
+    assert!(!rig.rt.state.phone_loading);
+
+    // PhoneTokenCreated produces a valid QR bitmap and appends the token summary.
+    let token = InboxTokenSummary {
+        id: "tok_123456".to_owned(),
+        name: "Phone".to_owned(),
+        scope: "read-write".to_owned(),
+        created_at_ms: 1_766_586_000_000,
+        revoked_at_ms: None,
+        max_age_secs: Some(86_400),
+    };
+    let setup_url = "https://shelf-host.example.ts.net:8445/#token=shf_test_pairing_secret";
+    let action_gen = rig.rt.state.phone_action_gen;
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target: peer_target.clone(),
+                host_name: "home-linux".to_owned(),
+                token: token.clone(),
+                setup_url: setup_url.to_owned(),
+            },
+            tx,
+        );
+    });
+    let pairing = rig.rt.state.phone_pairing.as_ref().expect("active pairing");
+    assert!(pairing.qr_side > 0);
+    assert_eq!(
+        rig.rt.state.selected_phone_host().unwrap().tokens,
+        vec![token.clone()]
+    );
+
+    // Settings UI builds cleanly in both Strip and Stack with an active QR image element.
+    for mode in [crate::state::ViewMode::Strip, crate::state::ViewMode::Stack] {
+        rig.rt.state.view_mode = mode;
+        rig.rt.state.settings_open = true;
+        rig.rt.frame(1.0 / 60.0);
+        assert!(
+            rig.rt.find("phone-pairing-qr").is_some(),
+            "QR element missing in {mode:?}"
+        );
+        assert!(
+            rig.rt
+                .find_by_role("img", "QR code for phone pairing link")
+                .is_ok(),
+            "QR img role missing in {mode:?}"
+        );
+    }
+
+    // Closing Settings wipes phone_pairing immediately.
+    rig.rt.update(|s, tx| s.toggle_settings(tx));
+    assert!(!rig.rt.state.settings_open);
+    assert!(rig.rt.state.phone_pairing.is_none());
+
+    // Reopen Settings, receive another pairing, and verify hiding the Shelf window wipes it too.
+    rig.rt.update(|s, tx| {
+        s.toggle_settings(tx);
+        let action_gen = s.phone_action_gen;
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target: peer_target.clone(),
+                host_name: "home-linux".to_owned(),
+                token,
+                setup_url: setup_url.to_owned(),
+            },
+            tx,
+        );
+    });
+    assert!(rig.rt.state.phone_pairing.is_some());
+    rig.rt.update(|s, tx| s.hide_shelf(tx));
+    assert!(!rig.rt.state.is_open());
+    assert!(rig.rt.state.phone_pairing.is_none());
+}
+
+#[test]
+fn copy_phone_pairing_url_writes_concealed_and_handles_failure() {
+    use shelf_platform::PlatformError;
+    use shelf_sync::InboxTokenSummary;
+
+    use crate::worker::PhoneHostTarget;
+
+    struct FailingClipboard;
+    impl ClipboardBackend for FailingClipboard {
+        fn change_count(&self) -> Result<i64, PlatformError> {
+            Ok(0)
+        }
+        fn read_snapshot(&self) -> Result<shelf_platform::ClipboardSnapshot, PlatformError> {
+            Err(PlatformError::Unavailable("locked".to_owned()))
+        }
+        fn write_representations(
+            &self,
+            _reps: &[ClipboardRepresentation],
+            _mark_internal: bool,
+        ) -> Result<i64, PlatformError> {
+            Err(PlatformError::Unavailable("clipboard locked".to_owned()))
+        }
+    }
+
+    let mut rig = Elsewhere::new().open_shelf();
+    rig.rt.update(|s, tx| s.toggle_settings(tx));
+    rig.settle();
+
+    let setup_url = "https://shelf-host.example.ts.net:8445/#token=shf_copy_test_secret";
+    rig.rt.update(|s, tx| {
+        s.phone_selected_target = Some(PhoneHostTarget::Local);
+        let action_gen = s.phone_action_gen;
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target: PhoneHostTarget::Local,
+                host_name: "This computer".to_owned(),
+                token: InboxTokenSummary {
+                    id: "tok_copy".to_owned(),
+                    name: "Phone".to_owned(),
+                    scope: "read-write".to_owned(),
+                    created_at_ms: 1_766_586_000_000,
+                    revoked_at_ms: None,
+                    max_age_secs: Some(86_400),
+                },
+                setup_url: setup_url.to_owned(),
+            },
+            tx,
+        );
+        s.copy_phone_pairing_url(tx);
+    });
+    assert!(rig.rt.state.phone_pairing.as_ref().unwrap().copied);
+    assert!(rig.rt.state.phone_error.is_none());
+    let snap = rig.desk.read_snapshot().unwrap();
+    assert!(snap.is_concealed);
+    assert!(snap.is_internal);
+
+    // Failed clipboard write must leave `copied == false` and surface `phone_error`.
+    rig.rt.update(|s, tx| {
+        s.phone_pairing.as_mut().unwrap().copied = false;
+        s.desktop = Desktop::fake(&rig.desk).with_clipboard(Box::new(FailingClipboard));
+        s.copy_phone_pairing_url(tx);
+    });
+    assert!(!rig.rt.state.phone_pairing.as_ref().unwrap().copied);
+    assert!(
+        rig.rt
+            .state
+            .phone_error
+            .as_deref()
+            .is_some_and(|e| e.contains("clipboard locked")),
+        "expected clipboard error, got {:?}",
+        rig.rt.state.phone_error
+    );
+}
+
+#[test]
+fn stale_phone_refresh_and_action_events_are_ignored() {
+    use shelf_sync::InboxTokenSummary;
+
+    use crate::worker::{PhoneHostTarget, PhoneHostView};
+
+    let tok = |id: &str, name: &str| InboxTokenSummary {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        scope: "read-write".to_owned(),
+        created_at_ms: 1_766_586_000_000,
+        revoked_at_ms: None,
+        max_age_secs: Some(86_400),
+    };
+
+    let mut rig = Elsewhere::new().open_shelf();
+    rig.rt.update(|s, tx| s.toggle_settings(tx));
+    rig.settle();
+
+    let peer_a = PhoneHostTarget::Peer {
+        endpoint_id: "peer-a".to_owned(),
+        name: "work-mac".to_owned(),
+    };
+    let peer_b = PhoneHostTarget::Peer {
+        endpoint_id: "peer-b".to_owned(),
+        name: "home-linux".to_owned(),
+    };
+    let removed_peer = PhoneHostTarget::Peer {
+        endpoint_id: "peer-gone".to_owned(),
+        name: "old-box".to_owned(),
+    };
+
+    let old_refresh = rig.rt.state.phone_refresh_gen;
+    rig.rt.update(|s, tx| {
+        s.refresh_phone_pairing(tx);
+    });
+    let new_refresh = rig.rt.state.phone_refresh_gen;
+    assert!(new_refresh > old_refresh);
+
+    // Populate newer refresh state first.
+    let current_token = tok("tok_new", "Phone");
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::PhoneHostsReset {
+                refresh_gen: new_refresh,
+                targets: vec![PhoneHostTarget::Local, peer_a.clone(), peer_b.clone()],
+            },
+            tx,
+        );
+        s.on_event(
+            WorkerEvent::PhoneHostUpdated {
+                refresh_gen: new_refresh,
+                view: PhoneHostView {
+                    target: peer_a.clone(),
+                    host_name: "work-mac".to_owned(),
+                    inbox_running: true,
+                    public_url: Some("https://work-mac.example.ts.net".to_owned()),
+                    tokens: vec![current_token.clone()],
+                    error: None,
+                },
+            },
+            tx,
+        );
+        s.on_event(
+            WorkerEvent::PhoneHostUpdated {
+                refresh_gen: new_refresh,
+                view: PhoneHostView {
+                    target: peer_b.clone(),
+                    host_name: "home-linux".to_owned(),
+                    inbox_running: true,
+                    public_url: Some("https://home-linux.example.ts.net".to_owned()),
+                    tokens: Vec::new(),
+                    error: None,
+                },
+            },
+            tx,
+        );
+    });
+
+    // Stale PhoneHostUpdated (old refresh_gen) and unexpected removed peer must be ignored.
+    rig.rt.update(|s, tx| {
+        assert!(!s.on_event(
+            WorkerEvent::PhoneHostUpdated {
+                refresh_gen: old_refresh,
+                view: PhoneHostView {
+                    target: peer_a.clone(),
+                    host_name: "work-mac-stale".to_owned(),
+                    inbox_running: false,
+                    public_url: None,
+                    tokens: Vec::new(),
+                    error: Some("stale error".to_owned()),
+                },
+            },
+            tx,
+        ));
+        assert!(!s.on_event(
+            WorkerEvent::PhoneHostUpdated {
+                refresh_gen: new_refresh,
+                view: PhoneHostView {
+                    target: removed_peer.clone(),
+                    host_name: "old-box".to_owned(),
+                    inbox_running: true,
+                    public_url: Some("https://old-box.example.ts.net".to_owned()),
+                    tokens: Vec::new(),
+                    error: None,
+                },
+            },
+            tx,
+        ));
+    });
+    let host_a = rig
+        .rt
+        .state
+        .phone_hosts
+        .iter()
+        .find(|h| h.target == peer_a)
+        .unwrap();
+    assert_eq!(host_a.host_name, "work-mac");
+    assert_eq!(host_a.tokens, vec![current_token.clone()]);
+    assert!(
+        !rig.rt
+            .state
+            .phone_hosts
+            .iter()
+            .any(|h| h.target == removed_peer)
+    );
+
+    // Start a mint on peer_a, then close+reopen Settings and start a newer action on peer_b.
+    rig.rt.update(|s, tx| {
+        s.select_phone_host(peer_a.clone(), tx);
+        s.pair_phone(tx);
+    });
+    let stale_action_gen = rig.rt.state.phone_action_gen;
+    assert!(rig.rt.state.phone_busy);
+
+    rig.rt.update(|s, tx| {
+        s.toggle_settings(tx);
+        s.toggle_settings(tx);
+        s.select_phone_host(peer_b.clone(), tx);
+        s.pair_phone(tx);
+    });
+    let active_action_gen = rig.rt.state.phone_action_gen;
+    assert!(active_action_gen > stale_action_gen);
+    assert!(rig.rt.state.phone_busy);
+
+    // Late PhoneTokenCreated from the closed session appends to peer_a's token list so the
+    // committed server token stays visible, but must NOT install a QR card or clear phone_busy.
+    let stale_tok = tok("tok_stale", "Phone 2");
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen: stale_action_gen,
+                target: peer_a.clone(),
+                host_name: "work-mac".to_owned(),
+                token: stale_tok.clone(),
+                setup_url: "https://work-mac.example.ts.net/#token=shf_stale".to_owned(),
+            },
+            tx,
+        );
+        assert!(!s.on_event(
+            WorkerEvent::PhoneActionError {
+                action_gen: stale_action_gen,
+                message: "stale failure".to_owned(),
+            },
+            tx,
+        ));
+    });
+    assert!(rig.rt.state.phone_pairing.is_none());
+    assert!(rig.rt.state.phone_busy);
+    assert!(rig.rt.state.phone_error.is_none());
+    let host_a = rig
+        .rt
+        .state
+        .phone_hosts
+        .iter()
+        .find(|h| h.target == peer_a)
+        .unwrap();
+    assert!(host_a.tokens.iter().any(|t| t.id == stale_tok.id));
+
+    // Late revoke from stale session removes the token from the list, keeping newer phone_busy.
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::PhoneTokenRevoked {
+                action_gen: stale_action_gen,
+                target: peer_a.clone(),
+                token_id: stale_tok.id.clone(),
+            },
+            tx,
+        );
+    });
+    assert!(rig.rt.state.phone_busy);
+    let host_a = rig
+        .rt
+        .state
+        .phone_hosts
+        .iter()
+        .find(|h| h.target == peer_a)
+        .unwrap();
+    assert!(!host_a.tokens.iter().any(|t| t.id == stale_tok.id));
+
+    // Current action error clears phone_busy and shows the error.
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::PhoneActionError {
+                action_gen: active_action_gen,
+                message: "peer offline".to_owned(),
+            },
+            tx,
+        );
+    });
+    assert!(!rig.rt.state.phone_busy);
+    assert_eq!(rig.rt.state.phone_error.as_deref(), Some("peer offline"));
+}
+
+#[test]
+fn settings_phone_pairing_with_three_long_hosts_has_no_overflow_at_stack_width() {
+    use shelf_sync::InboxTokenSummary;
+
+    use crate::theme::{STACK_HEIGHT, STACK_WIDTH};
+    use crate::worker::{PhoneHostTarget, PhoneHostView};
+
+    let other = Elsewhere::new();
+    let desk = FakePlatform::new();
+    let (worker, fake, clock) = (other.worker(), desk.clone(), other.clock.clone());
+    let rt = crate::turns::report_slow_ones(crate::app(crate::spec()))
+        .init(move || {
+            let mut state = ShelfState::headless_base();
+            state.panel = Panel::Closed;
+            state.desktop = Desktop::fake(&fake);
+            state.clock = clock;
+            state.start_capture(Box::new(fake), &worker);
+            state.worker = Some(worker);
+            state.start_search();
+            state
+        })
+        .headless_runtime((STACK_WIDTH, STACK_HEIGHT), Env::default());
+    let mut rig = Rig { rt, desk, other };
+    rig.settle();
+    rig.toggle();
+    rig.settle();
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.command(',');
+    rig.settle();
+
+    let h1 = PhoneHostTarget::Local;
+    let h2 = PhoneHostTarget::Peer {
+        endpoint_id: "peer-very-long-1".to_owned(),
+        name: "micheals-primary-development-workstation-linux".to_owned(),
+    };
+    let h3 = PhoneHostTarget::Peer {
+        endpoint_id: "peer-very-long-2".to_owned(),
+        name: "studio-secondary-clipboard-relay-macbook-pro".to_owned(),
+    };
+    let tok = InboxTokenSummary {
+        id: "tok_stack_1".to_owned(),
+        name: "Phone on a very long device description label".to_owned(),
+        scope: "read-write".to_owned(),
+        created_at_ms: 1_766_586_000_000,
+        revoked_at_ms: None,
+        max_age_secs: Some(604_800),
+    };
+    rig.rt.update(|s, tx| {
+        let refresh_gen = s.phone_refresh_gen;
+        let action_gen = s.phone_action_gen;
+        s.on_event(
+            WorkerEvent::PhoneHostsReset {
+                refresh_gen,
+                targets: vec![h1.clone(), h2.clone(), h3.clone()],
+            },
+            tx,
+        );
+        for (target, name) in [
+            (h1.clone(), "this-very-long-local-computer-hostname-mac"),
+            (h2.clone(), "micheals-primary-development-workstation-linux"),
+            (h3.clone(), "studio-secondary-clipboard-relay-macbook-pro"),
+        ] {
+            s.on_event(
+                WorkerEvent::PhoneHostUpdated {
+                    refresh_gen,
+                    view: PhoneHostView {
+                        target,
+                        host_name: name.to_owned(),
+                        inbox_running: true,
+                        public_url: Some("https://shelf-host.example.ts.net:8445".to_owned()),
+                        tokens: Vec::new(),
+                        error: None,
+                    },
+                },
+                tx,
+            );
+        }
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target: h1.clone(),
+                host_name: "this-very-long-local-computer-hostname-mac".to_owned(),
+                token: tok,
+                setup_url: "https://shelf-host.example.ts.net:8445/#token=shf_stack_test_secret"
+                    .to_owned(),
+            },
+            tx,
+        );
+    });
+    rig.turns(3);
+
+    assert!(rig.rt.find("phone-host-switcher").is_some());
+    assert!(rig.rt.find("phone-pairing-card").is_some());
+    assert!(rig.rt.find("phone-pairing-qr").is_some());
+    let overflow = rig.rt.overflow_warnings();
+    assert!(
+        overflow.is_empty(),
+        "400px stack phone settings overflowed: {overflow:?}"
+    );
+    let issues = rig.rt.a11y_audit();
+    assert!(issues.is_empty(), "stack phone settings a11y: {issues:?}");
+
+    for label in [
+        "Pair a phone",
+        "Use this-very-long-local-computer-hostname-mac for phone pairing",
+        "Use micheals-primary-development-workstation-linux for phone pairing",
+        "Use studio-secondary-clipboard-relay-macbook-pro for phone pairing",
+        "Copy link",
+        "Revoke Phone on a very long device description label",
+    ] {
+        let node = rig
+            .rt
+            .find_by_role("button", label)
+            .unwrap_or_else(|e| panic!("missing button {label:?}: {e:?}"));
+        assert!(
+            node.rect[0] >= 0.0 && node.rect[0] + node.rect[2] <= STACK_WIDTH + 0.5,
+            "{label} overflows {STACK_WIDTH}px stack width: {:?}",
+            node.rect
+        );
+    }
+    let done = rig
+        .rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("phone-pairing-done"))
+        .expect("missing phone-pairing-done button");
+    assert!(
+        done.rect[0] >= 0.0 && done.rect[0] + done.rect[2] <= STACK_WIDTH + 0.5,
+        "phone-pairing-done overflows {STACK_WIDTH}px stack width: {:?}",
+        done.rect
+    );
+}

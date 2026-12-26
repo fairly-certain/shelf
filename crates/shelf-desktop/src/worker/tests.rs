@@ -10,6 +10,7 @@ use shelf_cli::ipc::{
 };
 use shelf_cli::ops::{ItemSummary, ListResult, PutResult};
 use shelf_core::{AgentPolicy, Clock, FakeClock, ParsedQuery, PrivacyPolicy};
+use shelf_platform::{ClipboardBackend, FakePlatform};
 use shelf_protocol::{ClipItem, DeviceId};
 use shelf_store::{
     DEFAULT_VECTOR_DIM, HistoryRetention, IngestOptions, IngestOutcome, IngestSourceApp,
@@ -1375,4 +1376,127 @@ fn socket_get_uses_project_item_for_policy_for_deleted_and_private_clips() {
         ),
         "expected exact read_denied message, got {closed:?}"
     );
+}
+
+#[test]
+fn next_default_phone_name_skips_active_case_insensitive_matches_and_ignores_revoked() {
+    use shelf_sync::InboxTokenSummary;
+
+    use super::next_default_phone_name;
+
+    let tok = |id: &str, name: &str, revoked_at_ms: Option<i64>| InboxTokenSummary {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        scope: "read-write".to_owned(),
+        created_at_ms: 1_700_000_000_000,
+        revoked_at_ms,
+        max_age_secs: Some(86_400),
+    };
+
+    assert_eq!(next_default_phone_name(&[]), "Phone");
+    assert_eq!(
+        next_default_phone_name(&[tok("tok_1", "phone", None)]),
+        "Phone 2"
+    );
+    assert_eq!(
+        next_default_phone_name(&[
+            tok("tok_1", "PHONE", None),
+            tok("tok_2", "phone 2", None),
+            tok("tok_3", "Phone 3", Some(1_700_000_010_000)),
+        ]),
+        "Phone 3"
+    );
+    assert_eq!(
+        next_default_phone_name(&[tok("tok_1", "Phone", Some(1_700_000_010_000))]),
+        "Phone"
+    );
+}
+
+#[test]
+fn desktop_write_concealed_plain_text_is_skipped_by_worker_ingest() {
+    use crate::desktop::Desktop;
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(1_766_586_000_000));
+    let (tx, _events) = mpsc::channel();
+    let (inbox, _commands) = mpsc::channel();
+    let out = Outbox {
+        tx,
+        waker: Arc::default(),
+    };
+    let fake = FakePlatform::new();
+    let desktop = Desktop::fake(&fake);
+    let mut worker = Worker::open(
+        dir.path().into(),
+        DeviceId::new("local:test"),
+        clock,
+        out,
+        inbox,
+        Net::real(),
+    )
+    .unwrap();
+
+    let url = "https://shelf-host.example.ts.net:8445/#token=shf_secret_demo_token";
+    desktop.write_concealed_plain_text(url).unwrap();
+
+    let snap = fake.read_snapshot().unwrap();
+    assert!(snap.is_internal, "pairing link must be marked internal");
+    assert!(snap.is_concealed, "pairing link must be marked concealed");
+
+    // Worker::ingest skips concealed and internal snapshots cleanly.
+    let mut internal_only = snap.clone();
+    internal_only.is_concealed = false;
+    let mut concealed_only = snap.clone();
+    concealed_only.is_internal = false;
+    worker.handle(WorkerCommand::IngestSnapshot(snap));
+    worker.handle(WorkerCommand::IngestSnapshot(internal_only));
+    worker.handle(WorkerCommand::IngestSnapshot(concealed_only));
+    assert_eq!(worker.store.count_items(None).unwrap(), 0);
+}
+
+#[test]
+fn phone_pairing_debug_redacts_setup_url() {
+    use shelf_sync::InboxTokenSummary;
+
+    use crate::qr::{QUIET_MODULES, QrCode, QrLevel};
+
+    use super::{ActivePhonePairing, PhoneHostTarget};
+
+    let secret = "shf_super_secret_do_not_log";
+    let setup_url = format!("https://shelf-host.example.ts.net:8445/#token={secret}");
+    let ev = WorkerEvent::PhoneTokenCreated {
+        action_gen: 7,
+        target: PhoneHostTarget::Local,
+        host_name: "This computer".to_owned(),
+        token: InboxTokenSummary {
+            id: "tok_abc".to_owned(),
+            name: "Phone".to_owned(),
+            scope: "read-write".to_owned(),
+            created_at_ms: 1_700_000_000_000,
+            revoked_at_ms: None,
+            max_age_secs: Some(86_400),
+        },
+        setup_url: setup_url.clone(),
+    };
+    let ev_dbg = format!("{ev:?}");
+    assert!(!ev_dbg.contains(secret));
+    assert!(ev_dbg.contains("[REDACTED]"));
+
+    let (qr_pixels, qr_side) = QrCode::encode(&setup_url, QrLevel::Medium)
+        .unwrap()
+        .to_pixels(QUIET_MODULES)
+        .unwrap();
+    let pairing = ActivePhonePairing {
+        target: PhoneHostTarget::Local,
+        host_name: "This computer".to_owned(),
+        device_name: "Phone".to_owned(),
+        token_id: "tok_abc".to_owned(),
+        setup_url,
+        qr_pixels,
+        qr_side,
+        copied: false,
+    };
+    let pairing_dbg = format!("{pairing:?}");
+    assert!(!pairing_dbg.contains(secret));
+    assert!(pairing_dbg.contains("[REDACTED]"));
 }

@@ -41,7 +41,7 @@ use shelf_store::{
     SearchCursor, ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord, VectorIndex, Wait,
     WallTime, dots_of,
 };
-use shelf_sync::{PairingRequest, pending_pairings};
+use shelf_sync::{InboxTokenSummary, PairingRequest, pending_pairings};
 
 use crate::away::Away;
 use crate::filters::FilterState;
@@ -55,6 +55,9 @@ use crate::time::{offset_secs_from_wall, wall_time_with_offset};
 
 pub(crate) use capture::copied;
 use capture::{counts, is_overtaken};
+pub(crate) use sync_bridge::{
+    ActivePhonePairing, PhoneHostTarget, PhoneHostView, next_default_phone_name,
+};
 
 /// How often the database is checked for outside changes when `shelf watch` owns the socket.
 const WATCH_STORE_MS: u64 = 1_000;
@@ -254,6 +257,20 @@ pub(crate) enum WorkerCommand {
     CancelFetch { id: ItemId },
     /// Answer a device asking to be paired.
     AnswerPairing { endpoint_id: String, allow: bool },
+    /// Probe the local inbox and paired peers for phone-pairing readiness and active tokens.
+    RefreshPhonePairing { refresh_gen: u64 },
+    /// Mint a revocable bearer token for pairing a phone against `target`.
+    MintPhoneToken {
+        action_gen: u64,
+        target: PhoneHostTarget,
+        name: String,
+    },
+    /// Revoke an active phone token on `target`.
+    RevokePhoneToken {
+        action_gen: u64,
+        target: PhoneHostTarget,
+        token_id: String,
+    },
     /// Load bounded text or image bytes for the quick preview.
     LoadFullPreview { id: ItemId },
     /// Persist updated [`AgentPolicy`] into `settings`.
@@ -355,7 +372,6 @@ pub(crate) enum Content {
 pub(crate) type Icon = (Arc<[u8]>, Faint);
 
 /// Responses pushed from [`ShelfWorker`] back to the UI thread.
-#[derive(Debug)]
 pub(crate) enum WorkerEvent {
     /// Shared SIMD in-memory search index built on startup.
     IndexReady(Arc<RwLock<MemIndex>>),
@@ -483,8 +499,211 @@ pub(crate) enum WorkerEvent {
         id: ItemId,
         state: FetchState,
     },
+    /// Authoritative set of phone-hosting candidates before incremental probe updates stream in.
+    PhoneHostsReset {
+        refresh_gen: u64,
+        targets: Vec<PhoneHostTarget>,
+    },
+    /// Probe result for one phone-hosting candidate (`Local` or paired `Peer`).
+    PhoneHostUpdated {
+        refresh_gen: u64,
+        view: PhoneHostView,
+    },
+    /// One-time phone pairing token created on `target` (`setup_url` redacted in `Debug`).
+    PhoneTokenCreated {
+        action_gen: u64,
+        target: PhoneHostTarget,
+        host_name: String,
+        token: InboxTokenSummary,
+        setup_url: String,
+    },
+    /// Active phone token revoked on `target`.
+    PhoneTokenRevoked {
+        action_gen: u64,
+        target: PhoneHostTarget,
+        token_id: String,
+    },
+    /// Error from minting or revoking a phone pairing token.
+    PhoneActionError {
+        action_gen: u64,
+        message: String,
+    },
     /// Fatal worker initialisation error surfaced clearly in the UI.
     FatalError(String),
+}
+
+impl std::fmt::Debug for WorkerEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::IndexReady(_) => f.write_str("IndexReady(..)"),
+            Self::UtcOffset(offset) => f.debug_tuple("UtcOffset").field(offset).finish(),
+            Self::Results {
+                generation,
+                reading,
+                rows,
+                next,
+                total,
+            } => f
+                .debug_struct("Results")
+                .field("generation", generation)
+                .field("reading", reading)
+                .field("rows_len", &rows.len())
+                .field("next", next)
+                .field("total", total)
+                .finish(),
+            Self::Cards { cards, gone } => f
+                .debug_struct("Cards")
+                .field("cards_len", &cards.len())
+                .field("gone", gone)
+                .finish(),
+            Self::PrefetchedContent { id, items } => f
+                .debug_struct("PrefetchedContent")
+                .field("id", id)
+                .field("items_len", &items.len())
+                .finish(),
+            Self::PreviewContextLoaded {
+                id,
+                trail,
+                staleness,
+            } => f
+                .debug_struct("PreviewContextLoaded")
+                .field("id", id)
+                .field("trail", trail)
+                .field("staleness", staleness)
+                .finish(),
+            Self::Pictures { thumbs, icons } => f
+                .debug_struct("Pictures")
+                .field("thumbs_len", &thumbs.len())
+                .field("icons_len", &icons.len())
+                .finish(),
+            Self::SiteIcon { site, icon } => f
+                .debug_struct("SiteIcon")
+                .field("site", site)
+                .field("icon", icon)
+                .finish(),
+            Self::Page { address } => f.debug_struct("Page").field("address", address).finish(),
+            Self::StoreMutated => f.write_str("StoreMutated"),
+            Self::ClipCaptured { id, created_at_ms } => f
+                .debug_struct("ClipCaptured")
+                .field("id", id)
+                .field("created_at_ms", created_at_ms)
+                .finish(),
+            Self::MeaningResults { generation, cards } => f
+                .debug_struct("MeaningResults")
+                .field("generation", generation)
+                .field("cards_len", &cards.len())
+                .finish(),
+            Self::NotKept(why) => f.debug_tuple("NotKept").field(why).finish(),
+            Self::NotSaved(why) => f.debug_tuple("NotSaved").field(why).finish(),
+            Self::Gone(id) => f.debug_tuple("Gone").field(id).finish(),
+            Self::CannotRead(why) => f.debug_tuple("CannotRead").field(why).finish(),
+            Self::ToggleRequested {
+                activation_token,
+                pressed_at_ms,
+            } => f
+                .debug_struct("ToggleRequested")
+                .field("has_token", &activation_token.is_some())
+                .field("pressed_at_ms", pressed_at_ms)
+                .finish(),
+            #[cfg(target_os = "linux")]
+            Self::KeyRepeat(pair) => f.debug_tuple("KeyRepeat").field(pair).finish(),
+            Self::Content {
+                id,
+                plain_only,
+                purpose,
+                content,
+            } => f
+                .debug_struct("Content")
+                .field("id", id)
+                .field("plain_only", plain_only)
+                .field("purpose", purpose)
+                .field("content", content)
+                .finish(),
+            Self::Due(timer) => f.debug_tuple("Due").field(timer).finish(),
+            Self::FullTextPreviewLoaded { id, text, .. } => f
+                .debug_struct("FullTextPreviewLoaded")
+                .field("id", id)
+                .field("text_len", &text.len())
+                .finish(),
+            Self::FullImagePreviewLoaded { id, bytes } => f
+                .debug_struct("FullImagePreviewLoaded")
+                .field("id", id)
+                .field("bytes_len", &bytes.len())
+                .finish(),
+            Self::StatusUpdated {
+                sync_active, peers, ..
+            } => f
+                .debug_struct("StatusUpdated")
+                .field("sync_active", sync_active)
+                .field("peers_len", &peers.len())
+                .finish_non_exhaustive(),
+            Self::RetentionPreview {
+                retention,
+                expired_count,
+                generation,
+            } => f
+                .debug_struct("RetentionPreview")
+                .field("retention", retention)
+                .field("expired_count", expired_count)
+                .field("generation", generation)
+                .finish(),
+            Self::WaitersUpdated(waiters) => f
+                .debug_struct("WaitersUpdated")
+                .field("len", &waiters.len())
+                .finish(),
+            Self::FetchUpdate { id, state } => f
+                .debug_struct("FetchUpdate")
+                .field("id", id)
+                .field("state", state)
+                .finish(),
+            Self::PhoneHostsReset {
+                refresh_gen,
+                targets,
+            } => f
+                .debug_struct("PhoneHostsReset")
+                .field("refresh_gen", refresh_gen)
+                .field("targets", targets)
+                .finish(),
+            Self::PhoneHostUpdated { refresh_gen, view } => f
+                .debug_struct("PhoneHostUpdated")
+                .field("refresh_gen", refresh_gen)
+                .field("view", view)
+                .finish(),
+            Self::PhoneTokenCreated {
+                action_gen,
+                target,
+                host_name,
+                token,
+                ..
+            } => f
+                .debug_struct("PhoneTokenCreated")
+                .field("action_gen", action_gen)
+                .field("target", target)
+                .field("host_name", host_name)
+                .field("token", token)
+                .field("setup_url", &"[REDACTED]")
+                .finish(),
+            Self::PhoneTokenRevoked {
+                action_gen,
+                target,
+                token_id,
+            } => f
+                .debug_struct("PhoneTokenRevoked")
+                .field("action_gen", action_gen)
+                .field("target", target)
+                .field("token_id", token_id)
+                .finish(),
+            Self::PhoneActionError {
+                action_gen,
+                message,
+            } => f
+                .debug_struct("PhoneActionError")
+                .field("action_gen", action_gen)
+                .field("message", message)
+                .finish(),
+            Self::FatalError(message) => f.debug_tuple("FatalError").field(message).finish(),
+        }
+    }
 }
 
 /// Owned handle to Shelf's single background worker thread.
@@ -1433,6 +1652,21 @@ impl Worker {
                 self.answer_pairing(&endpoint_id, allow);
                 self.reconcile_sync();
                 self.emit_status();
+            }
+            WorkerCommand::RefreshPhonePairing { refresh_gen } => {
+                self.refresh_phone_pairing(refresh_gen);
+            }
+            WorkerCommand::MintPhoneToken {
+                action_gen,
+                target,
+                name,
+            } => self.mint_phone_token(action_gen, target, name),
+            WorkerCommand::RevokePhoneToken {
+                action_gen,
+                target,
+                token_id,
+            } => {
+                self.revoke_phone_token(action_gen, target, token_id);
             }
             WorkerCommand::LoadFullPreview { id } => self.load_preview(id),
             WorkerCommand::UpdateAgentPolicy(policy) => {

@@ -38,7 +38,10 @@ use crate::theme::{
 use crate::timings::{Timings, Wait};
 #[cfg(debug_assertions)]
 use crate::turns::Turns;
-use crate::worker::{Peer, Search, ShelfWorker, Timer, WorkerCommand};
+use crate::worker::{
+    ActivePhonePairing, Peer, PhoneHostTarget, PhoneHostView, Search, ShelfWorker, Timer,
+    WorkerCommand,
+};
 
 use caches::{
     CardCache, CardRenderCache, ExtraFactsCache, PlacedPanel, PrefetchCache, PreviewCache,
@@ -285,6 +288,17 @@ pub(crate) struct ShelfState {
     pub(crate) login_item_enabled: bool,
     pub(crate) peers: Vec<Peer>,
     pub(crate) sync_active: bool,
+    pub(crate) phone_hosts: Vec<PhoneHostView>,
+    pub(crate) phone_selected_target: Option<PhoneHostTarget>,
+    pub(crate) phone_loading: bool,
+    pub(crate) phone_busy: bool,
+    pub(crate) phone_error: Option<String>,
+    pub(crate) phone_pairing: Option<ActivePhonePairing>,
+    phone_pending_targets: Vec<PhoneHostTarget>,
+    /// Monotonic generation guarding phone-host probe resets and updates against stale replies.
+    pub(crate) phone_refresh_gen: u64,
+    /// Monotonic generation guarding phone-token mint/revoke replies against closed or switched views.
+    pub(crate) phone_action_gen: u64,
     /// Websites are asked for their icons, and the icons are shown.
     pub(crate) show_site_icons: bool,
     /// Local-only retention window for unsaved clips (starred clips always stay).
@@ -477,6 +491,15 @@ impl ShelfState {
             login_item_enabled: false,
             peers: Vec::new(),
             sync_active: false,
+            phone_hosts: Vec::new(),
+            phone_selected_target: None,
+            phone_loading: false,
+            phone_busy: false,
+            phone_error: None,
+            phone_pairing: None,
+            phone_pending_targets: Vec::new(),
+            phone_refresh_gen: 0,
+            phone_action_gen: 0,
             show_site_icons: true,
             history_retention: HistoryRetention::Forever,
             retention_gen: 0,
@@ -1008,6 +1031,7 @@ impl ShelfState {
         self.clear_preview_state();
         self.settings_open = false;
         self.cancel_retention_preview();
+        self.clear_phone_pairing();
         self.take_notice_down();
 
         // Cheap query/filter clear now so hidden-store mutations match against the clean view.

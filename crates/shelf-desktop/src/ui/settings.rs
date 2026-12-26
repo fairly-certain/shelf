@@ -4,10 +4,11 @@ use rune::{El, Tx, col, el, row};
 use shelf_store::HistoryRetention;
 
 use super::{word_button, words};
+use crate::qr::qr_display_px;
 use crate::state::{ShelfState, ViewMode};
 use crate::theme::{
-    APART, BAR_HEIGHT, CONTROL_RADIUS, EDGE, Look, NEAR, RING, SETTING_HEIGHT, SETTINGS_WIDTH,
-    SNUG, SWITCH_HEIGHT, SWITCH_WIDTH, TEXT_FADE, TIGHT, format_count, pill,
+    APART, BAR_HEIGHT, CONTROL_RADIUS, EDGE, HAIRLINE, Look, NEAR, RING, SETTING_HEIGHT,
+    SETTINGS_WIDTH, SNUG, SWITCH_HEIGHT, SWITCH_WIDTH, TEXT_FADE, TIGHT, format_count, pill,
 };
 
 pub(super) fn bar(look: &Look) -> El {
@@ -114,8 +115,253 @@ pub(super) fn body(s: &ShelfState, look: &Look) -> El {
                     "Shares clips with",
                     words(peers(s), look.body(), p.secondary),
                     look,
-                )),
+                ))
+                .child(phones_section(s, look)),
         )
+}
+
+fn phones_section(s: &ShelfState, look: &Look) -> El {
+    let p = look.p;
+    let ready_hosts: Vec<_> = s.phone_hosts.iter().filter(|h| h.is_ready()).collect();
+    let selected = s.selected_phone_host();
+    let selected_ready = selected.filter(|h| h.is_ready());
+
+    let mut section = col().key("phones-section").w_full().pb(NEAR);
+
+    if let Some(host) = selected_ready {
+        let pair_label = if s.phone_busy {
+            "Pairing…"
+        } else {
+            "Pair a phone"
+        };
+        let mut pair_btn = word_button("pair-phone", pair_label, p.accent, look);
+        if !s.phone_busy {
+            pair_btn = pair_btn.on_press(ShelfState::pair_phone);
+        }
+        let header_value = row()
+            .shrink()
+            .gap(NEAR)
+            .center_y()
+            .child(
+                words(host.host_name.as_str(), look.body(), p.secondary)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(pair_btn);
+        section = section.child(line("phones-header", "Phones", header_value, look));
+
+        if ready_hosts.len() > 1 {
+            let is_stack = s.view_mode == ViewMode::Stack;
+            let mut switcher = if is_stack {
+                col().key("phone-host-switcher").w_full().gap(SNUG).pb(SNUG)
+            } else {
+                row()
+                    .key("phone-host-switcher")
+                    .w_full()
+                    .gap(SNUG)
+                    .pb(SNUG)
+                    .center_y()
+            };
+            for candidate in &ready_hosts {
+                let active = s.phone_selected_target.as_ref() == Some(&candidate.target);
+                let target = candidate.target.clone();
+                let key = match &candidate.target {
+                    crate::worker::PhoneHostTarget::Local => "phone-host-local".to_owned(),
+                    crate::worker::PhoneHostTarget::Peer { endpoint_id, .. } => {
+                        format!("phone-host-{endpoint_id}")
+                    }
+                };
+                let mut btn = row()
+                    .key(key)
+                    .label(format!("Use {} for phone pairing", candidate.host_name))
+                    .h(look.with_text(BAR_HEIGHT))
+                    .px(TIGHT)
+                    .radius(CONTROL_RADIUS)
+                    .checked(active)
+                    .focusable(true)
+                    .press_on_return()
+                    .hover_fill(p.control_hover)
+                    .press_fill(p.control)
+                    .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                        st.select_phone_host(target.clone(), tx);
+                    })
+                    .child(
+                        words(
+                            candidate.host_name.as_str(),
+                            look.body(),
+                            if active { p.text } else { p.secondary },
+                        )
+                        .shrink()
+                        .truncate()
+                        .a11y_hidden(),
+                    );
+                btn = if is_stack {
+                    btn.w_full().center_y()
+                } else {
+                    btn.shrink().center()
+                };
+                if active {
+                    btn = btn.fill(p.control);
+                }
+                switcher = switcher.child(btn);
+            }
+            section = section.child(switcher);
+        }
+    } else if s.phone_loading {
+        section = section.child(line(
+            "phones-header",
+            "Phones",
+            words("Checking…", look.body(), p.tertiary),
+            look,
+        ));
+    } else {
+        let refresh = word_button("phones-refresh", "Refresh", p.accent, look)
+            .on_press(ShelfState::refresh_phone_pairing);
+        let value = row()
+            .shrink()
+            .gap(NEAR)
+            .center_y()
+            .child(words("No phone inbox", look.body(), p.secondary))
+            .child(refresh);
+        let detail = s
+            .phone_hosts
+            .iter()
+            .find_map(|h| {
+                if h.inbox_running && h.public_url.is_none() {
+                    Some(format!(
+                        "{}: inbox running without an HTTPS public URL",
+                        h.host_name
+                    ))
+                } else {
+                    h.error.clone()
+                }
+            })
+            .unwrap_or_else(|| "Run shelf inbox serve behind tailscale serve".to_owned());
+        section = section
+            .child(line("phones-header", "Phones", value, look))
+            .child(words(detail, look.detail(), p.tertiary).w_full().pb(SNUG));
+    }
+
+    if let Some(err) = s.phone_error.as_deref() {
+        section = section.child(
+            words(err, look.detail(), p.secondary)
+                .key("phone-error")
+                .w_full()
+                .pb(SNUG),
+        );
+    }
+
+    if let Some(pairing) = s.phone_pairing.as_ref() {
+        let px = qr_display_px(pairing.qr_side);
+        let qr = el()
+            .key("phone-pairing-qr")
+            .role("img")
+            .label("QR code for phone pairing link")
+            .size(px, px)
+            .shrink()
+            .radius(CONTROL_RADIUS)
+            .pixels(&pairing.qr_pixels)
+            .image_filter(rune::ImageFilter::Nearest);
+        let copy_label = if pairing.copied {
+            "Copied"
+        } else {
+            "Copy link"
+        };
+        let actions = row()
+            .gap(NEAR)
+            .center_y()
+            .child(
+                word_button("phone-copy-link", copy_label, p.accent, look)
+                    .on_press(ShelfState::copy_phone_pairing_url),
+            )
+            .child(
+                word_button("phone-pairing-done", "Done", p.secondary, look)
+                    .on_press(ShelfState::dismiss_phone_pairing),
+            );
+        let details = col()
+            .w_full()
+            .grow(1.0)
+            .shrink()
+            .gap(SNUG)
+            .child(words("Scan with Shelf on Android", look.heading(), p.text).w_full())
+            .child(
+                words(
+                    format!("{} on {}", pairing.device_name, pairing.host_name),
+                    look.body(),
+                    p.secondary,
+                )
+                .w_full()
+                .shrink()
+                .truncate(),
+            )
+            .child(
+                words(
+                    "Shown once. Disappears when you close Settings.",
+                    look.detail(),
+                    p.tertiary,
+                )
+                .w_full(),
+            )
+            .child(actions);
+        let card = if s.view_mode == ViewMode::Stack {
+            col()
+                .key("phone-pairing-card")
+                .w_full()
+                .px(NEAR)
+                .py(NEAR)
+                .mb(SNUG)
+                .gap(NEAR)
+                .radius(CONTROL_RADIUS)
+                .border(HAIRLINE, p.card_edge)
+                .child(qr)
+                .child(details)
+        } else {
+            row()
+                .key("phone-pairing-card")
+                .w_full()
+                .px(NEAR)
+                .py(NEAR)
+                .mb(SNUG)
+                .gap(APART)
+                .center_y()
+                .radius(CONTROL_RADIUS)
+                .border(HAIRLINE, p.card_edge)
+                .child(qr)
+                .child(details)
+        };
+        section = section.child(card);
+    }
+
+    if let Some(host) = selected {
+        for token in &host.tokens {
+            let window_label = format_token_access(token);
+            let target = host.target.clone();
+            let token_id = token.id.clone();
+            let revoke_key = format!("phone-revoke-{}", token.id);
+            let revoke_btn = word_button(&revoke_key, "Revoke", p.secondary, look)
+                .label(format!("Revoke {}", token.name))
+                .on_press(move |st: &mut ShelfState, tx: &mut Tx| {
+                    st.revoke_phone_token(target.clone(), token_id.clone(), tx);
+                });
+            let row_el = row()
+                .key(format!("phone-token-{}", token.id))
+                .w_full()
+                .h(look.with_text(SETTING_HEIGHT))
+                .gap(APART)
+                .center_y()
+                .child(
+                    words(token.name.as_str(), look.body(), p.text)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(words(window_label, look.detail(), p.tertiary))
+                .child(revoke_btn);
+            section = section.child(row_el);
+        }
+    }
+
+    section
 }
 
 fn view_mode_row(s: &ShelfState, look: &Look) -> El {
@@ -409,10 +655,85 @@ fn setting(
         .on_press(flip)
 }
 
+fn format_token_access(token: &shelf_sync::InboxTokenSummary) -> String {
+    if token.scope == "write-only" {
+        return "Write only".to_owned();
+    }
+    let Some(secs) = token.max_age_secs else {
+        return "Full archive".to_owned();
+    };
+    if secs == 86_400 {
+        "24h window".to_owned()
+    } else if secs > 0 && secs % 86_400 == 0 {
+        format!("{}d window", secs / 86_400)
+    } else if secs > 0 && secs % 3_600 == 0 {
+        format!("{}h window", secs / 3_600)
+    } else if secs > 0 && secs % 60 == 0 {
+        format!("{}m window", secs / 60)
+    } else {
+        format!("{secs}s window")
+    }
+}
+
 fn agent_reads_label(reads: u64) -> String {
     if reads == 1 {
         "1 read/1h".to_owned()
     } else {
         format!("{reads} reads/1h")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shelf_sync::InboxTokenSummary;
+
+    use super::format_token_access;
+
+    fn tok(scope: &str, max_age_secs: Option<u64>) -> InboxTokenSummary {
+        InboxTokenSummary {
+            id: "tok_1".to_owned(),
+            name: "Phone".to_owned(),
+            scope: scope.to_owned(),
+            created_at_ms: 0,
+            revoked_at_ms: None,
+            max_age_secs,
+        }
+    }
+
+    #[test]
+    fn format_token_access_handles_scopes_and_windows() {
+        assert_eq!(format_token_access(&tok("write-only", None)), "Write only");
+        assert_eq!(
+            format_token_access(&tok("write-only", Some(86_400))),
+            "Write only"
+        );
+        assert_eq!(
+            format_token_access(&tok("read-write", None)),
+            "Full archive"
+        );
+        assert_eq!(
+            format_token_access(&tok("read-only", Some(3_600))),
+            "1h window"
+        );
+        assert_eq!(
+            format_token_access(&tok("read-write", Some(86_400))),
+            "24h window"
+        );
+        assert_eq!(
+            format_token_access(&tok("read-write", Some(604_800))),
+            "7d window"
+        );
+        assert_eq!(
+            format_token_access(&tok("read-write", Some(120))),
+            "2m window"
+        );
+        assert_eq!(
+            format_token_access(&tok("read-write", Some(90))),
+            "90s window"
+        );
+        assert_eq!(
+            format_token_access(&tok("read-write", Some(0))),
+            "0s window"
+        );
     }
 }

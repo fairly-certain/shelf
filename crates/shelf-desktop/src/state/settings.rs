@@ -1,10 +1,10 @@
-//! Settings panel, retention confirmation, sync pairing, agent policy, and Sense toggles.
+//! Settings panel, retention confirmation, sync pairing, phone pairing, agent policy, and Sense toggles.
 
 use rune::Tx;
 use shelf_core::AgentPolicy;
 use shelf_store::HistoryRetention;
 
-use crate::worker::WorkerCommand;
+use crate::worker::{PhoneHostTarget, PhoneHostView, WorkerCommand, next_default_phone_name};
 
 use super::ShelfState;
 
@@ -32,10 +32,151 @@ impl ShelfState {
                 .set(Some(self.clock.now_unix_ms()));
             self.pending_status_refresh.set(false);
             self.send(WorkerCommand::RefreshStatus);
+            self.refresh_phone_pairing(tx);
             tx.focus("open-at-login", false);
         } else {
             self.cancel_retention_preview();
+            self.clear_phone_pairing();
             tx.focus("search-input", false);
+        }
+    }
+
+    /// Wipes the one-time phone pairing secret and transient UI state, invalidating any in-flight
+    /// mint/revoke action from the previous Settings session or selected host.
+    pub(crate) fn clear_phone_pairing(&mut self) {
+        self.phone_action_gen = self.phone_action_gen.wrapping_add(1);
+        self.phone_pairing = None;
+        self.phone_busy = false;
+        self.phone_error = None;
+    }
+
+    pub(crate) fn dismiss_phone_pairing(&mut self, _tx: &mut Tx) {
+        self.phone_pairing = None;
+    }
+
+    pub(crate) fn refresh_phone_pairing(&mut self, _tx: &mut Tx) {
+        self.phone_refresh_gen = self.phone_refresh_gen.wrapping_add(1);
+        self.phone_pending_targets.clear();
+        self.phone_loading = true;
+        self.phone_error = None;
+        self.send(WorkerCommand::RefreshPhonePairing {
+            refresh_gen: self.phone_refresh_gen,
+        });
+    }
+
+    pub(crate) fn select_phone_host(&mut self, target: PhoneHostTarget, _tx: &mut Tx) {
+        if self.phone_selected_target.as_ref() != Some(&target) {
+            self.clear_phone_pairing();
+            self.phone_selected_target = Some(target);
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn selected_phone_host(&self) -> Option<&PhoneHostView> {
+        let target = self.phone_selected_target.as_ref()?;
+        self.phone_hosts.iter().find(|h| &h.target == target)
+    }
+
+    pub(crate) fn pair_phone(&mut self, _tx: &mut Tx) {
+        if self.phone_busy {
+            return;
+        }
+        let Some(host) = self.selected_phone_host().filter(|h| h.is_ready()) else {
+            return;
+        };
+        let target = host.target.clone();
+        let name = next_default_phone_name(&host.tokens);
+        self.phone_action_gen = self.phone_action_gen.wrapping_add(1);
+        self.phone_refresh_gen = self.phone_refresh_gen.wrapping_add(1);
+        self.phone_pending_targets.clear();
+        self.phone_loading = false;
+        self.phone_busy = true;
+        self.phone_error = None;
+        self.send(WorkerCommand::MintPhoneToken {
+            action_gen: self.phone_action_gen,
+            target,
+            name,
+        });
+    }
+
+    pub(crate) fn copy_phone_pairing_url(&mut self, _tx: &mut Tx) {
+        let Some(url) = self.phone_pairing.as_ref().map(|p| p.setup_url.clone()) else {
+            return;
+        };
+        match self.desktop.write_concealed_plain_text(&url) {
+            Ok(()) => {
+                if let Some(pairing) = self.phone_pairing.as_mut() {
+                    pairing.copied = true;
+                }
+                self.phone_error = None;
+            }
+            Err(msg) => {
+                if let Some(pairing) = self.phone_pairing.as_mut() {
+                    pairing.copied = false;
+                }
+                self.phone_error = Some(format!("Could not copy pairing link: {msg}"));
+            }
+        }
+    }
+
+    pub(crate) fn revoke_phone_token(
+        &mut self,
+        target: PhoneHostTarget,
+        token_id: String,
+        _tx: &mut Tx,
+    ) {
+        if self.phone_busy {
+            return;
+        }
+        if self
+            .phone_pairing
+            .as_ref()
+            .is_some_and(|p| p.target == target && p.token_id == token_id)
+        {
+            self.phone_pairing = None;
+        }
+        self.phone_action_gen = self.phone_action_gen.wrapping_add(1);
+        self.phone_refresh_gen = self.phone_refresh_gen.wrapping_add(1);
+        self.phone_pending_targets.clear();
+        self.phone_loading = false;
+        self.phone_busy = true;
+        self.phone_error = None;
+        self.send(WorkerCommand::RevokePhoneToken {
+            action_gen: self.phone_action_gen,
+            target,
+            token_id,
+        });
+    }
+
+    /// Prefers `Local` if ready, else the first ready paired `Peer`, keeping an existing ready
+    /// selection stable as remaining peers answer.
+    pub(super) fn auto_select_phone_host(&mut self) {
+        let current_is_ready = self.phone_selected_target.as_ref().is_some_and(|sel| {
+            self.phone_hosts
+                .iter()
+                .any(|h| &h.target == sel && h.is_ready())
+        });
+        if current_is_ready {
+            return;
+        }
+        if let Some(local) = self
+            .phone_hosts
+            .iter()
+            .find(|h| h.target == PhoneHostTarget::Local && h.is_ready())
+        {
+            self.phone_selected_target = Some(local.target.clone());
+            return;
+        }
+        if let Some(peer) = self.phone_hosts.iter().find(|h| h.is_ready()) {
+            self.phone_selected_target = Some(peer.target.clone());
+            return;
+        }
+        let current_exists = self
+            .phone_selected_target
+            .as_ref()
+            .is_some_and(|sel| self.phone_hosts.iter().any(|h| &h.target == sel));
+        if !current_exists {
+            self.phone_selected_target = self.phone_hosts.first().map(|h| h.target.clone());
         }
     }
 

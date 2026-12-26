@@ -88,6 +88,13 @@ impl Desktop {
         self
     }
 
+    /// Replaces the clipboard backend for tests (for example, to simulate a write failure).
+    #[cfg(test)]
+    pub(crate) fn with_clipboard(mut self, clipboard: Box<dyn ClipboardBackend>) -> Self {
+        self.clipboard = clipboard;
+        self
+    }
+
     /// Whether the desktop leaves it to Shelf to find out who has the keyboard and for how long.
     pub(crate) const fn is_linux(&self) -> bool {
         self.key_watch.is_some()
@@ -122,6 +129,15 @@ impl Desktop {
     /// Replaces the clipboard, keeping each pasteboard item separate.
     pub(crate) fn write_items(&self, items: &[Vec<ClipboardRepresentation>]) -> bool {
         self.clipboard.write_items(items, true).is_ok()
+    }
+
+    /// Writes a secret plain-text string (such as a one-time phone pairing link) on the main
+    /// thread, marked concealed and internal so Shelf and third-party managers skip recording it.
+    pub(crate) fn write_concealed_plain_text(&self, text: &str) -> Result<(), String> {
+        self.clipboard
+            .write_concealed_plain_text(text)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
     }
 
     /// Changes whenever anyone writes the clipboard. `None` when the system will not say.

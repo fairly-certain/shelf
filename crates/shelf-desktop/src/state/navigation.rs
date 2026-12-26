@@ -70,6 +70,7 @@ impl ShelfState {
             self.preview_open = false;
             self.settings_open = false;
             self.cancel_retention_preview();
+            self.clear_phone_pairing();
         }
         self.place_panel();
         if let (Some(tx), Some(id)) = (tx, self.list.selected()) {
@@ -896,6 +897,7 @@ impl ShelfState {
         self.preview_open = true;
         self.settings_open = false;
         self.cancel_retention_preview();
+        self.clear_phone_pairing();
         let complete = self.restore_preview_from_cache(id);
         self.place_panel();
         if self.preview_needs_bytes(id)

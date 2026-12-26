@@ -11,16 +11,47 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use shelf_protocol::{FetchState, ItemId};
-use shelf_sync::{FetchCallback, SyncNode, SyncNodeConfig};
+use shelf_sync::{FetchCallback, InboxRpcRequest, InboxRpcResponse, SyncNode, SyncNodeConfig};
 use tokio::sync::{Notify, mpsc as async_mpsc, watch};
 
 /// How often a fetch the user asked for is tried again while the other device is away.
 const OFFLINE_RETRY: Duration = Duration::from_secs(5);
 
+type PeerInboxCallback = Box<dyn FnOnce(Result<InboxRpcResponse, String>) + Send>;
+
+/// Guarantees every peer inbox RPC callback fires exactly once with a terminal result, even if
+/// the sync runtime fails to start, `Shutdown` arrives early, or a spawned task is aborted.
+struct RpcCallbackGuard(Option<PeerInboxCallback>);
+
+impl RpcCallbackGuard {
+    fn new(on_done: PeerInboxCallback) -> Self {
+        Self(Some(on_done))
+    }
+
+    fn complete(mut self, result: Result<InboxRpcResponse, String>) {
+        if let Some(cb) = self.0.take() {
+            cb(result);
+        }
+    }
+}
+
+impl Drop for RpcCallbackGuard {
+    fn drop(&mut self) {
+        if let Some(cb) = self.0.take() {
+            cb(Err("Sync unavailable".to_owned()));
+        }
+    }
+}
+
 enum SyncRequest {
     SyncNow,
     StartFetch(ItemId),
     CancelFetch(ItemId),
+    PeerInboxRpc {
+        endpoint_id: String,
+        request: InboxRpcRequest,
+        on_done: RpcCallbackGuard,
+    },
     Shutdown,
 }
 
@@ -105,6 +136,26 @@ impl SyncBridge {
         drop(self.tx.send(SyncRequest::CancelFetch(id)));
     }
 
+    /// Sends an authenticated inbox management RPC to `endpoint_id` on the sync Tokio runtime
+    /// without blocking the caller or delaying sync ticks and fetches.
+    pub(crate) fn call_peer_inbox(
+        &self,
+        endpoint_id: String,
+        request: InboxRpcRequest,
+        on_done: impl FnOnce(Result<InboxRpcResponse, String>) + Send + 'static,
+    ) {
+        let req = SyncRequest::PeerInboxRpc {
+            endpoint_id,
+            request,
+            on_done: RpcCallbackGuard::new(Box::new(on_done)),
+        };
+        if let Err(err) = self.tx.send(req)
+            && let SyncRequest::PeerInboxRpc { on_done, .. } = err.0
+        {
+            on_done.complete(Err("Sync is not running".to_owned()));
+        }
+    }
+
     /// Gracefully shuts down [`SyncNode`] (cancelling any in-flight dials immediately) and joins
     /// the `shelf-sync` thread.
     pub(crate) fn shutdown(&mut self) {
@@ -134,6 +185,11 @@ fn run_sync_thread(
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("shelf-desktop: could not start sync runtime ({err})");
+            while let Ok(req) = rx.try_recv() {
+                if let SyncRequest::PeerInboxRpc { on_done, .. } = req {
+                    on_done.complete(Err("Sync runtime failed to start".to_owned()));
+                }
+            }
             return;
         }
     };
@@ -141,6 +197,7 @@ fn run_sync_thread(
     rt.block_on(async move {
         let mut pending_sync = false;
         let mut pending_fetches: Vec<ItemId> = Vec::new();
+        let mut pending_inbox_rpcs: Vec<(String, InboxRpcRequest, RpcCallbackGuard)> = Vec::new();
         let start_fut = SyncNode::start(cfg);
         tokio::pin!(start_fut);
         let node = loop {
@@ -149,11 +206,20 @@ fn run_sync_thread(
                     Ok(n) => break Arc::new(n),
                     Err(err) => {
                         eprintln!("shelf-desktop: could not start sync node ({err})");
+                        let msg = format!("Sync failed to start: {err}");
+                        for (_, _, on_done) in pending_inbox_rpcs {
+                            on_done.complete(Err(msg.clone()));
+                        }
                         return;
                     }
                 },
                 req = rx.recv() => match req {
-                    Some(SyncRequest::Shutdown) | None => return,
+                    Some(SyncRequest::Shutdown) | None => {
+                        for (_, _, on_done) in pending_inbox_rpcs {
+                            on_done.complete(Err("Sync is shutting down".to_owned()));
+                        }
+                        return;
+                    }
                     Some(SyncRequest::SyncNow) => pending_sync = true,
                     Some(SyncRequest::StartFetch(id)) => {
                         if !pending_fetches.contains(&id) {
@@ -162,6 +228,13 @@ fn run_sync_thread(
                     }
                     Some(SyncRequest::CancelFetch(id)) => {
                         pending_fetches.retain(|existing| *existing != id);
+                    }
+                    Some(SyncRequest::PeerInboxRpc {
+                        endpoint_id,
+                        request,
+                        on_done,
+                    }) => {
+                        pending_inbox_rpcs.push((endpoint_id, request, on_done));
                     }
                 },
             }
@@ -191,6 +264,7 @@ fn run_sync_thread(
 
         let mut fetches: HashMap<ItemId, (tokio::task::JoinHandle<()>, Arc<Notify>)> =
             HashMap::new();
+        let mut inbox_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         if pending_sync {
             sync_notify.notify_one();
         }
@@ -203,6 +277,9 @@ fn run_sync_thread(
                 fetch_until_settled(&node_fetch, id, on_update, &asked).await;
             });
             fetches.insert(id, (task, again));
+        }
+        for (endpoint_id, request, on_done) in pending_inbox_rpcs {
+            inbox_tasks.push(spawn_peer_inbox_rpc(&node, endpoint_id, request, on_done));
         }
 
         while let Some(req) = rx.recv().await {
@@ -230,11 +307,25 @@ fn run_sync_thread(
                         task.abort();
                     }
                 }
+                SyncRequest::PeerInboxRpc {
+                    endpoint_id,
+                    request,
+                    on_done,
+                } => {
+                    inbox_tasks.retain(|task| !task.is_finished());
+                    inbox_tasks.push(spawn_peer_inbox_rpc(&node, endpoint_id, request, on_done));
+                }
                 SyncRequest::Shutdown => break,
             }
         }
         for (task, _) in fetches.into_values() {
             task.abort();
+        }
+        for task in &inbox_tasks {
+            task.abort();
+        }
+        for task in inbox_tasks {
+            drop(task.await);
         }
 
         let _stopped = stop_tx.send(true).is_ok();
@@ -243,6 +334,22 @@ fn run_sync_thread(
         drop(nudge_task.await);
         node.shutdown().await;
     });
+}
+
+fn spawn_peer_inbox_rpc(
+    node: &Arc<SyncNode>,
+    endpoint_id: String,
+    request: InboxRpcRequest,
+    on_done: RpcCallbackGuard,
+) -> tokio::task::JoinHandle<()> {
+    let node_rpc = Arc::clone(node);
+    tokio::spawn(async move {
+        let res = node_rpc
+            .call_peer_inbox(&endpoint_id, request)
+            .await
+            .map_err(|err| err.to_string());
+        on_done.complete(res);
+    })
 }
 
 /// Fetches `id`, waiting out the other device being away. `again` asks for a try right now.
@@ -344,5 +451,74 @@ mod tests {
         assert!(bridge.is_alive());
         bridge.shutdown();
         assert!(!bridge.is_alive());
+    }
+
+    #[test]
+    fn rpc_callback_guard_fires_exactly_once_on_drop_and_complete() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        {
+            let calls = Arc::clone(&calls);
+            let seen = Arc::clone(&seen);
+            let _guard = RpcCallbackGuard::new(Box::new(move |res| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                *seen.lock().unwrap() = Some(res.map(|_| ()));
+            }));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(Err("Sync unavailable".to_owned()))
+        );
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        {
+            let calls = Arc::clone(&calls);
+            let seen = Arc::clone(&seen);
+            let guard = RpcCallbackGuard::new(Box::new(move |res| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                *seen.lock().unwrap() = Some(res.map(|_| ()));
+            }));
+            guard.complete(Err("explicit error".to_owned()));
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            Some(Err("explicit error".to_owned()))
+        );
+    }
+
+    #[test]
+    fn peer_inbox_rpc_callback_fires_when_shut_down() {
+        let dir = tempfile::tempdir().unwrap();
+        let device = DeviceId::new("local:test-rpc-drop");
+        let on_fetch: FetchCallback = Arc::new(|_, _| {});
+        let cfg = SyncNodeConfig::loopback(dir.path().into(), device, "test");
+        let mut bridge = SyncBridge::start(cfg, on_fetch).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        bridge.call_peer_inbox(
+            "nonexistent-endpoint".to_owned(),
+            InboxRpcRequest::Status,
+            move |res| {
+                drop(tx.send(res));
+            },
+        );
+        bridge.shutdown();
+        let res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(res.is_err(), "expected terminal error, got {res:?}");
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        bridge.call_peer_inbox(
+            "nonexistent-endpoint".to_owned(),
+            InboxRpcRequest::Status,
+            move |res| {
+                drop(tx2.send(res));
+            },
+        );
+        let res2 = rx2.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert_eq!(res2.unwrap_err(), "Sync is not running");
     }
 }

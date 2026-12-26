@@ -8,8 +8,9 @@ use shelf_protocol::{FetchState, ItemId};
 use crate::away::Whereabouts;
 use crate::model::{CardItem, CodeSpans};
 use crate::notice::{Notice, WhyNot};
+use crate::qr::{QUIET_MODULES, QrCode, QrLevel};
 use crate::theme::Faint;
-use crate::worker::{Purpose, ShelfWorker, Timer, WorkerCommand, WorkerEvent};
+use crate::worker::{ActivePhonePairing, Purpose, ShelfWorker, Timer, WorkerCommand, WorkerEvent};
 
 use super::caches::count_visual_lines;
 use super::{CloseReason, ShelfState, has_failed};
@@ -400,6 +401,131 @@ impl ShelfState {
             }
             WorkerEvent::FetchUpdate { id, state } => {
                 self.on_fetch(id, state, tx);
+                true
+            }
+            WorkerEvent::PhoneHostsReset {
+                refresh_gen,
+                targets,
+            } => {
+                if refresh_gen != self.phone_refresh_gen {
+                    return false;
+                }
+                self.phone_hosts.retain(|h| targets.contains(&h.target));
+                if self
+                    .phone_selected_target
+                    .as_ref()
+                    .is_some_and(|sel| !targets.contains(sel))
+                {
+                    self.phone_selected_target = None;
+                }
+                if self
+                    .phone_pairing
+                    .as_ref()
+                    .is_some_and(|p| !targets.contains(&p.target))
+                {
+                    self.phone_pairing = None;
+                }
+                self.phone_pending_targets = targets;
+                self.phone_loading = !self.phone_pending_targets.is_empty();
+                self.phone_error = None;
+                self.auto_select_phone_host();
+                true
+            }
+            WorkerEvent::PhoneHostUpdated { refresh_gen, view } => {
+                if refresh_gen != self.phone_refresh_gen {
+                    return false;
+                }
+                let expected = self.phone_pending_targets.contains(&view.target)
+                    || self.phone_hosts.iter().any(|h| h.target == view.target);
+                if !expected {
+                    return false;
+                }
+                self.phone_pending_targets.retain(|t| t != &view.target);
+                self.phone_loading = !self.phone_pending_targets.is_empty();
+                if let Some(existing) = self
+                    .phone_hosts
+                    .iter_mut()
+                    .find(|h| h.target == view.target)
+                {
+                    *existing = view;
+                } else {
+                    self.phone_hosts.push(view);
+                }
+                self.auto_select_phone_host();
+                true
+            }
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target,
+                host_name,
+                token,
+                setup_url,
+            } => {
+                if let Some(host) = self.phone_hosts.iter_mut().find(|h| h.target == target)
+                    && !host.tokens.iter().any(|t| t.id == token.id)
+                {
+                    host.tokens.push(token.clone());
+                }
+                let is_current = action_gen == self.phone_action_gen
+                    && self.settings_open
+                    && self.is_open()
+                    && self.phone_selected_target.as_ref() == Some(&target);
+                if !is_current {
+                    drop(setup_url);
+                    return true;
+                }
+                self.phone_busy = false;
+                self.phone_error = None;
+                let qr = QrCode::encode(&setup_url, QrLevel::Medium)
+                    .or_else(|_| QrCode::encode(&setup_url, QrLevel::Low));
+                let Some((qr_pixels, qr_side)) =
+                    qr.ok().and_then(|code| code.to_pixels(QUIET_MODULES))
+                else {
+                    self.phone_error = Some("Could not build QR code for pairing link".to_owned());
+                    return true;
+                };
+                self.phone_pairing = Some(ActivePhonePairing {
+                    target,
+                    host_name,
+                    device_name: token.name,
+                    token_id: token.id,
+                    setup_url,
+                    qr_pixels,
+                    qr_side,
+                    copied: false,
+                });
+                true
+            }
+            WorkerEvent::PhoneTokenRevoked {
+                action_gen,
+                target,
+                token_id,
+            } => {
+                if let Some(host) = self.phone_hosts.iter_mut().find(|h| h.target == target) {
+                    host.tokens.retain(|t| t.id != token_id);
+                }
+                if self
+                    .phone_pairing
+                    .as_ref()
+                    .is_some_and(|p| p.target == target && p.token_id == token_id)
+                {
+                    self.phone_pairing = None;
+                }
+                if action_gen == self.phone_action_gen {
+                    self.phone_busy = false;
+                    self.phone_error = None;
+                }
+                true
+            }
+            WorkerEvent::PhoneActionError {
+                action_gen,
+                message,
+            } => {
+                if action_gen != self.phone_action_gen {
+                    return false;
+                }
+                self.phone_busy = false;
+                self.phone_error = Some(message);
                 true
             }
 
