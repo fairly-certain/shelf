@@ -215,6 +215,15 @@ fn load_embedder(intra_threads: usize) -> Result<LoadedEmbedder, SenseError> {
         .map_err(|e| SenseError::Backend(format!("ort init failed: {e}")))?;
     let session = Session::builder(&env)
         .map_err(|e| SenseError::Backend(format!("ort session builder failed: {e}")))?
+        // Pin CPU EP explicitly: on macOS `ort`'s default `AutoDevicePolicy::MaxEfficiency`
+        // auto-registers CoreML EP, which rejects EmbeddingGemma 2's empty `{0, 512}` multimodal
+        // feature inputs (`video_features` / `image_features` / `audio_features`).
+        .with_auto_device(ort::session::builder::AutoDevicePolicy::PreferCPU)
+        .map_err(|e| SenseError::Backend(format!("ort PreferCPU device policy failed: {e}")))?
+        .with_no_environment_execution_providers()
+        .map_err(|e| SenseError::Backend(format!("ort disable env EPs failed: {e}")))?
+        .with_execution_providers([ort::ep::CPU::default().build()])
+        .map_err(|e| SenseError::Backend(format!("ort CPU EP config failed: {e}")))?
         .with_intra_threads(intra_threads)
         .map_err(|e| SenseError::Backend(format!("ort thread config failed: {e}")))?
         .commit_from_file(&model_path)
