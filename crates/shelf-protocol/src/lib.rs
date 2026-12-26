@@ -294,14 +294,43 @@ impl FromStr for ContentKind {
     type Err = ProtocolError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "text" | "txt" => Ok(Self::Text),
-            "code" | "snippet" => Ok(Self::Code),
-            "link" | "links" | "url" | "urls" => Ok(Self::Link),
-            "image" | "images" | "img" => Ok(Self::Image),
-            "file" | "files" => Ok(Self::File),
-            "colour" | "colours" | "color" | "colors" => Ok(Self::Colour),
-            other => Err(ProtocolError::UnknownContentKind(other.to_owned())),
+        let trimmed = s.trim();
+        match trimmed {
+            "text" | "txt" => return Ok(Self::Text),
+            "code" | "snippet" => return Ok(Self::Code),
+            "link" | "links" | "url" | "urls" => return Ok(Self::Link),
+            "image" | "images" | "img" => return Ok(Self::Image),
+            "file" | "files" => return Ok(Self::File),
+            "colour" | "colours" | "color" | "colors" => return Ok(Self::Colour),
+            _ => {}
+        }
+        if trimmed.eq_ignore_ascii_case("text") || trimmed.eq_ignore_ascii_case("txt") {
+            Ok(Self::Text)
+        } else if trimmed.eq_ignore_ascii_case("code") || trimmed.eq_ignore_ascii_case("snippet") {
+            Ok(Self::Code)
+        } else if trimmed.eq_ignore_ascii_case("link")
+            || trimmed.eq_ignore_ascii_case("links")
+            || trimmed.eq_ignore_ascii_case("url")
+            || trimmed.eq_ignore_ascii_case("urls")
+        {
+            Ok(Self::Link)
+        } else if trimmed.eq_ignore_ascii_case("image")
+            || trimmed.eq_ignore_ascii_case("images")
+            || trimmed.eq_ignore_ascii_case("img")
+        {
+            Ok(Self::Image)
+        } else if trimmed.eq_ignore_ascii_case("file") || trimmed.eq_ignore_ascii_case("files") {
+            Ok(Self::File)
+        } else if trimmed.eq_ignore_ascii_case("colour")
+            || trimmed.eq_ignore_ascii_case("colours")
+            || trimmed.eq_ignore_ascii_case("color")
+            || trimmed.eq_ignore_ascii_case("colors")
+        {
+            Ok(Self::Colour)
+        } else {
+            Err(ProtocolError::UnknownContentKind(
+                trimmed.to_ascii_lowercase(),
+            ))
         }
     }
 }
@@ -389,25 +418,66 @@ impl FromStr for CodeLanguage {
     type Err = ProtocolError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "rs" | "rust" => Ok(Self::Rust),
-            "ts" | "typescript" => Ok(Self::TypeScript),
-            "js" | "javascript" => Ok(Self::JavaScript),
-            "py" | "python" => Ok(Self::Python),
-            "swift" => Ok(Self::Swift),
-            "go" | "golang" => Ok(Self::Go),
-            "sql" => Ok(Self::Sql),
-            "json" => Ok(Self::Json),
-            "yaml" | "yml" => Ok(Self::Yaml),
-            "toml" => Ok(Self::Toml),
-            "sh" | "bash" | "zsh" | "shell" => Ok(Self::Shell),
-            "diff" | "patch" => Ok(Self::Diff),
-            "html" => Ok(Self::Html),
-            "css" => Ok(Self::Css),
-            "md" | "markdown" => Ok(Self::Markdown),
-            "trace" | "stacktrace" | "stack_trace" => Ok(Self::StackTrace),
-            "generic" | "code" => Ok(Self::Generic),
-            other => Err(ProtocolError::UnknownCodeLanguage(other.to_owned())),
+        let trimmed = s.trim();
+        match trimmed {
+            "rs" | "rust" => return Ok(Self::Rust),
+            "ts" | "typescript" => return Ok(Self::TypeScript),
+            "js" | "javascript" => return Ok(Self::JavaScript),
+            "py" | "python" => return Ok(Self::Python),
+            "swift" => return Ok(Self::Swift),
+            "go" | "golang" => return Ok(Self::Go),
+            "sql" => return Ok(Self::Sql),
+            "json" => return Ok(Self::Json),
+            "yaml" | "yml" => return Ok(Self::Yaml),
+            "toml" => return Ok(Self::Toml),
+            "sh" | "bash" | "zsh" | "shell" => return Ok(Self::Shell),
+            "diff" | "patch" => return Ok(Self::Diff),
+            "html" => return Ok(Self::Html),
+            "css" => return Ok(Self::Css),
+            "md" | "markdown" => return Ok(Self::Markdown),
+            "trace" | "stacktrace" | "stack_trace" => return Ok(Self::StackTrace),
+            "generic" | "code" => return Ok(Self::Generic),
+            _ => {}
+        }
+        let eq = |lit: &str| trimmed.eq_ignore_ascii_case(lit);
+        if eq("rs") || eq("rust") {
+            Ok(Self::Rust)
+        } else if eq("ts") || eq("typescript") {
+            Ok(Self::TypeScript)
+        } else if eq("js") || eq("javascript") {
+            Ok(Self::JavaScript)
+        } else if eq("py") || eq("python") {
+            Ok(Self::Python)
+        } else if eq("swift") {
+            Ok(Self::Swift)
+        } else if eq("go") || eq("golang") {
+            Ok(Self::Go)
+        } else if eq("sql") {
+            Ok(Self::Sql)
+        } else if eq("json") {
+            Ok(Self::Json)
+        } else if eq("yaml") || eq("yml") {
+            Ok(Self::Yaml)
+        } else if eq("toml") {
+            Ok(Self::Toml)
+        } else if eq("sh") || eq("bash") || eq("zsh") || eq("shell") {
+            Ok(Self::Shell)
+        } else if eq("diff") || eq("patch") {
+            Ok(Self::Diff)
+        } else if eq("html") {
+            Ok(Self::Html)
+        } else if eq("css") {
+            Ok(Self::Css)
+        } else if eq("md") || eq("markdown") {
+            Ok(Self::Markdown)
+        } else if eq("trace") || eq("stacktrace") || eq("stack_trace") {
+            Ok(Self::StackTrace)
+        } else if eq("generic") || eq("code") {
+            Ok(Self::Generic)
+        } else {
+            Err(ProtocolError::UnknownCodeLanguage(
+                trimmed.to_ascii_lowercase(),
+            ))
         }
     }
 }

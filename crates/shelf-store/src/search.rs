@@ -257,19 +257,20 @@ impl ShelfStore {
                 });
             };
             let mut stmt = self.conn.prepare_cached(&page.sql)?;
-            let mut rows = stmt
-                .query_map(params_from_iter(page.values), |r| {
-                    Ok((row_to_clip_item(r)?, r.get::<_, i64>(19)?))
-                })?
-                .collect::<Result<Vec<(ClipItem, i64)>, _>>()?;
-
-            let more = rows.len() > limit;
-            rows.truncate(limit);
-            let next = rows.last().filter(|_| more).map(|(_, r)| SearchCursor(*r));
-            return Ok(SearchPage {
-                items: rows.into_iter().map(|(item, _)| item).collect(),
-                next,
-            });
+            let mut items = Vec::with_capacity(limit.min(256));
+            let mut last_recency: Option<i64> = None;
+            let mut more = false;
+            let mut rows = stmt.query(params_from_iter(page.values))?;
+            while let Some(row) = rows.next()? {
+                if items.len() == limit {
+                    more = true;
+                    break;
+                }
+                last_recency = Some(row.get::<_, i64>(19)?);
+                items.push(row_to_clip_item(row)?);
+            }
+            let next = last_recency.filter(|_| more).map(SearchCursor);
+            return Ok(SearchPage { items, next });
         }
         // `away_only` checks true blob/file presence so lost local blobs and unfetched remote
         // parts are both surfaced accurately while preserving cursor pagination.
@@ -277,7 +278,7 @@ impl ShelfStore {
             Start::Offset(n) => (*n, None),
             Start::After(c) => (0, Some(*c)),
         };
-        let mut items = Vec::with_capacity(limit);
+        let mut items = Vec::with_capacity(limit.min(256));
         let mut last_recency: Option<i64> = None;
         let mut has_more = false;
         let chunk = limit.saturating_mul(2).clamp(64, 512);
@@ -287,17 +288,19 @@ impl ShelfStore {
                 break;
             };
             let mut stmt = self.conn.prepare_cached(&page.sql)?;
-            let mut rows = stmt
-                .query_map(params_from_iter(page.values), |r| {
-                    Ok((row_to_clip_item(r)?, r.get::<_, i64>(19)?))
-                })?
-                .collect::<Result<Vec<(ClipItem, i64)>, _>>()?;
-            let batch_more = rows.len() > chunk;
-            rows.truncate(chunk);
-            let Some(&(_, tail_recency)) = rows.last() else {
-                break;
-            };
-            for (item, recency) in rows {
+            let mut rows = stmt.query(params_from_iter(page.values))?;
+            let mut batch_seen = 0usize;
+            let mut batch_more = false;
+            let mut tail_recency: Option<i64> = None;
+            while let Some(row) = rows.next()? {
+                if batch_seen == chunk {
+                    batch_more = true;
+                    break;
+                }
+                batch_seen += 1;
+                let recency = row.get::<_, i64>(19)?;
+                tail_recency = Some(recency);
+                let item = row_to_clip_item(row)?;
                 if !matches!(self.item_presence(&item), ItemPresence::Remote { .. }) {
                     continue;
                 }
@@ -312,10 +315,13 @@ impl ShelfStore {
                 items.push(item);
                 last_recency = Some(recency);
             }
+            let Some(tail) = tail_recency else {
+                break;
+            };
             if !batch_more {
                 break;
             }
-            cursor = Some(SearchCursor(tail_recency));
+            cursor = Some(SearchCursor(tail));
         }
         let next = last_recency.filter(|_| has_more).map(SearchCursor);
         Ok(SearchPage { items, next })
@@ -409,45 +415,51 @@ fn page_query(
     app_bundles: Option<&[String]>,
     use_saved_exists: bool,
 ) -> Filter {
-    let mut filter = Filter::default();
+    let mut filter = Filter {
+        sql: String::with_capacity(192),
+        values: Vec::with_capacity(8),
+    };
     let index = choose_index(query, app_bundles, use_saved_exists);
     // Either source yields rows in `recency` order, so SQLite stops as soon as the page is
     // full. Projecting `{order} AS recency` lets SQLite prove the outer `ORDER BY` is already
     // satisfied and avoid a temporary B-tree sort. The page is picked from covering indexes alone.
-    let (source, order) = if let Some(words) = fts_match {
+    let (use_fts_join, order) = if let Some(words) = fts_match {
         if use_saved_exists {
             filter.add(
                 " AND EXISTS (SELECT 1 FROM items_fts WHERE items_fts MATCH ? AND rowid = i.recency)",
                 SqlValue::Text(words),
             );
-            (format!("items i INDEXED BY {index}"), "i.recency")
+            (false, "i.recency")
         } else {
             filter.add(" AND items_fts MATCH ?", SqlValue::Text(words));
-            (
-                format!(
-                    "items_fts CROSS JOIN items i INDEXED BY {index}
-                     ON i.recency = items_fts.rowid"
-                ),
-                "items_fts.rowid",
-            )
+            (true, "items_fts.rowid")
         }
     } else {
-        (format!("items i INDEXED BY {index}"), "i.recency")
+        (false, "i.recency")
     };
     if let Start::After(SearchCursor(recency)) = start {
-        filter.add(&format!(" AND {order} < ?"), SqlValue::Integer(*recency));
+        filter.sql.push_str(" AND ");
+        filter.sql.push_str(order);
+        filter.sql.push_str(" < ?");
+        filter.values.push(SqlValue::Integer(*recency));
     }
     if let Some(ms) = query.after_ms {
-        filter.add(&format!(" AND {order} >= ?"), SqlValue::Integer(to_i64(ms)));
+        filter.sql.push_str(" AND ");
+        filter.sql.push_str(order);
+        filter.sql.push_str(" >= ?");
+        filter.values.push(SqlValue::Integer(to_i64(ms)));
     }
     if let Some(ms) = query.before_ms {
-        filter.add(&format!(" AND {order} < ?"), SqlValue::Integer(to_i64(ms)));
+        filter.sql.push_str(" AND ");
+        filter.sql.push_str(order);
+        filter.sql.push_str(" < ?");
+        filter.values.push(SqlValue::Integer(to_i64(ms)));
     }
     if let Some(ms) = query.recent_or_saved_after_ms {
-        filter.add(
-            &format!(" AND ({order} >= ? OR i.is_saved = 1)"),
-            SqlValue::Integer(to_i64(ms)),
-        );
+        filter.sql.push_str(" AND (");
+        filter.sql.push_str(order);
+        filter.sql.push_str(" >= ? OR i.is_saved = 1)");
+        filter.values.push(SqlValue::Integer(to_i64(ms)));
     }
     if let Some(words) = query.excluded_fts5_match() {
         filter.add(
@@ -550,18 +562,29 @@ fn page_query(
     };
     filter.values.push(SqlValue::Integer(offset));
 
-    filter.sql = format!(
-        "SELECT {ITEM_COLUMNS}, i.recency
-             FROM (
-                 SELECT {order} AS recency FROM {source}
-                 WHERE i.deleted_at_ms IS NULL{}
-                 ORDER BY {order} DESC LIMIT ? OFFSET ?
-             ) page
-             CROSS JOIN items i ON i.recency = page.recency
-             LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id
-             ORDER BY page.recency DESC",
-        filter.sql
+    let mut full_sql = String::with_capacity(ITEM_COLUMNS.len() + filter.sql.len() + 280);
+    full_sql.push_str("SELECT ");
+    full_sql.push_str(ITEM_COLUMNS);
+    full_sql.push_str(", i.recency FROM (SELECT ");
+    full_sql.push_str(order);
+    full_sql.push_str(" AS recency FROM ");
+    if use_fts_join {
+        full_sql.push_str("items_fts CROSS JOIN items i INDEXED BY ");
+        full_sql.push_str(index);
+        full_sql.push_str(" ON i.recency = items_fts.rowid");
+    } else {
+        full_sql.push_str("items i INDEXED BY ");
+        full_sql.push_str(index);
+    }
+    full_sql.push_str(" WHERE i.deleted_at_ms IS NULL");
+    full_sql.push_str(&filter.sql);
+    full_sql.push_str(" ORDER BY ");
+    full_sql.push_str(order);
+    full_sql.push_str(
+        " DESC LIMIT ? OFFSET ?) page CROSS JOIN items i ON i.recency = page.recency \
+         LEFT JOIN apps a ON a.bundle_id = i.source_bundle_id ORDER BY page.recency DESC",
     );
+    filter.sql = full_sql;
     filter
 }
 
@@ -944,6 +967,11 @@ mod tests {
             .unwrap();
         assert_eq!(page3.items.len(), 1);
         assert!(page3.next.is_none());
+
+        // Extreme limits (including usize::MAX) must never panic on capacity preallocation.
+        let all = store.search(&query, usize::MAX, 0).unwrap();
+        assert_eq!(all.items.len(), 6);
+        assert!(all.next.is_none());
     }
 
     #[test]

@@ -437,34 +437,78 @@ impl ParsedQuery {
     /// `https://`, `a:b`) never triggers an FTS5 syntax error.
     #[must_use]
     pub fn to_fts5_match(&self) -> Option<String> {
-        let mut parts = Vec::with_capacity(self.terms.len());
+        if self.terms.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
         for term in &self.terms {
             match term {
-                QueryTerm::Phrase(phrase) => parts.extend(quote_phrase(phrase)),
+                QueryTerm::Phrase(phrase) => {
+                    let mut words = split_fts_words(phrase);
+                    if let Some(first) = words.next() {
+                        if !out.is_empty() {
+                            out.push_str(" AND ");
+                        }
+                        out.push('"');
+                        out.push_str(first);
+                        for w in words {
+                            out.push(' ');
+                            out.push_str(w);
+                        }
+                        out.push('"');
+                    }
+                }
                 QueryTerm::Token(token) => {
-                    parts.extend(split_fts_words(token).map(|word| format!("\"{word}\"*")));
+                    for word in split_fts_words(token) {
+                        if !out.is_empty() {
+                            out.push_str(" AND ");
+                        }
+                        out.push('"');
+                        out.push_str(word);
+                        out.push_str("\"*");
+                    }
                 }
             }
         }
-        (!parts.is_empty()).then(|| parts.join(" AND "))
+        (!out.is_empty()).then_some(out)
     }
 
     /// Compiles the terms a clip must not contain, joined by `OR`.
     #[must_use]
     pub fn excluded_fts5_match(&self) -> Option<String> {
-        let parts: Vec<String> = self
-            .excluded_terms
-            .iter()
-            .filter_map(|term| quote_phrase(term))
-            .collect();
-        (!parts.is_empty()).then(|| parts.join(" OR "))
+        if self.excluded_terms.is_empty() {
+            return None;
+        }
+        let mut out = String::new();
+        for term in &self.excluded_terms {
+            let mut words = split_fts_words(term);
+            if let Some(first) = words.next() {
+                if !out.is_empty() {
+                    out.push_str(" OR ");
+                }
+                out.push('"');
+                out.push_str(first);
+                for w in words {
+                    out.push(' ');
+                    out.push_str(w);
+                }
+                out.push('"');
+            }
+        }
+        (!out.is_empty()).then_some(out)
     }
 
     /// `true` when something was typed that no index can match, such as `++`. The honest answer is
     /// no results rather than everything.
     #[must_use]
     pub fn is_unsearchable(&self) -> bool {
-        !self.terms.is_empty() && self.to_fts5_match().is_none()
+        !self.terms.is_empty()
+            && !self.terms.iter().any(|term| {
+                let raw = match term {
+                    QueryTerm::Token(s) | QueryTerm::Phrase(s) => s.as_str(),
+                };
+                split_fts_words(raw).next().is_some()
+            })
     }
 
     /// Deduplicated, lowercased positive tokens and phrases for UI substring highlighting.
@@ -822,11 +866,6 @@ fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
 fn split_fts_words(s: &str) -> impl Iterator<Item = &str> {
     s.split(|c: char| !c.is_alphanumeric() && c != '_' && !('\u{300}'..='\u{36f}').contains(&c))
         .filter(|part| part.chars().any(char::is_alphanumeric))
-}
-
-fn quote_phrase(phrase: &str) -> Option<String> {
-    let words: Vec<&str> = split_fts_words(phrase).collect();
-    (!words.is_empty()).then(|| format!("\"{}\"", words.join(" ")))
 }
 
 #[cfg(test)]
