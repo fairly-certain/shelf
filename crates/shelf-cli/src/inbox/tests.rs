@@ -16,8 +16,8 @@ use shelf_core::{Clock, FakeClock, PrivacyPolicy, WireErrorCode};
 use shelf_protocol::{DeviceId, HANDFUL_UTI, HandfulManifest, HandfulMember, ItemId};
 use shelf_store::{
     EVENT_KIND_ERASED, EVENT_KIND_PASTED, InboxCapability, InboxTokenScope, IngestMeta,
-    IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, RevokeInboxOutcome,
-    ShelfStore, StoreConfig, embed_input_for_item, embed_text_hash,
+    IngestOptions, IngestOutcome, IngestSourceApp, ItemReadStatus, RawRepresentation,
+    RevokeInboxOutcome, ShelfStore, StoreConfig, embed_input_for_item, embed_text_hash,
     ingest_clipboard_items_with_provenance, quantise_int8,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -3063,6 +3063,217 @@ async fn handful_batch_item_two_idempotency_conflict_rolls_back_all_writes() {
     )
     .await;
     assert_eq!(st, 201);
+
+    tx.send_replace(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn policy_and_handful_projection_parity_between_store_ops_and_inbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+    let mut store = ShelfStore::open(
+        &StoreConfig::new(dir.path().to_path_buf()),
+        DeviceId::new("box"),
+    )
+    .unwrap();
+
+    let mut policy = store.load_agent_policy().unwrap();
+    policy.allow_read = true;
+    policy.blocked_bundles.insert("com.blocked.app".to_owned());
+    store.save_agent_policy(&policy).unwrap();
+
+    let tok = store
+        .create_inbox_token("Parity Phone", InboxTokenScope::ReadOnly, clock.as_ref())
+        .unwrap();
+
+    let visible_text = "parity-visible-member-content";
+    let local_secret = "parity-local-only-secret-never-leak";
+    let blocked_secret = "parity-blocked-bundle-secret-never-leak";
+    let deleted_secret = "parity-soft-deleted-secret-never-leak";
+
+    let visible_id = store_text(&mut store, clock.as_ref(), visible_text, false, false, None);
+    let local_id = store_text(&mut store, clock.as_ref(), local_secret, false, true, None);
+    let blocked_id = store_text(
+        &mut store,
+        clock.as_ref(),
+        blocked_secret,
+        false,
+        false,
+        Some("com.blocked.app"),
+    );
+    let deleted_id = store_text(
+        &mut store,
+        clock.as_ref(),
+        deleted_secret,
+        false,
+        false,
+        None,
+    );
+    let _ = store.hide_item(deleted_id, clock.as_ref()).unwrap();
+
+    let manifest = HandfulManifest::new(
+        Some("Parity bundle".to_owned()),
+        vec![
+            HandfulMember {
+                item_id: visible_id,
+                role: Some("note".to_owned()),
+            },
+            HandfulMember {
+                item_id: local_id,
+                role: Some("local".to_owned()),
+            },
+            HandfulMember {
+                item_id: blocked_id,
+                role: Some("blocked".to_owned()),
+            },
+            HandfulMember {
+                item_id: deleted_id,
+                role: Some("deleted".to_owned()),
+            },
+        ],
+    )
+    .unwrap();
+    let manifest_json = manifest.to_json_bytes().unwrap();
+    let plain_summary = format!(
+        "Handful: Parity bundle (4 items)\n\
+         1. [note] {} (text)\n\
+         2. [local] {} (text)\n\
+         3. [blocked] {} (text)\n\
+         4. [deleted] {} (text)\n",
+        short_id(visible_id),
+        short_id(local_id),
+        short_id(blocked_id),
+        short_id(deleted_id),
+    );
+    let res = ingest_clipboard_items_with_provenance(
+        &mut store,
+        &[vec![
+            RawRepresentation {
+                uti: PLAIN_TEXT.to_owned(),
+                bytes: plain_summary.into_bytes(),
+            },
+            RawRepresentation {
+                uti: HANDFUL_UTI.to_owned(),
+                bytes: manifest_json,
+            },
+        ]],
+        None,
+        &PrivacyPolicy::default(),
+        &DeviceId::new("box"),
+        clock.as_ref(),
+        &IngestMeta {
+            options: &IngestOptions {
+                title_override: Some("Parity bundle".to_owned()),
+                mark_saved: true,
+                bypass_privacy_policy: true,
+                ..Default::default()
+            },
+            actor: None,
+            provenance: None,
+        },
+    )
+    .unwrap();
+    let IngestOutcome::Stored {
+        item: handful_item, ..
+    } = res
+    else {
+        panic!("expected stored handful item");
+    };
+    let handful_id = handful_item.id.to_string();
+
+    // 1. Direct ShelfStore::resolve_handful_for_policy projection.
+    let projected = store
+        .resolve_handful_for_policy(&handful_item, &policy, None)
+        .unwrap()
+        .expect("valid handful manifest");
+    assert_eq!(projected.members.len(), 4);
+    assert!(matches!(
+        projected.members[0].status,
+        ItemReadStatus::Visible(ref it) if it.id == visible_id && it.preview_text.contains(visible_text)
+    ));
+    assert_eq!(projected.members[1].status, ItemReadStatus::Denied);
+    assert_eq!(projected.members[2].status, ItemReadStatus::Denied);
+    assert_eq!(projected.members[3].status, ItemReadStatus::Missing);
+
+    // 2. ops.rs agent `get` projection.
+    let fake = shelf_platform::FakePlatform::new();
+    let mut ops = crate::ops::ShelfOps {
+        store: &mut store,
+        clipboard: &fake,
+        injector: &fake,
+        clock: clock.as_ref(),
+        data_dir: dir.path().to_path_buf(),
+        device_id: DeviceId::new("box"),
+        agent_name: "parity-agent".to_owned(),
+        explicit_agent: true,
+    };
+    let got = ops.get(&handful_id, None).unwrap();
+    let ops_members = got.handful_members.as_ref().expect("expanded members");
+    assert_eq!(ops_members.len(), 4);
+    assert_eq!(ops_members[0].status, "ok");
+    assert_eq!(ops_members[0].text.as_deref(), Some(visible_text));
+    for member in &ops_members[1..] {
+        assert_eq!(member.status, "missing");
+        assert!(member.text.is_none());
+        assert!(member.preview_text.is_none());
+    }
+    let ops_json = serde_json::to_string(&got).unwrap();
+    assert!(ops_json.contains(visible_text));
+    for secret in [local_secret, blocked_secret, deleted_secret] {
+        assert!(
+            !ops_json.contains(secret),
+            "ops.get leaked forbidden member content: {secret}"
+        );
+    }
+
+    // Soft-deleted local-only clip must return NotFound (exit 3) through both cold ops.get and
+    // shared store projection (matching warm shelf.sock Get/Copy with no existence oracle).
+    assert!(ops.store.hide_item(local_id, clock.as_ref()).unwrap());
+    assert_eq!(
+        ops.store
+            .project_item_for_policy(local_id, &policy, None)
+            .unwrap(),
+        shelf_store::ItemReadStatus::Missing
+    );
+    let deleted_private_err = ops.get(&local_id.to_string(), None).unwrap_err();
+    assert_eq!(
+        deleted_private_err.code,
+        shelf_core::WireErrorCode::NotFound
+    );
+    drop(ops);
+    drop(store);
+
+    // 3. HTTP GET /item/:id projection.
+    let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+    let (st, _, body) = http_call(
+        addr,
+        "GET",
+        &format!("/item/{handful_id}"),
+        Some(&tok.token),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let body_str = String::from_utf8(body).unwrap();
+    let http_val: Value = serde_json::from_str(&body_str).unwrap();
+    let http_members = http_val["handful_members"].as_array().unwrap();
+    assert_eq!(http_members.len(), 4);
+    assert_eq!(http_members[0]["status"], "ok");
+    assert_eq!(http_members[0]["item"]["preview_text"], visible_text);
+    for member in &http_members[1..] {
+        assert_eq!(member["status"], "missing");
+        assert!(member.get("item").is_none());
+    }
+    assert!(body_str.contains(visible_text));
+    for secret in [local_secret, blocked_secret, deleted_secret] {
+        assert!(
+            !body_str.contains(secret),
+            "HTTP GET /item/:id leaked forbidden member content: {secret}"
+        );
+    }
 
     tx.send_replace(true);
     handle.await.unwrap();

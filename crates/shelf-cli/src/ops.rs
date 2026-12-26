@@ -17,10 +17,11 @@ use shelf_protocol::{
     FileMeta, HandfulManifest, ImageMeta, ItemDetails, ItemId, ItemOccurrence, ItemPresence,
     RepresentationMeta, SourceContext, StalenessVerdict,
 };
+pub use shelf_store::MAX_HANDFUL_MANIFEST_BYTES;
 use shelf_store::{
-    IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SOURCE_URL_UTI,
-    SearchCursor, ShelfStore, StoreError, StoreStats, Unfinished, ingest::decode_text,
-    ingest_clipboard_items, ingest_clipboard_items_with_provenance,
+    IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, ItemReadStatus, RawRepresentation,
+    SOURCE_URL_UTI, SearchCursor, ShelfStore, StoreError, StoreStats, Unfinished,
+    ingest::decode_text, ingest_clipboard_items, ingest_clipboard_items_with_provenance,
 };
 
 use crate::content::{
@@ -38,8 +39,6 @@ pub const SHORT_ID_DIGITS: usize = 12;
 pub const DEFAULT_GET_INLINE_BYTES: usize = 8 * 1024;
 /// Maximum head preview bytes sent inline when a clip spills to `<data-dir>/exports/`.
 pub const SPILL_PREVIEW_BYTES: usize = 512;
-/// Hard cap for reading a Handful manifest blob before parsing.
-pub(crate) const MAX_HANDFUL_MANIFEST_BYTES: usize = 64 * 1024;
 /// Tight character cap for fallback member `preview_text` when `text` is omitted.
 const HANDFUL_FALLBACK_PREVIEW_CHARS: usize = 120;
 /// Settings key storing bounded MCP idempotency keys (`Vec<(key, item_id, at_ms)>`).
@@ -673,26 +672,28 @@ impl ShelfOps<'_> {
         id: ItemId,
     ) -> Result<Option<Vec<HandfulMemberResult>>, CmdError> {
         let policy = self.reading_policy()?;
-        let Some(item) = self.readable(id, &policy)? else {
-            return Ok(None);
+        let item = match self.store.project_item_for_policy(id, &policy, None)? {
+            ItemReadStatus::Visible(item) => *item,
+            ItemReadStatus::Denied => return Err(denied("that clip is hidden from agents")),
+            ItemReadStatus::Missing | ItemReadStatus::OutsideWindow => return Ok(None),
         };
         let Some(manifest_rep) = item.representations.iter().find(|r| r.uti == HANDFUL_UTI) else {
             return Ok(None);
         };
-        let manifest = self.read_handful_manifest(&item, manifest_rep)?;
-        let mut results = Vec::with_capacity(manifest.members.len());
-        for member in manifest.members {
-            let stored = self.store.get_item(member.item_id)?;
-            let Some(m) = stored.filter(|it| it.deleted_at_ms.is_none()) else {
+        let Some(projected) = self
+            .store
+            .resolve_handful_for_policy(&item, &policy, None)?
+        else {
+            return Err(self.handful_manifest_error(&item, manifest_rep)?);
+        };
+        let mut results = Vec::with_capacity(projected.members.len());
+        for member in projected.members {
+            let ItemReadStatus::Visible(m) = member.status else {
+                // Collapse denied/missing members to "missing" so callers cannot probe blocked apps.
                 results.push(missing_handful_member(member.item_id, member.role));
                 continue;
             };
-            let app = m.source_app.as_ref().map(|a| a.bundle_id.as_str());
-            if !policy.can_read_item(m.is_local_only, app) {
-                // Collapse denied members to "missing" so callers cannot probe blocked apps.
-                results.push(missing_handful_member(member.item_id, member.role));
-                continue;
-            }
+            let m = *m;
             let rep = select_representation(&m, None);
             let short_id = self.short_id(m.id)?;
             results.push(HandfulMemberResult {
@@ -715,23 +716,26 @@ impl ShelfOps<'_> {
         Ok(Some(results))
     }
 
-    fn read_handful_manifest(
+    fn handful_manifest_error(
         &self,
         item: &ClipItem,
         manifest_rep: &RepresentationMeta,
-    ) -> Result<HandfulManifest, CmdError> {
+    ) -> Result<CmdError, CmdError> {
         let Some((manifest_bytes, was_truncated)) = self.store.content_prefix(
             item.id,
             manifest_rep.blob_hash,
             MAX_HANDFUL_MANIFEST_BYTES,
         )?
         else {
-            return Err(not_here(item));
+            return Ok(not_here(item));
         };
         if was_truncated {
-            return Err(invalid("handful manifest exceeds maximum allowed size"));
+            return Ok(invalid("handful manifest exceeds maximum allowed size"));
         }
-        HandfulManifest::from_json_bytes(&manifest_bytes).map_err(invalid)
+        match HandfulManifest::from_json_bytes(&manifest_bytes) {
+            Err(err) => Ok(invalid(err)),
+            Ok(_) => Ok(invalid("handful manifest could not be loaded")),
+        }
     }
 
     fn expand_handful_members(
@@ -743,7 +747,9 @@ impl ShelfOps<'_> {
         line_limit: Option<usize>,
         inline_limit: usize,
     ) -> Result<HandfulExpansion, CmdError> {
-        let manifest = self.read_handful_manifest(item, manifest_rep)?;
+        let Some(projected) = self.store.resolve_handful_for_policy(item, policy, None)? else {
+            return Err(self.handful_manifest_error(item, manifest_rep)?);
+        };
         let slicing = line_offset.is_some() || line_limit.is_some();
         let slice_start = line_offset.unwrap_or(0);
         let slice_end = line_limit.map_or(usize::MAX, |n| slice_start.saturating_add(n));
@@ -755,19 +761,14 @@ impl ShelfOps<'_> {
             &mut warnings,
             crate::provenance::scan_secret_warnings(None, item.source_url.as_deref()),
         );
-        let mut results = Vec::with_capacity(manifest.members.len());
-        for member in manifest.members {
-            let stored = self.store.get_item(member.item_id)?;
-            let Some(m) = stored.filter(|it| it.deleted_at_ms.is_none()) else {
+        let mut results = Vec::with_capacity(projected.members.len());
+        for member in projected.members {
+            let ItemReadStatus::Visible(m) = member.status else {
+                // Collapse denied/missing members to "missing" so callers cannot probe blocked apps.
                 results.push(missing_handful_member(member.item_id, member.role));
                 continue;
             };
-            let app = m.source_app.as_ref().map(|a| a.bundle_id.as_str());
-            if !policy.can_read_item(m.is_local_only, app) {
-                // Collapse denied members to "missing" so callers cannot probe blocked apps.
-                results.push(missing_handful_member(member.item_id, member.role));
-                continue;
-            }
+            let m = *m;
             let short_id = self.short_id(m.id)?;
             // Guard against any corrupted nested handful: do not recurse.
             let is_nested = m.representations.iter().any(|r| r.uti == HANDFUL_UTI);
@@ -2018,9 +2019,13 @@ impl ShelfOps<'_> {
                 .ok_or_else(|| not_found("the shelf is empty"));
         }
         let id = self.resolve_id(target, ShelfStore::ids_starting_with, Some(policy))?;
-        self.readable(id, policy)?
-            .filter(|item| item.deleted_at_ms.is_none())
-            .ok_or_else(|| not_found(format!("no clip {id}")))
+        match self.store.project_item_for_policy(id, policy, None)? {
+            ItemReadStatus::Visible(item) => Ok(*item),
+            ItemReadStatus::Denied => Err(denied("that clip is hidden from agents")),
+            ItemReadStatus::Missing | ItemReadStatus::OutsideWindow => {
+                Err(not_found(format!("no clip {id}")))
+            }
+        }
     }
 
     fn resolve_local_item(&self, target: &str) -> Result<ClipItem, CmdError> {

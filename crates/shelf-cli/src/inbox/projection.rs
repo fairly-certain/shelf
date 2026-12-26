@@ -8,13 +8,12 @@ use std::collections::HashMap;
 use serde::Serialize;
 use shelf_core::{AgentPolicy, Page};
 use shelf_protocol::{
-    ActorKind, ClipItem, ContentKind, DeviceId, HANDFUL_UTI, HandfulManifest, HandfulMember,
-    ItemDetails, ItemId, ItemPresence,
+    ActorKind, ClipItem, ContentKind, DeviceId, ItemDetails, ItemId, ItemPresence,
 };
-use shelf_store::{ShelfStore, ingest::decode_text};
+use shelf_store::{ItemReadStatus, ShelfStore, ingest::decode_text};
 
 use crate::content::{FILE_URL, is_plain_text, plain_text_of};
-use crate::ops::{MAX_HANDFUL_MANIFEST_BYTES, SHORT_ID_DIGITS};
+use crate::ops::SHORT_ID_DIGITS;
 
 use super::ITEM_INLINE_TEXT_BYTES;
 
@@ -104,24 +103,12 @@ pub(crate) fn item_visible_under_policy(
     id: ItemId,
     cutoff_ms: Option<u64>,
 ) -> Result<Option<ClipItem>, shelf_store::StoreError> {
-    let Some(item) = store.get_item(id)? else {
-        return Ok(None);
-    };
-    if item.deleted_at_ms.is_some()
-        || !policy.can_read_item(
-            item.is_local_only,
-            item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
-        )
-    {
-        return Ok(None);
+    match store.project_item_for_policy(id, policy, cutoff_ms)? {
+        ItemReadStatus::Visible(item) => Ok(Some(*item)),
+        ItemReadStatus::OutsideWindow | ItemReadStatus::Denied | ItemReadStatus::Missing => {
+            Ok(None)
+        }
     }
-    if let Some(c) = cutoff_ms
-        && item.updated_at_ms < c
-        && !item.is_saved
-    {
-        return Ok(None);
-    }
-    Ok(Some(item))
 }
 
 pub(crate) fn load_phone_visible_item(
@@ -218,57 +205,29 @@ pub(crate) fn expand_handful_members(
     policy: &AgentPolicy,
     cutoff_ms: Option<u64>,
 ) -> Result<Option<Vec<HandfulMemberView>>, shelf_store::StoreError> {
-    let Some(rep) = item.representations.iter().find(|r| r.uti == HANDFUL_UTI) else {
-        return Ok(None);
-    };
-    let Some((bytes, truncated)) =
-        store.content_prefix(item.id, rep.blob_hash, MAX_HANDFUL_MANIFEST_BYTES)?
-    else {
-        return Ok(None);
-    };
-    if truncated {
-        return Ok(None);
-    }
-    let Ok(manifest) = HandfulManifest::from_json_bytes(&bytes) else {
+    let Some(projected) = store.resolve_handful_for_policy(item, policy, cutoff_ms)? else {
         return Ok(None);
     };
 
-    enum MemberState {
-        Missing,
-        OutsideWindow,
-        Allowed(usize),
-    }
+    let mut allowed_items: Vec<ClipItem> = Vec::with_capacity(projected.members.len());
+    let mut meta: Vec<(ItemId, Option<String>, &'static str, Option<usize>)> =
+        Vec::with_capacity(projected.members.len());
 
-    let mut allowed_items: Vec<ClipItem> = Vec::with_capacity(manifest.members.len());
-    let mut states: Vec<(&HandfulMember, MemberState)> = Vec::with_capacity(manifest.members.len());
-
-    for member in &manifest.members {
-        let Some(member_item) = store.get_item(member.item_id)? else {
-            states.push((member, MemberState::Missing));
-            continue;
-        };
-        if member_item.deleted_at_ms.is_some()
-            || !policy.can_read_item(
-                member_item.is_local_only,
-                member_item
-                    .source_app
-                    .as_ref()
-                    .map(|a| a.bundle_id.as_str()),
-            )
-        {
-            states.push((member, MemberState::Missing));
-            continue;
+    for member in projected.members {
+        match member.status {
+            ItemReadStatus::Visible(member_item) => {
+                let idx = allowed_items.len();
+                allowed_items.push(*member_item);
+                meta.push((member.item_id, member.role, "ok", Some(idx)));
+            }
+            ItemReadStatus::OutsideWindow => {
+                meta.push((member.item_id, member.role, "outside_window", None));
+            }
+            ItemReadStatus::Denied | ItemReadStatus::Missing => {
+                // Collapse denied and missing members alike to avoid an existence oracle.
+                meta.push((member.item_id, member.role, "missing", None));
+            }
         }
-        if let Some(c) = cutoff_ms
-            && member_item.updated_at_ms < c
-            && !member_item.is_saved
-        {
-            states.push((member, MemberState::OutsideWindow));
-            continue;
-        }
-        let idx = allowed_items.len();
-        allowed_items.push(member_item);
-        states.push((member, MemberState::Allowed(idx)));
     }
 
     let mut views: Vec<Option<InboxItemView>> =
@@ -277,35 +236,16 @@ pub(crate) fn expand_handful_members(
             .map(Some)
             .collect();
 
-    let mut out = Vec::with_capacity(states.len());
-    for (member, state) in states {
-        match state {
-            MemberState::Missing => out.push(HandfulMemberView {
-                item_id: member.item_id.to_string(),
-                short_id: short_id(member.item_id),
-                role: member.role.clone(),
-                status: "missing",
-                item: None,
-            }),
-            MemberState::OutsideWindow => out.push(HandfulMemberView {
-                item_id: member.item_id.to_string(),
-                short_id: short_id(member.item_id),
-                role: member.role.clone(),
-                status: "outside_window",
-                item: None,
-            }),
-            MemberState::Allowed(idx) => {
-                let item_view = views.get_mut(idx).and_then(Option::take);
-                out.push(HandfulMemberView {
-                    item_id: member.item_id.to_string(),
-                    short_id: short_id(member.item_id),
-                    role: member.role.clone(),
-                    status: "ok",
-                    item: item_view,
-                });
-            }
-        }
-    }
+    let out = meta
+        .into_iter()
+        .map(|(item_id, role, status, idx_opt)| HandfulMemberView {
+            item_id: item_id.to_string(),
+            short_id: short_id(item_id),
+            role,
+            status,
+            item: idx_opt.and_then(|idx| views.get_mut(idx).and_then(Option::take)),
+        })
+        .collect();
     Ok(Some(out))
 }
 

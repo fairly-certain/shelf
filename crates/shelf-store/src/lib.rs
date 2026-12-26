@@ -14,10 +14,13 @@ mod landing;
 pub mod mem_index;
 pub mod mirror;
 pub mod ocr;
+mod read_projection;
 mod remote;
+mod row_codec;
 mod schema;
 mod search;
 mod site_icons;
+mod sync_peers;
 #[cfg(test)]
 mod tests;
 pub mod transfer;
@@ -29,8 +32,7 @@ pub use address::{SOURCE_URL_UTI, copied_from};
 pub use blobs::{BlobStore, INLINE_BLOB_MAX_BYTES, MAX_THUMB_EDGE_PX, StagedFile};
 pub use db::{
     AgentClientApprovals, BackfillReport, DedupeMode, ItemDigests, RemoteApplyOutcome,
-    RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig, StoreStats, SyncPeerRecord,
-    default_data_dir,
+    RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig, StoreStats, default_data_dir,
 };
 pub use erase::{EraseReport, HistoryRetention, SETTING_HISTORY_RETENTION, Unfinished};
 pub use events::{
@@ -54,8 +56,12 @@ pub use ingest::{
 pub use mem_index::{MemIndex, MemIndexStats, MemSearchResult, SearchOptions, highlight_ranges};
 pub use mirror::{SETTING_MIRROR_LATEST_DIR, validate_mirror_dir};
 pub use ocr::{MAX_IMAGE_BLOB_BYTES, MAX_OCR_TEXT_BYTES, OcrPendingImage, OcrRecord, OcrStats};
+pub use read_projection::{
+    ItemReadStatus, MAX_HANDFUL_MANIFEST_BYTES, ProjectedHandful, ProjectedHandfulMember,
+};
 pub use search::{SearchCursor, SearchPage, SearchWork, WallTime};
 pub use site_icons::{MAX_SITE_ICON_BYTES, SiteIcon, Wait, clean_icon, dots_of};
+pub use sync_peers::SyncPeerRecord;
 pub use transfer::{
     ContentPart, ContentSource, Grant, MissingPart, Partial, PartialAccess, Received, Unavailable,
     UnreadPartial,
