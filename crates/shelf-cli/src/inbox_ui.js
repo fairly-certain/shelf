@@ -2,19 +2,43 @@
   "use strict";
 
   const STORAGE_KEY = "shelf_inbox_token_v1";
+  const SHARE_CACHE_NAME = "shelf-share-handoff-v1";
+  const SHARE_KEY_PREFIX = "/__share_pending/";
+  const LEGACY_SHARE_KEY = "/__share_pending";
+  const SHARE_MAX_AGE_MS = 60 * 60 * 1000;
+  const MAX_SHARE_TITLE_CHARS = 200;
+  const PERMANENT_SHARE_STATUSES = new Set([400, 413, 415]);
   const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
   const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+  const SSE_BACKOFF_MS = [1000, 2000, 5000, 15000];
+  const SSE_IDLE_TIMEOUT_MS = 60_000;
+  const LIVE_REFRESH_EVENTS = new Set(["stored", "erased", "handoff_offered"]);
 
   let token = "";
   let deviceScope = "read-write";
+  let capabilities = new Set();
   let nowItem = null;
   let activeKind = "";
+  let searchMode = "hybrid";
   let nextCursor = null;
   let searchTimer = null;
   let searchGen = 0;
   let nowGen = 0;
   let nowThumbUrl = null;
   const listThumbUrls = new Set();
+  const renderedIds = new Set();
+
+  let pendingShare = false;
+  let pendingShareError = false;
+  let preferredShareId = "";
+  let shareInFlight = false;
+
+  let sseController = null;
+  let sseReconnectTimer = null;
+  let sseRefreshTimer = null;
+  let sseBackoffIndex = 0;
+  let sseDisabled = false;
+  let lastEventId = "";
 
   const $ = (id) => document.getElementById(id);
   const authView = $("auth-view");
@@ -45,9 +69,16 @@
   const historySection = $("history-section");
   const searchInput = $("search-input");
   const kindBar = $("kind-bar");
+  const modeBar = $("mode-bar");
   const listStatus = $("list-status");
   const clipList = $("clip-list");
   const loadMoreBtn = $("load-more-btn");
+
+  function registerServiceWorker() {
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    }
+  }
 
   function revokeNowThumb() {
     if (nowThumbUrl) {
@@ -85,6 +116,50 @@
     return cleaned || fallback;
   }
 
+  function decodeMetaHeader(raw) {
+    if (!raw) return "";
+    try {
+      return decodeURIComponent(raw);
+    } catch (_) {
+      return raw;
+    }
+  }
+
+  function sanitizeShareTitle(raw) {
+    if (typeof raw !== "string") return "";
+    const cleaned = raw
+      .replace(/[\u0000-\u001F\u007F-\u009F]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return Array.from(cleaned).slice(0, MAX_SHARE_TITLE_CHARS).join("").trim();
+  }
+
+  function inferCapabilitiesFromScope(scope) {
+    if (scope === "write-only") return ["clip:write"];
+    if (scope === "read-only") return ["now:read", "search:read", "events:subscribe"];
+    return ["now:read", "search:read", "clip:write", "events:subscribe"];
+  }
+
+  function applyCapabilities(list, scopeFallback) {
+    if (Array.isArray(list)) {
+      capabilities = new Set(list.filter((c) => typeof c === "string"));
+    } else if (scopeFallback) {
+      capabilities = new Set(inferCapabilitiesFromScope(scopeFallback));
+    }
+    nowSection.hidden = !capabilities.has("now:read");
+    sendSection.hidden = !capabilities.has("clip:write");
+    historySection.hidden = !capabilities.has("search:read");
+  }
+
+  async function clearShareCache() {
+    if (!("caches" in window)) return;
+    try {
+      await caches.delete(SHARE_CACHE_NAME);
+    } catch (_) {
+      // Ignore cache deletion errors.
+    }
+  }
+
   function formatAge(ms) {
     if (!ms) return "";
     const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
@@ -110,12 +185,115 @@
     return `${Date.now()}-${Math.random().toString(36).slice(2)}`;
   }
 
+  function formatActor(actor) {
+    if (!actor) return "";
+    if (typeof actor === "string") return actor.trim();
+    if (typeof actor === "object") {
+      const kind = typeof actor.kind === "string" ? actor.kind.trim() : "";
+      const name = typeof actor.name === "string" ? actor.name.trim() : "";
+      if (kind && name) return `${kind}:${name}`;
+      return name || kind;
+    }
+    return "";
+  }
+
+  function provenanceText(item) {
+    const parts = [];
+    if (typeof item.from_device === "string" && item.from_device.trim()) {
+      parts.push(item.from_device.trim());
+    }
+    const actor = formatActor(item.actor);
+    if (actor) {
+      parts.push(actor);
+    }
+    return parts.join(" · ");
+  }
+
+  function isMeaningHit(item) {
+    if (!item || typeof item !== "object") return false;
+    return (
+      item.from_meaning === true ||
+      item.match_source === "meaning" ||
+      item.match === "meaning" ||
+      item.source === "meaning" ||
+      typeof item.score === "number"
+    );
+  }
+
+  function renderMetaInto(container, item, opts = {}) {
+    container.textContent = "";
+    const leading = [];
+    if (item.source_app) leading.push(item.source_app);
+    else if (item.kind) leading.push(item.kind);
+    if (item.site) leading.push(item.site);
+
+    const trailing = [];
+    const age = formatAge(item.updated_at_ms);
+    if (age) trailing.push(age);
+    if (item.kind === "image" && item.byte_size) trailing.push(formatBytes(item.byte_size));
+
+    const prov = provenanceText(item);
+    const meaning = Boolean(opts.meaning || isMeaningHit(item));
+
+    let wrote = false;
+    const appendSep = () => {
+      if (wrote) container.appendChild(document.createTextNode(" · "));
+      wrote = true;
+    };
+
+    if (leading.length > 0) {
+      appendSep();
+      container.appendChild(document.createTextNode(leading.join(" · ")));
+    }
+    if (prov) {
+      appendSep();
+      const provBtn = document.createElement("button");
+      provBtn.type = "button";
+      provBtn.className = "meta-prov";
+      provBtn.textContent = prov;
+      provBtn.title = "Copy provenance";
+      provBtn.addEventListener("click", async (ev) => {
+        ev.stopPropagation();
+        const ok = await copyString(prov);
+        provBtn.textContent = ok ? "copied" : prov;
+        setTimeout(() => {
+          provBtn.textContent = prov;
+        }, 1200);
+      });
+      container.appendChild(provBtn);
+    }
+    if (trailing.length > 0) {
+      appendSep();
+      container.appendChild(document.createTextNode(trailing.join(" · ")));
+    }
+    if (meaning) {
+      appendSep();
+      const tag = document.createElement("span");
+      tag.className = "meta-meaning";
+      tag.textContent = "meaning";
+      container.appendChild(tag);
+    }
+  }
+
+  function meaningStatusNote(status) {
+    switch (status) {
+      case "no_vectors_indexed":
+        return "Exact matches shown (no vectors indexed).";
+      case "sense_unavailable":
+        return "Exact matches shown (meaning search unavailable).";
+      case "model_mismatch":
+        return "Exact matches shown (meaning index needs rebuild).";
+      default:
+        return "Exact matches shown (meaning search degraded).";
+    }
+  }
+
   async function apiFetch(path, options = {}) {
     const headers = new Headers(options.headers || {});
     headers.set("Authorization", `Bearer ${token}`);
     const res = await fetch(path, { ...options, headers, cache: "no-store" });
     if (res.status === 401) {
-      disconnect("Token rejected or revoked. Paste a valid device token.");
+      disconnect("Token rejected or revoked. Paste a valid device token.", { clearShareCache: false });
       throw new Error("Unauthorized");
     }
     return res;
@@ -251,17 +429,6 @@
     el.hidden = !text;
   }
 
-  function describeMeta(item) {
-    const parts = [];
-    if (item.source_app) parts.push(item.source_app);
-    else if (item.kind) parts.push(item.kind);
-    if (item.site) parts.push(item.site);
-    const age = formatAge(item.updated_at_ms);
-    if (age) parts.push(age);
-    if (item.kind === "image" && item.byte_size) parts.push(formatBytes(item.byte_size));
-    return parts.join(" · ");
-  }
-
   function renderNow(data, gen) {
     nowItem = data.item || null;
     if (data.device) {
@@ -270,9 +437,9 @@
     }
     if (data.scope) {
       deviceScope = data.scope;
-      sendSection.hidden = deviceScope === "read-only";
-      nowSection.hidden = deviceScope === "write-only";
-      historySection.hidden = deviceScope === "write-only";
+    }
+    if (Array.isArray(data.capabilities) || capabilities.size === 0) {
+      applyCapabilities(data.capabilities, data.scope || deviceScope);
     }
 
     revokeNowThumb();
@@ -290,7 +457,7 @@
       return;
     }
 
-    nowMeta.textContent = describeMeta(nowItem);
+    renderMetaInto(nowMeta, nowItem);
     nowBody.classList.toggle("code", nowItem.kind === "code");
     const displayText = nowItem.text !== null && nowItem.text !== undefined
       ? nowItem.text
@@ -315,6 +482,15 @@
     }
   }
 
+  async function loadMe() {
+    const res = await apiFetch("/me");
+    if (res.status === 404 || res.status === 405) {
+      return null;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.json();
+  }
+
   async function loadNow() {
     const gen = ++nowGen;
     const res = await apiFetch("/now");
@@ -324,9 +500,7 @@
       deviceScope = err.scope || "write-only";
       deviceMeta.textContent = err.device || "Write-only device";
       deviceMeta.hidden = false;
-      nowSection.hidden = true;
-      historySection.hidden = true;
-      sendSection.hidden = false;
+      applyCapabilities(err.capabilities, err.scope || "write-only");
       return;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -345,7 +519,7 @@
     return typeof data.text === "string" ? data.text : null;
   }
 
-  function buildClipRow(item, gen) {
+  function buildClipRow(item, gen, opts = {}) {
     const li = document.createElement("li");
     li.className = "clip-row";
 
@@ -380,7 +554,7 @@
 
     const meta = document.createElement("span");
     meta.className = "meta";
-    meta.textContent = describeMeta(item);
+    renderMetaInto(meta, item, opts);
     foot.appendChild(meta);
 
     const actions = document.createElement("div");
@@ -421,11 +595,14 @@
   }
 
   async function runSearch(append) {
-    if (deviceScope === "write-only") return;
+    if (!capabilities.has("search:read")) return;
     const gen = ++searchGen;
     const params = new URLSearchParams();
     const q = searchInput.value.trim();
-    if (q) params.set("q", q);
+    if (q) {
+      params.set("q", q);
+      params.set("mode", searchMode);
+    }
     if (activeKind) params.set("kind", activeKind);
     params.set("limit", "25");
     if (append && nextCursor) params.set("cursor", nextCursor);
@@ -442,16 +619,46 @@
 
     if (!append) {
       clearListThumbUrls();
+      renderedIds.clear();
       clipList.textContent = "";
     }
+
+    let rendered = 0;
     for (const item of data.items || []) {
-      clipList.appendChild(buildClipRow(item, gen));
+      if (item && item.id) {
+        if (renderedIds.has(item.id)) continue;
+        renderedIds.add(item.id);
+      }
+      clipList.appendChild(buildClipRow(item, gen, { meaning: isMeaningHit(item) }));
+      rendered += 1;
     }
+    if (!append && Array.isArray(data.meaning_items)) {
+      for (const hit of data.meaning_items) {
+        if (!hit) continue;
+        if (hit.id) {
+          if (renderedIds.has(hit.id)) continue;
+          renderedIds.add(hit.id);
+        }
+        clipList.appendChild(buildClipRow(hit, gen, { meaning: true }));
+        rendered += 1;
+      }
+    }
+
     nextCursor = data.next_cursor || null;
     loadMoreBtn.hidden = !data.has_more;
 
-    if (!append && (!data.items || data.items.length === 0)) {
-      listStatus.textContent = q ? "No matching clips." : "No clips yet.";
+    const degraded =
+      q &&
+      searchMode === "hybrid" &&
+      typeof data.meaning_status === "string" &&
+      data.meaning_status !== "ok";
+
+    if (!append && rendered === 0) {
+      const base = q ? "No matching clips." : "No clips yet.";
+      listStatus.textContent = degraded ? `${base} ${meaningStatusNote(data.meaning_status)}` : base;
+      listStatus.hidden = false;
+    } else if (!append && degraded) {
+      listStatus.textContent = meaningStatusNote(data.meaning_status);
       listStatus.hidden = false;
     } else {
       listStatus.hidden = true;
@@ -481,9 +688,10 @@
       const data = await res.json();
       if (clearComposer) sendText.value = "";
       showStatus(sendStatus, `Sent · ${data.item.short_id}`, false);
-      if (deviceScope !== "write-only") {
-        await Promise.all([loadNow(), runSearch(false)]);
-      }
+      const refreshes = [];
+      if (capabilities.has("now:read")) refreshes.push(loadNow());
+      if (capabilities.has("search:read")) refreshes.push(runSearch(false));
+      if (refreshes.length > 0) await Promise.all(refreshes);
     } catch (err) {
       if (err && err.message !== "Unauthorized") {
         showStatus(sendStatus, "Could not send clip.", true);
@@ -528,9 +736,10 @@
       }
       const data = await res.json();
       showStatus(sendStatus, `Sent photo · ${data.item.short_id}`, false);
-      if (deviceScope !== "write-only") {
-        await Promise.all([loadNow(), runSearch(false)]);
-      }
+      const refreshes = [];
+      if (capabilities.has("now:read")) refreshes.push(loadNow());
+      if (capabilities.has("search:read")) refreshes.push(runSearch(false));
+      if (refreshes.length > 0) await Promise.all(refreshes);
     } catch (err) {
       if (err && err.message !== "Unauthorized") {
         showStatus(sendStatus, "Could not upload photo.", true);
@@ -540,14 +749,420 @@
     }
   }
 
-  function disconnect(message) {
+  function clearSharedQueryParams() {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has("shared") && !url.searchParams.has("share_error")) {
+      return;
+    }
+    url.searchParams.delete("shared");
+    url.searchParams.delete("share_error");
+    history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }
+
+  async function collectQueuedShares(cache, nowMs, preferredId) {
+    const keys = await cache.keys();
+    const entries = [];
+    for (const request of keys) {
+      let pathname = "";
+      try {
+        pathname = new URL(request.url).pathname;
+      } catch (_) {
+        continue;
+      }
+      let shareId = "";
+      if (pathname.startsWith(SHARE_KEY_PREFIX)) {
+        shareId = decodeMetaHeader(pathname.slice(SHARE_KEY_PREFIX.length));
+      } else if (pathname !== LEGACY_SHARE_KEY) {
+        continue;
+      }
+      const response = await cache.match(request);
+      if (!response) continue;
+      const rawCreated = Number(response.headers.get("X-Share-Created-At"));
+      const createdAt = Number.isFinite(rawCreated) && rawCreated > 0 ? rawCreated : 0;
+      if (createdAt > 0 && nowMs - createdAt > SHARE_MAX_AGE_MS) {
+        await cache.delete(request);
+        continue;
+      }
+      entries.push({ request, response, shareId, createdAt });
+    }
+    entries.sort((a, b) => {
+      const aPreferred = preferredId && a.shareId === preferredId ? 0 : 1;
+      const bPreferred = preferredId && b.shareId === preferredId ? 0 : 1;
+      if (aPreferred !== bPreferred) return aPreferred - bPreferred;
+      return a.createdAt - b.createdAt;
+    });
+    return entries;
+  }
+
+  async function consumePendingShare() {
+    if (shareInFlight || !token || !capabilities.has("clip:write")) return;
+    shareInFlight = true;
+    const hadShareErrorParam = pendingShareError;
+    const targetShareId = preferredShareId;
+    pendingShare = false;
+    pendingShareError = false;
+    preferredShareId = "";
+    try {
+      clearSharedQueryParams();
+      if (!("caches" in window)) {
+        if (hadShareErrorParam) {
+          showStatus(sendStatus, "Could not receive shared item in this browser.", true);
+        }
+        return;
+      }
+      const cache = await caches.open(SHARE_CACHE_NAME);
+      const entries = await collectQueuedShares(cache, Date.now(), targetShareId);
+      if (entries.length === 0) {
+        if (hadShareErrorParam) {
+          showStatus(sendStatus, "Could not read shared payload.", true);
+        }
+        return;
+      }
+
+      let uploadedCount = 0;
+      let lastShortId = "";
+      let keptForRetry = false;
+      for (const entry of entries) {
+        const cached = entry.response;
+        const kind = cached.headers.get("X-Share-Kind") || "";
+        if (kind === "error") {
+          const body = await cached.json().catch(() => ({}));
+          await cache.delete(entry.request);
+          showStatus(sendStatus, body.error || "Could not process shared item.", true);
+          continue;
+        }
+
+        const idemKey = entry.shareId
+          ? `share-${entry.shareId.replace(/[^A-Za-z0-9._-]/g, "_")}`.slice(0, 120)
+          : randomKey();
+
+        showStatus(sendStatus, "Sending shared item…", false);
+        let res;
+        try {
+          if (kind === "image") {
+            const blob = await cached.blob();
+            if (blob.size > MAX_UPLOAD_BYTES) {
+              await cache.delete(entry.request);
+              showStatus(sendStatus, "Shared image exceeds the 16 MB limit.", true);
+              continue;
+            }
+            const name = decodeMetaHeader(cached.headers.get("X-Share-Name")) || "Shared image";
+            const title = sanitizeShareTitle(decodeMetaHeader(cached.headers.get("X-Share-Title")));
+            const text = decodeMetaHeader(cached.headers.get("X-Share-Text"));
+            const url = decodeMetaHeader(cached.headers.get("X-Share-Url"));
+
+            const form = new FormData();
+            form.append("media", blob, name);
+            if (title) form.append("title", title);
+            if (text) form.append("text", text);
+            const safeUrl = safeHttpUrl(url);
+            if (safeUrl) form.append("url", safeUrl);
+
+            res = await apiFetch("/clip", {
+              method: "POST",
+              headers: {
+                "X-Shelf-Idempotency-Key": idemKey,
+              },
+              body: form,
+            });
+          } else {
+            const body = await cached.json().catch(() => ({}));
+            const title = sanitizeShareTitle(body.title);
+            const text = typeof body.text === "string" ? body.text.trim() : "";
+            const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
+            const validUrl = safeHttpUrl(rawUrl);
+
+            let combined = text;
+            if (rawUrl && (!combined || !combined.includes(rawUrl))) {
+              combined = combined ? `${combined}\n${rawUrl}` : rawUrl;
+            }
+            if (!combined) combined = title;
+            if (!combined) {
+              await cache.delete(entry.request);
+              showStatus(sendStatus, "Shared item was empty.", true);
+              continue;
+            }
+
+            const payload = { text: combined };
+            if (title) payload.title = title;
+            if (validUrl) payload.url = validUrl;
+
+            res = await apiFetch("/clip", {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "X-Shelf-Idempotency-Key": idemKey,
+              },
+              body: JSON.stringify(payload),
+            });
+          }
+        } catch (err) {
+          if (err && err.message === "Unauthorized") {
+            return;
+          }
+          keptForRetry = true;
+          showStatus(sendStatus, "Could not upload shared item yet; kept for retry.", true);
+          break;
+        }
+
+        if (res.ok) {
+          await cache.delete(entry.request);
+          const data = await res.json().catch(() => ({}));
+          uploadedCount += 1;
+          lastShortId = data && data.item && data.item.short_id ? data.item.short_id : lastShortId;
+          continue;
+        }
+
+        const err = await res.json().catch(() => ({}));
+        if (PERMANENT_SHARE_STATUSES.has(res.status)) {
+          await cache.delete(entry.request);
+          showStatus(sendStatus, err.message || `Share failed (HTTP ${res.status})`, true);
+          continue;
+        }
+        keptForRetry = true;
+        showStatus(
+          sendStatus,
+          err.message || `Share failed (HTTP ${res.status}); kept for retry.`,
+          true,
+        );
+        if (res.status === 429 || res.status >= 500) {
+          break;
+        }
+      }
+
+      if (uploadedCount > 0) {
+        if (!keptForRetry) {
+          const summary = uploadedCount === 1
+            ? `Shared to Shelf${lastShortId ? ` · ${lastShortId}` : ""}`
+            : `Shared ${uploadedCount} items to Shelf`;
+          showStatus(sendStatus, summary, false);
+        }
+        const refreshes = [];
+        if (capabilities.has("now:read")) refreshes.push(loadNow());
+        if (capabilities.has("search:read")) refreshes.push(runSearch(false));
+        if (refreshes.length > 0) await Promise.all(refreshes);
+      }
+    } finally {
+      shareInFlight = false;
+    }
+  }
+
+  function stopSse() {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (sseRefreshTimer) {
+      clearTimeout(sseRefreshTimer);
+      sseRefreshTimer = null;
+    }
+    if (sseController) {
+      sseController.abort();
+      sseController = null;
+    }
+  }
+
+  function scheduleSseReconnect() {
+    if (sseReconnectTimer || !token || document.hidden || sseDisabled || !capabilities.has("events:subscribe")) {
+      return;
+    }
+    const delay = SSE_BACKOFF_MS[Math.min(sseBackoffIndex, SSE_BACKOFF_MS.length - 1)];
+    sseBackoffIndex = Math.min(sseBackoffIndex + 1, SSE_BACKOFF_MS.length - 1);
+    sseReconnectTimer = setTimeout(() => {
+      sseReconnectTimer = null;
+      connectSse();
+    }, delay);
+  }
+
+  function scheduleLiveRefresh(eventName, rawData) {
+    if (eventName === "handoff_offered") {
+      let actorName = "another device";
+      if (rawData) {
+        try {
+          const payload = JSON.parse(rawData);
+          if (payload && typeof payload.actor_name === "string" && payload.actor_name.trim()) {
+            actorName = payload.actor_name.trim();
+          }
+        } catch (_) {
+          // Ignore non-JSON event bodies.
+        }
+      }
+      showStatus(sendStatus, `Offer ready from ${actorName}`, false);
+    }
+    if (sseRefreshTimer) return;
+    sseRefreshTimer = setTimeout(() => {
+      sseRefreshTimer = null;
+      if (!token || document.hidden) return;
+      if (capabilities.has("now:read")) loadNow().catch(() => {});
+      if (capabilities.has("search:read")) runSearch(false).catch(() => {});
+    }, 120);
+  }
+
+  function dispatchSseFrame(frame) {
+    if (!frame.data && !frame.event) return;
+    let eventName = frame.event || "";
+    if (!eventName && frame.data) {
+      try {
+        const parsed = JSON.parse(frame.data);
+        if (parsed && typeof parsed.event === "string") eventName = parsed.event;
+        else if (parsed && typeof parsed.type === "string") eventName = parsed.type;
+      } catch (_) {
+        // Plain text payload.
+      }
+    }
+    if (eventName === "reset") {
+      let nextSeq = "";
+      if (frame.data) {
+        try {
+          const payload = JSON.parse(frame.data);
+          if (
+            payload &&
+            (typeof payload.current_seq === "number" || typeof payload.current_seq === "string")
+          ) {
+            nextSeq = String(payload.current_seq);
+          }
+        } catch (_) {
+          // Ignore non-JSON reset payloads.
+        }
+      }
+      lastEventId = nextSeq;
+      scheduleLiveRefresh("reset", frame.data);
+      return;
+    }
+    if (frame.id) lastEventId = frame.id;
+    if (LIVE_REFRESH_EVENTS.has(eventName)) {
+      scheduleLiveRefresh(eventName, frame.data);
+    }
+  }
+
+  async function connectSse() {
+    if (!token || document.hidden || sseDisabled || sseController || !capabilities.has("events:subscribe")) {
+      return;
+    }
+    const controller = new AbortController();
+    sseController = controller;
+    const headers = new Headers({
+      Accept: "text/event-stream",
+      Authorization: `Bearer ${token}`,
+    });
+    if (lastEventId) {
+      headers.set("Last-Event-ID", lastEventId);
+    }
+
+    let res;
+    try {
+      res = await fetch("/events", {
+        method: "GET",
+        headers,
+        cache: "no-store",
+        signal: controller.signal,
+      });
+    } catch (_) {
+      if (sseController === controller) {
+        sseController = null;
+        scheduleSseReconnect();
+      }
+      return;
+    }
+
+    if (sseController !== controller) return;
+
+    if (res.status === 401) {
+      disconnect("Token rejected or revoked. Paste a valid device token.", { clearShareCache: false });
+      return;
+    }
+    if (res.status === 403 || res.status === 404 || res.status === 405) {
+      sseDisabled = true;
+      sseController = null;
+      return;
+    }
+    if (!res.ok || !res.body) {
+      sseController = null;
+      scheduleSseReconnect();
+      return;
+    }
+
+    sseBackoffIndex = 0;
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let event = "";
+    let id = "";
+    let dataLines = [];
+    let idleTimer = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => controller.abort(), SSE_IDLE_TIMEOUT_MS);
+    };
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    try {
+      resetIdleTimer();
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        resetIdleTimer();
+        buffer += decoder.decode(value, { stream: true });
+        let nl;
+        while ((nl = buffer.indexOf("\n")) !== -1) {
+          let line = buffer.slice(0, nl);
+          buffer = buffer.slice(nl + 1);
+          if (line.endsWith("\r")) line = line.slice(0, -1);
+          if (line === "") {
+            dispatchSseFrame({ event, id, data: dataLines.join("\n") });
+            event = "";
+            id = "";
+            dataLines = [];
+            continue;
+          }
+          if (line.startsWith(":")) continue;
+          const colon = line.indexOf(":");
+          const field = colon === -1 ? line : line.slice(0, colon);
+          let val = colon === -1 ? "" : line.slice(colon + 1);
+          if (val.startsWith(" ")) val = val.slice(1);
+          if (field === "event") event = val;
+          else if (field === "id") id = val;
+          else if (field === "data") dataLines.push(val);
+        }
+      }
+    } catch (_) {
+      // Aborted or network dropped; reconnect below if still active.
+    } finally {
+      clearIdleTimer();
+      try {
+        reader.releaseLock();
+      } catch (_) {
+        // Ignore already-released reader.
+      }
+      if (sseController === controller) {
+        sseController = null;
+        scheduleSseReconnect();
+      }
+    }
+  }
+
+  function disconnect(message, options = {}) {
+    stopSse();
     token = "";
+    capabilities = new Set();
+    lastEventId = "";
+    sseBackoffIndex = 0;
+    sseDisabled = false;
     nowItem = null;
     nextCursor = null;
     nowGen += 1;
     searchGen += 1;
     revokeNowThumb();
     clearListThumbUrls();
+    renderedIds.clear();
+    if (options.clearShareCache) {
+      clearShareCache();
+    }
     try {
       localStorage.removeItem(STORAGE_KEY);
     } catch (_) {
@@ -567,11 +1182,28 @@
       showStatus(authError, "Paste a device token first.", true);
       return;
     }
+    stopSse();
+    sseDisabled = false;
+    sseBackoffIndex = 0;
+    capabilities = new Set();
     token = cleaned;
     connectBtn.disabled = true;
     showStatus(authError, "", false);
     try {
-      await loadNow();
+      const me = await loadMe();
+      if (me) {
+        if (me.device) {
+          deviceMeta.textContent = me.device;
+          deviceMeta.hidden = false;
+        }
+        if (me.scope) deviceScope = me.scope;
+        applyCapabilities(me.capabilities, me.scope);
+        if (capabilities.has("now:read")) {
+          await loadNow();
+        }
+      } else {
+        await loadNow();
+      }
       try {
         localStorage.setItem(STORAGE_KEY, token);
       } catch (_) {
@@ -582,8 +1214,20 @@
       mainView.hidden = false;
       refreshBtn.hidden = false;
       disconnectBtn.hidden = false;
-      if (deviceScope !== "write-only") {
+      if (capabilities.has("search:read")) {
         await runSearch(false);
+      }
+      if (capabilities.has("clip:write")) {
+        await consumePendingShare();
+      } else if (pendingShare) {
+        clearSharedQueryParams();
+        pendingShare = false;
+        pendingShareError = false;
+        preferredShareId = "";
+        showStatus(sendStatus, "This device token cannot upload shared clips.", true);
+      }
+      if (capabilities.has("events:subscribe")) {
+        connectSse();
       }
     } catch (err) {
       token = "";
@@ -600,14 +1244,12 @@
     connectWith(tokenInput.value);
   });
 
-  disconnectBtn.addEventListener("click", () => disconnect(""));
+  disconnectBtn.addEventListener("click", () => disconnect("", { clearShareCache: true }));
 
   refreshBtn.addEventListener("click", () => {
     if (!token) return;
-    loadNow().catch(() => {});
-    if (deviceScope !== "write-only") {
-      runSearch(false).catch(() => {});
-    }
+    if (capabilities.has("now:read")) loadNow().catch(() => {});
+    if (capabilities.has("search:read")) runSearch(false).catch(() => {});
   });
 
   nowCopyBtn.addEventListener("click", async () => {
@@ -676,17 +1318,46 @@
     runSearch(false).catch(() => {});
   });
 
+  modeBar.addEventListener("click", (ev) => {
+    const btn = ev.target.closest("button[data-mode]");
+    if (!btn) return;
+    const next = btn.dataset.mode === "exact" ? "exact" : "hybrid";
+    if (next === searchMode) return;
+    searchMode = next;
+    for (const el of modeBar.querySelectorAll("button[data-mode]")) {
+      const active = el === btn;
+      el.classList.toggle("active", active);
+      el.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+    if (searchInput.value.trim()) {
+      runSearch(false).catch(() => {});
+    }
+  });
+
   loadMoreBtn.addEventListener("click", () => {
     runSearch(true).catch(() => {});
   });
 
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "visible" && token && !mainView.hidden) {
-      loadNow().catch(() => {});
+    if (document.hidden) {
+      stopSse();
+      return;
+    }
+    if (token && !mainView.hidden) {
+      if (capabilities.has("now:read")) loadNow().catch(() => {});
+      if (capabilities.has("events:subscribe")) connectSse();
     }
   });
 
   function bootstrap() {
+    registerServiceWorker();
+    const params = new URLSearchParams(window.location.search);
+    if (params.has("shared") || params.has("share_error")) {
+      pendingShare = true;
+      pendingShareError = params.has("share_error");
+      preferredShareId = params.get("shared") || "";
+    }
+
     let initial = "";
     const hash = window.location.hash || "";
     if (hash.startsWith("#token=")) {
@@ -707,6 +1378,8 @@
     }
     if (initial) {
       connectWith(initial);
+    } else if (pendingShare) {
+      showStatus(authError, "Connect this phone to finish sending the shared item.", false);
     }
   }
 

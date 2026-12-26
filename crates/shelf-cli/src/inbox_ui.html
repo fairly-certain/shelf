@@ -88,12 +88,18 @@
             autocomplete="off"
             placeholder="Search clips…"
           >
-          <div id="kind-bar" class="kinds" role="tablist" aria-label="Filter by kind">
-            <button class="kind active" type="button" data-kind="">All</button>
-            <button class="kind" type="button" data-kind="text">Text</button>
-            <button class="kind" type="button" data-kind="code">Code</button>
-            <button class="kind" type="button" data-kind="link">Links</button>
-            <button class="kind" type="button" data-kind="image">Images</button>
+          <div class="filter-row">
+            <div id="kind-bar" class="kinds" role="tablist" aria-label="Filter by kind">
+              <button class="kind active" type="button" data-kind="">All</button>
+              <button class="kind" type="button" data-kind="text">Text</button>
+              <button class="kind" type="button" data-kind="code">Code</button>
+              <button class="kind" type="button" data-kind="link">Links</button>
+              <button class="kind" type="button" data-kind="image">Images</button>
+            </div>
+            <div id="mode-bar" class="mode-toggle" role="group" aria-label="Search mode">
+              <button class="mode-btn" type="button" data-mode="exact" aria-pressed="false">Exact</button>
+              <button class="mode-btn active" type="button" data-mode="hybrid" aria-pressed="true">Hybrid</button>
+            </div>
           </div>
         </div>
         <p id="list-status" class="meta" hidden></p>

@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shelf_core::{Page, ParsedQuery, QueryTerm, SourceFilter};
+use shelf_core::{AgentPolicy, Page, ParsedQuery, QueryTerm, SourceFilter};
 use shelf_protocol::{ActorKind, ClipItem, ItemId, ItemPresence};
 use shelf_store::{VectorIndex, item_matches_query};
 
@@ -74,6 +74,14 @@ pub struct MeaningHit {
     #[serde(flatten)]
     pub item: ItemSummary,
     pub score: f32,
+}
+
+/// Embedded query vector and model identity fetched from `sense.sock`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryEmbedding {
+    pub model_name: String,
+    pub model_version: String,
+    pub vec: Vec<f32>,
 }
 
 /// Outcome of the optional `--meaning` pass appended after exact `shelf find`.
@@ -186,6 +194,21 @@ fn spawn_sense_server(data_dir: &Path) -> Result<(PathBuf, Child), String> {
 
 #[expect(
     clippy::disallowed_methods,
+    reason = "home(thread): detached reaper waits on auto-spawned shelf-sense serve child to prevent <defunct> zombies"
+)]
+fn reap_sense_child(mut child: Child) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("shelf-sense-reap".into())
+        .spawn(move || {
+            drop(child.wait());
+        })
+    {
+        eprintln!("shelf: failed to spawn shelf-sense reaper thread: {err}");
+    }
+}
+
+#[expect(
+    clippy::disallowed_methods,
     reason = "home(time): bounded 3s retry deadline while spawned shelf-sense binds sense.sock"
 )]
 fn connect_sense_socket(
@@ -221,15 +244,17 @@ fn connect_sense_socket(
         }
         std::thread::park_timeout(SENSE_SPAWN_RETRY_INTERVAL);
         match UnixStream::connect(socket_path) {
-            // Short-lived CLI intentionally hands ownership off to the detached
-            // `shelf-sense serve --idle-exit 30` daemon; all stdio handles are null so PID 1 /
-            // launchd reaps it cleanly once it idles out.
-            Ok(stream) => return Ok(stream),
+            // Reap the detached `shelf-sense serve --idle-exit 30` child on a tiny thread so
+            // long-lived callers like `shelf inbox serve` never accumulate `<defunct>` zombies.
+            Ok(stream) => {
+                reap_sense_child(child);
+                return Ok(stream);
+            }
             Err(err) => last_err = err,
         }
     }
-    // Reap immediately if the daemon already died; leave a slow cold starter running so it can
-    // finish loading and self-exit via `--idle-exit 30`.
+    // Reap immediately if the daemon already died; otherwise reap asynchronously when the slow
+    // cold starter eventually exits via `--idle-exit 30`.
     if let Ok(Some(status)) = child.try_wait() {
         return Err(format!(
             "{} exited before binding {} ({status})",
@@ -237,6 +262,7 @@ fn connect_sense_socket(
             socket_path.display()
         ));
     }
+    reap_sense_child(child);
     Err(format!(
         "timed out waiting for {} after starting shelf-sense: {last_err}",
         socket_path.display()
@@ -374,6 +400,32 @@ pub fn search_meaning(
     )
 }
 
+/// Runs semantic search with an explicit [`AgentPolicy`] and optional preloaded [`VectorIndex`]
+/// using the resolved `sense.sock` path (or `SHELF_SENSE_SOCK` override).
+pub fn search_meaning_with_policy(
+    ops: &ShelfOps<'_>,
+    query: &ParsedQuery,
+    policy: &AgentPolicy,
+    limit: usize,
+    min_score: f32,
+    exact_ids: &HashSet<ItemId>,
+    preloaded_index: Option<&VectorIndex>,
+) -> Result<MeaningOutcome, CmdError> {
+    let (socket_path, is_override) = resolve_sense_socket(&ops.data_dir);
+    let allow_spawn = should_auto_spawn(is_override);
+    search_meaning_at_with_policy(
+        ops,
+        query,
+        policy,
+        limit,
+        min_score,
+        exact_ids,
+        &socket_path,
+        allow_spawn,
+        preloaded_index,
+    )
+}
+
 /// Runs semantic search against an explicit `socket_path` (used by unit tests without mutating
 /// process-wide environment variables).
 pub fn search_meaning_at(
@@ -385,80 +437,124 @@ pub fn search_meaning_at(
     socket_path: &Path,
     allow_spawn: bool,
 ) -> Result<MeaningOutcome, CmdError> {
-    let embed_text = free_text_query(query);
-    if embed_text.is_empty() {
-        return Ok(MeaningOutcome {
-            status: MeaningStatus::Ok,
-            items: Vec::new(),
-            note: None,
-        });
-    }
+    let policy = ops.store.load_agent_policy()?;
+    search_meaning_at_with_policy(
+        ops,
+        query,
+        &policy,
+        limit,
+        min_score,
+        exact_ids,
+        socket_path,
+        allow_spawn,
+        None,
+    )
+}
 
-    let Some(index) = VectorIndex::load_active(ops.store, None, None)? else {
-        return Ok(MeaningOutcome::degraded(
-            MeaningStatus::NoVectorsIndexed,
-            "No vectors indexed yet; run 'shelf-sense embed' first.",
-        ));
-    };
-
-    let resp = match request_query_embedding(socket_path, &ops.data_dir, &embed_text, allow_spawn) {
-        Ok(resp) => resp,
-        Err(reason) => {
-            return Ok(MeaningOutcome::degraded(
+/// Fetches a query embedding from `sense.sock` without holding any [`shelf_store::ShelfStore`]
+/// lock. Returns a degraded [`MeaningOutcome`] on transport, protocol, or missing-vector errors.
+pub fn fetch_query_embedding(
+    socket_path: &Path,
+    data_dir: &Path,
+    query: &str,
+    allow_spawn: bool,
+) -> Result<QueryEmbedding, MeaningOutcome> {
+    let resp =
+        request_query_embedding(socket_path, data_dir, query, allow_spawn).map_err(|reason| {
+            MeaningOutcome::degraded(
                 MeaningStatus::SenseUnavailable,
                 format!("meaning search unavailable ({reason}); run 'shelf-sense serve' first."),
-            ));
-        }
-    };
+            )
+        })?;
     if !resp.ok {
         let err = resp
             .error
             .unwrap_or_else(|| "sense.sock returned an error".to_owned());
-        return Ok(MeaningOutcome::degraded(
+        return Err(MeaningOutcome::degraded(
             MeaningStatus::SenseUnavailable,
             format!("meaning search unavailable ({err}); run 'shelf-sense serve' first."),
         ));
     }
+    let model_name = resp.model_name.unwrap_or_default();
+    let model_version = resp.model_version.unwrap_or_default();
+    let Some(vec) = resp.vec else {
+        return Err(MeaningOutcome::degraded(
+            MeaningStatus::SenseUnavailable,
+            "meaning search unavailable (sense.sock response missing vec); run 'shelf-sense serve' first.",
+        ));
+    };
+    Ok(QueryEmbedding {
+        model_name,
+        model_version,
+        vec,
+    })
+}
 
-    let got_name = resp.model_name.as_deref();
-    let got_version = resp.model_version.as_deref();
-    if got_name != Some(index.model_name()) || got_version != Some(index.model_version()) {
+/// Resolves whether auto-spawning `shelf-sense serve` is allowed for the configured socket.
+#[must_use]
+pub fn should_auto_spawn_sense(is_override: bool) -> bool {
+    should_auto_spawn(is_override)
+}
+
+/// Scores and hydrates semantic matches against `index` using a pre-fetched [`QueryEmbedding`].
+/// Pure CPU scoring and SQLite hydration with zero socket I/O.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit policy, query, thresholds, index, and pre-fetched embedding keep callers lock-free across IPC"
+)]
+pub fn rank_meaning_hits_with_policy(
+    ops: &ShelfOps<'_>,
+    query: &ParsedQuery,
+    policy: &AgentPolicy,
+    limit: usize,
+    min_score: f32,
+    exact_ids: &HashSet<ItemId>,
+    index: &VectorIndex,
+    embedded: &QueryEmbedding,
+) -> Result<MeaningOutcome, CmdError> {
+    if embedded.model_name != index.model_name() || embedded.model_version != index.model_version()
+    {
+        let got_name = if embedded.model_name.is_empty() {
+            "unknown"
+        } else {
+            embedded.model_name.as_str()
+        };
+        let got_version = if embedded.model_version.is_empty() {
+            "unknown"
+        } else {
+            embedded.model_version.as_str()
+        };
         return Ok(MeaningOutcome::degraded(
             MeaningStatus::ModelMismatch,
             format!(
-                "meaning search skipped: model mismatch (sense.sock={}:{}, index={}:{}); run 'shelf-sense embed' to re-index.",
-                got_name.unwrap_or("unknown"),
-                got_version.unwrap_or("unknown"),
+                "meaning search skipped: model mismatch (sense.sock={got_name}:{got_version}, index={}:{}); run 'shelf-sense embed' to re-index.",
                 index.model_name(),
                 index.model_version(),
             ),
         ));
     }
-
-    let Some(query_vec) = resp.vec else {
-        return Ok(MeaningOutcome::degraded(
-            MeaningStatus::SenseUnavailable,
-            "meaning search unavailable (sense.sock response missing vec); run 'shelf-sense serve' first.",
-        ));
-    };
-    if query_vec.len() < index.dim() {
+    if embedded.vec.len() < index.dim() {
         return Ok(MeaningOutcome::degraded(
             MeaningStatus::ModelMismatch,
             format!(
                 "meaning search skipped: query vector dim {} is smaller than index dim {}; run 'shelf-sense embed' to re-index.",
-                query_vec.len(),
+                embedded.vec.len(),
                 index.dim(),
             ),
         ));
     }
-    if query_vec.iter().take(index.dim()).any(|v| !v.is_finite()) {
+    if embedded
+        .vec
+        .iter()
+        .take(index.dim())
+        .any(|v| !v.is_finite())
+    {
         return Ok(MeaningOutcome::degraded(
             MeaningStatus::SenseUnavailable,
             "meaning search unavailable (sense.sock returned non-finite vector).",
         ));
     }
 
-    let policy = ops.store.load_agent_policy()?;
     let mut base_query = query.clone();
     base_query.human_only = false;
     base_query.agent_only = false;
@@ -484,7 +580,7 @@ pub fn search_meaning_at(
 
     // Search the full index before applying policy and query filtering so filtered-out clips
     // cannot starve lower-ranked matching hits from filling `limit`.
-    let raw_hits = index.search(&query_vec, index.len(), min_score, exact_ids);
+    let raw_hits = index.search(&embedded.vec, index.len(), min_score, exact_ids);
     let mut items = Vec::with_capacity(limit.min(raw_hits.len()));
     for hit in raw_hits {
         if items.len() >= limit {
@@ -523,6 +619,58 @@ pub fn search_meaning_at(
     })
 }
 
+/// Runs semantic search against an explicit `socket_path`, enforcing the supplied [`AgentPolicy`]
+/// and reusing `preloaded_index` when provided instead of reloading active vectors from SQLite.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit socket, spawn flag, policy, and preloaded index keep inbox and CLI callers free of env mutation and duplicate index loads"
+)]
+pub fn search_meaning_at_with_policy(
+    ops: &ShelfOps<'_>,
+    query: &ParsedQuery,
+    policy: &AgentPolicy,
+    limit: usize,
+    min_score: f32,
+    exact_ids: &HashSet<ItemId>,
+    socket_path: &Path,
+    allow_spawn: bool,
+    preloaded_index: Option<&VectorIndex>,
+) -> Result<MeaningOutcome, CmdError> {
+    let embed_text = free_text_query(query);
+    if embed_text.is_empty() {
+        return Ok(MeaningOutcome {
+            status: MeaningStatus::Ok,
+            items: Vec::new(),
+            note: None,
+        });
+    }
+
+    let loaded_index: Option<VectorIndex>;
+    let index = match preloaded_index {
+        Some(idx) => idx,
+        None => {
+            loaded_index = VectorIndex::load_active(ops.store, None, None)?;
+            let Some(idx) = loaded_index.as_ref() else {
+                return Ok(MeaningOutcome::degraded(
+                    MeaningStatus::NoVectorsIndexed,
+                    "No vectors indexed yet; run 'shelf-sense embed' first.",
+                ));
+            };
+            idx
+        }
+    };
+
+    let embedded = match fetch_query_embedding(socket_path, &ops.data_dir, &embed_text, allow_spawn)
+    {
+        Ok(emb) => emb,
+        Err(degraded) => return Ok(degraded),
+    };
+
+    rank_meaning_hits_with_policy(
+        ops, query, policy, limit, min_score, exact_ids, index, &embedded,
+    )
+}
+
 /// Attaches `outcome` to an exact `shelf find` [`Reply`] without disturbing exact hits or exit 0.
 pub fn apply_meaning_outcome(reply: &mut Reply, outcome: &MeaningOutcome, now: u64) {
     let serialized: Vec<Value> = outcome
@@ -553,7 +701,7 @@ mod tests {
     use crate::args::{Invocation, Surface, parse_cli};
     use crate::commands::run;
     use crate::ops::tests::Bench;
-    use shelf_core::{AgentPolicy, PrivacyPolicy, WireErrorCode};
+    use shelf_core::{PrivacyPolicy, WireErrorCode};
     use shelf_protocol::{ActorAttestation, ActorMeta, DeviceId};
     use shelf_store::{
         IngestMeta, IngestOptions, IngestSourceApp, RawRepresentation, embed_input_for_item,
@@ -1112,5 +1260,159 @@ mod tests {
                 "query={raw_q}"
             );
         }
+    }
+
+    #[test]
+    fn search_meaning_at_with_policy_enforces_custom_policy_window_and_preloaded_index() {
+        let mut bench = Bench::new();
+        let (local_only, blocked_bundle, old_unsaved, old_saved) = {
+            let mut ops = bench.ops("cli");
+            let raw_local = vec![vec![RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"local only secret invoice".to_vec(),
+            }]];
+            let local_src = IngestSourceApp {
+                bundle_id: "com.apple.Safari".to_owned(),
+                name: "Safari".to_owned(),
+                accent_argb: None,
+                icon_png: None,
+            };
+            let local_only = match ingest_clipboard_items(
+                ops.store,
+                &raw_local,
+                Some(&local_src),
+                &PrivacyPolicy::default(),
+                &ops.device_id,
+                ops.clock,
+                &IngestOptions {
+                    force_local_only: true,
+                    ..IngestOptions::default()
+                },
+            )
+            .unwrap()
+            {
+                shelf_store::IngestOutcome::Stored { item, .. } => item.id,
+                other => panic!("unexpected ingest outcome: {other:?}"),
+            };
+            let blocked_bundle = capture_with_app(
+                &mut ops,
+                "blocked bank invoice",
+                "com.example.Blocked",
+                "Blocked",
+            );
+            let old_unsaved = capture_with_app(
+                &mut ops,
+                "old unsaved receipt",
+                "com.apple.Safari",
+                "Safari",
+            );
+            let old_saved =
+                capture_with_app(&mut ops, "old saved receipt", "com.apple.Safari", "Safari");
+            ops.store.set_saved(old_saved, true, ops.clock).unwrap();
+            (local_only, blocked_bundle, old_unsaved, old_saved)
+        };
+
+        // Advance past the 24h cutoff before adding a recent eligible clip.
+        bench.clock.advance(25 * 3_600_000);
+        let mut ops = bench.ops("cli");
+        let recent_ok = capture_with_app(
+            &mut ops,
+            "recent billing statement",
+            "com.apple.Safari",
+            "Safari",
+        );
+
+        let dim = 64;
+        // Excluded items rank strictly above allowed items so any missing filter leaks them first.
+        index_item(
+            &mut ops,
+            local_only,
+            "embeddinggemma-2-q4",
+            "v1",
+            &unit_vec(dim, 0),
+        );
+        index_item(
+            &mut ops,
+            blocked_bundle,
+            "embeddinggemma-2-q4",
+            "v1",
+            &blend_vec(dim, 0, 0.98, 1, 0.199),
+        );
+        index_item(
+            &mut ops,
+            old_unsaved,
+            "embeddinggemma-2-q4",
+            "v1",
+            &blend_vec(dim, 0, 0.95, 2, 0.312),
+        );
+        index_item(
+            &mut ops,
+            old_saved,
+            "embeddinggemma-2-q4",
+            "v1",
+            &blend_vec(dim, 0, 0.90, 3, 0.436),
+        );
+        index_item(
+            &mut ops,
+            recent_ok,
+            "embeddinggemma-2-q4",
+            "v1",
+            &blend_vec(dim, 0, 0.85, 4, 0.527),
+        );
+
+        let preloaded = VectorIndex::load_active(ops.store, None, None)
+            .unwrap()
+            .expect("expected active vector index");
+
+        // Deliberately do NOT persist this policy to SQLite to verify the explicit parameter wins.
+        let mut custom_policy = AgentPolicy::default();
+        custom_policy
+            .blocked_bundles
+            .insert("com.example.Blocked".to_owned());
+
+        let mut query = ops.store.parse_query("invoice", ops.clock).unwrap();
+        query.recent_or_saved_after_ms =
+            Some(ops.clock.now_unix_ms().saturating_sub(24 * 3_600_000));
+
+        let sock_dir = tempfile::tempdir().unwrap();
+        let sock = sock_dir.path().join("policy.sock");
+        let srv = spawn_mock_sense(&sock, "embeddinggemma-2-q4", "v1", unit_vec(dim, 0));
+        let outcome = search_meaning_at_with_policy(
+            &ops,
+            &query,
+            &custom_policy,
+            10,
+            0.25,
+            &HashSet::new(),
+            &sock,
+            false,
+            Some(&preloaded),
+        )
+        .unwrap();
+        assert_eq!(srv.join().unwrap(), "invoice");
+        assert_eq!(outcome.status, MeaningStatus::Ok);
+        let ids: Vec<String> = outcome.items.into_iter().map(|h| h.item.id).collect();
+        assert_eq!(ids, vec![old_saved.to_string(), recent_ok.to_string()]);
+
+        // Disabling reads on the explicit policy blocks all results even with a preloaded index.
+        let mut deny_policy = custom_policy;
+        deny_policy.allow_read = false;
+        let sock2 = sock_dir.path().join("policy-deny.sock");
+        let srv2 = spawn_mock_sense(&sock2, "embeddinggemma-2-q4", "v1", unit_vec(dim, 0));
+        let denied = search_meaning_at_with_policy(
+            &ops,
+            &query,
+            &deny_policy,
+            10,
+            0.25,
+            &HashSet::new(),
+            &sock2,
+            false,
+            Some(&preloaded),
+        )
+        .unwrap();
+        let _ = srv2.join().unwrap();
+        assert_eq!(denied.status, MeaningStatus::Ok);
+        assert!(denied.items.is_empty());
     }
 }

@@ -888,8 +888,8 @@ pub const COMMANDS: &[Command] = &[
     },
     Command {
         name: "inbox",
-        words: Words::Raw("serve | token create|list|revoke"),
-        about: "HTTPS-ready phone inbox server and per-device tokens (F7 Stage 1)",
+        words: Words::Raw("serve | token create|list|revoke | audit | handoff"),
+        about: "HTTPS-ready phone inbox server, device tokens, audit log, and handoff offers (F7 Stage 2)",
         tool: None,
         params: &[],
     },
