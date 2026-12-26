@@ -1,0 +1,300 @@
+package dev.fairlycertain.shelf.data
+
+import kotlinx.coroutines.test.runTest
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.BufferedReader
+import java.io.IOException
+import java.io.InputStreamReader
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import kotlin.concurrent.thread
+
+class ShelfApiClientTest {
+
+    private fun testConfig(port: Int) = ShelfConfig(
+        baseUrl = "http://127.0.0.1:$port",
+        token = "shf_test_token",
+        deviceName = "TestPhone",
+    )
+
+    @Test
+    fun cleanSseEofTriggersOnFailure() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val serverThread = thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                    drainHeaders(reader)
+                    val response = buildString {
+                        append("HTTP/1.1 200 OK\r\n")
+                        append("Content-Type: text/event-stream\r\n")
+                        append("Connection: close\r\n")
+                        append("\r\n")
+                        append(": keepalive\n\n")
+                    }
+                    socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+                    socket.getOutputStream().flush()
+                }
+            }
+
+            val client = ShelfApiClient(allowLoopbackHttp = true)
+            val failureLatch = CountDownLatch(1)
+            val failureRef = AtomicReference<Throwable?>()
+            val revoked = AtomicBoolean(false)
+
+            val source = client.openEventsStream(
+                config = testConfig(server.localPort),
+                lastEventId = null,
+                onEvent = {},
+                onRevoked = { revoked.set(true) },
+                onFailure = { err ->
+                    failureRef.set(err)
+                    failureLatch.countDown()
+                },
+            )
+            try {
+                assertTrue("Expected clean SSE EOF to invoke onFailure", failureLatch.await(5, TimeUnit.SECONDS))
+                assertTrue(failureRef.get() is IOException)
+                assertFalse(revoked.get())
+            } finally {
+                source.cancel()
+                serverThread.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun intentionalSseCancelDoesNotTriggerOnFailure() {
+        val connectedLatch = CountDownLatch(1)
+        val releaseServer = CountDownLatch(1)
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val serverThread = thread(isDaemon = true) {
+                runCatching {
+                    server.accept().use { socket ->
+                        val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                        drainHeaders(reader)
+                        val response = buildString {
+                            append("HTTP/1.1 200 OK\r\n")
+                            append("Content-Type: text/event-stream\r\n")
+                            append("Cache-Control: no-cache\r\n")
+                            append("\r\n")
+                            append(": open\n\n")
+                        }
+                        socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+                        socket.getOutputStream().flush()
+                        connectedLatch.countDown()
+                        releaseServer.await(5, TimeUnit.SECONDS)
+                    }
+                }
+            }
+
+            val client = ShelfApiClient(allowLoopbackHttp = true)
+            val failed = AtomicBoolean(false)
+            val source = client.openEventsStream(
+                config = testConfig(server.localPort),
+                lastEventId = null,
+                onEvent = {},
+                onRevoked = {},
+                onFailure = { failed.set(true) },
+            )
+            try {
+                assertTrue("Server did not receive SSE connection", connectedLatch.await(5, TimeUnit.SECONDS))
+                source.cancel()
+                releaseServer.countDown()
+                Thread.sleep(300)
+                assertFalse("Intentional cancel must not trigger onFailure", failed.get())
+            } finally {
+                releaseServer.countDown()
+                source.cancel()
+                serverThread.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun sseHttp401TriggersOnRevoked() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val serverThread = thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                    drainHeaders(reader)
+                    val body = """{"error":"unauthorized","message":"revoked"}"""
+                    val response = "HTTP/1.1 401 Unauthorized\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        "Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        body
+                    socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+                    socket.getOutputStream().flush()
+                }
+            }
+
+            val client = ShelfApiClient(allowLoopbackHttp = true)
+            val revokedLatch = CountDownLatch(1)
+            val forbidden = AtomicBoolean(false)
+            val failed = AtomicBoolean(false)
+
+            val source = client.openEventsStream(
+                config = testConfig(server.localPort),
+                lastEventId = null,
+                onEvent = {},
+                onRevoked = { revokedLatch.countDown() },
+                onFailure = { failed.set(true) },
+                onForbidden = { forbidden.set(true) },
+            )
+            try {
+                assertTrue("Expected 401 to invoke onRevoked", revokedLatch.await(5, TimeUnit.SECONDS))
+                assertFalse(forbidden.get())
+                assertFalse(failed.get())
+            } finally {
+                source.cancel()
+                serverThread.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun sseHttp403TriggersOnForbiddenNotOnRevoked() {
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val serverThread = thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
+                    drainHeaders(reader)
+                    val body = """{"error":"forbidden","message":"missing events:subscribe"}"""
+                    val response = "HTTP/1.1 403 Forbidden\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        "Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        body
+                    socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+                    socket.getOutputStream().flush()
+                }
+            }
+
+            val client = ShelfApiClient(allowLoopbackHttp = true)
+            val forbiddenLatch = CountDownLatch(1)
+            val revoked = AtomicBoolean(false)
+            val failed = AtomicBoolean(false)
+
+            val source = client.openEventsStream(
+                config = testConfig(server.localPort),
+                lastEventId = null,
+                onEvent = {},
+                onRevoked = { revoked.set(true) },
+                onFailure = { failed.set(true) },
+                onForbidden = { forbiddenLatch.countDown() },
+            )
+            try {
+                assertTrue("Expected 403 to invoke onForbidden", forbiddenLatch.await(5, TimeUnit.SECONDS))
+                assertFalse(revoked.get())
+                assertFalse(failed.get())
+            } finally {
+                source.cancel()
+                serverThread.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun postTextClipSendsJsonWithUtf8AndSanitisedTitle() = runTest {
+        val capturedHeaders = LinkedHashMap<String, String>()
+        val capturedBody = AtomicReference<String>("")
+
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val serverThread = thread(isDaemon = true) {
+                server.accept().use { socket ->
+                    val input = socket.getInputStream()
+                    val headerBytes = readHttpHeaderBytes(input)
+                    val headerText = headerBytes.toString(Charsets.ISO_8859_1)
+                    var contentLength = 0
+                    for (line in headerText.split("\r\n").drop(1)) {
+                        val idx = line.indexOf(':')
+                        if (idx > 0) {
+                            val name = line.substring(0, idx).trim().lowercase()
+                            val value = line.substring(idx + 1).trim()
+                            capturedHeaders[name] = value
+                            if (name == "content-length") {
+                                contentLength = value.toIntOrNull() ?: 0
+                            }
+                        }
+                    }
+                    val bodyBytes = ByteArray(contentLength)
+                    var offset = 0
+                    while (offset < contentLength) {
+                        val read = input.read(bodyBytes, offset, contentLength - offset)
+                        if (read == -1) break
+                        offset += read
+                    }
+                    capturedBody.set(bodyBytes.toString(Charsets.UTF_8))
+
+                    val respBody = """{"item":{"id":"id-1","short_id":"11111111","kind":"text","byte_size":24},"deduplicated":false,"listener_notified":true}"""
+                    val response = "HTTP/1.1 200 OK\r\n" +
+                        "Content-Type: application/json\r\n" +
+                        "Content-Length: ${respBody.toByteArray(Charsets.UTF_8).size}\r\n" +
+                        "Connection: close\r\n\r\n" +
+                        respBody
+                    socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+                    socket.getOutputStream().flush()
+                }
+            }
+
+            val client = ShelfApiClient(allowLoopbackHttp = true)
+            val result = client.postTextClip(
+                config = testConfig(server.localPort),
+                text = "Dia dhuit ☘️ — áéíóú",
+                title = "  Line 1\r\nLine 2\u0007 — Éire  ",
+                url = "https://example.ie/note",
+                save = true,
+                idempotencyKey = "idem-utf8-1",
+            )
+            serverThread.join(2_000)
+
+            assertTrue("Expected postTextClip success, got: ${result.exceptionOrNull()}", result.isSuccess)
+            val contentType = capturedHeaders["content-type"].orEmpty()
+            assertTrue("Expected JSON content type, got: $contentType", contentType.startsWith("application/json"))
+            assertEquals("idem-utf8-1", capturedHeaders["x-shelf-idempotency-key"])
+            assertNull("Title must not be sent as HTTP header", capturedHeaders["x-shelf-title"])
+            assertNull("URL must not be sent as HTTP header", capturedHeaders["x-shelf-source-url"])
+
+            val json = JSONObject(capturedBody.get())
+            assertEquals("Dia dhuit ☘️ — áéíóú", json.getString("text"))
+            assertEquals("Line 1Line 2 — Éire", json.getString("title"))
+            assertEquals("https://example.ie/note", json.getString("url"))
+            assertTrue(json.getBoolean("save"))
+            assertEquals("idem-utf8-1", json.getString("idempotency_key"))
+        }
+    }
+
+    private fun drainHeaders(reader: BufferedReader) {
+        while (true) {
+            val line = reader.readLine() ?: break
+            if (line.isEmpty()) break
+        }
+    }
+
+    private fun readHttpHeaderBytes(input: java.io.InputStream): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        var matched = 0
+        val target = byteArrayOf('\r'.code.toByte(), '\n'.code.toByte(), '\r'.code.toByte(), '\n'.code.toByte())
+        while (true) {
+            val b = input.read()
+            if (b == -1) break
+            out.write(b)
+            if (b.toByte() == target[matched]) {
+                matched++
+                if (matched == target.size) break
+            } else {
+                matched = if (b.toByte() == target[0]) 1 else 0
+            }
+        }
+        return out.toByteArray()
+    }
+}
