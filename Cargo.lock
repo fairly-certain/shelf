@@ -4726,6 +4726,11 @@ name = "shelf-cli"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "blake3",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "rusqlite",
  "rustix",
  "serde",
@@ -4737,6 +4742,7 @@ dependencies = [
  "shelf-sync",
  "tempfile",
  "tokio",
+ "url",
 ]
 
 [[package]]
@@ -4862,7 +4868,9 @@ dependencies = [
 name = "shelf-store"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "blake3",
+ "getrandom 0.3.4",
  "image",
  "memchr",
  "rusqlite",
@@ -4871,6 +4879,7 @@ dependencies = [
  "serde_json",
  "shelf-core",
  "shelf-protocol",
+ "subtle",
  "tempfile",
  "thiserror 2.0.24",
  "zstd",
