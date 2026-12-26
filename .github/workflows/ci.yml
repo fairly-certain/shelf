@@ -37,6 +37,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             mold \
             pkg-config \
+            libssl-dev \
             libxkbcommon-dev \
             libwayland-dev \
             libx11-dev
@@ -48,6 +49,11 @@ jobs:
 
       - name: Run make check
         run: make check
+
+      - name: Check optional shelf-sense (oar-ocr, embed-onnx)
+        env:
+          ORT_SKIP_DOWNLOAD: "1"
+        run: cargo clippy -p shelf-sense --features oar-ocr,embed-onnx --all-targets -- -D warnings
 
   check-macos:
     name: check (macos)
@@ -69,6 +75,14 @@ jobs:
 
       - name: Run make check
         run: make check
+
+      - name: Check optional shelf-sense (embed-onnx + Apple Vision helper)
+        env:
+          ORT_SKIP_DOWNLOAD: "1"
+        run: |
+          cargo clippy -p shelf-sense --features embed-onnx --all-targets -- -D warnings
+          swiftc -O -target "$(uname -m)-apple-macos14.0" crates/shelf-sense/macos/shelf-vision-ocr.swift -o /tmp/shelf-vision-ocr-ci
+          rm -f /tmp/shelf-vision-ocr-ci
 
   check-android:
     name: check (android)
@@ -162,6 +176,6 @@ jobs:
             run_sdkmanager_yes "${PACKAGES[@]}"
           fi
 
-      - name: Run Android JVM unit tests and lint
+      - name: Run Android JVM unit tests, lint, and R8 release build
         working-directory: mobile/android
-        run: ./gradlew :app:testPlayDebugUnitTest :app:testPersonalDebugUnitTest :app:lintPlayDebug :app:lintPersonalDebug --console=plain
+        run: ./gradlew :app:testPlayDebugUnitTest :app:testPersonalDebugUnitTest :app:lintPlayDebug :app:lintPersonalDebug :app:assemblePlayRelease :app:assemblePersonalRelease --console=plain

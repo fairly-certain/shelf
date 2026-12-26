@@ -166,7 +166,7 @@ class ShelfJsonParserTest {
     @Test
     fun roundTripsConfigJson() {
         val original = ShelfConfig(
-            baseUrl = "https://actuallymaybe-linux.taile1200.ts.net:8445",
+            baseUrl = "https://shelf-host.example.ts.net:8445",
             token = "shf_secret_token",
             deviceName = "OnePlus",
             capabilities = setOf("now:read", "clip:write"),

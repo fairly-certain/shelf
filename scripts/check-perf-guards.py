@@ -459,8 +459,22 @@ def run_all(root: pathlib.Path) -> tuple[list[str], int]:
     errors.extend(check_no_without_rowid_on_erasable_tables(schema_rs.read_text(encoding="utf-8")))
     scanned += 1
 
-    for rel in ("crates/shelf-desktop/src/state.rs", "crates/shelf-desktop/src/ui.rs"):
-        path = root / rel
+    state_ui_files: list[pathlib.Path] = []
+    state_dir = root / "crates/shelf-desktop/src/state"
+    if state_dir.is_dir():
+        state_ui_files.extend(sorted(state_dir.rglob("*.rs")))
+    elif (root / "crates/shelf-desktop/src/state.rs").is_file():
+        state_ui_files.append(root / "crates/shelf-desktop/src/state.rs")
+    ui_dir = root / "crates/shelf-desktop/src/ui"
+    if ui_dir.is_dir():
+        state_ui_files.extend(sorted(ui_dir.rglob("*.rs")))
+    ui_rs = root / "crates/shelf-desktop/src/ui.rs"
+    if ui_rs.is_file():
+        state_ui_files.append(ui_rs)
+    if not state_ui_files:
+        errors.append("crates/shelf-desktop/src/state(.rs|/): missing state/ui source files")
+    for path in state_ui_files:
+        rel = path.relative_to(root).as_posix()
         errors.extend(check_no_search_text_token_stuffing(path.read_text(encoding="utf-8"), rel))
         scanned += 1
 

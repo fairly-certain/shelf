@@ -1,5 +1,7 @@
 /target/
 .DS_Store
+__pycache__/
+*.pyc
 
 # Mobile shells (Phase 7): generated projects, vendored native libraries and build outputs.
 /mobile/ios/Shelf.xcodeproj/

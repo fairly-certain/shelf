@@ -9,12 +9,12 @@ class PairingUriParserTest {
     @Test
     fun acceptsValidHttpsPairingUri() {
         val res = PairingUriParser.parsePairingInput(
-            "https://actuallymaybe-linux.taile1200.ts.net:8445/#token=shf_abc123XYZ",
+            "https://shelf-host.example.ts.net:8445/#token=shf_abc123XYZ",
             allowLoopbackHttp = false,
         )
         assertTrue(res.isSuccess)
         val parsed = res.getOrThrow()
-        assertEquals("https://actuallymaybe-linux.taile1200.ts.net:8445", parsed.baseUrl)
+        assertEquals("https://shelf-host.example.ts.net:8445", parsed.baseUrl)
         assertEquals("shf_abc123XYZ", parsed.token)
     }
 

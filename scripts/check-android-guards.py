@@ -24,8 +24,10 @@ deprecated crypto dependencies) and fails loudly with `path:line: reason` on reg
 6. Internal capture/notification/sync components must explicitly set `android:exported="false"`.
    System-bound components (`ShelfClipboardImeService`, `ShelfTileService`) must enforce their
    Android system bind permission when exported.
-7. No personal strings (`micheal`, `actuallymaybe`, `taile1200`) or live Shelf tokens
-   (`shf_[A-Za-z0-9_-]{6,}`) in `src/{main,play,personal,release}/` (tests excluded).
+7. No real Tailscale tailnet suffixes (`*.tail<hex>.ts.net`) anywhere under `mobile/android/`
+   (including `test/`, `androidTest/`, and Gradle configs). No live Shelf tokens
+   (`shf_[A-Za-z0-9_-]{6,}`) in `src/{main,play,personal,release}/` (tests excluded so fake
+   test tokens remain allowed).
 """
 
 from __future__ import annotations
@@ -78,11 +80,12 @@ SYSTEM_BOUND_COMPONENT_RE = re.compile(
 )
 
 LOOPBACK_DOMAINS = frozenset({"localhost", "127.0.0.1", "::1", "10.0.2.2"})
-PERSONAL_STRINGS_RE = re.compile(r"micheal|actuallymaybe|taile1200", re.IGNORECASE)
+TAILNET_HOST_RE = re.compile(r"\.tail[0-9a-f]{4,}\.ts\.net\b", re.IGNORECASE)
 LIVE_TOKEN_RE = re.compile(r"\bshf_[A-Za-z0-9_-]{6,}\b")
 
-TEXT_SUFFIXES = {".kt", ".kts", ".gradle", ".xml", ".pro", ".properties"}
-CODE_SUFFIXES = {".kt", ".kts", ".gradle"}
+TEXT_SUFFIXES = {".kt", ".kts", ".gradle", ".xml", ".pro", ".properties", ".java", ".json", ".toml"}
+CODE_SUFFIXES = {".kt", ".kts", ".gradle", ".java"}
+ANDROID_SKIP_DIRS = {".gradle", ".kotlin", "build"}
 
 
 def _line_of_offset(text: str, offset: int) -> int:
@@ -474,15 +477,21 @@ def check_internal_components_not_exported(text: str, rel_path: str) -> list[str
     return errors
 
 
-def check_no_personal_strings_or_secrets(text: str, rel_path: str) -> list[str]:
+def check_no_personal_strings(text: str, rel_path: str) -> list[str]:
     errors: list[str] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
-        personal = PERSONAL_STRINGS_RE.search(line)
-        if personal:
+        host = TAILNET_HOST_RE.search(line)
+        if host:
             errors.append(
-                f"{rel_path}:{lineno}: forbidden personal string {personal.group(0)!r} "
-                "in production Android source"
+                f"{rel_path}:{lineno}: private Tailscale tailnet suffix {host.group(0)!r} "
+                "in Android file (use *.example.ts.net in tests/docs)"
             )
+    return errors
+
+
+def check_no_live_tokens(text: str, rel_path: str) -> list[str]:
+    errors: list[str] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
         token = LIVE_TOKEN_RE.search(line)
         if token:
             errors.append(
@@ -490,6 +499,10 @@ def check_no_personal_strings_or_secrets(text: str, rel_path: str) -> list[str]:
                 "in production Android source"
             )
     return errors
+
+
+def check_no_personal_strings_or_secrets(text: str, rel_path: str) -> list[str]:
+    return check_no_personal_strings(text, rel_path) + check_no_live_tokens(text, rel_path)
 
 
 def run_all(root: pathlib.Path) -> tuple[list[str], int]:
@@ -521,6 +534,19 @@ def run_all(root: pathlib.Path) -> tuple[list[str], int]:
         seen_files.add(gradle_path)
         scanned += 1
 
+    android_root = root / "mobile/android"
+    for path in sorted(android_root.rglob("*")):
+        if not path.is_file() or path.suffix not in TEXT_SUFFIXES:
+            continue
+        if any(part in ANDROID_SKIP_DIRS for part in path.relative_to(android_root).parts):
+            continue
+        rel = path.relative_to(root).as_posix()
+        text = path.read_text(encoding="utf-8")
+        errors.extend(check_no_personal_strings(text, rel))
+        if path not in seen_files:
+            scanned += 1
+            seen_files.add(path)
+
     for source_set in PROD_SOURCE_SETS:
         ss_dir = app_src / source_set
         if not ss_dir.is_dir():
@@ -551,7 +577,7 @@ def run_all(root: pathlib.Path) -> tuple[list[str], int]:
             if path.suffix == ".kt":
                 errors.extend(check_no_plaintext_workmanager_data(text, rel))
             errors.extend(check_no_plaintext_pending_intent(text, rel))
-            errors.extend(check_no_personal_strings_or_secrets(text, rel))
+            errors.extend(check_no_live_tokens(text, rel))
 
     return errors, scanned
 
@@ -775,11 +801,9 @@ def self_test() -> None:
     )
     assert check_internal_components_not_exported(bad_ime, "AndroidManifest.xml") != []
 
-    # 7. Personal strings / live secrets (including Base64URL `-` and `_`)
+    # 7. Real Tailscale tailnet hostnames / live secrets (synthetic fixtures only)
     assert check_no_personal_strings_or_secrets('val url = "https://shelf.example.ts.net"', "A.kt") == []
-    assert check_no_personal_strings_or_secrets('val owner = "Micheal"', "A.kt") != []
-    assert check_no_personal_strings_or_secrets('val host = "actuallymaybe-linux"', "A.kt") != []
-    assert check_no_personal_strings_or_secrets('val net = "taile1200.ts.net"', "A.kt") != []
+    assert check_no_personal_strings_or_secrets('val net = "host.tail12ab3.ts.net"', "A.kt") != []
     assert check_no_personal_strings_or_secrets('val tok = "shf_Ab12Cd34"', "A.kt") != []
     assert check_no_personal_strings_or_secrets('val tok = "shf_ab-cd_ef12"', "A.kt") != []
     assert check_no_personal_strings_or_secrets('val hint = "shf_..."', "A.kt") == []
@@ -831,6 +855,37 @@ def self_test() -> None:
         )
         errs, _ = run_all(tmp_root)
         assert any("base-config" in e for e in errs), f"expected base-config error: {errs}"
+
+        # Fake test token is allowed in src/test/, but personal hostnames are caught.
+        test_dir = tmp_root / "mobile/android/app/src/test/java/dev/fairlycertain/shelf"
+        test_dir.mkdir(parents=True)
+        foo_test = test_dir / "FooTest.kt"
+        foo_test.write_text(
+            'class FooTest { val uri = "https://shelf-host.example.ts.net:8445/#token=shf_abc123" }\n',
+            encoding="utf-8",
+        )
+        errs, _ = run_all(tmp_root)
+        assert not any("FooTest.kt" in e for e in errs), f"fake test token rejected: {errs}"
+
+        foo_test.write_text(
+            'class FooTest { val uri = "https://box.tail9f01a.ts.net:8445/#token=shf_abc123" }\n',
+            encoding="utf-8",
+        )
+        errs, _ = run_all(tmp_root)
+        assert any(
+            "FooTest.kt" in e and "tailnet suffix" in e for e in errs
+        ), f"expected tailnet hostname in FooTest.kt to be caught: {errs}"
+
+        # Gradle config outside app/src is also scanned for real tailnet hostnames.
+        gradle_kts = tmp_root / "mobile/android/app/build.gradle.kts"
+        gradle_kts.write_text(
+            'val host = "https://box.tail9f01a.ts.net:8445"\n',
+            encoding="utf-8",
+        )
+        errs, _ = run_all(tmp_root)
+        assert any(
+            "build.gradle.kts" in e and "tailnet suffix" in e for e in errs
+        ), f"expected tailnet hostname in build.gradle.kts to be caught: {errs}"
 
     print("check-android-guards: self-test ok")
 
