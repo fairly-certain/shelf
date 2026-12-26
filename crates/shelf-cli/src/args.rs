@@ -312,6 +312,18 @@ pub const COMMANDS: &[Command] = &[
             HAS_PAGE_CLI,
             AWAY_CLI,
             ALL_HISTORY_CLI,
+            param(
+                "meaning",
+                Accepts::Switch,
+                Surface::Cli,
+                "also search local embeddings via sense.sock",
+            ),
+            param(
+                "min-score",
+                Accepts::Text,
+                Surface::Cli,
+                "minimum cosine score for --meaning (-1.0 to 1.0, default 0.25)",
+            ),
         ],
     },
     Command {
@@ -1482,6 +1494,8 @@ mod tests {
         assert!(find_props.contains_key("query"));
         assert!(find_props.contains_key("limit"));
         assert!(find_props.contains_key("cursor"));
+        assert!(find_props.get("meaning").is_none());
+        assert!(find_props.get("min-score").is_none());
 
         // shelf_put must never offer `copy` on MCP so destructiveHint=false stays truthful.
         assert!(defs[2]["inputSchema"]["properties"].get("copy").is_none());
@@ -1517,6 +1531,21 @@ mod tests {
         assert!(error(&["serach", "x"]).contains("did you mean search?"));
         assert!(error(&["list", "--limit", "500"]).contains("from 1 to 200"));
         assert!(error(&["find", "--limit", "51"]).contains("from 1 to 50"));
+        let find_tool = tool("shelf_find").unwrap();
+        let mcp_err = parse_tool(
+            find_tool,
+            json!({"query": "x", "meaning": true}).as_object().unwrap(),
+        )
+        .unwrap_err();
+        assert!(mcp_err.message.contains("has no meaning"));
+        let Ok(Invocation::Run { args, .. }) =
+            cli(&["find", "--meaning", "--min-score", "0.4", "invoice"])
+        else {
+            panic!("did not parse find --meaning --min-score");
+        };
+        assert!(args.switch("meaning"));
+        assert_eq!(args.text("min-score"), Some("0.4"));
+        assert_eq!(args.text("query"), Some("invoice"));
         assert!(error(&["wait", "--timeout-sec", "60"]).contains("from 0 to 55"));
         assert!(error(&["list", "--limit", "ten"]).contains("whole number"));
         assert!(error(&["list", "--kind", "imge"]).contains("must be text, code"));

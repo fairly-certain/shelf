@@ -96,7 +96,9 @@ pub fn try_socket_query(
                 && !args.switch("saved")
                 && !args.switch("from-agent")
                 && !args.switch("has-page")
-                && !args.switch("away") =>
+                && !args.switch("away")
+                && !args.switch("meaning")
+                && args.text("min-score").is_none() =>
         {
             let raw_words = args.text("query").unwrap_or_default();
             let (cleaned_words, _, saved_token) = strip_find_tokens(raw_words);
@@ -706,10 +708,48 @@ fn find(
         }
         reply
     };
+    if is_find_cmd && asked_by == Surface::Cli && args.switch("meaning") {
+        let min_score = parse_min_score(args)?;
+        let free_text = crate::meaning::free_text_query(&query);
+        if !free_text.is_empty() {
+            let exact_ids = match reply.json["items"].as_array() {
+                Some(items) => items
+                    .iter()
+                    .filter_map(|item| item["id"].as_str())
+                    .filter_map(|id| ItemId::from_str(id).ok())
+                    .collect(),
+                None => std::collections::HashSet::new(),
+            };
+            let outcome =
+                crate::meaning::search_meaning(ops, &query, limit, min_score, &exact_ids)?;
+            crate::meaning::apply_meaning_outcome(&mut reply, &outcome, now);
+        }
+    } else if is_find_cmd && asked_by == Surface::Cli && args.text("min-score").is_some() {
+        let _ = parse_min_score(args)?;
+    }
     if asked_by == Surface::Mcp {
         reply.notes.clear();
     }
     Ok(reply)
+}
+
+fn parse_min_score(args: &Args) -> Result<f32, CmdError> {
+    let Some(raw) = args.text("min-score") else {
+        return Ok(shelf_store::DEFAULT_MEANING_MIN_SCORE);
+    };
+    let val = raw.trim().parse::<f32>().map_err(|_| {
+        CmdError::new(
+            WireErrorCode::InvalidArgument,
+            format!("--min-score must be a number from -1.0 to 1.0; got {raw}"),
+        )
+    })?;
+    if !val.is_finite() || !(-1.0..=1.0).contains(&val) {
+        return Err(CmdError::new(
+            WireErrorCode::InvalidArgument,
+            format!("--min-score must be a finite number from -1.0 to 1.0; got {raw}"),
+        ));
+    }
+    Ok(val)
 }
 
 /// Extracts standalone `all-history` / `all:history` and `saved` tokens without breaking phrases.
@@ -1001,7 +1041,7 @@ fn decode_base64(text: &str) -> Result<Vec<u8>, CmdError> {
 }
 
 /// `ID  age  kind  app  preview`, separated by tabs.
-fn line(item: &ItemSummary, now: u64) -> String {
+pub(crate) fn line(item: &ItemSummary, now: u64) -> String {
     let app = item.source_app.as_deref().unwrap_or("-");
     format!(
         "{}\t{}\t{}{}\t{}\t{}\n",
@@ -1894,6 +1934,7 @@ pub fn open_wait_store(
 }
 
 /// Matches an event kind string safely (for tests and CLI validation).
+/// Excludes local-only `search_miss`, which is never exposed over durable or push events.
 #[must_use]
 pub fn is_valid_event_kind(kind: &str) -> bool {
     matches!(
@@ -1905,7 +1946,6 @@ pub fn is_valid_event_kind(kind: &str) -> bool {
             | "pasted"
             | "copied_out"
             | "agent_read"
-            | "search_miss"
             | "erased"
     )
 }
@@ -1913,6 +1953,23 @@ pub fn is_valid_event_kind(kind: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_kind_filter_rejects_local_only_search_miss() {
+        assert!(!is_valid_event_kind("search_miss"));
+        for valid in [
+            "stored",
+            "trigger",
+            "copied",
+            "copied_again",
+            "pasted",
+            "copied_out",
+            "agent_read",
+            "erased",
+        ] {
+            assert!(is_valid_event_kind(valid), "expected {valid} to be valid");
+        }
+    }
 
     #[test]
     fn previews_are_one_short_line_without_control_characters() {

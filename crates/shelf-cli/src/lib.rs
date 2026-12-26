@@ -9,6 +9,7 @@ pub mod events_cmd;
 pub mod files;
 pub mod ipc;
 pub mod mcp;
+pub mod meaning;
 pub mod ops;
 pub mod provenance;
 pub mod sync_cmd;

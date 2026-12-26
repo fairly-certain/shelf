@@ -1301,7 +1301,7 @@ impl ShelfOps<'_> {
         })
     }
 
-    fn summary(&self, item: &ClipItem) -> Result<ItemSummary, CmdError> {
+    pub(crate) fn summary(&self, item: &ClipItem) -> Result<ItemSummary, CmdError> {
         let mut details = serde_json::to_value(&item.details)
             .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
         if let ItemDetails::Image(ImageMeta {
