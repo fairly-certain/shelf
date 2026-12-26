@@ -100,6 +100,10 @@ rune-x11 = { git = "https://github.com/fairly-certain/rune.git", rev = "d6b0f5c2
 base64 = "0.23"
 blake3 = "1"
 flate2 = "1"
+getrandom = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 # Reads names like `xn--filte-xqa.ie`. Comes with `url`.
 idna = "1"
@@ -118,6 +122,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 stats_alloc = "0.1"
+subtle = "2"
 tempfile = "3"
 thiserror = "2"
 tokio-rustls = { version = "0.26", default-features = false }

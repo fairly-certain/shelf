@@ -8,7 +8,9 @@ publish.workspace = true
 description = "SQLite WAL + FTS5 metadata store, Zstd CAS blob store, and WebP thumbnail cache for Shelf."
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
+getrandom.workspace = true
 image.workspace = true
 memchr = "2"
 rusqlite.workspace = true
@@ -17,6 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 shelf-core.workspace = true
 shelf-protocol.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 

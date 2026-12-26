@@ -348,6 +348,12 @@ impl BlobStore {
         self.has(hash, ROLE_BLOB)
     }
 
+    /// Checks whether a non-empty thumbnail exists on disk without reading it.
+    #[must_use]
+    pub fn has_thumb(&self, hash: ContentHash) -> bool {
+        self.has(hash, ROLE_THUMB)
+    }
+
     /// Whether the file is on disk in the folder for its role. An empty one holds no content: it is
     /// what a damaged disk leaves, and its content is as gone as if there were no file.
     pub(crate) fn has(&self, hash: ContentHash, role: i64) -> bool {

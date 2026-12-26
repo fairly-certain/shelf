@@ -8,6 +8,7 @@ pub mod db;
 pub mod durable;
 mod erase;
 pub mod events;
+pub mod inbox;
 pub mod ingest;
 mod landing;
 pub mod mem_index;
@@ -35,6 +36,10 @@ pub use events::{
     AgentReadsSummary, BeforeImageRecord, DurableEvent, EVENT_KIND_BEFORE_IMAGE, EVENT_KIND_COPIED,
     EVENT_KIND_COPIED_AGAIN, EVENT_KIND_COPIED_OUT, EVENT_KIND_ERASED, EVENT_KIND_PASTED,
     EVENT_KIND_SEARCH_MISS, EVENT_KIND_STORED, EVENT_KIND_TRIGGER,
+};
+pub use inbox::{
+    CreatedInboxToken, INBOX_TOKEN_PREFIX, InboxTokenRecord, InboxTokenScope, RevokeInboxOutcome,
+    SETTING_INBOX_TOKENS, validate_token_name,
 };
 pub use ingest::{
     IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation,
