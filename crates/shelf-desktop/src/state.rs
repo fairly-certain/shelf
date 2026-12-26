@@ -745,6 +745,8 @@ struct Copying {
     plain_only: bool,
     /// Copying anything else in the meantime calls it off.
     mark: ClipboardMark,
+    /// Panel open generation when the copy was requested so a late copy never closes a reopened shelf.
+    open_gen: u64,
 }
 
 /// A clip that can still be brought back.
@@ -927,6 +929,7 @@ pub(crate) struct ShelfState {
     /// Return was pressed on a clip that is not here: which, plain or not, and when.
     paste_on_arrival: Option<(ItemId, bool, u64)>,
     copying: Option<Copying>,
+    open_gen: u64,
     copies_heard: u64,
     /// Counts changes to what is on screen.
     views: u64,
@@ -1103,6 +1106,7 @@ impl ShelfState {
 
             paste_on_arrival: None,
             copying: None,
+            open_gen: 0,
             copies_heard: 0,
             views: 0,
             menu: None,
@@ -1624,7 +1628,9 @@ impl ShelfState {
     #[cfg(test)]
     pub(crate) const fn is_settled(&self) -> bool {
         let r = &self.readings;
-        !(r.awaiting || r.refreshing || r.loading_more) && self.waiting.is_empty()
+        !(r.awaiting || r.refreshing || r.loading_more)
+            && self.waiting.is_empty()
+            && self.copying.is_none()
     }
 
     // Finding clips.
@@ -2816,6 +2822,7 @@ impl ShelfState {
             id,
             plain_only,
             mark: self.clipboard_mark(),
+            open_gen: self.open_gen,
         };
         match self.whereabouts(id) {
             Whereabouts::Here => {
@@ -2864,7 +2871,7 @@ impl ShelfState {
                 self.order_changed = true;
                 self.send(WorkerCommand::Copied { id });
                 self.tell(Notice::Copied, tx);
-                if self.is_open() {
+                if self.is_open() && copying.open_gen == self.open_gen {
                     self.hide_shelf(tx);
                 }
             }
@@ -3047,7 +3054,11 @@ impl ShelfState {
     fn on_arrival(&mut self, id: ItemId, tx: &mut Tx) {
         if let Some(copying) = self.copying.filter(|c| c.id == id) {
             if copying.mark == self.clipboard_mark() {
-                self.copy_clip(id, copying.plain_only);
+                self.send(WorkerCommand::LoadContent {
+                    id,
+                    plain_only: copying.plain_only,
+                    purpose: Purpose::Copy,
+                });
             } else {
                 self.copying = None;
                 self.tell(Notice::NotDone(Purpose::Copy, WhyNot::Overtaken), tx);
@@ -3405,6 +3416,7 @@ impl ShelfState {
         };
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
+        self.open_gen = self.open_gen.wrapping_add(1);
         self.panel = Panel::Waiting;
         self.picked_in_open = false;
         self.shown_at_ms = now_ms;

@@ -222,11 +222,14 @@ impl Game {
     }
 
     fn wait(&mut self) {
+        self.rig.await_worker();
         self.rig
             .until("nothing is under way", |r| r.rt.state.is_settled());
+        self.rig.await_worker();
         for _ in 0..15 {
             self.rig.turn();
         }
+        self.rig.await_worker();
     }
 
     fn round(&mut self) {

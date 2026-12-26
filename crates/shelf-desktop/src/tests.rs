@@ -4753,3 +4753,31 @@ fn miss_audition_skips_esc_cleared_exact_hits_and_secret_queries() {
         );
     }
 }
+
+#[test]
+fn a_remote_copy_arriving_after_reopen_keeps_the_panel_open() {
+    let mut remote = Remote::new();
+    remote.rig.command('c');
+    remote.rig.settle();
+    assert!(remote.rig.rt.state.is_open());
+    assert_eq!(remote.rig.rt.state.notice, Some(Notice::CopiesOnArrival));
+    remote.answer(FetchState::Fetching {
+        received_bytes: 1,
+        total_bytes: 7,
+    });
+    // Closing and reopening Shelf advances open_gen while the remote fetch is in flight.
+    remote.rig.toggle();
+    assert!(!remote.rig.rt.state.is_open());
+    remote.rig.toggle();
+    assert!(remote.rig.rt.state.is_open());
+
+    remote.arrive();
+    remote
+        .rig
+        .until("it is copied", |r| r.clipboard_text() == "charlie");
+    remote.rig.settle();
+    assert!(
+        remote.rig.rt.state.is_open(),
+        "stale remote copy from an earlier open must not close the reopened panel"
+    );
+}
