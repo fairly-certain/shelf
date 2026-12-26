@@ -2,9 +2,11 @@
 <resources>
     <string name="app_name">Shelf</string>
     <string name="channel_sync_name">Shelf Live Sync</string>
-    <string name="channel_sync_desc">Connection status and silent clipboard sync updates</string>
+    <string name="channel_sync_desc">Connection status for background Tailscale sync</string>
+    <string name="channel_synced_clips_name">Synced Clips</string>
+    <string name="channel_synced_clips_desc">Optional quiet notice when a desktop clip syncs in the background</string>
     <string name="channel_handoff_name">Clipboard Handoffs</string>
-    <string name="channel_handoff_desc">Confirm before replacing sensitive or recent clipboard items, and offer 1-tap Undo</string>
+    <string name="channel_handoff_desc">Explicit desktop handoffs sent directly to this phone</string>
     <string name="channel_screenshots_name">Screenshot Capture</string>
     <string name="channel_screenshots_desc">Optional private prompt to send new screenshots to Shelf</string>
 

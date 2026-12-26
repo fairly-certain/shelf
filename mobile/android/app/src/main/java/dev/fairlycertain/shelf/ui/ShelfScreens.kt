@@ -37,6 +37,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.LaptopMac
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -1124,10 +1125,13 @@ internal fun SettingsSheet(
     onDismiss: () -> Unit,
     onToggleAutoApply: (Boolean) -> Unit,
     onTogglePersonalSync: (Boolean) -> Unit,
+    onToggleNotifySyncedClips: (Boolean) -> Unit,
+    onToggleNotifyHandoffs: (Boolean) -> Unit,
     onToggleWatchScreenshots: (Boolean) -> Unit,
     onToggleAutoScreenshots: (Boolean) -> Unit,
     onHandoffTargetChange: (String) -> Unit,
     onOpenImeSettings: () -> Unit,
+    onOpenNotificationSettings: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -1225,6 +1229,18 @@ internal fun SettingsSheet(
                     onCheckedChange = onTogglePersonalSync,
                 )
                 SettingsSwitchRow(
+                    title = "Notify on synced clips",
+                    subtitle = "Show a quiet notice when a desktop clip syncs in the background",
+                    checked = config.notifyOnSyncedClips,
+                    onCheckedChange = onToggleNotifySyncedClips,
+                )
+                SettingsSwitchRow(
+                    title = "Notify on handoffs",
+                    subtitle = "Alert when a clip is explicitly handed to this phone",
+                    checked = config.notifyOnHandoffs,
+                    onCheckedChange = onToggleNotifyHandoffs,
+                )
+                SettingsSwitchRow(
                     title = "Watch screenshots (ask first)",
                     subtitle = "Prompt privately before uploading new screenshots",
                     checked = config.watchScreenshots,
@@ -1273,6 +1289,20 @@ internal fun SettingsSheet(
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("Enable Keyboard Strip")
                 }
+            }
+
+            OutlinedButton(
+                onClick = onOpenNotificationSettings,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Notifications,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Notification channels")
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)

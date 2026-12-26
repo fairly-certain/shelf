@@ -49,6 +49,15 @@ class ShelfApp : Application() {
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
             setShowBadge(false)
         }
+        val syncedClipsChannel = NotificationChannel(
+            CHANNEL_SYNCED_CLIPS,
+            getString(R.string.channel_synced_clips_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = getString(R.string.channel_synced_clips_desc)
+            lockscreenVisibility = Notification.VISIBILITY_PRIVATE
+            setShowBadge(false)
+        }
         val handoffChannel = NotificationChannel(
             CHANNEL_HANDOFF,
             getString(R.string.channel_handoff_name),
@@ -65,11 +74,14 @@ class ShelfApp : Application() {
             description = getString(R.string.channel_screenshots_desc)
             lockscreenVisibility = Notification.VISIBILITY_PRIVATE
         }
-        manager.createNotificationChannels(listOf(syncChannel, handoffChannel, screenshotsChannel))
+        manager.createNotificationChannels(
+            listOf(syncChannel, syncedClipsChannel, handoffChannel, screenshotsChannel),
+        )
     }
 
     companion object {
         const val CHANNEL_SYNC = "shelf_sync"
+        const val CHANNEL_SYNCED_CLIPS = "shelf_synced_clips"
         const val CHANNEL_HANDOFF = "shelf_handoff"
         const val CHANNEL_SCREENSHOTS = "shelf_screenshots"
     }

@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -190,6 +191,8 @@ private fun ShelfRoot(
                     autoUploadScreenshots = false,
                     handoffTargetDevice = previousConfig?.handoffTargetDevice?.ifBlank { "MacBook" } ?: "MacBook",
                     backgroundSyncEnabled = previousConfig?.backgroundSyncEnabled ?: true,
+                    notifyOnSyncedClips = previousConfig?.notifyOnSyncedClips ?: false,
+                    notifyOnHandoffs = previousConfig?.notifyOnHandoffs ?: true,
                     lastEventSeq = 0L,
                     pairingId = UUID.randomUUID().toString(),
                 )
@@ -1052,6 +1055,22 @@ private fun ConnectedShelfScreen(
                     }
                 }
             },
+            onToggleNotifySyncedClips = { enabled ->
+                scope.launch {
+                    app.credentialsStore.update { it.copy(notifyOnSyncedClips = enabled) }
+                }
+                if (enabled) {
+                    maybeRequestNotificationsPermission()
+                }
+            },
+            onToggleNotifyHandoffs = { enabled ->
+                scope.launch {
+                    app.credentialsStore.update { it.copy(notifyOnHandoffs = enabled) }
+                }
+                if (enabled) {
+                    maybeRequestNotificationsPermission()
+                }
+            },
             onToggleWatchScreenshots = { enabled ->
                 if (enabled) {
                     requestScreenshotEnable(SCREENSHOT_MODE_WATCH)
@@ -1102,6 +1121,9 @@ private fun ConnectedShelfScreen(
                     PersonalFlavourEntry.openImeSettings(context)
                 }
             },
+            onOpenNotificationSettings = {
+                openAppNotificationSettings(context)
+            },
             onDisconnect = {
                 showSettings = false
                 onDisconnect()
@@ -1118,6 +1140,16 @@ private fun areNotificationsGranted(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
         PackageManager.PERMISSION_GRANTED
+
+private fun openAppNotificationSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+        putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+        if (context !is Activity) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+    runCatching { context.startActivity(intent) }
+}
 
 private fun mediaPermissionForApi(): String =
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {

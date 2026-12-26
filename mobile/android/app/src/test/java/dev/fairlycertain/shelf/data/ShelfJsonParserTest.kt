@@ -178,6 +178,8 @@ class ShelfJsonParserTest {
             watchScreenshots = false,
             handoffTargetDevice = "WorkMac",
             backgroundSyncEnabled = false,
+            notifyOnSyncedClips = true,
+            notifyOnHandoffs = false,
         )
         val decoded = ShelfJsonParser.parseConfig(ShelfJsonParser.encodeConfig(original))
         assertEquals(original, decoded)
@@ -202,6 +204,8 @@ class ShelfJsonParserTest {
         assertTrue(parsedOn.watchScreenshots)
         assertEquals("MacBook", parsedOn.handoffTargetDevice)
         assertTrue(parsedOn.backgroundSyncEnabled)
+        assertTrue(!parsedOn.notifyOnSyncedClips)
+        assertTrue(parsedOn.notifyOnHandoffs)
 
         val legacyAutoOff = """
             {
@@ -216,5 +220,7 @@ class ShelfJsonParserTest {
         assertTrue(!parsedOff.watchScreenshots)
         assertEquals("MacBook", parsedOff.handoffTargetDevice)
         assertTrue(parsedOff.backgroundSyncEnabled)
+        assertTrue(!parsedOff.notifyOnSyncedClips)
+        assertTrue(parsedOff.notifyOnHandoffs)
     }
 }

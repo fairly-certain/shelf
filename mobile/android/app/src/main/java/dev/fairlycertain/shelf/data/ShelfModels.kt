@@ -17,6 +17,8 @@ data class ShelfConfig(
     val watchScreenshots: Boolean = false,
     val handoffTargetDevice: String = "MacBook",
     val backgroundSyncEnabled: Boolean = true,
+    val notifyOnSyncedClips: Boolean = false,
+    val notifyOnHandoffs: Boolean = true,
 ) {
     fun hasCapability(capability: String): Boolean = capabilities.contains(capability)
 }
@@ -146,6 +148,8 @@ object ShelfJsonParser {
         obj.put("watch_screenshots", config.watchScreenshots)
         obj.put("handoff_target_device", config.handoffTargetDevice)
         obj.put("background_sync_enabled", config.backgroundSyncEnabled)
+        obj.put("notify_on_synced_clips", config.notifyOnSyncedClips)
+        obj.put("notify_on_handoffs", config.notifyOnHandoffs)
         return obj.toString()
     }
 
@@ -164,6 +168,8 @@ object ShelfJsonParser {
             ?.takeIf { it.isNotBlank() }
             ?: "MacBook"
         val backgroundSyncEnabled = obj.optBoolean("background_sync_enabled", true)
+        val notifyOnSyncedClips = obj.optBoolean("notify_on_synced_clips", false)
+        val notifyOnHandoffs = obj.optBoolean("notify_on_handoffs", true)
         return ShelfConfig(
             baseUrl = obj.getString("base_url"),
             token = obj.getString("token"),
@@ -177,6 +183,8 @@ object ShelfJsonParser {
             watchScreenshots = watchScreenshots,
             handoffTargetDevice = handoffTargetDevice,
             backgroundSyncEnabled = backgroundSyncEnabled,
+            notifyOnSyncedClips = notifyOnSyncedClips,
+            notifyOnHandoffs = notifyOnHandoffs,
         )
     }
 
