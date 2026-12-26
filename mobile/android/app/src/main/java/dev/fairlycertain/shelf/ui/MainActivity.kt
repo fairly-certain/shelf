@@ -189,6 +189,7 @@ private fun ShelfRoot(
                     watchScreenshots = false,
                     autoUploadScreenshots = false,
                     handoffTargetDevice = previousConfig?.handoffTargetDevice?.ifBlank { "MacBook" } ?: "MacBook",
+                    backgroundSyncEnabled = previousConfig?.backgroundSyncEnabled ?: true,
                     lastEventSeq = 0L,
                     pairingId = UUID.randomUUID().toString(),
                 )
@@ -196,7 +197,7 @@ private fun ShelfRoot(
                 pairingInput = ""
                 pairingError = null
                 DirectShareShortcuts.publish(context)
-                if (BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild) {
+                if (BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild && saved.backgroundSyncEnabled) {
                     PersonalFlavourEntry.startSyncService(context)
                 }
             },
@@ -380,17 +381,43 @@ private fun ConnectedShelfScreen(
         val enableAuto = mode == SCREENSHOT_MODE_AUTO
         app.credentialsStore.update {
             it.copy(
+                backgroundSyncEnabled = true,
                 watchScreenshots = true,
                 autoUploadScreenshots = if (enableAuto) true else it.autoUploadScreenshots,
             )
         }
         if (isPersonal) {
-            PersonalFlavourEntry.syncScreenshotWatcher(context, enabled = true)
+            if (PersonalFlavourEntry.isSyncServiceRunning(context)) {
+                PersonalFlavourEntry.syncScreenshotWatcher(context, enabled = true)
+            } else {
+                PersonalFlavourEntry.startSyncService(context)
+            }
+            personalSyncRunning = PersonalFlavourEntry.isSyncServiceRunning(context)
         }
         maybeRequestNotificationsPermission()
         if (status == MediaAccessStatus.PARTIAL) {
             snackbarHostState.showSnackbar(resources.getString(R.string.toast_media_permission_partial))
         }
+    }
+
+    // Ensure the personal foreground sync service restarts after app updates, process restarts, or reboots.
+    LaunchedEffect(
+        config.pairingId,
+        config.backgroundSyncEnabled,
+        config.watchScreenshots,
+        config.autoUploadScreenshots,
+    ) {
+        if (!isPersonal) return@LaunchedEffect
+        val shouldRun = config.backgroundSyncEnabled || config.watchScreenshots || config.autoUploadScreenshots
+        if (shouldRun && !PersonalFlavourEntry.isSyncServiceRunning(context)) {
+            PersonalFlavourEntry.startSyncService(context)
+            // Wait briefly for onStartCommand to enter foreground so foreground SSE yields to the service.
+            repeat(10) {
+                if (PersonalFlavourEntry.isSyncServiceRunning(context)) return@repeat
+                delay(100L)
+            }
+        }
+        personalSyncRunning = PersonalFlavourEntry.isSyncServiceRunning(context)
     }
 
     val mediaPermissionLauncher = rememberLauncherForActivityResult(
@@ -1004,13 +1031,25 @@ private fun ConnectedShelfScreen(
             },
             onTogglePersonalSync = { enabled ->
                 if (isPersonal) {
-                    if (enabled) {
-                        maybeRequestNotificationsPermission()
-                        PersonalFlavourEntry.startSyncService(context)
-                    } else {
-                        PersonalFlavourEntry.stopSyncService(context)
+                    scope.launch {
+                        if (enabled) {
+                            app.credentialsStore.update { it.copy(backgroundSyncEnabled = true) }
+                            maybeRequestNotificationsPermission()
+                            PersonalFlavourEntry.startSyncService(context)
+                        } else {
+                            app.credentialsStore.update {
+                                it.copy(
+                                    backgroundSyncEnabled = false,
+                                    watchScreenshots = false,
+                                    autoUploadScreenshots = false,
+                                )
+                            }
+                            ClipUploadWorker.cancelAutoScreenshotUploads(context)
+                            PersonalFlavourEntry.syncScreenshotWatcher(context, enabled = false)
+                            PersonalFlavourEntry.stopSyncService(context)
+                        }
+                        personalSyncRunning = enabled
                     }
-                    personalSyncRunning = enabled
                 }
             },
             onToggleWatchScreenshots = { enabled ->

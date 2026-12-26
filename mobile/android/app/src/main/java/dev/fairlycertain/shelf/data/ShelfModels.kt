@@ -16,6 +16,7 @@ data class ShelfConfig(
     val pairingId: String = UUID.randomUUID().toString(),
     val watchScreenshots: Boolean = false,
     val handoffTargetDevice: String = "MacBook",
+    val backgroundSyncEnabled: Boolean = true,
 ) {
     fun hasCapability(capability: String): Boolean = capabilities.contains(capability)
 }
@@ -144,6 +145,7 @@ object ShelfJsonParser {
         obj.put("pairing_id", config.pairingId)
         obj.put("watch_screenshots", config.watchScreenshots)
         obj.put("handoff_target_device", config.handoffTargetDevice)
+        obj.put("background_sync_enabled", config.backgroundSyncEnabled)
         return obj.toString()
     }
 
@@ -161,6 +163,7 @@ object ShelfJsonParser {
         val handoffTargetDevice = obj.optNullableString("handoff_target_device")
             ?.takeIf { it.isNotBlank() }
             ?: "MacBook"
+        val backgroundSyncEnabled = obj.optBoolean("background_sync_enabled", true)
         return ShelfConfig(
             baseUrl = obj.getString("base_url"),
             token = obj.getString("token"),
@@ -173,6 +176,7 @@ object ShelfJsonParser {
             pairingId = pairingId,
             watchScreenshots = watchScreenshots,
             handoffTargetDevice = handoffTargetDevice,
+            backgroundSyncEnabled = backgroundSyncEnabled,
         )
     }
 

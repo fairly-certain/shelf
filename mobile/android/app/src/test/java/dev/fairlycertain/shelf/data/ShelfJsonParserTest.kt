@@ -177,6 +177,7 @@ class ShelfJsonParserTest {
             pairingId = "pair-uuid-1234",
             watchScreenshots = false,
             handoffTargetDevice = "WorkMac",
+            backgroundSyncEnabled = false,
         )
         val decoded = ShelfJsonParser.parseConfig(ShelfJsonParser.encodeConfig(original))
         assertEquals(original, decoded)
@@ -200,6 +201,7 @@ class ShelfJsonParserTest {
         assertTrue(parsedOn.pairingId.isNotBlank())
         assertTrue(parsedOn.watchScreenshots)
         assertEquals("MacBook", parsedOn.handoffTargetDevice)
+        assertTrue(parsedOn.backgroundSyncEnabled)
 
         val legacyAutoOff = """
             {
@@ -213,5 +215,6 @@ class ShelfJsonParserTest {
         assertTrue(parsedOff.pairingId != parsedOn.pairingId)
         assertTrue(!parsedOff.watchScreenshots)
         assertEquals("MacBook", parsedOff.handoffTargetDevice)
+        assertTrue(parsedOff.backgroundSyncEnabled)
     }
 }

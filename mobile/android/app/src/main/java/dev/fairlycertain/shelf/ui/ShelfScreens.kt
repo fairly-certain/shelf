@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -80,7 +81,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -1129,12 +1130,8 @@ internal fun SettingsSheet(
     onOpenImeSettings: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
-    val context = LocalContext.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isPersonal = BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild
-    var personalSyncRunning by remember {
-        mutableStateOf(if (isPersonal) PersonalFlavourEntry.isSyncServiceRunning(context) else false)
-    }
     var handoffDraft by remember(config.pairingId, config.handoffTargetDevice) {
         mutableStateOf(config.handoffTargetDevice)
     }
@@ -1224,11 +1221,8 @@ internal fun SettingsSheet(
                 SettingsSwitchRow(
                     title = "Background Tailscale sync",
                     subtitle = "Keep listening when Shelf is closed",
-                    checked = personalSyncRunning,
-                    onCheckedChange = { enabled ->
-                        personalSyncRunning = enabled
-                        onTogglePersonalSync(enabled)
-                    },
+                    checked = config.backgroundSyncEnabled,
+                    onCheckedChange = onTogglePersonalSync,
                 )
                 SettingsSwitchRow(
                     title = "Watch screenshots (ask first)",
@@ -1259,7 +1253,7 @@ internal fun SettingsSheet(
                     }
                     MediaAccessStatus.FULL -> Unit
                 }
-                if (!notificationsGranted && (personalSyncRunning || config.watchScreenshots)) {
+                if (!notificationsGranted && (config.backgroundSyncEnabled || config.watchScreenshots)) {
                     Text(
                         text = "Notifications are disabled. Sync status and confirmation prompts won't appear.",
                         style = MaterialTheme.typography.bodySmall,
@@ -1306,7 +1300,14 @@ private fun SettingsSwitchRow(
     onCheckedChange: (Boolean) -> Unit,
 ) {
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .toggleable(
+                value = checked,
+                role = Role.Switch,
+                onValueChange = onCheckedChange,
+            )
+            .padding(vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -1324,7 +1325,7 @@ private fun SettingsSwitchRow(
         }
         Switch(
             checked = checked,
-            onCheckedChange = onCheckedChange,
+            onCheckedChange = null,
         )
     }
 }
