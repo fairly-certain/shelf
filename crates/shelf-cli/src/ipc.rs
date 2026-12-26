@@ -106,6 +106,9 @@ pub enum ShelfNotifyEvent {
         boot_epoch: u64,
     },
     SyncUpdated,
+    /// Emitted by `shelf-sense` after committing OCR or vector updates so the desktop worker
+    /// refreshes its in-memory indexes without re-spawning `shelf-sense`.
+    SenseUpdated,
     ToggleShelf {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         activation_token: Option<String>,
@@ -1564,6 +1567,30 @@ mod tests {
                 activation_token: None,
                 pressed_at_ms: None,
             }
+        );
+    }
+
+    #[test]
+    fn sense_updated_roundtrips_json_and_socket() {
+        let json = serde_json::to_string(&ShelfNotifyEvent::SenseUpdated).unwrap();
+        assert_eq!(json, r#"{"event":"sense_updated"}"#);
+        let parsed: ShelfNotifyEvent = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, ShelfNotifyEvent::SenseUpdated);
+        assert_eq!(
+            serde_json::to_string(&ShelfNotifyEvent::SyncUpdated).unwrap(),
+            r#"{"event":"sync_updated"}"#
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _thread = IpcListener::bind(dir.path())
+            .unwrap()
+            .spawn(move |event| tx.send(event).unwrap())
+            .unwrap();
+        assert!(notify_listener(dir.path(), &ShelfNotifyEvent::SenseUpdated));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ShelfNotifyEvent::SenseUpdated
         );
     }
 

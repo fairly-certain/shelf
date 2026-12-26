@@ -38,11 +38,11 @@ use shelf_protocol::{
     ItemDetails, ItemId, ItemPresence, SourceContext,
 };
 use shelf_store::{
-    DEFAULT_MEANING_MIN_SCORE, DurableEvent, EVENT_KIND_COPIED_OUT, HistoryRetention, IngestMeta,
-    IngestOptions, IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation, SOURCE_URL_UTI,
-    SearchCursor, ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord, Unfinished,
-    VectorIndex, Wait, WallTime, copied_from, dots_of, ingest_clipboard_items,
-    ingest_clipboard_items_with_provenance,
+    DEFAULT_MEANING_MIN_SCORE, DEFAULT_VECTOR_DIM, DurableEvent, EVENT_KIND_COPIED_OUT,
+    HistoryRetention, IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, MemIndex,
+    RawRepresentation, SOURCE_URL_UTI, SearchCursor, ShelfStore, SiteIcon, StoreConfig, StoreError,
+    SyncPeerRecord, Unfinished, VectorIndex, Wait, WallTime, copied_from, dots_of,
+    ingest_clipboard_items, ingest_clipboard_items_with_provenance,
 };
 
 use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
@@ -79,6 +79,17 @@ const SETTING_VIEW_MODE: &str = "ui.view_mode";
 const SETTING_SENSE_OCR_ENABLED: &str = "sense_ocr_enabled";
 /// Settings key for whether local semantic meaning search is enabled.
 const SETTING_SENSE_MEANING_SEARCH: &str = "sense_meaning_search";
+/// Default OCR model identifier matching `shelf-sense` on the current platform.
+#[cfg(target_os = "macos")]
+const DEFAULT_OCR_MODEL_NAME: &str = "apple-vision-accurate";
+#[cfg(not(target_os = "macos"))]
+const DEFAULT_OCR_MODEL_NAME: &str = "pp-ocrv5-en-mobile";
+/// Default OCR model revision matching `shelf-sense`.
+const DEFAULT_OCR_MODEL_VERSION: &str = "v1";
+/// Default embedding model identifier matching `shelf-sense`.
+const DEFAULT_EMBED_MODEL_NAME: &str = "embeddinggemma-2-q4";
+/// Default embedding model revision matching `shelf-sense`.
+const DEFAULT_EMBED_MODEL_VERSION: &str = "v1";
 /// Bounded retention pruning batch when the user applies a shorter retention window.
 const RETENTION_APPLY_BATCH: usize = 500;
 /// Bounded retention pruning batch on startup and periodic housekeeping ticks.
@@ -694,6 +705,7 @@ struct Worker {
     vector_revision: (u64, u64),
     sense_client: SenseClient,
     background_indexer: BackgroundIndexer,
+    deferred_sense_wake_ms: Option<u64>,
     show_site_icons: bool,
     view_mode: ViewMode,
     view_mode_gen: u64,
@@ -784,11 +796,10 @@ impl Worker {
             }
         };
         let vector_revision = store.vector_revision().unwrap_or((0, 0));
-        let vector_index = if sense_meaning_search && vector_revision.0 > 0 {
-            VectorIndex::load_active(&store, None, None).ok().flatten()
-        } else {
-            None
-        };
+        // Keep `VectorIndex` unloaded at startup and while hidden so idle memory stays lean
+        // (~18-20 MB saved on 23k+ clip stores). Loaded lazily on the first meaning search in
+        // parallel with `shelf-sense` embedding the query.
+        let vector_index = None;
         drop(store.prune_old_search_misses(now_ms.saturating_sub(SEARCH_MISS_RETENTION_MS)));
         let sense_inbox = inbox.clone();
         let sense_client =
@@ -909,6 +920,7 @@ impl Worker {
             vector_revision,
             sense_client,
             background_indexer: BackgroundIndexer::default(),
+            deferred_sense_wake_ms: None,
             store,
             mem_index,
             local_utc_offset_secs,
@@ -1020,6 +1032,7 @@ impl Worker {
             .chain(self.erase_at.iter().copied())
             .chain(self.housekeep_at)
             .chain(self.next_retention_check_ms)
+            .chain(self.deferred_sense_wake_ms)
             .chain(self.write_at)
             .chain(self.unread.iter().map(|(at, _)| *at))
             .chain(watch)
@@ -1059,6 +1072,11 @@ impl Worker {
         }
 
         self.background_indexer.reap();
+
+        if self.deferred_sense_wake_ms.is_some_and(|at| at <= now) {
+            self.deferred_sense_wake_ms = None;
+            self.maybe_wake_background_indexer_for_pending_work();
+        }
 
         let mut ran_retention = false;
         if self.housekeep_at.is_some_and(|at| at <= now) {
@@ -1120,13 +1138,21 @@ impl Worker {
                 self.last_broadcast_seq = self.store.latest_event_seq().unwrap_or(0);
                 return;
             }
-            ShelfNotifyEvent::ItemStored { .. } => {
+            ShelfNotifyEvent::ItemStored { item_id, .. } => {
                 self.drain_and_broadcast_events();
+                if let Ok(Some(item)) = self.store.get_item(item_id) {
+                    self.maybe_wake_background_indexer_for_item(&item);
+                }
                 self.sync_soon();
             }
             ShelfNotifyEvent::SyncUpdated => {
                 self.refresh_vector_index_if_changed();
                 self.reconcile_sync();
+                self.maybe_wake_background_indexer_for_pending_work();
+                self.emit_status();
+            }
+            ShelfNotifyEvent::SenseUpdated => {
+                self.refresh_vector_index_if_changed();
                 self.emit_status();
             }
             _ => {}
@@ -1352,6 +1378,7 @@ impl Worker {
                 self.sense_ocr_gen = generation;
                 if !enabled {
                     self.background_indexer.stop();
+                    self.deferred_sense_wake_ms = None;
                 }
                 match self.store.set_setting(SETTING_SENSE_OCR_ENABLED, &enabled) {
                     Ok(()) => self.sense_ocr_enabled = enabled,
@@ -1371,6 +1398,7 @@ impl Worker {
                 self.sense_meaning_gen = generation;
                 if !enabled {
                     self.background_indexer.stop();
+                    self.deferred_sense_wake_ms = None;
                 }
                 match self
                     .store
@@ -1382,13 +1410,6 @@ impl Worker {
                             self.vector_index = None;
                         } else {
                             self.vector_revision = self.store.vector_revision().unwrap_or((0, 0));
-                            self.vector_index = if self.vector_revision.0 > 0 {
-                                VectorIndex::load_active(&self.store, None, None)
-                                    .ok()
-                                    .flatten()
-                            } else {
-                                None
-                            };
                         }
                     }
                     Err(err) => {
@@ -1399,6 +1420,7 @@ impl Worker {
             }
             WorkerCommand::ClearVectorIndex => {
                 self.background_indexer.stop();
+                self.deferred_sense_wake_ms = None;
                 match self.store.clear_vector_cache(None) {
                     Ok(_) => {
                         self.vector_index = None;
@@ -1503,6 +1525,7 @@ impl Worker {
                 self.read_key_repeat();
             }
             WorkerCommand::TrimMemory => {
+                self.vector_index = None;
                 drop(self.store.trim_memory());
                 self.highlighter.shrink_idle();
                 shelf_platform::memory::release_unused_heap();
@@ -1538,6 +1561,7 @@ impl Worker {
                 if self.rebuild_mem_index().is_err() {
                     self.read_later(WorkerCommand::RebuildIndex);
                 }
+                self.maybe_wake_background_indexer_for_pending_work();
                 self.out.send(WorkerEvent::StoreMutated);
             }
             WorkerCommand::RebuildIndex => {
@@ -1555,9 +1579,11 @@ impl Worker {
                 limit,
             } => {
                 let trimmed = query.trim();
-                if !self.sense_meaning_search || self.vector_index.is_none() || trimmed.is_empty() {
+                if !self.sense_meaning_search || self.vector_revision.0 == 0 || trimmed.is_empty() {
                     return;
                 }
+                // Dispatch the query embedding first so `shelf-sense` runs in parallel with any
+                // lazy SQLite load of `VectorIndex` on this worker thread.
                 self.sense_client.submit(SenseQueryJob {
                     generation,
                     query: trimmed.to_owned(),
@@ -1565,6 +1591,7 @@ impl Worker {
                     exclude,
                     limit,
                 });
+                self.ensure_vector_index_loaded();
             }
             WorkerCommand::MeaningEmbedded {
                 generation,
@@ -1576,6 +1603,7 @@ impl Worker {
                 if !self.sense_meaning_search {
                     return;
                 }
+                self.ensure_vector_index_loaded();
                 let Some(ref index) = self.vector_index else {
                     return;
                 };
@@ -1782,6 +1810,82 @@ impl Worker {
         Ok(())
     }
 
+    fn wake_background_indexer(&mut self) {
+        if let Some(retry_at) = self.background_indexer.maybe_spawn(
+            &self.data_dir,
+            self.sense_ocr_enabled,
+            self.sense_meaning_search,
+            self.clock.as_ref(),
+        ) {
+            self.deferred_sense_wake_ms = Some(
+                self.deferred_sense_wake_ms
+                    .map_or(retry_at, |cur| cur.min(retry_at)),
+            );
+        } else {
+            self.deferred_sense_wake_ms = None;
+        }
+    }
+
+    fn maybe_wake_background_indexer_for_item(&mut self, item: &ClipItem) {
+        let want_ocr = self.sense_ocr_enabled && item.kind == ContentKind::Image;
+        let has_embed_text = !item.search_text.trim().is_empty()
+            || item.title.as_deref().is_some_and(|t| !t.trim().is_empty());
+        let want_embed = self.sense_meaning_search && (has_embed_text || want_ocr);
+        if want_ocr || want_embed {
+            self.wake_background_indexer();
+        }
+    }
+
+    fn maybe_wake_background_indexer_for_pending_work(&mut self) {
+        if !self.sense_ocr_enabled && !self.sense_meaning_search {
+            self.deferred_sense_wake_ms = None;
+            return;
+        }
+        // Skip expensive SQLite + BLAKE3 pending-work scans while throttled or already running,
+        // and schedule a single deferred check when the window expires.
+        if let Some(retry_at) = self
+            .background_indexer
+            .retry_at_if_busy_or_throttled(self.clock.as_ref())
+        {
+            self.deferred_sense_wake_ms = Some(
+                self.deferred_sense_wake_ms
+                    .map_or(retry_at, |cur| cur.min(retry_at)),
+            );
+            return;
+        }
+        let has_pending_ocr = self.sense_ocr_enabled
+            && self
+                .store
+                .list_unindexed_images(DEFAULT_OCR_MODEL_NAME, DEFAULT_OCR_MODEL_VERSION, None, 1)
+                .is_ok_and(|rows| !rows.is_empty());
+        let has_pending_embed = if !has_pending_ocr && self.sense_meaning_search {
+            self.store
+                .list_unindexed_vectors(
+                    DEFAULT_EMBED_MODEL_NAME,
+                    DEFAULT_EMBED_MODEL_VERSION,
+                    DEFAULT_VECTOR_DIM,
+                    None,
+                    1,
+                )
+                .is_ok_and(|rows| !rows.is_empty())
+        } else {
+            false
+        };
+        if has_pending_ocr || has_pending_embed {
+            self.wake_background_indexer();
+        }
+    }
+
+    fn ensure_vector_index_loaded(&mut self) {
+        if !self.sense_meaning_search || self.vector_index.is_some() || self.vector_revision.0 == 0
+        {
+            return;
+        }
+        self.vector_index = VectorIndex::load_active(&self.store, None, None)
+            .ok()
+            .flatten();
+    }
+
     fn refresh_vector_index_if_changed(&mut self) {
         let Ok(rev) = self.store.vector_revision() else {
             return;
@@ -1795,13 +1899,15 @@ impl Worker {
             return;
         }
         self.vector_revision = rev;
-        self.vector_index = if rev.0 > 0 {
-            VectorIndex::load_active(&self.store, None, None)
+        if rev.0 == 0 {
+            self.vector_index = None;
+        } else if self.vector_index.is_some() {
+            // Only reload in place when already hot; otherwise keep idle RSS at zero until the
+            // next meaning search loads it lazily.
+            self.vector_index = VectorIndex::load_active(&self.store, None, None)
                 .ok()
-                .flatten()
-        } else {
-            None
-        };
+                .flatten();
+        }
     }
 
     fn prune_vector_index(&mut self, erased_ids: &[ItemId]) {
@@ -2289,23 +2395,9 @@ impl Worker {
                     drop(self.store.set_item_context(item.id, ctx));
                 }
                 if !deduplicated {
-                    let want_ocr = self.sense_ocr_enabled && item.kind == ContentKind::Image;
-                    let want_embed = self.sense_meaning_search
-                        && matches!(
-                            item.kind,
-                            ContentKind::Text
-                                | ContentKind::Code
-                                | ContentKind::Link
-                                | ContentKind::Image
-                        );
-                    if want_ocr || want_embed {
-                        self.background_indexer.maybe_spawn(
-                            &self.data_dir,
-                            self.sense_ocr_enabled,
-                            self.sense_meaning_search,
-                            self.clock.as_ref(),
-                        );
-                    }
+                    self.maybe_wake_background_indexer_for_item(&item);
+                } else if item.kind == ContentKind::Image {
+                    self.maybe_wake_background_indexer_for_pending_work();
                 }
                 self.drain_and_broadcast_events();
                 self.upsert_mem_index(&item, ctx.as_ref());
@@ -2710,6 +2802,11 @@ impl Worker {
                         2,
                     );
                 };
+                if !deduplicated {
+                    self.maybe_wake_background_indexer_for_item(&item);
+                } else if item.kind == ContentKind::Image {
+                    self.maybe_wake_background_indexer_for_pending_work();
+                }
                 self.upsert_mem_index(&item, None);
                 if matches!(
                     &item.details,
@@ -3029,8 +3126,13 @@ impl Worker {
             let inbox = self.inbox.clone();
             let on_mutation = Arc::new(move || drop(inbox.send(WorkerCommand::RemoteMutated)));
             let fetched = self.out.clone();
-            let on_fetch =
-                Arc::new(move |id, state| fetched.send(WorkerEvent::FetchUpdate { id, state }));
+            let fetch_inbox = self.inbox.clone();
+            let on_fetch = Arc::new(move |id, state| {
+                if matches!(state, FetchState::Done) {
+                    drop(fetch_inbox.send(WorkerCommand::RemoteMutated));
+                }
+                fetched.send(WorkerEvent::FetchUpdate { id, state });
+            });
             let mut cfg = SyncNodeConfig::desktop(self.data_dir.clone(), self.device_id.clone());
             cfg.on_remote_mutation = Some(on_mutation);
             match SyncBridge::start(cfg, on_fetch) {
@@ -4159,5 +4261,346 @@ mod tests {
         worker.background_indexer.set_child_for_test(spawn_sleep());
         worker.handle(WorkerCommand::ClearVectorIndex);
         assert!(!worker.background_indexer.has_child());
+    }
+
+    fn test_png_bytes() -> Vec<u8> {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 120, 220, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    fn ingest_test_item(
+        store: &mut ShelfStore,
+        clock: &FakeClock,
+        rep: RawRepresentation,
+    ) -> ClipItem {
+        ingest_test_item_from(store, clock, "local:test", rep)
+    }
+
+    fn ingest_test_item_from(
+        store: &mut ShelfStore,
+        clock: &FakeClock,
+        origin: &str,
+        rep: RawRepresentation,
+    ) -> ClipItem {
+        clock.advance(1_000);
+        match ingest_clipboard_items(
+            store,
+            &[vec![rep]],
+            None,
+            &PrivacyPolicy::default(),
+            &DeviceId::new(origin),
+            clock,
+            &IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => *item,
+            other => panic!("expected Stored, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn item_stored_wakes_background_indexer_when_enabled_and_skips_when_disabled() {
+        let (_dir, clock, mut worker, _events) = test_worker();
+        let text_item = ingest_test_item(
+            &mut worker.store,
+            &clock,
+            RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"incoming phone note".to_vec(),
+            },
+        );
+        let img_item = ingest_test_item(
+            &mut worker.store,
+            &clock,
+            RawRepresentation {
+                uti: "public.png".to_owned(),
+                bytes: test_png_bytes(),
+            },
+        );
+
+        // Both disabled: neither text nor image wakes background indexer.
+        worker.sense_ocr_enabled = false;
+        worker.sense_meaning_search = false;
+        worker.on_socket_event(ShelfNotifyEvent::ItemStored {
+            item_id: text_item.id,
+            copied_live: false,
+        });
+        worker.on_socket_event(ShelfNotifyEvent::ItemStored {
+            item_id: img_item.id,
+            copied_live: false,
+        });
+        assert!(worker.background_indexer.take_spawn_requests().is_empty());
+
+        // OCR only: text clip does not wake, image clip wakes (true, false).
+        worker.sense_ocr_enabled = true;
+        worker.on_socket_event(ShelfNotifyEvent::ItemStored {
+            item_id: text_item.id,
+            copied_live: false,
+        });
+        assert!(worker.background_indexer.take_spawn_requests().is_empty());
+        worker.on_socket_event(ShelfNotifyEvent::ItemStored {
+            item_id: img_item.id,
+            copied_live: false,
+        });
+        assert_eq!(
+            worker.background_indexer.take_spawn_requests(),
+            vec![(true, false)]
+        );
+
+        // Meaning search only (after throttle window): text clip wakes (false, true).
+        clock.advance(5 * 60 * 1_000 + 1);
+        worker.sense_ocr_enabled = false;
+        worker.sense_meaning_search = true;
+        worker.on_socket_event(ShelfNotifyEvent::ItemStored {
+            item_id: text_item.id,
+            copied_live: false,
+        });
+        assert_eq!(
+            worker.background_indexer.take_spawn_requests(),
+            vec![(false, true)]
+        );
+    }
+
+    #[test]
+    fn sync_updated_wakes_only_for_locally_indexable_pending_work() {
+        let (_dir, clock, mut worker, _events) = test_worker();
+
+        // Empty store with both features enabled must not wake.
+        worker.sense_ocr_enabled = true;
+        worker.sense_meaning_search = true;
+        worker.on_socket_event(ShelfNotifyEvent::SyncUpdated);
+        assert!(worker.background_indexer.take_spawn_requests().is_empty());
+
+        // Remote-only image (no local blob): OCR must NOT wake (only pending_remote = 1).
+        let remote_dir = tempfile::tempdir().unwrap();
+        let mut remote_store = ShelfStore::open(
+            &StoreConfig::new(remote_dir.path().to_path_buf()),
+            DeviceId::new("remote:phone"),
+        )
+        .unwrap();
+        let _remote_img = ingest_test_item_from(
+            &mut remote_store,
+            &clock,
+            "remote:phone",
+            RawRepresentation {
+                uti: "public.png".to_owned(),
+                bytes: test_png_bytes(),
+            },
+        );
+        let ops = remote_store.sync_ops_for_peer_since(0, None, 10).unwrap();
+        assert_eq!(ops.len(), 1);
+        let apply = worker
+            .store
+            .apply_remote_sync_op(&ops[0].1, &*clock)
+            .unwrap();
+        assert!(matches!(apply, shelf_store::RemoteApplyOutcome::Applied));
+        let ocr_stats = worker
+            .store
+            .ocr_stats(DEFAULT_OCR_MODEL_NAME, DEFAULT_OCR_MODEL_VERSION)
+            .unwrap();
+        assert_eq!(ocr_stats.pending_remote, 1);
+        assert_eq!(ocr_stats.pending_local, 0);
+        worker.sense_ocr_enabled = true;
+        worker.sense_meaning_search = false;
+        worker.on_socket_event(ShelfNotifyEvent::SyncUpdated);
+        assert!(worker.background_indexer.take_spawn_requests().is_empty());
+
+        // RemoteMutated (used by embedded SyncBridge) also wakes when local unindexed work arrives.
+        let local_img = ingest_test_item(
+            &mut worker.store,
+            &clock,
+            RawRepresentation {
+                uti: "public.png".to_owned(),
+                bytes: test_png_bytes(),
+            },
+        );
+        worker.handle(WorkerCommand::RemoteMutated);
+        assert_eq!(
+            worker.background_indexer.take_spawn_requests(),
+            vec![(true, false)]
+        );
+
+        // A second qualifying event inside the 5-minute throttle schedules a deferred wake that
+        // fires automatically once the throttle window elapses.
+        clock.advance(60_000);
+        worker.handle(WorkerCommand::RemoteMutated);
+        assert!(worker.background_indexer.take_spawn_requests().is_empty());
+        assert!(worker.deferred_sense_wake_ms.is_some());
+        clock.advance(4 * 60 * 1_000 + 1);
+        worker.do_what_is_due(clock.now_unix_ms());
+        assert_eq!(
+            worker.background_indexer.take_spawn_requests(),
+            vec![(true, false)]
+        );
+
+        // Once OCR row matches the active model/version, SyncUpdated stops waking.
+        assert!(
+            worker
+                .store
+                .set_item_ocr(
+                    local_img.id,
+                    &local_img.content_hash.to_hex(),
+                    DEFAULT_OCR_MODEL_NAME,
+                    DEFAULT_OCR_MODEL_VERSION,
+                    "invoice total 42",
+                    clock.now_unix_ms(),
+                )
+                .unwrap()
+        );
+        clock.advance(5 * 60 * 1_000 + 1);
+        worker.on_socket_event(ShelfNotifyEvent::SyncUpdated);
+        assert!(worker.background_indexer.take_spawn_requests().is_empty());
+
+        // Meaning search enabled with an unindexed text clip wakes, then stops once indexed
+        // (isolated worker so earlier image OCR fixtures do not remain pending for vectors).
+        let (_embed_dir, embed_clock, mut embed_worker, _embed_events) = test_worker();
+        let text_item = ingest_test_item(
+            &mut embed_worker.store,
+            &embed_clock,
+            RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"synced project note".to_vec(),
+            },
+        );
+        embed_worker.sense_ocr_enabled = false;
+        embed_worker.sense_meaning_search = true;
+        embed_worker.on_socket_event(ShelfNotifyEvent::SyncUpdated);
+        assert_eq!(
+            embed_worker.background_indexer.take_spawn_requests(),
+            vec![(false, true)]
+        );
+
+        let embed_input =
+            shelf_store::embed_input_for_item(text_item.title.as_deref(), &text_item.search_text);
+        let text_hash = shelf_store::embed_text_hash(&embed_input);
+        let vec = vec![0.25f32; usize::from(DEFAULT_VECTOR_DIM)];
+        let (scale, bytes) =
+            shelf_store::quantise_int8(&vec, usize::from(DEFAULT_VECTOR_DIM)).unwrap();
+        assert!(
+            embed_worker
+                .store
+                .set_item_vector(
+                    text_item.id,
+                    &text_hash,
+                    DEFAULT_EMBED_MODEL_NAME,
+                    DEFAULT_EMBED_MODEL_VERSION,
+                    DEFAULT_VECTOR_DIM,
+                    scale,
+                    &bytes,
+                    embed_clock.now_unix_ms(),
+                )
+                .unwrap()
+        );
+        embed_clock.advance(5 * 60 * 1_000 + 1);
+        embed_worker.on_socket_event(ShelfNotifyEvent::SyncUpdated);
+        assert!(
+            embed_worker
+                .background_indexer
+                .take_spawn_requests()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sense_updated_refreshes_vectors_and_mem_index_without_waking_indexer() {
+        let (_dir, clock, mut worker, events) = test_worker();
+        worker.sense_ocr_enabled = true;
+        worker.sense_meaning_search = true;
+
+        let local_img = ingest_test_item(
+            &mut worker.store,
+            &clock,
+            RawRepresentation {
+                uti: "public.png".to_owned(),
+                bytes: test_png_bytes(),
+            },
+        );
+        // Leave an unindexed text clip in the store so we prove SenseUpdated never re-spawns even
+        // when pending work remains.
+        let _pending_text = ingest_test_item(
+            &mut worker.store,
+            &clock,
+            RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"still unindexed clip".to_vec(),
+            },
+        );
+
+        // Commit OCR text for the image and an embedding vector for it.
+        assert!(
+            worker
+                .store
+                .set_item_ocr(
+                    local_img.id,
+                    &local_img.content_hash.to_hex(),
+                    DEFAULT_OCR_MODEL_NAME,
+                    DEFAULT_OCR_MODEL_VERSION,
+                    "ocr_unique_receipt_token",
+                    clock.now_unix_ms(),
+                )
+                .unwrap()
+        );
+        let refreshed_img = worker.store.get_item(local_img.id).unwrap().unwrap();
+        let embed_input = shelf_store::embed_input_for_item(
+            refreshed_img.title.as_deref(),
+            &refreshed_img.search_text,
+        );
+        let text_hash = shelf_store::embed_text_hash(&embed_input);
+        let vec = vec![0.5f32; usize::from(DEFAULT_VECTOR_DIM)];
+        let (scale, bytes) =
+            shelf_store::quantise_int8(&vec, usize::from(DEFAULT_VECTOR_DIM)).unwrap();
+        assert!(
+            worker
+                .store
+                .set_item_vector(
+                    local_img.id,
+                    &text_hash,
+                    DEFAULT_EMBED_MODEL_NAME,
+                    DEFAULT_EMBED_MODEL_VERSION,
+                    DEFAULT_VECTOR_DIM,
+                    scale,
+                    &bytes,
+                    clock.now_unix_ms(),
+                )
+                .unwrap()
+        );
+
+        while events.try_recv().is_ok() {}
+        worker.on_socket_event(ShelfNotifyEvent::SenseUpdated);
+
+        // Idle worker records the new vector revision without pulling the full vector table into
+        // RAM, loads it lazily on demand, and releases it on TrimMemory.
+        assert!(worker.vector_index.is_none());
+        assert_eq!(worker.vector_revision.0, 1);
+        worker.ensure_vector_index_loaded();
+        assert!(worker.vector_index.is_some());
+        worker.handle(WorkerCommand::TrimMemory);
+        assert!(worker.vector_index.is_none());
+        assert!(worker.background_indexer.take_spawn_requests().is_empty());
+
+        let mem_hits = worker
+            .mem_index
+            .read()
+            .unwrap()
+            .search(&ParsedQuery::parse("ocr_unique_receipt_token"), None, 10, 0)
+            .ids;
+        assert_eq!(mem_hits.len(), 1);
+        assert_eq!(mem_hits[0], local_img.id);
+
+        let emitted: Vec<WorkerEvent> = events.try_iter().collect();
+        assert!(
+            emitted
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::StoreMutated))
+        );
+        assert!(
+            emitted
+                .iter()
+                .any(|e| matches!(e, WorkerEvent::StatusUpdated { .. }))
+        );
     }
 }

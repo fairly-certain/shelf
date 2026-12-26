@@ -442,6 +442,8 @@ fn try_spawn_sense_serve(data_dir: &Path) -> Option<Child> {
 pub(crate) struct BackgroundIndexer {
     child: Option<Child>,
     last_spawn_ms: Option<u64>,
+    #[cfg(test)]
+    spawn_requests: Vec<(bool, bool)>,
 }
 
 impl BackgroundIndexer {
@@ -454,6 +456,11 @@ impl BackgroundIndexer {
     pub(crate) fn set_child_for_test(&mut self, child: Child) {
         self.child = Some(child);
         self.last_spawn_ms = Some(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_spawn_requests(&mut self) -> Vec<(bool, bool)> {
+        std::mem::take(&mut self.spawn_requests)
     }
 
     /// Reaps the previous watch helper if it has already exited so no zombie lingers.
@@ -471,28 +478,57 @@ impl BackgroundIndexer {
         self.last_spawn_ms = None;
     }
 
+    /// Returns `Some(retry_at_ms)` if an active child or the 5-minute spawn throttle prevents
+    /// spawning right now, allowing callers to defer expensive pending-work SQLite scans.
+    pub(crate) fn retry_at_if_busy_or_throttled(&mut self, clock: &dyn Clock) -> Option<u64> {
+        self.reap();
+        let now_ms = clock.now_unix_ms();
+        if self.child.is_some() {
+            return Some(now_ms.saturating_add(30_000));
+        }
+        if let Some(prev) = self.last_spawn_ms
+            && now_ms.saturating_sub(prev) < WATCH_SPAWN_THROTTLE_MS
+        {
+            return Some(prev.saturating_add(WATCH_SPAWN_THROTTLE_MS));
+        }
+        None
+    }
+
     /// Wakes `shelf-sense watch --data-dir <dir> --idle-exit 30 --require-ac [--no-ocr] [--embed]`
     /// gently when enabled, no previous watch child is alive, and at least 5 minutes have elapsed.
+    ///
+    /// Returns `Some(retry_at_ms)` when a wake was deferred by an active child or the 5-minute
+    /// throttle so the caller can schedule a one-shot follow-up check instead of losing the clip.
     pub(crate) fn maybe_spawn(
         &mut self,
         data_dir: &Path,
         ocr: bool,
         embed: bool,
         clock: &dyn Clock,
-    ) {
-        self.reap();
-        if (!ocr && !embed) || cfg!(test) || !should_auto_spawn() || self.child.is_some() {
-            return;
+    ) -> Option<u64> {
+        if !ocr && !embed {
+            return None;
+        }
+        if let Some(retry_at) = self.retry_at_if_busy_or_throttled(clock) {
+            return Some(retry_at);
         }
         let now_ms = clock.now_unix_ms();
-        if self
-            .last_spawn_ms
-            .is_some_and(|prev| now_ms.saturating_sub(prev) < WATCH_SPAWN_THROTTLE_MS)
+        #[cfg(test)]
         {
-            return;
+            let _ = data_dir;
+            self.last_spawn_ms = Some(now_ms);
+            self.spawn_requests.push((ocr, embed));
+            None
         }
-        self.last_spawn_ms = Some(now_ms);
-        self.child = maybe_spawn_background_indexer(data_dir, ocr, embed);
+        #[cfg(not(test))]
+        {
+            if !should_auto_spawn() {
+                return None;
+            }
+            self.last_spawn_ms = Some(now_ms);
+            self.child = maybe_spawn_background_indexer(data_dir, ocr, embed);
+            None
+        }
     }
 }
 
@@ -523,6 +559,7 @@ fn background_indexer_args(data_dir: &Path, ocr: bool, embed: bool) -> Vec<std::
 
 /// Spawns a detached `shelf-sense watch` helper gated to mains power (`--require-ac`) with null
 /// stdio and a 30 s idle exit.
+#[cfg(not(test))]
 #[expect(
     clippy::disallowed_methods,
     reason = "home(process): launches detached shelf-sense watch helper on mains power with bounded 30 s idle exit"
@@ -532,7 +569,7 @@ pub(crate) fn maybe_spawn_background_indexer(
     ocr: bool,
     embed: bool,
 ) -> Option<Child> {
-    if (!ocr && !embed) || cfg!(test) || !should_auto_spawn() {
+    if (!ocr && !embed) || !should_auto_spawn() {
         return None;
     }
     let bin = find_shelf_sense_binary()?;
@@ -599,6 +636,7 @@ mod tests {
         let mut indexer = BackgroundIndexer {
             child: Some(child),
             last_spawn_ms: Some(123_456),
+            spawn_requests: Vec::new(),
         };
         assert!(indexer.has_child());
         indexer.stop();

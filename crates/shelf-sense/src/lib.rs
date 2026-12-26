@@ -85,8 +85,9 @@ pub trait OcrBackend {
     fn warm(&self) -> Result<WarmReport, SenseError>;
 }
 
-/// Best-effort notification sent to `<data_dir>/shelf.sock` so a live `Shelf.app` rebuilds its
-/// `MemIndex` after OCR or vector updates are committed. Returns `true` if acknowledged.
+/// Best-effort notification sent to `<data_dir>/shelf.sock` so a live `Shelf.app` refreshes its
+/// `MemIndex` and `VectorIndex` after OCR or vector updates are committed, without re-spawning
+/// `shelf-sense`. Returns `true` if acknowledged.
 #[must_use]
 pub fn notify_shelf_sock(data_dir: &Path) -> bool {
     let sock_path = data_dir.join("shelf.sock");
@@ -101,7 +102,7 @@ pub fn notify_shelf_sock(data_dir: &Path) -> bool {
     {
         return false;
     }
-    let payload = br#"{"event":"sync_updated"}"#;
+    let payload = br#"{"event":"sense_updated"}"#;
     let mut line = Vec::with_capacity(payload.len() + 1);
     line.extend_from_slice(payload);
     line.push(b'\n');
