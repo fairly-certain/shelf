@@ -16,6 +16,7 @@ use crate::db::{
 use crate::erase::{erase_in_tx, is_erased, remember_tombstone};
 use crate::events::{EVENT_KIND_ERASED, EVENT_KIND_STORED, record_event_in_tx};
 use crate::landing::{self, Landing};
+use crate::mirror::RemoteMirrorBatch;
 use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_refs, has_ref};
 use crate::transfer::LEGACY_ORIGIN;
 use crate::{BlobStore, StoreError};
@@ -54,11 +55,22 @@ impl ShelfStore {
         let now = clock.now_unix_ms();
         let emit_events = ops.len() <= MAX_REMOTE_EVENT_BATCH;
         let mut outcome = RemoteBatchOutcome::default();
+        let mut mirror_batch = self
+            .mirror_latest_dir
+            .is_some()
+            .then(RemoteMirrorBatch::default);
         let tx = self.begin_erase()?;
         let mut landing = Landing::plan(&tx, arrived)?;
         for (seq, op) in ops {
             outcome.max_seq = outcome.max_seq.max(*seq);
-            if apply_in_tx(&tx, &self.device_id, op, now, emit_events)? {
+            if apply_in_tx(
+                &tx,
+                &self.device_id,
+                op,
+                now,
+                emit_events,
+                mirror_batch.as_mut(),
+            )? {
                 outcome.applied += 1;
             } else {
                 outcome.ignored += 1;
@@ -76,6 +88,9 @@ impl ShelfStore {
         }
         landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
+        if let Some(batch) = mirror_batch.as_ref() {
+            self.mirror_after_remote_batch(batch);
+        }
         // The ops are applied. What could not go yet stays queued, and every sync comes by here.
         drop(self.finish_erasing());
         Ok(outcome)
@@ -89,6 +104,7 @@ fn apply_in_tx(
     op: &SyncOp,
     now_ms: u64,
     emit_events: bool,
+    mut mirror_batch: Option<&mut RemoteMirrorBatch>,
 ) -> Result<bool, StoreError> {
     if op.hlc.device_id == *own_device {
         return Ok(false);
@@ -146,6 +162,9 @@ fn apply_in_tx(
                 remember_tombstone(tx, &id, now_ms)?;
             }
             relay_sync_op(tx, op, now_ms)?;
+            if erased && let Some(batch) = mirror_batch.as_deref_mut() {
+                batch.erased.push(op.item_id);
+            }
             return Ok(erased);
         }
         // What was captured here is already here.
@@ -360,6 +379,15 @@ fn apply_in_tx(
         (None, _) => false,
     };
     relay_sync_op(tx, op, now_ms)?;
+    if applied
+        && matches!(
+            &op.kind,
+            SyncOpKind::InsertItem { .. } | SyncOpKind::Used { .. }
+        )
+        && let Some(batch) = mirror_batch
+    {
+        batch.touched.push(op.item_id);
+    }
     Ok(applied)
 }
 

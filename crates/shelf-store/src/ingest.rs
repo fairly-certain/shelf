@@ -426,6 +426,11 @@ pub fn ingest_clipboard_items_with_provenance(
         store.get_item(stored_id)?.unwrap_or(candidate)
     };
 
+    if store.mirror_latest_dir.is_some() && stored.deleted_at_ms.is_none() && !stored.is_local_only
+    {
+        store.mirror_item_best_effort(&stored);
+    }
+
     Ok(IngestOutcome::Stored {
         item: Box::new(stored),
         deduplicated,

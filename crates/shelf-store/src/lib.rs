@@ -12,6 +12,7 @@ pub mod inbox;
 pub mod ingest;
 mod landing;
 pub mod mem_index;
+pub mod mirror;
 pub mod ocr;
 mod remote;
 mod schema;
@@ -48,6 +49,7 @@ pub use ingest::{
     ingest_clipboard_items, ingest_clipboard_items_with_provenance,
 };
 pub use mem_index::{MemIndex, MemIndexStats, MemSearchResult, SearchOptions, highlight_ranges};
+pub use mirror::{SETTING_MIRROR_LATEST_DIR, validate_mirror_dir};
 pub use ocr::{MAX_IMAGE_BLOB_BYTES, MAX_OCR_TEXT_BYTES, OcrPendingImage, OcrRecord, OcrStats};
 pub use search::{SearchCursor, SearchPage, SearchWork, WallTime};
 pub use site_icons::{MAX_SITE_ICON_BYTES, SiteIcon, Wait, clean_icon, dots_of};

@@ -276,6 +276,8 @@ pub struct ShelfStore {
     pub(crate) boot_epoch: AtomicU64,
     pub(crate) last_capture_seq: Option<i64>,
     pub(crate) emit_stored_events: bool,
+    pub(crate) mirror_latest_dir: Option<PathBuf>,
+    pub(crate) mirror_data_version: i64,
 }
 
 impl ShelfStore {
@@ -334,6 +336,8 @@ impl ShelfStore {
         }
 
         let boot_epoch = AtomicU64::new(events::load_or_init_boot_epoch(&conn)?);
+        let mirror_latest_dir = crate::mirror::load_mirror_dir_from_db(&conn)?;
+        let mirror_data_version = crate::mirror::query_data_version(&conn)?;
         Ok(Self {
             conn,
             blobs,
@@ -342,6 +346,8 @@ impl ShelfStore {
             boot_epoch,
             last_capture_seq: None,
             emit_stored_events: false,
+            mirror_latest_dir,
+            mirror_data_version,
         })
     }
 
@@ -385,6 +391,9 @@ impl ShelfStore {
         let none = Landing::default();
         let res = insert_item_in_tx(&tx, &self.device_id, item, &none, mode, clock)?;
         tx.commit()?;
+        if self.mirror_latest_dir.is_some() && item.deleted_at_ms.is_none() && !item.is_local_only {
+            self.mirror_item_best_effort(item);
+        }
         Ok(res)
     }
 
@@ -1115,6 +1124,11 @@ impl ShelfStore {
             append_sync_op(&tx, &self.device_id, now_ms, id, news)?;
         }
         tx.commit()?;
+        if self.mirror_latest_dir.is_some()
+            && let Ok(Some(item)) = self.get_item(id)
+        {
+            self.mirror_item_best_effort(&item);
+        }
         Ok(true)
     }
 

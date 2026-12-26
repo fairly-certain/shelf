@@ -3,6 +3,7 @@
 mod capture;
 mod clock;
 mod erase;
+mod mirror;
 mod receive;
 mod search;
 mod sites;

@@ -131,6 +131,9 @@ impl ShelfStore {
             "UPDATE items SET deleted_at_ms = ?1 WHERE id = ?2 AND deleted_at_ms IS NULL",
             params![to_i64(clock.now_unix_ms()), id.to_string()],
         )?;
+        if changed > 0 && self.mirror_latest_dir.is_some() {
+            self.mirror_unlink_items(&[id]);
+        }
         Ok(changed > 0)
     }
 
@@ -139,11 +142,11 @@ impl ShelfStore {
     /// Sync may have gone past the item's news while it was hidden, so they take their turn again,
     /// unchanged. A device that already has them makes nothing of it.
     pub fn restore_item(&mut self, id: ItemId) -> Result<bool, StoreError> {
-        let id = id.to_string();
+        let id_str = id.to_string();
         let tx = self.conn.transaction()?;
         let changed = tx.execute(
             "UPDATE items SET deleted_at_ms = NULL WHERE id = ?1 AND deleted_at_ms IS NOT NULL",
-            params![id],
+            params![id_str],
         )?;
         if changed > 0 {
             // Replacing a row gives it the next number in the journal.
@@ -153,10 +156,16 @@ impl ShelfStore {
                  SELECT op_id, hlc_wall_ms, hlc_counter, hlc_device,
                      item_id, op_kind, payload_json, created_at_ms
                  FROM sync_ops WHERE item_id = ?1 ORDER BY seq",
-                params![id],
+                params![id_str],
             )?;
         }
         tx.commit()?;
+        if changed > 0
+            && self.mirror_latest_dir.is_some()
+            && let Ok(Some(item)) = self.get_item(id)
+        {
+            self.mirror_item_best_effort(&item);
+        }
         Ok(changed > 0)
     }
 
@@ -223,6 +232,7 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<EraseReport, StoreError> {
         let mut erased = 0;
+        let mut mirror_erased = self.mirror_latest_dir.is_some().then(Vec::new);
         if !ids.is_empty() {
             let now = clock.now_unix_ms();
             let tx = self.begin_erase()?;
@@ -231,12 +241,20 @@ impl ShelfStore {
                     continue;
                 };
                 erased += 1;
+                if let Some(list) = mirror_erased.as_mut() {
+                    list.push(*id);
+                }
                 if !row.is_local_only && !row.others_were_told {
                     let op = SyncOpKind::TombstoneItem { deleted_at_ms: now };
                     append_sync_op(&tx, &self.device_id, now, *id, op)?;
                 }
             }
             tx.commit()?;
+            if let Some(ref list) = mirror_erased
+                && !list.is_empty()
+            {
+                self.mirror_unlink_items(list);
+            }
         }
         Ok(EraseReport {
             erased,
@@ -315,12 +333,21 @@ impl ShelfStore {
         }
         let now = clock.now_unix_ms();
         let mut erased = 0;
+        let mut mirror_erased = self.mirror_latest_dir.is_some().then(Vec::new);
         for id in ids {
             if erase_in_tx(&tx, id, now)?.is_some() {
                 erased += 1;
+                if let Some(list) = mirror_erased.as_mut() {
+                    list.push(id);
+                }
             }
         }
         tx.commit()?;
+        if let Some(ref list) = mirror_erased
+            && !list.is_empty()
+        {
+            self.mirror_unlink_items(list);
+        }
         Ok(EraseReport {
             erased,
             unfinished: self.finish_erasing(),
