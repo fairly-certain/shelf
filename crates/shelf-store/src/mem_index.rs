@@ -36,6 +36,9 @@ const FLAG_INDEX_APP_NAME: u8 = 1 << 6;
 const NONE_U8: u8 = u8::MAX;
 const NONE_U16: u16 = u16::MAX;
 const HOT_BLOCK: u32 = u32::MAX;
+/// Sentinel offset in [`CachedMatchedTexts::spans`] indicating the row lives uncompressed in
+/// `hot_arena` and needs no copy in the cached text buffer.
+const HOT_SPAN_SENTINEL: u32 = u32::MAX;
 const MS_PER_DAY: u64 = 86_400_000;
 const MAX_FACET_ITEMS: usize = 8;
 
@@ -364,17 +367,11 @@ impl QuerySignature {
 struct CachedMatchedTexts {
     data: Vec<u8>,
     spans: Vec<(u32, u32)>,
-    ctx_data: Vec<u8>,
-    ctx_spans: Vec<(u32, u32)>,
-    include_ctx: bool,
 }
 
 impl CachedMatchedTexts {
     fn heap_bytes(&self) -> usize {
-        self.data.capacity()
-            + self.spans.capacity() * size_of::<(u32, u32)>()
-            + self.ctx_data.capacity()
-            + self.ctx_spans.capacity() * size_of::<(u32, u32)>()
+        self.data.capacity() + self.spans.capacity() * size_of::<(u32, u32)>()
     }
 }
 
@@ -451,6 +448,9 @@ pub struct MemIndex {
     max_day: u32,
     generation: u64,
     cache: Mutex<Vec<CachedSearch>>,
+    /// Reusable Zstd decompressor and scratch buffer so repeated cold-block searches avoid
+    /// allocating a fresh ~160 KiB DCtx and scratch `Vec` on every keystroke.
+    decompress_pool: Mutex<Option<(zstd::bulk::Decompressor<'static>, Vec<u8>)>>,
 }
 
 impl fmt::Debug for MemIndex {
@@ -502,6 +502,7 @@ impl Clone for MemIndex {
             max_day: self.max_day,
             generation: self.generation,
             cache: Mutex::new(Vec::new()),
+            decompress_pool: Mutex::new(None),
         }
     }
 }
@@ -694,11 +695,15 @@ impl MemIndex {
         self.flags.iter().any(|&f| (f & FLAG_RECEIVED) != 0)
     }
 
-    /// Drops cached search results to release transient memory during idle periods.
+    /// Drops cached search results and pooled decompression buffers to release transient memory
+    /// during idle periods.
     pub fn clear_search_cache(&self) {
         if let Ok(mut guard) = self.cache.lock() {
             guard.clear();
             guard.shrink_to_fit();
+        }
+        if let Ok(mut pool) = self.decompress_pool.lock() {
+            *pool = None;
         }
     }
 
@@ -762,6 +767,8 @@ impl MemIndex {
         let cached_bytes = self.cache.lock().map_or(0, |guard| {
             guard.capacity() * size_of::<CachedSearch>()
                 + guard.iter().map(CachedSearch::heap_bytes).sum::<usize>()
+        }) + self.decompress_pool.lock().map_or(0, |pool| {
+            pool.as_ref().map_or(0, |(_, scratch)| scratch.capacity())
         });
 
         let total_bytes = hot_arena_bytes
@@ -1440,30 +1447,34 @@ impl MemIndex {
         let include_ctx = policy.is_none();
         let has_ctx = include_ctx && !self.ctx_spans.is_empty();
         let has_pos_or_neg_mask = pos_req_mask != 0 || neg_exact_mask != 0;
-        let active_narrow_texts = narrow_texts
-            .as_deref()
-            .filter(|ct| ct.include_ctx == include_ctx);
+        let active_narrow_texts = narrow_texts.as_deref();
 
-        let mut decompressor: Option<zstd::bulk::Decompressor<'static>> = None;
-        let mut scratch: Vec<u8> = Vec::new();
+        let need_cold_pool =
+            needs_text_scan && active_narrow_texts.is_none() && !self.cold_blocks.is_empty();
+        let (mut decompressor, mut scratch) = if need_cold_pool
+            && let Ok(mut pool) = self.decompress_pool.lock()
+            && let Some((d, mut s)) = pool.take()
+        {
+            s.clear();
+            (Some(d), s)
+        } else {
+            (None, Vec::new())
+        };
         let mut loaded_block: u32 = HOT_BLOCK;
-        let mut block_state: Vec<u8> =
-            if needs_text_scan && active_narrow_texts.is_none() && !self.cold_blocks.is_empty() {
-                vec![BLOCK_UNKNOWN; self.cold_blocks.len()]
-            } else {
-                Vec::new()
-            };
+        let mut block_state: Vec<u8> = if need_cold_pool {
+            vec![BLOCK_UNKNOWN; self.cold_blocks.len()]
+        } else {
+            Vec::new()
+        };
 
         let mut matched_rows: Vec<u32> = Vec::with_capacity(
             candidates
                 .as_ref()
                 .map_or_else(|| self.ids.len().min(1024), |c| c.len()),
         );
-        let mut capture_texts = needs_text_scan;
+        let mut capture_texts = needs_text_scan && !self.cold_blocks.is_empty();
         let mut cap_data: Vec<u8> = Vec::new();
         let mut cap_spans: Vec<(u32, u32)> = Vec::new();
-        let mut cap_ctx_data: Vec<u8> = Vec::new();
-        let mut cap_ctx_spans: Vec<(u32, u32)> = Vec::new();
 
         let full_len = self.ids.len();
         let scan_len = candidates.as_ref().map_or(full_len, |c| c.len());
@@ -1565,16 +1576,20 @@ impl MemIndex {
             }
 
             let mut matched_text_hay: &[u8] = &[];
-            let mut matched_ctx_hay: &[u8] = &[];
 
             if needs_text_scan {
                 let (text_hay, ctx_hay): (&[u8], &[u8]) = if let Some(ct) = active_narrow_texts {
                     let (off, len) = ct.spans[pos];
-                    let t_hay = slice_checked(&ct.data, off, len);
-                    let c_hay = if include_ctx && !ct.ctx_spans.is_empty() {
-                        let (coff, clen) = ct.ctx_spans[pos];
+                    let t_hay = if off == HOT_SPAN_SENTINEL {
+                        let r = self.text_refs[i];
+                        slice_checked(&self.hot_arena, r.offset, r.len)
+                    } else {
+                        slice_checked(&ct.data, off, len)
+                    };
+                    let c_hay = if has_ctx {
+                        let (coff, clen) = self.ctx_spans[i];
                         if clen > 0 {
-                            slice_checked(&ct.ctx_data, coff, clen)
+                            slice_checked(&self.ctx_arena, coff, clen)
                         } else {
                             &[]
                         }
@@ -1717,38 +1732,24 @@ impl MemIndex {
                     continue;
                 }
                 matched_text_hay = text_hay;
-                matched_ctx_hay = ctx_hay;
             }
 
             if capture_texts {
-                let next_bytes = cap_data
-                    .len()
-                    .saturating_add(matched_text_hay.len())
-                    .saturating_add(cap_ctx_data.len())
-                    .saturating_add(matched_ctx_hay.len());
+                let is_hot = self.text_refs[i].block_id == HOT_BLOCK;
+                let added = if is_hot { 0 } else { matched_text_hay.len() };
+                let next_bytes = cap_data.len().saturating_add(added);
                 if matched_rows.len() >= MAX_CACHED_TEXT_ROWS || next_bytes > MAX_CACHED_TEXT_BYTES
                 {
                     capture_texts = false;
                     cap_data = Vec::new();
                     cap_spans = Vec::new();
-                    cap_ctx_data = Vec::new();
-                    cap_ctx_spans = Vec::new();
+                } else if is_hot {
+                    cap_spans.push((HOT_SPAN_SENTINEL, 0));
                 } else {
                     let off = u32::try_from(cap_data.len()).unwrap_or(u32::MAX);
                     cap_data.extend_from_slice(matched_text_hay);
                     let len = u32::try_from(matched_text_hay.len()).unwrap_or(u32::MAX);
                     cap_spans.push((off, len));
-                    if include_ctx && !matched_ctx_hay.is_empty() {
-                        if cap_ctx_spans.is_empty() {
-                            cap_ctx_spans.resize(matched_rows.len(), (0, 0));
-                        }
-                        let coff = u32::try_from(cap_ctx_data.len()).unwrap_or(u32::MAX);
-                        cap_ctx_data.extend_from_slice(matched_ctx_hay);
-                        let clen = u32::try_from(matched_ctx_hay.len()).unwrap_or(u32::MAX);
-                        cap_ctx_spans.push((coff, clen));
-                    } else if !cap_ctx_spans.is_empty() {
-                        cap_ctx_spans.push((0, 0));
-                    }
                 }
             }
 
@@ -1790,17 +1791,20 @@ impl MemIndex {
             }
         }
 
-        let cached_texts = if capture_texts && !matched_rows.is_empty() {
+        if let Some(d) = decompressor
+            && let Ok(mut pool) = self.decompress_pool.lock()
+            && pool.is_none()
+        {
+            scratch.clear();
+            *pool = Some((d, scratch));
+        }
+
+        let cached_texts = if capture_texts && !cap_data.is_empty() && !matched_rows.is_empty() {
             cap_data.shrink_to_fit();
             cap_spans.shrink_to_fit();
-            cap_ctx_data.shrink_to_fit();
-            cap_ctx_spans.shrink_to_fit();
             Some(Arc::new(CachedMatchedTexts {
                 data: cap_data,
                 spans: cap_spans,
-                ctx_data: cap_ctx_data,
-                ctx_spans: cap_ctx_spans,
-                include_ctx,
             }))
         } else {
             None
