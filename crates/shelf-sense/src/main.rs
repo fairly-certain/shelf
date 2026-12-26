@@ -26,6 +26,11 @@ use shelf_store::{
 };
 
 const DEFAULT_BATCH: usize = 16;
+const DEFAULT_INTRA_THREADS: usize = 4;
+#[cfg(feature = "embed-onnx")]
+const MAX_INTRA_THREADS: usize = shelf_sense::embed_onnx::MAX_INTRA_THREADS;
+#[cfg(not(feature = "embed-onnx"))]
+const MAX_INTRA_THREADS: usize = 64;
 const DEFAULT_IDLE_EXIT_SECS: u64 = 30;
 const DEFAULT_POLL_MS: u64 = 1_000;
 const DEFAULT_SEARCH_LIMIT: usize = 10;
@@ -58,6 +63,7 @@ enum Command {
         dim: u16,
         limit: Option<usize>,
         batch: usize,
+        threads: usize,
         dry_run: bool,
         json: bool,
     },
@@ -66,16 +72,19 @@ enum Command {
         query: String,
         limit: usize,
         min_score: f32,
+        threads: usize,
         json: bool,
     },
     Serve {
         data_dir: PathBuf,
         idle_exit: Duration,
+        threads: usize,
         json: bool,
     },
     Audition {
         data_dir: PathBuf,
         limit: usize,
+        threads: usize,
         json: bool,
     },
     Watch {
@@ -85,7 +94,9 @@ enum Command {
         batch: usize,
         require_ac: bool,
         embed: bool,
+        no_ocr: bool,
         dim: u16,
+        threads: usize,
         json: bool,
     },
     Warm {
@@ -150,17 +161,21 @@ struct RebuildReport {
     vectors: Option<EmbedRunSummary>,
 }
 
-fn select_embed_backend() -> Result<(Arc<dyn EmbedBackend + Send + Sync>, &'static str), SenseError>
-{
+fn select_embed_backend(
+    threads: usize,
+) -> Result<(Arc<dyn EmbedBackend + Send + Sync>, &'static str), SenseError> {
     #[cfg(feature = "embed-onnx")]
     {
         Ok((
-            Arc::new(shelf_sense::embed_onnx::OnnxGemmaBackend::new()),
+            Arc::new(shelf_sense::embed_onnx::OnnxGemmaBackend::with_threads(
+                threads,
+            )),
             "onnx-gemma2",
         ))
     }
     #[cfg(not(feature = "embed-onnx"))]
     {
+        let _ = threads;
         Err(SenseError::Unavailable(
             "no embedding backend compiled (build with --features embed-onnx)".to_owned(),
         ))
@@ -241,11 +256,11 @@ fn write_err(msg: &str) {
 fn usage() -> &'static str {
     "Usage:
   shelf-sense ocr [--data-dir PATH] [--limit N] [--batch N] [--dry-run] [--json]
-  shelf-sense embed [--data-dir PATH] [--dim 768] [--limit N] [--batch 16] [--dry-run] [--json]
-  shelf-sense search <query> [--data-dir PATH] [--limit 10] [--min-score 0.25] [--json]
-  shelf-sense serve [--data-dir PATH] [--idle-exit 30] [--json]
-  shelf-sense audition [--data-dir PATH] [--limit 200] [--json]
-  shelf-sense watch [--data-dir PATH] [--idle-exit SECS] [--poll-ms MS] [--batch N] [--require-ac] [--embed] [--dim 768] [--json]
+  shelf-sense embed [--data-dir PATH] [--dim 768] [--limit N] [--batch 16] [--threads 4] [--dry-run] [--json]
+  shelf-sense search <query> [--data-dir PATH] [--limit 10] [--min-score 0.25] [--threads 4] [--json]
+  shelf-sense serve [--data-dir PATH] [--idle-exit 30] [--threads 4] [--json]
+  shelf-sense audition [--data-dir PATH] [--limit 200] [--threads 4] [--json]
+  shelf-sense watch [--data-dir PATH] [--idle-exit SECS] [--poll-ms MS] [--batch N] [--require-ac] [--embed] [--no-ocr] [--dim 768] [--threads 4] [--json]
   shelf-sense warm [--json]
   shelf-sense status [--data-dir PATH] [--dim 768] [--json]
   shelf-sense rebuild [--data-dir PATH] [--kind ocr|vectors|all] [--batch N] [--dim 768] [--yes] [--json]"
@@ -261,6 +276,19 @@ fn parse_u64(flag: &str, value: Option<String>) -> Result<u64, String> {
     let raw = value.ok_or_else(|| format!("missing value for {flag}"))?;
     raw.parse::<u64>()
         .map_err(|e| format!("invalid {flag} '{raw}': {e}"))
+}
+
+fn parse_threads(value: Option<String>) -> Result<usize, String> {
+    let raw = value.ok_or("missing value for --threads")?;
+    let threads = raw
+        .parse::<usize>()
+        .map_err(|e| format!("invalid --threads '{raw}': {e}"))?;
+    if !(1..=MAX_INTRA_THREADS).contains(&threads) {
+        return Err(format!(
+            "--threads must be between 1 and {MAX_INTRA_THREADS}, got {threads}"
+        ));
+    }
+    Ok(threads)
 }
 
 fn parse_dim(value: Option<String>) -> Result<u16, String> {
@@ -300,18 +328,28 @@ fn parse_rebuild_kind(value: Option<String>) -> Result<RebuildKind, String> {
 }
 
 fn parse_args() -> Result<Option<Command>, String> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1), true)
+}
+
+fn parse_args_from<I>(raw_args: I, print_help: bool) -> Result<Option<Command>, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut args = raw_args.into_iter();
     let Some(sub) = args.next() else {
         return Err(usage().to_owned());
     };
     if matches!(sub.as_str(), "-h" | "--help" | "help") {
-        drop(write_out(usage()));
+        if print_help {
+            drop(write_out(usage()));
+        }
         return Ok(None);
     }
 
     let mut data_dir = default_data_dir();
     let mut limit: Option<usize> = None;
     let mut batch = DEFAULT_BATCH;
+    let mut threads: Option<usize> = None;
     let mut dim = DEFAULT_VECTOR_DIM;
     let mut min_score = DEFAULT_MEANING_MIN_SCORE;
     let mut dry_run = false;
@@ -320,6 +358,7 @@ fn parse_args() -> Result<Option<Command>, String> {
     let mut poll_ms = DEFAULT_POLL_MS;
     let mut require_ac = false;
     let mut embed = false;
+    let mut no_ocr = false;
     let mut yes = false;
     let mut kind = RebuildKind::All;
     let mut query: Option<String> = None;
@@ -332,6 +371,7 @@ fn parse_args() -> Result<Option<Command>, String> {
             }
             "--limit" => limit = Some(parse_usize("--limit", args.next())?),
             "--batch" => batch = parse_usize("--batch", args.next())?.max(1),
+            "--threads" => threads = Some(parse_threads(args.next())?),
             "--dim" => dim = parse_dim(args.next())?,
             "--min-score" => min_score = parse_f32("--min-score", args.next())?,
             "--kind" => kind = parse_rebuild_kind(args.next())?,
@@ -340,10 +380,13 @@ fn parse_args() -> Result<Option<Command>, String> {
             "--dry-run" => dry_run = true,
             "--require-ac" => require_ac = true,
             "--embed" => embed = true,
+            "--no-ocr" => no_ocr = true,
             "--yes" => yes = true,
             "--json" => json = true,
             "-h" | "--help" => {
-                drop(write_out(usage()));
+                if print_help {
+                    drop(write_out(usage()));
+                }
                 return Ok(None);
             }
             other if !other.starts_with('-') && sub == "search" && query.is_none() => {
@@ -353,19 +396,32 @@ fn parse_args() -> Result<Option<Command>, String> {
         }
     }
 
+    if no_ocr && sub != "watch" {
+        return Err(format!(
+            "--no-ocr is only supported for 'watch'\n{}",
+            usage()
+        ));
+    }
+
     let cmd = match sub.as_str() {
-        "ocr" => Command::Ocr {
-            data_dir,
-            limit,
-            batch,
-            dry_run,
-            json,
-        },
+        "ocr" => {
+            if threads.is_some() {
+                return Err(format!("--threads is not supported for 'ocr'\n{}", usage()));
+            }
+            Command::Ocr {
+                data_dir,
+                limit,
+                batch,
+                dry_run,
+                json,
+            }
+        }
         "embed" => Command::Embed {
             data_dir,
             dim,
             limit,
             batch,
+            threads: threads.unwrap_or(DEFAULT_INTRA_THREADS),
             dry_run,
             json,
         },
@@ -376,43 +432,77 @@ fn parse_args() -> Result<Option<Command>, String> {
                 query: q,
                 limit: limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
                 min_score,
+                threads: threads.unwrap_or(DEFAULT_INTRA_THREADS),
                 json,
             }
         }
         "serve" => Command::Serve {
             data_dir,
             idle_exit: Duration::from_secs(idle_exit_secs),
+            threads: threads.unwrap_or(DEFAULT_INTRA_THREADS),
             json,
         },
         "audition" => Command::Audition {
             data_dir,
             limit: limit.unwrap_or(DEFAULT_AUDITION_LIMIT),
+            threads: threads.unwrap_or(DEFAULT_INTRA_THREADS),
             json,
         },
-        "watch" => Command::Watch {
-            data_dir,
-            idle_exit: Duration::from_secs(idle_exit_secs),
-            poll: Duration::from_millis(poll_ms),
-            batch,
-            require_ac,
-            embed,
-            dim,
-            json,
-        },
-        "warm" => Command::Warm { json },
-        "status" => Command::Status {
-            data_dir,
-            dim,
-            json,
-        },
-        "rebuild" => Command::Rebuild {
-            data_dir,
-            kind,
-            batch,
-            dim,
-            yes,
-            json,
-        },
+        "watch" => {
+            if no_ocr && !embed {
+                return Err(format!("--no-ocr requires --embed\n{}", usage()));
+            }
+            Command::Watch {
+                data_dir,
+                idle_exit: Duration::from_secs(idle_exit_secs),
+                poll: Duration::from_millis(poll_ms),
+                batch,
+                require_ac,
+                embed,
+                no_ocr,
+                dim,
+                threads: threads.unwrap_or(DEFAULT_INTRA_THREADS),
+                json,
+            }
+        }
+        "warm" => {
+            if threads.is_some() {
+                return Err(format!(
+                    "--threads is not supported for 'warm'\n{}",
+                    usage()
+                ));
+            }
+            Command::Warm { json }
+        }
+        "status" => {
+            if threads.is_some() {
+                return Err(format!(
+                    "--threads is not supported for 'status'\n{}",
+                    usage()
+                ));
+            }
+            Command::Status {
+                data_dir,
+                dim,
+                json,
+            }
+        }
+        "rebuild" => {
+            if threads.is_some() {
+                return Err(format!(
+                    "--threads is not supported for 'rebuild'\n{}",
+                    usage()
+                ));
+            }
+            Command::Rebuild {
+                data_dir,
+                kind,
+                batch,
+                dim,
+                yes,
+                json,
+            }
+        }
         other => return Err(format!("unknown subcommand '{other}'\n{}", usage())),
     };
     Ok(Some(cmd))
@@ -738,7 +828,7 @@ fn prune_expired_search_misses(store: &ShelfStore, clock: &dyn Clock) {
 fn run_watch_loop<Now, Sleep, OnAc, Stop>(
     store: &mut ShelfStore,
     data_dir: &Path,
-    backend: &dyn OcrBackend,
+    ocr_backend: Option<&dyn OcrBackend>,
     label: &str,
     embed_backend: Option<(&dyn EmbedBackend, &str, u16)>,
     idle_exit: Duration,
@@ -760,11 +850,19 @@ where
     let mut last_activity = now();
     let mut last_data_version = store.data_version()?;
     let mut total = WatchReport {
-        ocr: RunSummary {
-            backend: label.to_owned(),
-            model_name: backend.model_name().to_owned(),
-            model_version: backend.model_version().to_owned(),
-            ..Default::default()
+        ocr: match ocr_backend {
+            Some(backend) => RunSummary {
+                backend: label.to_owned(),
+                model_name: backend.model_name().to_owned(),
+                model_version: backend.model_version().to_owned(),
+                ..Default::default()
+            },
+            None => RunSummary {
+                backend: "disabled".to_owned(),
+                model_name: "none".to_owned(),
+                model_version: "v0".to_owned(),
+                ..Default::default()
+            },
         },
         vectors_indexed: 0,
         vectors_failed: 0,
@@ -779,14 +877,19 @@ where
             // Sample data_version BEFORE the pass so commits arriving from another process
             // mid-pass trigger another scan on the very next poll (closing the TOCTOU window).
             let version_before = store.data_version()?;
-            let pass = run_ocr_pass(store, data_dir, backend, label, None, batch, false, clock)?;
-            total.ocr.processed += pass.processed;
-            total.ocr.indexed += pass.indexed;
-            total.ocr.empty += pass.empty;
-            total.ocr.failed += pass.failed;
-            total.ocr.skipped_stale += pass.skipped_stale;
-            total.ocr.total_words += pass.total_words;
-            total.ocr.notified_app |= pass.notified_app;
+            let mut ocr_indexed = 0usize;
+            if let Some(backend) = ocr_backend {
+                let pass =
+                    run_ocr_pass(store, data_dir, backend, label, None, batch, false, clock)?;
+                ocr_indexed = pass.indexed;
+                total.ocr.processed += pass.processed;
+                total.ocr.indexed += pass.indexed;
+                total.ocr.empty += pass.empty;
+                total.ocr.failed += pass.failed;
+                total.ocr.skipped_stale += pass.skipped_stale;
+                total.ocr.total_words += pass.total_words;
+                total.ocr.notified_app |= pass.notified_app;
+            }
 
             let mut embed_indexed = 0usize;
             if let Some((eb, elabel, dim)) = embed_backend {
@@ -805,7 +908,7 @@ where
 
             // Only real indexed text or vectors reset the idle timer so broken/stale rows never
             // spin forever.
-            if pass.indexed > 0 || embed_indexed > 0 {
+            if ocr_indexed > 0 || embed_indexed > 0 {
                 last_activity = now();
             }
             last_data_version = version_before;
@@ -841,25 +944,35 @@ fn run_watch(
     batch: usize,
     require_ac: bool,
     embed: bool,
+    no_ocr: bool,
     dim: u16,
+    threads: usize,
     json: bool,
 ) -> Result<(), SenseError> {
-    let (backend, label) = select_backend()?;
+    let ocr_opt = if no_ocr {
+        None
+    } else {
+        Some(select_backend()?)
+    };
     let embed_opt = if embed {
-        Some(select_embed_backend()?)
+        Some(select_embed_backend(threads)?)
     } else {
         None
     };
     let mut store = open_store(data_dir)?;
     let clock = SystemClock;
     prune_expired_search_misses(&store, &clock);
+    let (ocr_ref, label) = match ocr_opt.as_ref() {
+        Some((backend, lbl)) => (Some(backend.as_ref() as &dyn OcrBackend), *lbl),
+        None => (None, "disabled"),
+    };
     let embed_ref = embed_opt
         .as_ref()
         .map(|(eb, elabel)| (eb.as_ref() as &dyn EmbedBackend, *elabel, dim));
     let total = run_watch_loop(
         &mut store,
         data_dir,
-        backend.as_ref(),
+        ocr_ref,
         label,
         embed_ref,
         idle_exit,
@@ -956,10 +1069,11 @@ fn run() -> Result<ExitCode, SenseError> {
             dim,
             limit,
             batch,
+            threads,
             dry_run,
             json,
         } => {
-            let (backend, label) = select_embed_backend()?;
+            let (backend, label) = select_embed_backend(threads)?;
             let mut store = open_store(&data_dir)?;
             let clock = SystemClock;
             prune_expired_search_misses(&store, &clock);
@@ -997,9 +1111,10 @@ fn run() -> Result<ExitCode, SenseError> {
             query,
             limit,
             min_score,
+            threads,
             json,
         } => {
-            let (backend, _) = select_embed_backend()?;
+            let (backend, _) = select_embed_backend(threads)?;
             let store = open_store(&data_dir)?;
             let report = run_meaning_search(&store, backend.as_ref(), &query, limit, min_score)?;
             if json {
@@ -1028,9 +1143,10 @@ fn run() -> Result<ExitCode, SenseError> {
         Command::Serve {
             data_dir,
             idle_exit,
+            threads,
             json,
         } => {
-            let (backend, _) = select_embed_backend()?;
+            let (backend, _) = select_embed_backend(threads)?;
             let sock_path = data_dir.join(SENSE_SOCKET_FILENAME);
             let summary = serve_socket(&sock_path, backend, idle_exit)?;
             if json {
@@ -1045,9 +1161,10 @@ fn run() -> Result<ExitCode, SenseError> {
         Command::Audition {
             data_dir,
             limit,
+            threads,
             json,
         } => {
-            let (backend, _) = select_embed_backend()?;
+            let (backend, _) = select_embed_backend(threads)?;
             let store = open_store(&data_dir)?;
             prune_expired_search_misses(&store, &SystemClock);
             let report = run_audition(&store, backend.as_ref(), limit)?;
@@ -1118,14 +1235,16 @@ fn run() -> Result<ExitCode, SenseError> {
             batch,
             require_ac,
             embed,
+            no_ocr,
             dim,
+            threads,
             json,
         } => {
-            if let Ok(tmp_root) = temp_root_dir(&data_dir) {
+            if !no_ocr && let Ok(tmp_root) = temp_root_dir(&data_dir) {
                 sweep_stale_temp_dirs(&tmp_root, STALE_TEMP_DIR_AGE);
             }
             run_watch(
-                &data_dir, idle_exit, poll, batch, require_ac, embed, dim, json,
+                &data_dir, idle_exit, poll, batch, require_ac, embed, no_ocr, dim, threads, json,
             )?;
         }
         Command::Rebuild {
@@ -1165,7 +1284,7 @@ fn run() -> Result<ExitCode, SenseError> {
                 report.ocr = ocr_report.ocr;
             }
             if matches!(kind, RebuildKind::Vectors | RebuildKind::All) {
-                let (backend, label) = select_embed_backend()?;
+                let (backend, label) = select_embed_backend(DEFAULT_INTRA_THREADS)?;
                 report.cleared_vectors = store
                     .clear_vector_cache(Some((backend.model_name(), backend.model_version())))?;
                 report.vectors = Some(run_embed_pass(
@@ -1545,7 +1664,7 @@ mod tests {
         let summary = run_watch_loop(
             &mut store,
             dir.path(),
-            &backend_fail,
+            Some(&backend_fail),
             "mock",
             None,
             Duration::from_secs(30),
@@ -1573,7 +1692,7 @@ mod tests {
         let summary_ac = run_watch_loop(
             &mut store,
             dir.path(),
-            &backend_ac,
+            Some(&backend_ac),
             "mock",
             None,
             Duration::from_secs(30),
@@ -1678,7 +1797,7 @@ mod tests {
         let report = run_watch_loop(
             &mut store,
             dir.path(),
-            &ocr_backend,
+            Some(&ocr_backend),
             "mock",
             Some((&embed_ok, "mock-embed", 64)),
             Duration::from_secs(30),
@@ -1717,7 +1836,7 @@ mod tests {
         let report2 = run_watch_loop(
             &mut store,
             dir.path(),
-            &ocr_backend2,
+            Some(&ocr_backend2),
             "mock",
             Some((&embed_fail, "mock-embed", 64)),
             Duration::from_secs(30),
@@ -1810,5 +1929,205 @@ mod tests {
         let batch_path = batch_dir.path().to_path_buf();
         drop(batch_dir);
         assert!(!batch_path.exists());
+    }
+
+    #[test]
+    fn parse_threads_accepts_valid_counts_and_rejects_out_of_range() {
+        let parse = |argv: &[&str]| parse_args_from(argv.iter().map(|s| (*s).to_owned()), false);
+
+        match parse(&["embed", "--threads", "8"]).unwrap().unwrap() {
+            Command::Embed { threads, .. } => assert_eq!(threads, 8),
+            other => panic!("expected Embed, got {other:?}"),
+        }
+        match parse(&["embed"]).unwrap().unwrap() {
+            Command::Embed { threads, .. } => assert_eq!(threads, DEFAULT_INTRA_THREADS),
+            other => panic!("expected Embed, got {other:?}"),
+        }
+        match parse(&["search", "hello", "--threads", "6"])
+            .unwrap()
+            .unwrap()
+        {
+            Command::Search { threads, .. } => assert_eq!(threads, 6),
+            other => panic!("expected Search, got {other:?}"),
+        }
+        match parse(&["serve", "--threads", "2"]).unwrap().unwrap() {
+            Command::Serve { threads, .. } => assert_eq!(threads, 2),
+            other => panic!("expected Serve, got {other:?}"),
+        }
+        match parse(&["watch", "--embed", "--threads", "12"])
+            .unwrap()
+            .unwrap()
+        {
+            Command::Watch { threads, .. } => assert_eq!(threads, 12),
+            other => panic!("expected Watch, got {other:?}"),
+        }
+        match parse(&["audition", "--threads", "1"]).unwrap().unwrap() {
+            Command::Audition { threads, .. } => assert_eq!(threads, 1),
+            other => panic!("expected Audition, got {other:?}"),
+        }
+
+        let err_zero = parse(&["embed", "--threads", "0"]).unwrap_err();
+        assert!(
+            err_zero.contains("--threads must be between 1 and 64"),
+            "{err_zero}"
+        );
+
+        let err_high = parse(&["embed", "--threads", "99"]).unwrap_err();
+        assert!(
+            err_high.contains("--threads must be between 1 and 64"),
+            "{err_high}"
+        );
+
+        for unsupported in [
+            &["rebuild", "--yes", "--threads", "8"][..],
+            &["ocr", "--threads", "4"][..],
+            &["warm", "--threads", "2"][..],
+            &["status", "--threads", "2"][..],
+        ] {
+            let err = parse(unsupported).unwrap_err();
+            assert!(
+                err.contains("--threads is not supported"),
+                "expected rejection for {unsupported:?}, got: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_watch_no_ocr_requires_embed_and_rejects_other_commands() {
+        let parse = |argv: &[&str]| parse_args_from(argv.iter().map(|s| (*s).to_owned()), false);
+
+        match parse(&["watch", "--no-ocr", "--embed"]).unwrap().unwrap() {
+            Command::Watch { embed, no_ocr, .. } => {
+                assert!(embed);
+                assert!(no_ocr);
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+        match parse(&["watch", "--embed"]).unwrap().unwrap() {
+            Command::Watch { embed, no_ocr, .. } => {
+                assert!(embed);
+                assert!(!no_ocr);
+            }
+            other => panic!("expected Watch, got {other:?}"),
+        }
+
+        let err = parse(&["watch", "--no-ocr"]).unwrap_err();
+        assert!(err.contains("--no-ocr requires --embed"), "{err}");
+
+        let err_other = parse(&["ocr", "--no-ocr"]).unwrap_err();
+        assert!(
+            err_other.contains("--no-ocr is only supported for 'watch'"),
+            "{err_other}"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test seeds fake monotonic Instant clock for watch loop"
+    )]
+    fn watch_with_no_ocr_indexes_vectors_without_running_ocr() {
+        struct MockEmbed {
+            calls: Cell<usize>,
+        }
+
+        impl EmbedBackend for MockEmbed {
+            fn model_name(&self) -> &str {
+                "mock-embed"
+            }
+
+            fn model_version(&self) -> &str {
+                "v1"
+            }
+
+            fn native_dim(&self) -> u16 {
+                64
+            }
+
+            fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SenseError> {
+                self.calls.set(self.calls.get() + 1);
+                Ok(texts
+                    .iter()
+                    .map(|_| {
+                        let mut v = vec![0.0f32; 64];
+                        v[0] = 1.0;
+                        v
+                    })
+                    .collect())
+            }
+
+            fn embed_query(&self, _query: &str) -> Result<Vec<f32>, SenseError> {
+                let mut v = vec![0.0f32; 64];
+                v[0] = 1.0;
+                Ok(v)
+            }
+
+            fn warm(&self) -> Result<WarmReport, SenseError> {
+                Ok(WarmReport {
+                    backend: "mock".to_owned(),
+                    model_name: "mock-embed".to_owned(),
+                    model_version: "v1".to_owned(),
+                    warmed: true,
+                    ms: 0.1,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let mut store = open_test_store(dir.path());
+        let _img = add_image(&mut store, &clock, 21);
+        clock.advance(1_000);
+        let _text = ingest_clipboard_items(
+            &mut store,
+            &[vec![RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"embed-only watch text clip".to_vec(),
+            }]],
+            None,
+            &PrivacyPolicy::default(),
+            &DeviceId::new("mac"),
+            &clock,
+            &IngestOptions::default(),
+        )
+        .unwrap();
+
+        let embed = MockEmbed {
+            calls: Cell::new(0),
+        };
+        let fake_now = Cell::new(Instant::now());
+        let report = run_watch_loop(
+            &mut store,
+            dir.path(),
+            None,
+            "disabled",
+            Some((&embed, "mock-embed", 64)),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            16,
+            false,
+            &clock,
+            || fake_now.get(),
+            |d| fake_now.set(fake_now.get() + d),
+            || true,
+            || false,
+        )
+        .unwrap();
+
+        assert_eq!(report.ocr.backend, "disabled");
+        assert_eq!(report.ocr.processed, 0);
+        assert_eq!(report.ocr.indexed, 0);
+        assert_eq!(report.ocr.empty, 0);
+        assert_eq!(report.ocr.failed, 0);
+        assert_eq!(report.vectors_indexed, 2);
+        assert_eq!(report.vectors_failed, 0);
+        assert_eq!(embed.calls.get(), 1);
+        assert_eq!(store.vector_revision().unwrap().0, 2);
+
+        // Screenshot remains completely un-OCRed and no temp OCR directory was created.
+        let ocr_stats = store.ocr_stats("mock-ocr", "v1").unwrap();
+        assert_eq!(ocr_stats.pending_local, 1);
+        assert_eq!(ocr_stats.indexed_current_model, 0);
+        assert!(!dir.path().join("tmp").exists());
     }
 }

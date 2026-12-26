@@ -30,7 +30,7 @@ pub use db::{
     RemoteBatchOutcome, ShareState, ShelfStore, StoreConfig, StoreStats, SyncPeerRecord,
     default_data_dir,
 };
-pub use erase::{EraseReport, Unfinished};
+pub use erase::{EraseReport, HistoryRetention, SETTING_HISTORY_RETENTION, Unfinished};
 pub use events::{
     AgentReadsSummary, BeforeImageRecord, DurableEvent, EVENT_KIND_BEFORE_IMAGE, EVENT_KIND_COPIED,
     EVENT_KIND_COPIED_AGAIN, EVENT_KIND_COPIED_OUT, EVENT_KIND_ERASED, EVENT_KIND_PASTED,

@@ -2,7 +2,8 @@
 //!
 //! Downloads `onnx/model_q4.onnx`, `onnx/model_q4.onnx_data`, and `tokenizer.json` lazily on first
 //! use into `~/.cache/shelf-sense/embeddinggemma-2-ONNX/` (or reads from `SHELF_SENSE_EMBED_DIR`).
-//! Runs on CPU with 4 intra-op threads and drops back to 0 MiB when `shelf-sense` exits.
+//! Runs on CPU with configurable intra-op threads (default 4, max 64) and drops back to 0 MiB when
+//! `shelf-sense` exits.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -36,6 +37,8 @@ const TOKENIZER_SHA256: &str = "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bd
 const MAX_TOKENS: usize = 256;
 const ONNX_SUB_BATCH: usize = 16;
 const DEFAULT_INTRA_THREADS: usize = 4;
+/// Maximum allowed CPU intra-op threads for ONNX Runtime inference.
+pub const MAX_INTRA_THREADS: usize = 64;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const RECV_STALL_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
@@ -431,6 +434,16 @@ impl OnnxGemmaBackend {
         Self {
             inner: Mutex::new(None),
             intra_threads: DEFAULT_INTRA_THREADS,
+        }
+    }
+
+    /// Creates a lazy `EmbeddingGemma 2` ONNX backend configured with `intra_threads` CPU
+    /// intra-op threads, clamped to `1..=MAX_INTRA_THREADS`.
+    #[must_use]
+    pub fn with_threads(intra_threads: usize) -> Self {
+        Self {
+            inner: Mutex::new(None),
+            intra_threads: intra_threads.clamp(1, MAX_INTRA_THREADS),
         }
     }
 

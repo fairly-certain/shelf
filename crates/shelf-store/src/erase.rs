@@ -7,13 +7,14 @@
 
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use shelf_core::Clock;
 use shelf_protocol::{ContentHash, ItemId, SyncOpKind};
 
@@ -22,6 +23,100 @@ use crate::blobs::BlobStore;
 use crate::db::{ShelfStore, append_sync_op, lossy_text, to_i64};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB, is_rewrite_ahead, take_in_left_behind};
 use crate::site_icons::forget_site;
+
+/// Settings key storing the local history retention policy.
+pub const SETTING_HISTORY_RETENTION: &str = "history_retention";
+
+const DAY_MS: u64 = 86_400_000;
+
+/// How long unsaved clips are kept locally before background retention pruning removes them.
+///
+/// Saved (starred) clips are always exempt, and retention pruning never emits sync tombstones so
+/// paired machines keep their own longer archives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HistoryRetention {
+    /// Keep unsaved clips for 7 days.
+    Week,
+    /// Keep unsaved clips for 30 days.
+    Month,
+    /// Keep unsaved clips for 180 days.
+    SixMonths,
+    /// Keep unsaved clips for 365 days.
+    Year,
+    /// Keep unsaved clips indefinitely.
+    #[default]
+    Forever,
+}
+
+impl HistoryRetention {
+    /// All supported retention options in shortest-to-longest order.
+    pub const ALL: [Self; 5] = [
+        Self::Week,
+        Self::Month,
+        Self::SixMonths,
+        Self::Year,
+        Self::Forever,
+    ];
+
+    /// Stable setting value persisted under [`SETTING_HISTORY_RETENTION`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Week => "1w",
+            Self::Month => "1m",
+            Self::SixMonths => "6m",
+            Self::Year => "1y",
+            Self::Forever => "forever",
+        }
+    }
+
+    /// Parses a stored retention string (case-insensitive, trimmed), falling back to
+    /// [`Self::Forever`] for unknown values.
+    #[must_use]
+    pub fn from_setting(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "1w" => Self::Week,
+            "1m" => Self::Month,
+            "6m" => Self::SixMonths,
+            "1y" => Self::Year,
+            _ => Self::Forever,
+        }
+    }
+
+    /// Human-readable label for UI pickers.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Week => "1 week",
+            Self::Month => "1 month",
+            Self::SixMonths => "6 months",
+            Self::Year => "1 year",
+            Self::Forever => "Forever",
+        }
+    }
+
+    /// Maximum age in milliseconds for unsaved clips, or `None` for [`Self::Forever`].
+    #[must_use]
+    pub const fn max_age_ms(self) -> Option<u64> {
+        match self {
+            Self::Week => Some(7 * DAY_MS),
+            Self::Month => Some(30 * DAY_MS),
+            Self::SixMonths => Some(180 * DAY_MS),
+            Self::Year => Some(365 * DAY_MS),
+            Self::Forever => None,
+        }
+    }
+
+    /// Timestamp cutoff strictly older than which unsaved clips expire, or `None` for
+    /// [`Self::Forever`].
+    #[must_use]
+    pub const fn cutoff_ms(self, now_ms: u64) -> Option<u64> {
+        match self.max_age_ms() {
+            Some(age) => Some(now_ms.saturating_sub(age)),
+            None => None,
+        }
+    }
+}
 
 /// Held by whoever is rewriting the history file.
 pub(crate) const REWRITE_LOCK: &str = "rewrite.lock";
@@ -143,6 +238,89 @@ impl ShelfStore {
             }
             tx.commit()?;
         }
+        Ok(EraseReport {
+            erased,
+            unfinished: self.finish_erasing(),
+        })
+    }
+
+    /// Loads the local [`HistoryRetention`] policy from `settings`, defaulting to
+    /// [`HistoryRetention::Forever`].
+    pub fn load_history_retention(&self) -> Result<HistoryRetention, StoreError> {
+        Ok(self
+            .get_setting::<String>(SETTING_HISTORY_RETENTION)?
+            .map(|raw| HistoryRetention::from_setting(&raw))
+            .unwrap_or_default())
+    }
+
+    /// Persists the local [`HistoryRetention`] policy into `settings`.
+    pub fn save_history_retention(&self, retention: HistoryRetention) -> Result<(), StoreError> {
+        self.set_setting(SETTING_HISTORY_RETENTION, &retention.as_str())
+    }
+
+    /// Counts active unsaved clips strictly older than `cutoff_ms`.
+    pub fn count_expired_for_retention(&self, cutoff_ms: u64) -> Result<u64, StoreError> {
+        let count: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT count(*) FROM items
+                 WHERE deleted_at_ms IS NULL AND is_saved = 0 AND updated_at_ms < ?1",
+            )?
+            .query_row(params![to_i64(cutoff_ms)], |r| r.get(0))?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// Locally erases up to `batch_limit.max(1)` oldest active unsaved clips strictly older than
+    /// `cutoff_ms`, without recording `TombstoneItem` sync ops so paired devices keep their own
+    /// longer archives.
+    ///
+    /// A local tombstone is still written so the pruned ID does not resurrect on this device.
+    pub fn erase_expired_locally(
+        &mut self,
+        cutoff_ms: u64,
+        batch_limit: usize,
+        clock: &dyn Clock,
+    ) -> Result<EraseReport, StoreError> {
+        let limit = i64::try_from(batch_limit.max(1)).unwrap_or(i64::MAX);
+        // Select candidates inside the IMMEDIATE write transaction so a concurrent connection
+        // cannot star, hide, or refresh an item between selection and erase.
+        let tx = self.begin_erase()?;
+        let raw_ids: Vec<String> = tx
+            .prepare_cached(
+                "SELECT id FROM items
+                 WHERE deleted_at_ms IS NULL AND is_saved = 0 AND updated_at_ms < ?1
+                 ORDER BY updated_at_ms ASC
+                 LIMIT ?2",
+            )?
+            .query_map(params![to_i64(cutoff_ms), limit], |r| lossy_text(r, 0))?
+            .collect::<Result<_, _>>()?;
+        let mut ids = Vec::with_capacity(raw_ids.len());
+        for raw_id in raw_ids {
+            match ItemId::from_str(&raw_id) {
+                Ok(id) => ids.push(id),
+                Err(err) => {
+                    drop(writeln!(
+                        io::stderr().lock(),
+                        "shelf-store: skipping malformed item id '{raw_id}' during local retention erase: {err}"
+                    ));
+                }
+            }
+        }
+        if ids.is_empty() {
+            drop(tx);
+            return Ok(EraseReport {
+                erased: 0,
+                unfinished: self.finish_erasing(),
+            });
+        }
+        let now = clock.now_unix_ms();
+        let mut erased = 0;
+        for id in ids {
+            if erase_in_tx(&tx, id, now)?.is_some() {
+                erased += 1;
+            }
+        }
+        tx.commit()?;
         Ok(EraseReport {
             erased,
             unfinished: self.finish_erasing(),
@@ -538,5 +716,329 @@ fn gone(result: io::Result<()>) -> io::Result<()> {
     match result {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{capture, files_containing, open, png, rep, text, try_capture};
+    use crate::{IngestOptions, IngestOutcome, embed_input_for_item, embed_text_hash};
+    use shelf_core::FakeClock;
+
+    #[test]
+    fn retention_parsing_and_cutoffs() {
+        assert_eq!(HistoryRetention::default(), HistoryRetention::Forever);
+        assert_eq!(HistoryRetention::ALL.len(), 5);
+
+        let expected = [
+            (HistoryRetention::Week, "1w", "1 week", Some(7 * DAY_MS)),
+            (HistoryRetention::Month, "1m", "1 month", Some(30 * DAY_MS)),
+            (
+                HistoryRetention::SixMonths,
+                "6m",
+                "6 months",
+                Some(180 * DAY_MS),
+            ),
+            (HistoryRetention::Year, "1y", "1 year", Some(365 * DAY_MS)),
+            (HistoryRetention::Forever, "forever", "Forever", None),
+        ];
+        let now = 2_000_000_000_000;
+        for (variant, raw, label, max_age) in expected {
+            assert_eq!(variant.as_str(), raw);
+            assert_eq!(variant.label(), label);
+            assert_eq!(variant.max_age_ms(), max_age);
+            assert_eq!(HistoryRetention::from_setting(raw), variant);
+            assert_eq!(
+                HistoryRetention::from_setting(&format!("  {} \n", raw.to_ascii_uppercase())),
+                variant
+            );
+            assert_eq!(variant.cutoff_ms(now), max_age.map(|age| now - age));
+        }
+
+        // Unknown values fall back safely to Forever.
+        assert_eq!(
+            HistoryRetention::from_setting("bogus"),
+            HistoryRetention::Forever
+        );
+        assert_eq!(
+            HistoryRetention::from_setting(""),
+            HistoryRetention::Forever
+        );
+        // Saturating subtraction prevents underflow on very small timestamps.
+        assert_eq!(HistoryRetention::Week.cutoff_ms(10), Some(0));
+
+        // Load/save round-trip and fallback when stored setting is invalid.
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path(), "mac");
+        assert_eq!(
+            store.load_history_retention().unwrap(),
+            HistoryRetention::Forever
+        );
+        store
+            .save_history_retention(HistoryRetention::SixMonths)
+            .unwrap();
+        assert_eq!(
+            store.load_history_retention().unwrap(),
+            HistoryRetention::SixMonths
+        );
+        store
+            .set_setting(SETTING_HISTORY_RETENTION, &"not-a-retention")
+            .unwrap();
+        assert_eq!(
+            store.load_history_retention().unwrap(),
+            HistoryRetention::Forever
+        );
+    }
+
+    #[test]
+    fn local_retention_erase_protects_saved_clips_emits_no_sync_tombstone_and_scrubs_canary() {
+        const CANARY: &str = "retention-canary-obsidian-9482";
+        const OCR_CANARY: &str = "retention-ocr-canary-cobalt-3317";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), "mac");
+        let now = 1_766_586_000_000;
+        let old_clock = FakeClock::new(now - 40 * DAY_MS);
+        let saved_clock = FakeClock::new(now - 45 * DAY_MS);
+        let recent_clock = FakeClock::new(now - 2 * DAY_MS);
+        let cutoff = HistoryRetention::Month.cutoff_ms(now).unwrap();
+
+        // Old unsaved image with canary in title, OCR text, and an attached vector.
+        let picture = png(42);
+        let old_unsaved = match try_capture(
+            &mut store,
+            &[vec![rep("public.png", &picture)]],
+            None,
+            &old_clock,
+            &IngestOptions {
+                title_override: Some(format!("secret {CANARY}")),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        {
+            IngestOutcome::Stored { item, .. } => *item,
+            other => panic!("expected stored image, got {other:?}"),
+        };
+        let row_hash: String = store
+            .conn
+            .query_row(
+                "SELECT content_hash FROM items WHERE id = ?1",
+                params![old_unsaved.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            store
+                .set_item_ocr(
+                    old_unsaved.id,
+                    &row_hash,
+                    "test-ocr",
+                    "v1",
+                    OCR_CANARY,
+                    old_clock.now_unix_ms(),
+                )
+                .unwrap()
+        );
+        let (title, search_text): (Option<String>, String) = store
+            .conn
+            .query_row(
+                "SELECT title, search_text FROM items WHERE id = ?1",
+                params![old_unsaved.id.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let text_hash = embed_text_hash(&embed_input_for_item(title.as_deref(), &search_text));
+        let vec_canary: Vec<u8> = (0..64u8)
+            .map(|i| i.wrapping_mul(3).wrapping_add(17))
+            .collect();
+        assert!(
+            store
+                .set_item_vector(
+                    old_unsaved.id,
+                    &text_hash,
+                    "test-embed",
+                    "v1",
+                    64,
+                    1.0,
+                    &vec_canary,
+                    old_clock.now_unix_ms(),
+                )
+                .unwrap()
+        );
+
+        // Old saved clip (must be protected).
+        let old_saved = capture(
+            &mut store,
+            &[vec![text("keep this old starred clip")]],
+            None,
+            &saved_clock,
+        );
+        assert!(
+            store
+                .set_saved(old_saved.id, true, &FakeClock::new(now - 44 * DAY_MS))
+                .unwrap()
+        );
+
+        // Recent unsaved clip (must be kept).
+        let recent = capture(
+            &mut store,
+            &[vec![text("keep this recent clip")]],
+            None,
+            &recent_clock,
+        );
+
+        assert_eq!(store.count_expired_for_retention(cutoff).unwrap(), 1);
+
+        let report = store
+            .erase_expired_locally(cutoff, 50, &FakeClock::new(now))
+            .unwrap();
+        assert_eq!(report.erased, 1);
+        assert_eq!(report.unfinished, None);
+        assert_eq!(store.count_expired_for_retention(cutoff).unwrap(), 0);
+
+        assert_eq!(store.get_item(old_unsaved.id).unwrap(), None);
+        assert!(store.get_item(old_saved.id).unwrap().is_some());
+        assert!(store.get_item(recent.id).unwrap().is_some());
+
+        // OCR and vector rows for the erased clip must be gone too.
+        let ocr_left: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM item_ocr WHERE item_id = ?1",
+                params![old_unsaved.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let vec_left: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM item_vectors WHERE item_id = ?1",
+                params![old_unsaved.id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ocr_left, 0);
+        assert_eq!(vec_left, 0);
+
+        // Local tombstone exists so it cannot resurrect, while NO sync TombstoneItem is emitted.
+        assert!(is_erased(&store.conn, &old_unsaved.id.to_string()).unwrap());
+        let tombstone_ops: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sync_ops WHERE op_kind = 'tombstone_item'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstone_ops, 0);
+
+        // Every file under the store directory must be free of canary text and vector bytes.
+        let needles = vec![
+            CANARY.as_bytes().to_vec(),
+            OCR_CANARY.as_bytes().to_vec(),
+            vec_canary,
+        ];
+        let hits = files_containing(dir.path(), &needles);
+        assert!(hits.is_empty(), "canary still readable in {hits:?}");
+    }
+
+    #[test]
+    fn local_retention_erase_respects_batch_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(dir.path(), "mac");
+        let now = 1_766_586_000_000;
+        let cutoff = HistoryRetention::Week.cutoff_ms(now).unwrap();
+
+        let mut inserted = Vec::new();
+        for i in 0..5u64 {
+            let clip_clock = FakeClock::new(now - (20 - i) * DAY_MS);
+            let item = capture(
+                &mut store,
+                &[vec![text(&format!("expired batch clip {i}"))]],
+                None,
+                &clip_clock,
+            );
+            inserted.push(item.id);
+        }
+        assert_eq!(store.count_expired_for_retention(cutoff).unwrap(), 5);
+
+        let report = store
+            .erase_expired_locally(cutoff, 2, &FakeClock::new(now))
+            .unwrap();
+        assert_eq!(report.erased, 2);
+        assert_eq!(report.unfinished, None);
+        assert_eq!(store.count_expired_for_retention(cutoff).unwrap(), 3);
+
+        // The two oldest clips were erased first; the three newer ones remain.
+        assert_eq!(store.get_item(inserted[0]).unwrap(), None);
+        assert_eq!(store.get_item(inserted[1]).unwrap(), None);
+        assert!(store.get_item(inserted[2]).unwrap().is_some());
+        assert!(store.get_item(inserted[3]).unwrap().is_some());
+        assert!(store.get_item(inserted[4]).unwrap().is_some());
+
+        let tombstone_ops: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM sync_ops WHERE op_kind = 'tombstone_item'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(tombstone_ops, 0);
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "two-connection regression test joins the spawned thread and waits briefly for BEGIN IMMEDIATE contention"
+    )]
+    fn local_retention_erase_two_connections_never_erases_concurrently_starred_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store1 = open(dir.path(), "mac");
+        let now = 1_766_586_000_000;
+        let old_clock = FakeClock::new(now - 40 * DAY_MS);
+        let cutoff = HistoryRetention::Month.cutoff_ms(now).unwrap();
+
+        let mut writer = store1;
+        let old_clip = capture(
+            &mut writer,
+            &[vec![text("concurrently starred clip")]],
+            None,
+            &old_clock,
+        );
+        let mut eraser = open(dir.path(), "mac");
+
+        // Hold the SQLite write lock on connection 1 while connection 2 enters
+        // `erase_expired_locally`. Because candidate selection must happen inside `begin_erase()`,
+        // connection 2 blocks before reading candidates and observes `is_saved = 1` once committed.
+        let tx1 = Transaction::new_unchecked(&writer.conn, TransactionBehavior::Immediate).unwrap();
+        let handle = std::thread::spawn(move || {
+            eraser.erase_expired_locally(cutoff, 50, &FakeClock::new(now))
+        });
+
+        std::thread::sleep(Duration::from_millis(75));
+        assert!(
+            !handle.is_finished(),
+            "eraser should block on begin_erase() write lock before selecting candidates"
+        );
+
+        tx1.execute(
+            "UPDATE items SET is_saved = 1 WHERE id = ?1",
+            params![old_clip.id.to_string()],
+        )
+        .unwrap();
+        tx1.commit().unwrap();
+
+        let report = handle.join().unwrap().unwrap();
+        assert_eq!(report.erased, 0);
+        assert_eq!(report.unfinished, None);
+
+        let kept = writer
+            .get_item(old_clip.id)
+            .unwrap()
+            .expect("concurrently starred clip must survive retention erase");
+        assert!(kept.is_saved);
     }
 }
