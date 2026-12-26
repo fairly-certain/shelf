@@ -21,7 +21,7 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use rusqlite::{Connection, OptionalExtension, params};
 use rustix::fs::{AtFlags, CWD, FileType, FlockOperation, Mode, OFlags};
@@ -338,6 +338,23 @@ pub(crate) fn load_mirror_dir_from_db(conn: &Connection) -> Result<Option<PathBu
     Ok(Some(path))
 }
 
+/// Refreshes cached mirror settings on `conn` when `PRAGMA data_version` differs from
+/// `mirror_data_version`. Returns `Ok(false)` with zero extra queries when unchanged.
+pub(crate) fn sync_cached_settings_on_conn(
+    conn: &Connection,
+    mirror_latest_dir: &mut Option<PathBuf>,
+    mirror_data_version: &AtomicI64,
+) -> Result<bool, StoreError> {
+    let current_dv = query_data_version(conn)?;
+    if current_dv == mirror_data_version.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let dir = load_mirror_dir_from_db(conn)?;
+    mirror_data_version.store(current_dv, Ordering::Relaxed);
+    *mirror_latest_dir = dir;
+    Ok(true)
+}
+
 impl ShelfStore {
     /// Returns the currently cached opt-in `latest.*` mirror directory, or `None` when disabled.
     #[must_use]
@@ -350,22 +367,27 @@ impl ShelfStore {
     pub fn reload_mirror_latest_dir(&mut self) -> Result<Option<PathBuf>, StoreError> {
         let current_dv = query_data_version(&self.conn)?;
         let dir = load_mirror_dir_from_db(&self.conn)?;
-        self.mirror_data_version = current_dv;
+        self.mirror_data_version
+            .store(current_dv, Ordering::Relaxed);
         self.mirror_latest_dir.clone_from(&dir);
         Ok(dir)
+    }
+
+    /// Refreshes cached settings (currently the opt-in `latest.*` mirror directory) when another
+    /// SQLite connection has committed since the last check. Returns `Ok(false)` immediately with
+    /// zero extra queries when `PRAGMA data_version` is unchanged.
+    pub fn sync_cached_settings(&mut self) -> Result<bool, StoreError> {
+        sync_cached_settings_on_conn(
+            &self.conn,
+            &mut self.mirror_latest_dir,
+            &self.mirror_data_version,
+        )
     }
 
     /// Refreshes the cached `latest.*` mirror directory if another SQLite connection has
     /// committed since the last check. Returns `Ok(true)` when a reload occurred.
     pub fn refresh_mirror_if_changed(&mut self) -> Result<bool, StoreError> {
-        let current_dv = query_data_version(&self.conn)?;
-        if current_dv == self.mirror_data_version {
-            return Ok(false);
-        }
-        let dir = load_mirror_dir_from_db(&self.conn)?;
-        self.mirror_data_version = current_dv;
-        self.mirror_latest_dir = dir;
-        Ok(true)
+        self.sync_cached_settings()
     }
 
     /// Enables, changes, or disables the opt-in `latest.*` mirror directory.
@@ -390,7 +412,8 @@ impl ShelfStore {
                 let old_dir = self.mirror_latest_dir.clone();
                 self.set_setting(SETTING_MIRROR_LATEST_DIR, &dir_str)?;
                 self.mirror_latest_dir = Some(validated.clone());
-                self.mirror_data_version = query_data_version(&self.conn)?;
+                self.mirror_data_version
+                    .store(query_data_version(&self.conn)?, Ordering::Relaxed);
                 if let Some(old_dir) = old_dir.as_deref()
                     && !same_normalized_path(old_dir, &validated)
                 {
@@ -411,7 +434,8 @@ impl ShelfStore {
                     params![SETTING_MIRROR_LATEST_DIR],
                 )?;
                 self.mirror_latest_dir = None;
-                self.mirror_data_version = query_data_version(&self.conn)?;
+                self.mirror_data_version
+                    .store(query_data_version(&self.conn)?, Ordering::Relaxed);
                 let _guard = acquire_mirror_lock(&self.mirror_lock_path())?;
                 let state_path = self.mirror_state_path();
                 if let Some(old_dir) = old_dir.as_deref() {
@@ -451,10 +475,11 @@ impl ShelfStore {
     /// fails the caller if the mirror directory was removed, is unwritable, or contains a symlink
     /// target.
     pub(crate) fn mirror_item_best_effort(&mut self, item: &ClipItem) {
-        if self.mirror_latest_dir.is_none() || item.deleted_at_ms.is_some() || item.is_local_only {
+        if item.deleted_at_ms.is_some() || item.is_local_only {
             return;
         }
-        if self.refresh_mirror_if_changed().is_ok() && self.mirror_latest_dir.is_none() {
+        drop(self.sync_cached_settings());
+        if self.mirror_latest_dir.is_none() {
             return;
         }
         drop(self.mirror_item(item));
@@ -533,10 +558,10 @@ impl ShelfStore {
     /// retries any previously failed removals. Entries whose unlink fails (other than `NotFound`)
     /// are retained in `pending_removals` for the next cleanup attempt.
     pub(crate) fn mirror_unlink_items(&mut self, erased_ids: &[ItemId]) {
+        drop(self.sync_cached_settings());
         if self.mirror_latest_dir.is_none() {
             return;
         }
-        drop(self.refresh_mirror_if_changed());
         let Ok(_guard) = acquire_mirror_lock(&self.mirror_lock_path()) else {
             return;
         };
@@ -614,10 +639,8 @@ impl ShelfStore {
 
     /// Applies mirror removals and updates after a committed remote sync batch.
     pub(crate) fn mirror_after_remote_batch(&mut self, batch: &RemoteMirrorBatch) {
+        drop(self.sync_cached_settings());
         if self.mirror_latest_dir.is_none() {
-            return;
-        }
-        if self.refresh_mirror_if_changed().is_ok() && self.mirror_latest_dir.is_none() {
             return;
         }
         if !batch.erased.is_empty() {

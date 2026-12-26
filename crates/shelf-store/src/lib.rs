@@ -45,8 +45,11 @@ pub use inbox::{
     MIN_HANDOFF_TTL_SECS, RevokeInboxOutcome, SETTING_INBOX_TOKENS, validate_token_name,
 };
 pub use ingest::{
-    IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation,
-    ingest_clipboard_items, ingest_clipboard_items_with_provenance,
+    AtomicInboxIngestOutcome, BatchEntryOutcome, BatchHandfulOutcome, BatchHandfulSpec,
+    BatchIngestEntry, BatchIngestOutcome, InboxIdempotencySpec, IngestMeta, IngestOptions,
+    IngestOutcome, IngestSourceApp, RawRepresentation, ingest_batch_with_idempotency,
+    ingest_clipboard_items, ingest_clipboard_items_with_idempotency,
+    ingest_clipboard_items_with_provenance,
 };
 pub use mem_index::{MemIndex, MemIndexStats, MemSearchResult, SearchOptions, highlight_ranges};
 pub use mirror::{SETTING_MIRROR_LATEST_DIR, validate_mirror_dir};

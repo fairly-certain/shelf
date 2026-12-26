@@ -499,8 +499,8 @@ fn respond(
                 {
                     ops.agent_name = name;
                 }
-                if let Err(err) = ops.store.refresh_mirror_if_changed() {
-                    eprintln!("shelf mcp: mirror config refresh failed: {err}");
+                if let Err(err) = ops.store.sync_cached_settings() {
+                    eprintln!("shelf mcp: cached settings sync failed: {err}");
                 }
                 let done = run(ops, command, &args, Surface::Mcp);
                 ops.agent_name = usual;

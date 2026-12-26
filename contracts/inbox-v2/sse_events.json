@@ -1,0 +1,27 @@
+[
+  {
+    "data": "{\"actor_name\":\"Contract Phone\",\"at_ms\":1766700000000,\"device_id\":\"box\",\"event_id\":\"ev-1\",\"item_id\":\"019b5786-a300-70ac-bfdc-9dbf084c5b70\",\"kind\":\"stored\",\"seq\":1,\"source\":\"Contract Phone\"}",
+    "event": "stored",
+    "id": "1"
+  },
+  {
+    "data": "{\"actor_name\":null,\"at_ms\":1766700001000,\"device_id\":\"box\",\"event_id\":\"ev-10\",\"item_id\":\"019b5786-a300-70ac-bfdc-9dbf084c5b70\",\"kind\":\"used\",\"seq\":10,\"source\":\"Contract Phone\"}",
+    "event": "used",
+    "id": "10"
+  },
+  {
+    "data": "{\"actor_name\":null,\"at_ms\":1766700001000,\"device_id\":\"box\",\"event_id\":\"ev-11\",\"item_id\":\"019b5786-a6e8-771e-8957-b14b52f679ce\",\"kind\":\"erased\",\"seq\":11,\"source\":null}",
+    "event": "erased",
+    "id": "11"
+  },
+  {
+    "data": "{\"actor_name\":\"Contract Phone\",\"at_ms\":1766700001000,\"device_id\":\"box\",\"event_id\":\"ev-9\",\"item_id\":\"019b5786-a300-70ac-bfdc-9dbf084c5b70\",\"kind\":\"handoff_offered\",\"seq\":9,\"source\":\"MacBook\"}",
+    "event": "handoff_offered",
+    "id": "9"
+  },
+  {
+    "data": "{\"current_seq\":0,\"reason\":\"lagged\"}",
+    "event": "reset",
+    "id": ""
+  }
+]

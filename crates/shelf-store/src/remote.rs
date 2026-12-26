@@ -55,11 +55,9 @@ impl ShelfStore {
         let now = clock.now_unix_ms();
         let emit_events = ops.len() <= MAX_REMOTE_EVENT_BATCH;
         let mut outcome = RemoteBatchOutcome::default();
-        let mut mirror_batch = self
-            .mirror_latest_dir
-            .is_some()
-            .then(RemoteMirrorBatch::default);
+        drop(self.sync_cached_settings());
         let tx = self.begin_erase()?;
+        let mut mirror_batch = RemoteMirrorBatch::default();
         let mut landing = Landing::plan(&tx, arrived)?;
         for (seq, op) in ops {
             outcome.max_seq = outcome.max_seq.max(*seq);
@@ -69,7 +67,7 @@ impl ShelfStore {
                 op,
                 now,
                 emit_events,
-                mirror_batch.as_mut(),
+                Some(&mut mirror_batch),
             )? {
                 outcome.applied += 1;
             } else {
@@ -88,9 +86,7 @@ impl ShelfStore {
         }
         landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
-        if let Some(batch) = mirror_batch.as_ref() {
-            self.mirror_after_remote_batch(batch);
-        }
+        self.mirror_after_remote_batch(&mirror_batch);
         // The ops are applied. What could not go yet stays queued, and every sync comes by here.
         drop(self.finish_erasing());
         Ok(outcome)

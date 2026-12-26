@@ -1,0 +1,10 @@
+{
+  "created_at_ms": 1766700001000,
+  "expires_at_ms": 1766700301000,
+  "from_device": "Contract Phone",
+  "item_id": "019b5786-a300-70ac-bfdc-9dbf084c5b70",
+  "offer_id": "off_e8890ff7392f",
+  "status": "offered",
+  "to_device": "MacBook",
+  "updated_at_ms": 1766700001000
+}

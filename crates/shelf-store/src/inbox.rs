@@ -319,6 +319,7 @@ pub enum RevokeInboxOutcome {
 /// Persisted result of an earlier idempotent `POST /clip` request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboxIdempotencyRecord {
+    #[serde(with = "item_id_uuid")]
     pub item_id: ItemId,
     pub kind: ContentKind,
     pub byte_size: u64,
@@ -336,6 +337,45 @@ pub enum InboxIdempotencyLookup {
     Conflict,
 }
 
+mod item_id_uuid {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(id: &ItemId, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&id.to_uuid_string())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ItemId, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        ItemId::from_str(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+mod opt_item_id_uuid {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(
+        id: &Option<ItemId>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match id {
+            Some(id) => serializer.serialize_some(&id.to_uuid_string()),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<ItemId>, D::Error> {
+        let opt = Option::<String>::deserialize(deserializer)?;
+        opt.map(|s| ItemId::from_str(&s).map_err(serde::de::Error::custom))
+            .transpose()
+    }
+}
+
 /// One privacy-safe audit entry for an authenticated `shelf inbox` request.
 ///
 /// Never stores raw search queries, request headers, or clip body text.
@@ -348,7 +388,11 @@ pub struct InboxAuditEntry {
     pub method: String,
     pub route: String,
     pub status_code: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_item_id_uuid"
+    )]
     pub item_id: Option<ItemId>,
 }
 
@@ -415,6 +459,7 @@ impl FromStr for HandoffStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoffOfferRecord {
     pub offer_id: String,
+    #[serde(with = "item_id_uuid")]
     pub item_id: ItemId,
     pub from_device: String,
     pub to_device: String,
@@ -567,6 +612,119 @@ fn expire_stale_handoffs_in_tx(
          WHERE status IN ('offered', 'armed') AND expires_at_ms <= ?1",
     )?
     .execute(params![to_i64(now_ms)])?;
+    Ok(())
+}
+
+/// Looks up a previously persisted `(token_id, idempotency_key)` entry on an existing connection
+/// or inside an active SQLite transaction.
+pub(crate) fn lookup_inbox_idempotency_in_tx(
+    conn: &rusqlite::Connection,
+    token_id: &str,
+    key: &str,
+    payload_digest_hex: &str,
+) -> Result<InboxIdempotencyLookup, StoreError> {
+    let row: Option<(String, String, String, i64, i64)> = conn
+        .prepare_cached(
+            "SELECT payload_digest_hex, item_id, kind, byte_size, created_at_ms
+             FROM inbox_idempotency
+             WHERE token_id = ?1 AND idempotency_key = ?2",
+        )?
+        .query_row(params![token_id, key], |r| {
+            Ok((
+                lossy_text(r, 0)?,
+                lossy_text(r, 1)?,
+                lossy_text(r, 2)?,
+                r.get(3)?,
+                r.get(4)?,
+            ))
+        })
+        .optional()?;
+    let Some((stored_digest, item_str, kind_str, byte_size_raw, created_raw)) = row else {
+        return Ok(InboxIdempotencyLookup::Miss);
+    };
+    let (Ok(item_id), Ok(kind)) = (
+        ItemId::from_str(&item_str),
+        ContentKind::from_str(&kind_str),
+    ) else {
+        return Ok(InboxIdempotencyLookup::Miss);
+    };
+    let digest_matches = stored_digest.len() == payload_digest_hex.len()
+        && bool::from(
+            stored_digest
+                .as_bytes()
+                .ct_eq(payload_digest_hex.as_bytes()),
+        );
+    if digest_matches {
+        Ok(InboxIdempotencyLookup::Match(InboxIdempotencyRecord {
+            item_id,
+            kind,
+            byte_size: u64::try_from(byte_size_raw).unwrap_or(0),
+            created_at_ms: u64::try_from(created_raw).unwrap_or(0),
+        }))
+    } else {
+        Ok(InboxIdempotencyLookup::Conflict)
+    }
+}
+
+/// Persists an inbox idempotency key inside an active write transaction, pruning rows older than
+/// 7 days or beyond the 1,024-row cap.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn record_inbox_idempotency_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    token_id: &str,
+    key: &str,
+    payload_digest_hex: &str,
+    item_id: ItemId,
+    kind: ContentKind,
+    byte_size: u64,
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    let cutoff = now_ms.saturating_sub(IDEMPOTENCY_MAX_AGE_MS);
+    let inserted = tx
+        .prepare_cached(
+            "INSERT OR IGNORE INTO inbox_idempotency (
+                 token_id, idempotency_key, payload_digest_hex,
+                 item_id, kind, byte_size, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?
+        .execute(params![
+            token_id,
+            key,
+            payload_digest_hex,
+            item_id.to_string(),
+            kind.as_str(),
+            to_i64(byte_size),
+            to_i64(now_ms),
+        ])?;
+    if inserted == 0 {
+        let stored_digest: Option<String> = tx
+            .prepare_cached(
+                "SELECT payload_digest_hex
+                 FROM inbox_idempotency
+                 WHERE token_id = ?1 AND idempotency_key = ?2",
+            )?
+            .query_row(params![token_id, key], |r| lossy_text(r, 0))
+            .optional()?;
+        let matches = stored_digest.as_deref().is_some_and(|existing| {
+            existing.len() == payload_digest_hex.len()
+                && bool::from(existing.as_bytes().ct_eq(payload_digest_hex.as_bytes()))
+        });
+        if !matches {
+            return Err(StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "idempotency key already exists with a different payload digest",
+            )));
+        }
+    }
+    tx.prepare_cached("DELETE FROM inbox_idempotency WHERE created_at_ms < ?1")?
+        .execute(params![to_i64(cutoff)])?;
+    tx.prepare_cached(
+        "DELETE FROM inbox_idempotency
+         WHERE seq NOT IN (
+             SELECT seq FROM inbox_idempotency ORDER BY seq DESC LIMIT ?1
+         )",
+    )?
+    .execute(params![IDEMPOTENCY_MAX_ROWS])?;
     Ok(())
 }
 
@@ -830,48 +988,7 @@ impl ShelfStore {
         key: &str,
         payload_digest_hex: &str,
     ) -> Result<InboxIdempotencyLookup, StoreError> {
-        let row: Option<(String, String, String, i64, i64)> = self
-            .conn
-            .prepare_cached(
-                "SELECT payload_digest_hex, item_id, kind, byte_size, created_at_ms
-                 FROM inbox_idempotency
-                 WHERE token_id = ?1 AND idempotency_key = ?2",
-            )?
-            .query_row(params![token_id, key], |r| {
-                Ok((
-                    lossy_text(r, 0)?,
-                    lossy_text(r, 1)?,
-                    lossy_text(r, 2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                ))
-            })
-            .optional()?;
-        let Some((stored_digest, item_str, kind_str, byte_size_raw, created_raw)) = row else {
-            return Ok(InboxIdempotencyLookup::Miss);
-        };
-        let (Ok(item_id), Ok(kind)) = (
-            ItemId::from_str(&item_str),
-            ContentKind::from_str(&kind_str),
-        ) else {
-            return Ok(InboxIdempotencyLookup::Miss);
-        };
-        let digest_matches = stored_digest.len() == payload_digest_hex.len()
-            && bool::from(
-                stored_digest
-                    .as_bytes()
-                    .ct_eq(payload_digest_hex.as_bytes()),
-            );
-        if digest_matches {
-            Ok(InboxIdempotencyLookup::Match(InboxIdempotencyRecord {
-                item_id,
-                kind,
-                byte_size: u64::try_from(byte_size_raw).unwrap_or(0),
-                created_at_ms: u64::try_from(created_raw).unwrap_or(0),
-            }))
-        } else {
-            Ok(InboxIdempotencyLookup::Conflict)
-        }
+        lookup_inbox_idempotency_in_tx(&self.conn, token_id, key, payload_digest_hex)
     }
 
     /// Persists an inbox idempotency key inside an immediate transaction, pruning rows older
@@ -888,55 +1005,19 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<(), StoreError> {
         let now = clock.now_unix_ms();
-        let cutoff = now.saturating_sub(IDEMPOTENCY_MAX_AGE_MS);
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let inserted = tx
-            .prepare_cached(
-                "INSERT OR IGNORE INTO inbox_idempotency (
-                     token_id, idempotency_key, payload_digest_hex,
-                     item_id, kind, byte_size, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            )?
-            .execute(params![
-                token_id,
-                key,
-                payload_digest_hex,
-                item_id.to_string(),
-                kind.as_str(),
-                to_i64(byte_size),
-                to_i64(now),
-            ])?;
-        if inserted == 0 {
-            let stored_digest: Option<String> = tx
-                .prepare_cached(
-                    "SELECT payload_digest_hex
-                     FROM inbox_idempotency
-                     WHERE token_id = ?1 AND idempotency_key = ?2",
-                )?
-                .query_row(params![token_id, key], |r| lossy_text(r, 0))
-                .optional()?;
-            let matches = stored_digest.as_deref().is_some_and(|existing| {
-                existing.len() == payload_digest_hex.len()
-                    && bool::from(existing.as_bytes().ct_eq(payload_digest_hex.as_bytes()))
-            });
-            if !matches {
-                return Err(StoreError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "idempotency key already exists with a different payload digest",
-                )));
-            }
-        }
-        tx.prepare_cached("DELETE FROM inbox_idempotency WHERE created_at_ms < ?1")?
-            .execute(params![to_i64(cutoff)])?;
-        tx.prepare_cached(
-            "DELETE FROM inbox_idempotency
-             WHERE seq NOT IN (
-                 SELECT seq FROM inbox_idempotency ORDER BY seq DESC LIMIT ?1
-             )",
-        )?
-        .execute(params![IDEMPOTENCY_MAX_ROWS])?;
+        record_inbox_idempotency_in_tx(
+            &tx,
+            token_id,
+            key,
+            payload_digest_hex,
+            item_id,
+            kind,
+            byte_size,
+            now,
+        )?;
         tx.commit()?;
         Ok(())
     }

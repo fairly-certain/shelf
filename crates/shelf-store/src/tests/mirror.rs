@@ -357,7 +357,6 @@ fn handful_mirrors_plain_text_manifest_as_latest_txt() {
             short_id: &short_id[..8],
             role: Some("notes"),
             kind: "text",
-            preview: "first note",
         }],
     );
     assert!(!plain.contains("first note"));

@@ -164,8 +164,14 @@ fn keep(
     let mut stats = WatchStats::default();
     for job in jobs {
         let snap = match job {
-            Job::Store(snap) => *snap,
+            Job::Store(snap) => {
+                drop(store.sync_cached_settings());
+                *snap
+            }
             Job::Tidy => {
+                if let Err(err) = store.sync_cached_settings() {
+                    report(&format!("cached settings sync failed: {err}"));
+                }
                 tidy(store, &config.data_dir, clock);
                 continue;
             }

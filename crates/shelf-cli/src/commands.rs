@@ -1106,7 +1106,7 @@ fn put_handful(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result
     }
 
     let mut members = Vec::with_capacity(raw_specs.len());
-    let mut owned_summaries: Vec<(String, Option<String>, &'static str, String)> =
+    let mut owned_summaries: Vec<(String, Option<String>, &'static str)> =
         Vec::with_capacity(raw_specs.len());
     for spec in &raw_specs {
         let (id_part, role_opt) = match spec.split_once(':') {
@@ -1125,7 +1125,7 @@ fn put_handful(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result
             item_id: item.id,
             role: role.clone(),
         });
-        owned_summaries.push((short_id, role, item.kind.as_str(), item.preview_text));
+        owned_summaries.push((short_id, role, item.kind.as_str()));
     }
 
     let title = args.text("title").map(str::to_owned);
@@ -1136,11 +1136,10 @@ fn put_handful(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result
         .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
     let plain_summaries: Vec<HandfulPlainSummary<'_>> = owned_summaries
         .iter()
-        .map(|(short_id, role, kind, preview)| HandfulPlainSummary {
+        .map(|(short_id, role, kind)| HandfulPlainSummary {
             short_id: short_id.as_str(),
             role: role.as_deref(),
             kind,
-            preview: preview.as_str(),
         })
         .collect();
     let plain_text = render_handful_plain_text(manifest.title.as_deref(), &plain_summaries);

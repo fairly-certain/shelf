@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::time::Duration;
 
 use rusqlite::types::ValueRef;
@@ -96,6 +96,14 @@ impl AgentClientApprovals {
 pub struct ItemDigests {
     pub primary_digest: Option<String>,
     pub rep_set_hash: Option<String>,
+}
+
+/// Outcome of [`ShelfStore::insert_capture_with_idempotency`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CaptureInsertOutcome {
+    Stored { item_id: ItemId, deduplicated: bool },
+    IdempotencyHit(crate::inbox::InboxIdempotencyRecord),
+    IdempotencyConflict,
 }
 
 /// Optional provenance and versioned-digest metadata passed to `ShelfStore::insert_capture`.
@@ -277,7 +285,7 @@ pub struct ShelfStore {
     pub(crate) last_capture_seq: Option<i64>,
     pub(crate) emit_stored_events: bool,
     pub(crate) mirror_latest_dir: Option<PathBuf>,
-    pub(crate) mirror_data_version: i64,
+    pub(crate) mirror_data_version: AtomicI64,
 }
 
 impl ShelfStore {
@@ -337,7 +345,7 @@ impl ShelfStore {
 
         let boot_epoch = AtomicU64::new(events::load_or_init_boot_epoch(&conn)?);
         let mirror_latest_dir = crate::mirror::load_mirror_dir_from_db(&conn)?;
-        let mirror_data_version = crate::mirror::query_data_version(&conn)?;
+        let mirror_data_version = AtomicI64::new(crate::mirror::query_data_version(&conn)?);
         Ok(Self {
             conn,
             blobs,
@@ -391,117 +399,81 @@ impl ShelfStore {
         let none = Landing::default();
         let res = insert_item_in_tx(&tx, &self.device_id, item, &none, mode, clock)?;
         tx.commit()?;
-        if self.mirror_latest_dir.is_some() && item.deleted_at_ms.is_none() && !item.is_local_only {
+        if item.deleted_at_ms.is_none() && !item.is_local_only {
             self.mirror_item_best_effort(item);
         }
         Ok(res)
     }
 
-    /// Stores one capture, its row and its files, under one lock and with one flush.
+    /// Stores one capture, its row and its files, under one `BEGIN IMMEDIATE` lock and with one
+    /// flush, optionally checking and recording an `inbox_idempotency` row inside the exact same
+    /// transaction before landing any blobs or rows.
     ///
     /// On a new row, writes optional `actor`, `provenance`, `primary_digest`, and `rep_set_hash`.
     /// On a dedup hit, **never overwrites** the first actor's `items.actor_*` or `provenance_json`;
     /// instead it appends an entry to `item_occurrences` so both actors stay preserved.
-    pub(crate) fn insert_capture(
+    pub(crate) fn insert_capture_with_idempotency(
         &mut self,
         item: &ClipItem,
         files: &[StagedBorrow<'_>],
         clock: &dyn Clock,
         meta: &CaptureMeta<'_>,
-    ) -> Result<(ItemId, bool), StoreError> {
-        let CaptureMeta {
-            actor,
-            provenance,
-            primary_digest,
-            rep_set_hash,
-        } = *meta;
+        idempotency: Option<crate::ingest::InboxIdempotencySpec<'_>>,
+    ) -> Result<CaptureInsertOutcome, StoreError> {
         let tx = schema::begin_capture(&self.conn)?;
-        let mut landing = Landing::plan(&tx, files)?;
-        let mode = DedupeMode::BumpExisting;
-        let (id, deduplicated) =
-            insert_item_in_tx(&tx, &self.device_id, item, &landing, mode, clock)?;
-        let seq_opt = item_seq(&tx, &id.to_string())?;
-        if deduplicated {
-            // The clip may have come from another device without its content. Now that is here.
-            if let Some(seq) = seq_opt {
-                let details = Some(&item.details);
-                add_refs(&tx, seq, &item.representations, details, |hash, role| {
-                    landing.brings(hash, role)
-                })?;
-                // Backfill missing versioned digests without overwriting existing ones.
-                if primary_digest.is_some() || rep_set_hash.is_some() {
-                    tx.prepare_cached(
-                        "UPDATE items SET
-                             primary_digest = coalesce(primary_digest, ?1),
-                             rep_set_hash = coalesce(rep_set_hash, ?2)
-                         WHERE seq = ?3 AND (primary_digest IS NULL OR rep_set_hash IS NULL)",
-                    )?
-                    .execute(params![primary_digest, rep_set_hash, seq])?;
+        if let Some(spec) = idempotency {
+            match crate::inbox::lookup_inbox_idempotency_in_tx(
+                &tx,
+                spec.token_id,
+                spec.key,
+                spec.payload_hash,
+            )? {
+                crate::inbox::InboxIdempotencyLookup::Match(entry) => {
+                    return Ok(CaptureInsertOutcome::IdempotencyHit(entry));
                 }
-            }
-            if item.is_saved {
-                set_saved_in_tx(&tx, &self.device_id, id, true, clock)?;
-            }
-        } else if let Some(seq) = seq_opt {
-            let prov_json = provenance
-                .filter(|p| !p.is_empty())
-                .map(serde_json::to_string)
-                .transpose()?;
-            if actor.is_some()
-                || prov_json.is_some()
-                || primary_digest.is_some()
-                || rep_set_hash.is_some()
-            {
-                tx.prepare_cached(
-                    "UPDATE items SET
-                         actor_kind = ?1,
-                         actor_attestation = ?2,
-                         actor_name = ?3,
-                         provenance_json = ?4,
-                         primary_digest = ?5,
-                         rep_set_hash = ?6
-                     WHERE seq = ?7",
-                )?
-                .execute(params![
-                    actor.map(|a| a.kind.as_str()),
-                    actor.map(|a| a.attestation.as_str()),
-                    actor.and_then(|a| a.name.as_deref()),
-                    prov_json,
-                    primary_digest,
-                    rep_set_hash,
-                    seq,
-                ])?;
+                crate::inbox::InboxIdempotencyLookup::Conflict => {
+                    return Ok(CaptureInsertOutcome::IdempotencyConflict);
+                }
+                crate::inbox::InboxIdempotencyLookup::Miss => {}
             }
         }
-        if let (Some(seq), Some(actor)) = (seq_opt, actor) {
-            record_occurrence_in_tx(
+        let mut landing = Landing::plan(&tx, files)?;
+        let (id, deduplicated, event_seq) = insert_prepared_capture_in_tx(
+            &tx,
+            &self.device_id,
+            item,
+            &landing,
+            clock,
+            meta,
+            self.emit_stored_events,
+        )?;
+        landing.write(&tx, &self.blobs)?;
+        if let Some(spec) = idempotency {
+            let byte_size = if deduplicated {
+                read_item(&tx, &id.to_string())?.map_or_else(
+                    || item_representations_byte_size(item),
+                    |stored| item_representations_byte_size(&stored),
+                )
+            } else {
+                item_representations_byte_size(item)
+            };
+            crate::inbox::record_inbox_idempotency_in_tx(
                 &tx,
-                seq,
+                spec.token_id,
+                spec.key,
+                spec.payload_hash,
                 id,
+                item.kind,
+                byte_size,
                 item.updated_at_ms,
-                &item.origin_device,
-                actor,
-                provenance,
             )?;
         }
-        let event_seq = if self.emit_stored_events {
-            let id_str = id.to_string();
-            Some(events::record_event_in_tx(
-                &tx,
-                item.updated_at_ms,
-                Some(&id_str),
-                events::EVENT_KIND_STORED,
-                actor.and_then(|a| a.name.as_deref()),
-                item.source_app.as_ref().map(|a| a.name.as_str()),
-                None,
-            )?)
-        } else {
-            None
-        };
-        landing.write(&tx, &self.blobs)?;
         landing::commit(tx, landing)?;
         self.last_capture_seq = event_seq;
-        Ok((id, deduplicated))
+        Ok(CaptureInsertOutcome::Stored {
+            item_id: id,
+            deduplicated,
+        })
     }
 
     /// Inserts a batch of items inside one SQLite transaction (fast path for Paste migration), and
@@ -1124,6 +1096,7 @@ impl ShelfStore {
             append_sync_op(&tx, &self.device_id, now_ms, id, news)?;
         }
         tx.commit()?;
+        drop(self.sync_cached_settings());
         if self.mirror_latest_dir.is_some()
             && let Ok(Some(item)) = self.get_item(id)
         {
@@ -1490,6 +1463,9 @@ impl ShelfStore {
              ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
             params![key, json],
         )?;
+        if key == crate::mirror::SETTING_MIRROR_LATEST_DIR {
+            self.mirror_data_version.store(-1, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -2122,6 +2098,119 @@ fn introduce_app(
         ],
     )?;
     Ok(())
+}
+
+pub(crate) fn item_representations_byte_size(item: &ClipItem) -> u64 {
+    item.representations
+        .iter()
+        .map(|r| r.byte_size)
+        .fold(0u64, u64::saturating_add)
+}
+
+/// Inserts one prepared capture inside an active `BEGIN IMMEDIATE` transaction without writing
+/// blobs or committing. Shared by single-clip and atomic batch/Handful ingestion.
+pub(crate) fn insert_prepared_capture_in_tx<T: StagedView>(
+    tx: &Transaction<'_>,
+    device_id: &DeviceId,
+    item: &ClipItem,
+    landing: &Landing<'_, T>,
+    clock: &dyn Clock,
+    meta: &CaptureMeta<'_>,
+    emit_stored_events: bool,
+) -> Result<(ItemId, bool, Option<i64>), StoreError> {
+    let CaptureMeta {
+        actor,
+        provenance,
+        primary_digest,
+        rep_set_hash,
+    } = *meta;
+    let (id, deduplicated) = insert_item_in_tx(
+        tx,
+        device_id,
+        item,
+        landing,
+        DedupeMode::BumpExisting,
+        clock,
+    )?;
+    let seq_opt = item_seq(tx, &id.to_string())?;
+    if deduplicated {
+        // The clip may have come from another device without its content. Now that is here.
+        if let Some(seq) = seq_opt {
+            let details = Some(&item.details);
+            add_refs(tx, seq, &item.representations, details, |hash, role| {
+                landing.brings(hash, role)
+            })?;
+            // Backfill missing versioned digests without overwriting existing ones.
+            if primary_digest.is_some() || rep_set_hash.is_some() {
+                tx.prepare_cached(
+                    "UPDATE items SET
+                         primary_digest = coalesce(primary_digest, ?1),
+                         rep_set_hash = coalesce(rep_set_hash, ?2)
+                     WHERE seq = ?3 AND (primary_digest IS NULL OR rep_set_hash IS NULL)",
+                )?
+                .execute(params![primary_digest, rep_set_hash, seq])?;
+            }
+        }
+        if item.is_saved {
+            set_saved_in_tx(tx, device_id, id, true, clock)?;
+        }
+    } else if let Some(seq) = seq_opt {
+        let prov_json = provenance
+            .filter(|p| !p.is_empty())
+            .map(serde_json::to_string)
+            .transpose()?;
+        if actor.is_some()
+            || prov_json.is_some()
+            || primary_digest.is_some()
+            || rep_set_hash.is_some()
+        {
+            tx.prepare_cached(
+                "UPDATE items SET
+                     actor_kind = ?1,
+                     actor_attestation = ?2,
+                     actor_name = ?3,
+                     provenance_json = ?4,
+                     primary_digest = ?5,
+                     rep_set_hash = ?6
+                 WHERE seq = ?7",
+            )?
+            .execute(params![
+                actor.map(|a| a.kind.as_str()),
+                actor.map(|a| a.attestation.as_str()),
+                actor.and_then(|a| a.name.as_deref()),
+                prov_json,
+                primary_digest,
+                rep_set_hash,
+                seq,
+            ])?;
+        }
+    }
+    if let (Some(seq), Some(actor)) = (seq_opt, actor) {
+        record_occurrence_in_tx(
+            tx,
+            seq,
+            id,
+            item.updated_at_ms,
+            &item.origin_device,
+            actor,
+            provenance,
+        )?;
+    }
+    let event_seq = if emit_stored_events {
+        let id_str = id.to_string();
+        Some(events::record_event_in_tx(
+            tx,
+            item.updated_at_ms,
+            Some(&id_str),
+            events::EVENT_KIND_STORED,
+            actor.and_then(|a| a.name.as_deref()),
+            item.source_app.as_ref().map(|a| a.name.as_str()),
+            None,
+        )?)
+    } else {
+        None
+    };
+    Ok((id, deduplicated, event_seq))
 }
 
 fn insert_item_in_tx<T: StagedView>(

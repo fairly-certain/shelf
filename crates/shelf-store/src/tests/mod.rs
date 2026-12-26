@@ -2,6 +2,7 @@
 
 mod capture;
 mod clock;
+mod concurrency;
 mod erase;
 mod mirror;
 mod receive;

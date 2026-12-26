@@ -142,12 +142,11 @@ pub struct HandfulPlainSummary<'a> {
     pub short_id: &'a str,
     pub role: Option<&'a str>,
     pub kind: &'a str,
-    pub preview: &'a str,
 }
 
 /// Renders a concise structural plain-text manifest representation for pasting into editors or
-/// chat. Never includes member `preview` content so erased, blocked, or aged-out member bytes
-/// cannot linger in SQLite/FTS5.
+/// chat. Member preview content is excluded at the type level so erased, blocked, or aged-out
+/// member bytes cannot linger in SQLite/FTS5.
 #[must_use]
 pub fn render_handful_plain_text(
     title: Option<&str>,
@@ -251,13 +250,11 @@ mod tests {
                     short_id: "01234567",
                     role: Some("log"),
                     kind: "text",
-                    preview: "SECRET_TOKEN=must_not_appear",
                 },
                 HandfulPlainSummary {
                     short_id: "89abcdef",
                     role: None,
                     kind: "image",
-                    preview: "sensitive screenshot alt",
                 },
             ],
         );

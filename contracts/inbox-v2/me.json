@@ -1,0 +1,13 @@
+{
+  "capabilities": [
+    "clip:write",
+    "now:read",
+    "search:read",
+    "events:subscribe",
+    "trigger",
+    "handoff:offer"
+  ],
+  "device": "Contract Phone",
+  "max_age_secs": 86400,
+  "scope": "read-write"
+}

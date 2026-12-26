@@ -1,0 +1,29 @@
+{
+  "count": 1,
+  "has_more": false,
+  "items": [
+    {
+      "actor": {
+        "kind": "human",
+        "name": "Contract Phone"
+      },
+      "byte_size": 18,
+      "created_at_ms": 1766700000000,
+      "has_thumbnail": false,
+      "id": "019b5786-a300-70ac-bfdc-9dbf084c5b70",
+      "is_saved": false,
+      "kind": "text",
+      "match_source": "exact",
+      "mime": "text/plain",
+      "presence": "here",
+      "preview_text": "hello golden world",
+      "short_id": "019b5786-a30",
+      "site": "example.com",
+      "source_app": "Contract Phone",
+      "title": "Golden note",
+      "truncated": false,
+      "updated_at_ms": 1766700000000
+    }
+  ],
+  "next_cursor": null
+}

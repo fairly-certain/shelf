@@ -1,0 +1,54 @@
+{
+  "actor": {
+    "kind": "human",
+    "name": "Contract Phone"
+  },
+  "byte_size": 93,
+  "created_at_ms": 1766700001000,
+  "handful_members": [
+    {
+      "item": {
+        "actor": {
+          "kind": "human",
+          "name": "Contract Phone"
+        },
+        "byte_size": 16,
+        "created_at_ms": 1766700001000,
+        "has_thumbnail": false,
+        "id": "019b5786-a6e8-707b-b395-edd6a2925b0e",
+        "is_saved": false,
+        "kind": "text",
+        "mime": "text/plain",
+        "presence": "here",
+        "preview_text": "golden log entry",
+        "short_id": "019b5786-a6e",
+        "source_app": "Contract Phone",
+        "truncated": false,
+        "updated_at_ms": 1766700001000
+      },
+      "item_id": "019b5786-a6e8-707b-b395-edd6a2925b0e",
+      "role": "log",
+      "short_id": "019b5786-a6e",
+      "status": "ok"
+    },
+    {
+      "item_id": "019b5786-a6e8-771e-8957-b14b52f679ce",
+      "role": "note",
+      "short_id": "019b5786-a6e",
+      "status": "missing"
+    }
+  ],
+  "has_thumbnail": false,
+  "id": "019b5786-a6e8-73df-bd64-8848c4f03b8a",
+  "is_saved": false,
+  "kind": "text",
+  "mime": "text/plain",
+  "presence": "here",
+  "preview_text": "Handful: Golden handful (2 items) 1. [log] 019b5786-a6e (ok) 2. [note] 019b5786-a6e (missing)",
+  "short_id": "019b5786-a6e",
+  "source_app": "Contract Phone",
+  "text": "Handful: Golden handful (2 items)\n1. [log] 019b5786-a6e (ok)\n2. [note] 019b5786-a6e (missing)\n",
+  "title": "Golden handful",
+  "truncated": false,
+  "updated_at_ms": 1766700001289
+}

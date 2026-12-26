@@ -39,7 +39,7 @@ pub const DEFAULT_GET_INLINE_BYTES: usize = 8 * 1024;
 /// Maximum head preview bytes sent inline when a clip spills to `<data-dir>/exports/`.
 pub const SPILL_PREVIEW_BYTES: usize = 512;
 /// Hard cap for reading a Handful manifest blob before parsing.
-const MAX_HANDFUL_MANIFEST_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_HANDFUL_MANIFEST_BYTES: usize = 64 * 1024;
 /// Tight character cap for fallback member `preview_text` when `text` is omitted.
 const HANDFUL_FALLBACK_PREVIEW_CHARS: usize = 120;
 /// Settings key storing bounded MCP idempotency keys (`Vec<(key, item_id, at_ms)>`).
