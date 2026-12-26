@@ -754,9 +754,7 @@ impl RateLimiters {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct VectorCacheKey {
     vector_count: u64,
-    max_indexed_at_ms: u64,
-    data_version: i64,
-    item_count: u64,
+    revision_token: u64,
 }
 
 #[derive(Debug)]
@@ -880,7 +878,7 @@ impl InboxState {
         &self,
         store: &ShelfStore,
     ) -> Result<Option<Arc<VectorIndex>>, shelf_store::StoreError> {
-        let (vector_count, max_indexed_at_ms) = store.vector_revision()?;
+        let (vector_count, revision_token) = store.vector_revision()?;
         if vector_count == 0 {
             let mut guard = self
                 .vector_cache
@@ -891,9 +889,7 @@ impl InboxState {
         }
         let key = VectorCacheKey {
             vector_count,
-            max_indexed_at_ms,
-            data_version: store.data_version()?,
-            item_count: store.count_items(None)?,
+            revision_token,
         };
         let now_ms = self.clock.now_unix_ms();
         {
