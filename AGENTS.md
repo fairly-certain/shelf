@@ -2,7 +2,7 @@
 
 ## Shared Working Tree & Orientation
 - Run `git rev-parse --show-toplevel && git status -sb` before editing. Stage only explicit paths you touched; never run `git add -A`, `git stash`, or revert another agent's dirty files.
-- Follow the crate boundaries, performance ratchets, and architectural invariants below. Internal roadmaps and phase plans live outside this repository (in the sibling `../fairly-certain-internal/products/shelf/` checkout when working inside the Fairly Certain workspace). Reference the phase in commits (`feat(phase-1): ...`, `perf(phase-1): ...`).
+- Follow the crate boundaries, performance ratchets, and architectural invariants below. Reference the phase in commits (`feat(phase-1): ...`, `perf(phase-1): ...`).
 - Never commit personal clipboard history, Paste database backups, or private user payloads into Git.
 
 ## Crate Boundaries (Strict DAG)
@@ -30,7 +30,7 @@
 - **Sync & Agent RPC:** keep warm pooled QUIC sessions with 1-RTT pipelining and wire v3 compatibility in `shelf-sync`, lean `new_current_thread().max_blocking_threads(4)` in `sync_bridge.rs`, and route agent `shelf search`/`latest`/`get --meta`/`put`/`copy` through `shelf.sock` when available.
 
 ## Local & Remote Builds (Ohm + Linux Offload)
-- Prefer offloading heavy compile/test/`make climb`/`make polish` loops to the 16-core Linux box (`ssh maybe`, `RUSTUP_TOOLCHAIN=ohm`, wrapped in `heavy` for release builds, full suites, and benchmarks), then bring one unified build back to macOS for final platform verification and install.
+- Prefer offloading heavy compile/test/`make climb`/`make polish` loops to a remote Linux build box (`RUSTUP_TOOLCHAIN=ohm`, wrapped in `heavy` for release builds, full suites, and benchmarks when shared), then bring one unified build back to macOS for final platform verification and install.
 - Run `RUSTUP_TOOLCHAIN=ohm make check` for local dev loops (`pins`, `path-deps`, `perf-guards`, `scripts-test`, `fmt`, `clippy`, `test`).
 - `make fmt` is check-only; use `make fmt-fix` to rewrite formatting.
 - Keep stock Rust (`1.100.0`) for release builds, app installs (`make install`), and CI.

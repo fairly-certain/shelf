@@ -1,9 +1,9 @@
 //! A made-up year of copying, in the shape of a real one.
 //!
-//! The shares, sizes and re-use follow counts taken from one person's history of 23,095 clips
-//! (`fairly-certain-internal/research/shelf/04-usage-evidence.md`). Nothing here is, or is derived
-//! from, anything anybody copied. Pictures are the exception to the shape: they are small, because a
-//! real year of them is a gigabyte and none of the measurements read them.
+//! The shares, sizes and re-use follow counts taken from one person's real-world history of
+//! 23,095 clips. Nothing here is, or is derived from, anything anybody copied. Pictures are the
+//! exception to the shape: they are small, because a real year of them is a gigabyte and none of
+//! the measurements read them.
 
 use std::collections::HashSet;
 use std::io::Cursor;

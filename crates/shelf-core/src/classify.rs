@@ -1231,7 +1231,7 @@ mod tests {
             (ImageFormat::Png, 2880, 1800)
         );
 
-        let files = vec!["file:///Users/micheal/Desktop/diagram.png".to_owned()];
+        let files = vec!["file:///Users/alex/Desktop/diagram.png".to_owned()];
         let file_res = classify(&ClassificationInput {
             file_paths: &files,
             ..Default::default()
@@ -1247,7 +1247,7 @@ mod tests {
             Some(TokenHint::Uuid)
         );
         assert_eq!(
-            detect_token_hint("micheal@fairlycertain.dev"),
+            detect_token_hint("alex@example.com"),
             Some(TokenHint::Email)
         );
         assert_eq!(

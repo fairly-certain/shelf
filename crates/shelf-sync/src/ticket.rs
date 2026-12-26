@@ -247,7 +247,7 @@ mod tests {
             "192.168.0.12:47831".parse().unwrap(),
             "100.64.1.2:47831".parse().unwrap(),
         ];
-        let ticket = PairingTicket::new(id, "Micheal MacBook", addrs.clone(), None).unwrap();
+        let ticket = PairingTicket::new(id, "Alex MacBook", addrs.clone(), None).unwrap();
         let uri = ticket.to_uri();
         assert!(uri.starts_with("shelf://pair?v=1&id="));
 

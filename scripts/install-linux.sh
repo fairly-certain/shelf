@@ -58,7 +58,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 ensure_linux_build_deps() {
-  if command -v pkg-config >/dev/null 2>&1 &&
+  if command -v mold >/dev/null 2>&1 &&
+    command -v pkg-config >/dev/null 2>&1 &&
     pkg-config --exists xkbcommon wayland-client x11 2>/dev/null; then
     return 0
   fi
@@ -66,15 +67,15 @@ ensure_linux_build_deps() {
   local pm="" hint=""
   if command -v apt-get >/dev/null 2>&1; then
     pm="apt"
-    hint="sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev"
+    hint="sudo apt-get update && sudo apt-get install -y mold pkg-config libxkbcommon-dev libwayland-dev libx11-dev"
   elif command -v dnf >/dev/null 2>&1; then
     pm="dnf"
-    hint="sudo dnf install -y pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel"
+    hint="sudo dnf install -y mold pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel"
   elif command -v pacman >/dev/null 2>&1; then
     pm="pacman"
-    hint="sudo pacman -S --needed --noconfirm pkgconf libxkbcommon wayland libx11"
+    hint="sudo pacman -S --needed --noconfirm mold pkgconf libxkbcommon wayland libx11"
   else
-    echo "Warning: missing Linux build libraries (pkg-config, xkbcommon, wayland, x11)." >&2
+    echo "Warning: missing Linux build dependencies (mold, pkg-config, xkbcommon, wayland, x11)." >&2
     return 0
   fi
 
@@ -101,13 +102,13 @@ ensure_linux_build_deps() {
   case "$pm" in
     apt)
       run_root apt-get update &&
-        run_root apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev || true
+        run_root apt-get install -y mold pkg-config libxkbcommon-dev libwayland-dev libx11-dev || true
       ;;
     dnf)
-      run_root dnf install -y pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel || true
+      run_root dnf install -y mold pkgconf-pkg-config libxkbcommon-devel wayland-devel libX11-devel || true
       ;;
     pacman)
-      run_root pacman -S --needed --noconfirm pkgconf libxkbcommon wayland libx11 || true
+      run_root pacman -S --needed --noconfirm mold pkgconf libxkbcommon wayland libx11 || true
       ;;
   esac
 }

@@ -178,7 +178,7 @@ pub enum DedupeMode {
 pub struct SyncPeerRecord {
     /// Iroh Ed25519 endpoint identifier (canonical peer authentication identity).
     pub endpoint_id: String,
-    /// Human-friendly peer label (e.g. `"macbook"`, `"actuallymaybe-linux"`).
+    /// Human-friendly peer label (e.g. `"macbook"`, `"linux-workstation"`).
     pub name: String,
     /// Direct socket addresses (`ip:port`) advertised by the peer (LAN / Tailscale).
     pub addrs: Vec<String>,

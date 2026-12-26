@@ -171,8 +171,8 @@ fn scene_in_order(order: [usize; 7]) -> ShelfState {
             6,
             FIXTURE_NOW_MS - 7_200_000,
             &[
-                "/Users/micheal/Desktop/shelf-architecture.pdf".to_owned(),
-                "/Users/micheal/Desktop/benchmark-chart.png".to_owned(),
+                "/Users/alex/Desktop/shelf-architecture.pdf".to_owned(),
+                "/Users/alex/Desktop/benchmark-chart.png".to_owned(),
             ],
         ),
         make_fixture_card(
@@ -272,7 +272,7 @@ fn scene_context_rich() -> ShelfState {
             git_repo: Some("shelf".to_owned()),
             git_branch: Some("main".to_owned()),
             document_path: Some(
-                "/Users/micheal/Development/fairly-certain/shelf/src/ui.rs".to_owned(),
+                "/Users/alex/Development/fairly-certain/shelf/src/ui.rs".to_owned(),
             ),
             window_title: Some("ui.rs — shelf".to_owned()),
             page_title: None,

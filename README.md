@@ -1,12 +1,42 @@
 # Shelf
 
-Native, ultra-low-memory visual clipboard shelf and cross-device pasteboard engine for the Fairly Certain suite, built in Rust with [Anomaly Rune](https://github.com/fairly-certain/rune).
+Native macOS and Linux clipboard shelf and cross-device pasteboard engine, built in Rust with [Anomaly Rune](https://github.com/fairly-certain/rune).
 
-## Goals
-- **Instant bottom-edge visual shelf**: open/close with a global hotkey (`⌘⇧B`), filter across 23,000+ items in `< 5 ms`, and paste directly into the previous app.
-- **Super low resource footprint**: `< 20 MB` idle RSS, `< 45 MB` open RSS, compact Zstd content-addressed blobs, and lazy WebP thumbnails.
-- **Rich content recognition**: colours (swatches + conversions), code (syntax-highlighted with `rune-highlights`), links, images, files (QuickLook thumbnails + live path status), and structured text.
-- **Zero cloud lock-in, cross-device ready**: local-first today on macOS, architected from Day 1 for Linux desktop and sovereign E2EE peer-to-peer sync across macOS, Linux, iOS, and Android.
+## Highlights
+- **Strip and Stack layouts**: open or close Shelf with a global hotkey (`⌘⇧B` on macOS, `Ctrl+Shift+B` on Linux), toggle between horizontal **Strip** and vertical **Stack** views with `⌘\` (`Ctrl+\` on Linux), and paste straight back into the previous app.
+- **Instant search**: filter across 23,000+ clips using SQLite FTS5 paired with a tiered hot/cold in-memory SIMD index (`MemIndex`), orthogonal filter pills, and zero-sort covering indexes.
+- **Rich content recognition**: colours (swatches and conversions), code (syntax-highlighted with `rune-highlights`), links, images, files (QuickLook thumbnails and live path status), and structured tokens (UUIDs, JWTs, Git SHAs, emails).
+- **Agent-first CLI and MCP**: ship structured clipboard workflows to local coding agents through the `shelf` CLI and a 5-tool stdio MCP server (`shelf mcp serve`) with explicit privacy boundaries.
+- **Sovereign E2EE sync and phone inbox**: pair your own machines directly over Iroh with no cloud account, and optionally receive clips from a phone over Tailscale HTTPS.
+
+## Agent CLI & MCP
+
+`shelf` exposes a compact, bounded CLI and a 5-tool stdio MCP server (`shelf_find`, `shelf_get`, `shelf_put`, `shelf_wait`, `shelf_copy`). Large text and binary payloads spill cleanly to `<data-dir>/exports/` instead of flooding context windows, and `shelf_put` never overwrites your clipboard unless you explicitly call `shelf_copy`.
+
+Day-to-day commands include:
+- `shelf back` — show where a clip came from, where it was pasted, and whether its files changed.
+- `shelf where` — show where a clip landed (pastes and copies out) and where it was captured.
+- `shelf trigger` — emit a neutral event (for example from PopClip or a launcher) that agents can wait on.
+- `shelf undo-copy` — restore the previous clipboard contents if they have not changed since.
+
+See [docs/agent-skill.md](docs/agent-skill.md) for the agent skill reference.
+
+## Sync & Phone Inbox
+
+- **Peer-to-peer sync (`shelf-sync`)**: end-to-end encrypted direct sync powered by Iroh, with no cloud account or central server. Pairing requires explicit human approval on both machines using a matching verification code. See [docs/sync.md](docs/sync.md) for full details.
+- **Phone inbox (`shelf inbox`)**: loopback HTTP server (`127.0.0.1:47832`) designed to sit behind `tailscale serve` HTTPS. Includes a mobile web UI and per-device revocable tokens stored only as BLAKE3 hashes (`shelf inbox token create|list|revoke`).
+
+## Optional OCR & Meaning Search (`shelf-sense`)
+
+`shelf-sense` is an optional out-of-process helper that keeps heavy ML and OCR dependencies out of `shelf-desktop`:
+- **Screenshot OCR**: uses Apple Vision on macOS and PP-OCRv5 mobile (`--features oar-ocr`) on Linux.
+- **Semantic search**: optional EmbeddingGemma 2 ONNX embeddings (`--features embed-onnx`) for meaning-based queries over `sense.sock`.
+- **Battery-aware background watch**: `shelf-sense watch --require-ac` pauses indexing when on battery and exits automatically after an idle timeout.
+- **Local-only**: OCR text and embeddings stay on disk under your local retention settings and never cross sync.
+
+## Resource Footprint
+
+Shelf keeps memory and disk usage modest with compact Zstd content-addressed blobs, lazy WebP thumbnails, idle texture/cache eviction, and OS heap trimming after the panel closes. In day-to-day desktop use, open RSS sits roughly around 30–45 MB with low idle RSS (measured per build with `make climb` rather than assumed fixed). Exact deterministic work budgets (SQLite steps, zero temp sorts, capture allocations, and `MemIndex` heap) live in `perf/budget.json` and are enforced by `make check`.
 
 ## Where a clip came from
 
@@ -20,18 +50,29 @@ A browser says which page something was copied on. Shelf keeps that address besi
 - Nothing is asked where the system or `HTTPS_PROXY` names a proxy. Shelf cannot see a proxy chosen by a script (PAC) or in GNOME's settings, or a VPN inside a browser. If you use one of those, switch the icons off.
 
 ## Architecture & Documentation
-- **Crate layout & invariants:** see [AGENTS.md](AGENTS.md) for the crate DAG (`shelf-protocol`, `shelf-core`, `shelf-store`, `shelf-platform`, `shelf-sync`, `shelf-cli`, `shelf-migrate`, `shelf-desktop`), performance ratchets, and privacy guarantees.
-- **Sync & Agent CLI:** see [docs/sync.md](docs/sync.md) for peer-to-peer sync details and [docs/agent-skill.md](docs/agent-skill.md) for the agent CLI skill.
+- **Crate layout & invariants:** see [AGENTS.md](AGENTS.md) for the crate DAG (`shelf-protocol`, `shelf-core`, `shelf-store`, `shelf-platform`, `shelf-sync`, `shelf-cli`, `shelf-migrate`, `shelf-desktop`, `shelf-climb`, `shelf-sense`), performance ratchets, and privacy guarantees.
+- **Sync:** [docs/sync.md](docs/sync.md)
+- **Agent CLI skill:** [docs/agent-skill.md](docs/agent-skill.md)
 
 ## Development
 
-```sh
-# Fast local check loop via Ohm shared build cache
-RUSTUP_TOOLCHAIN=ohm make check
+Stock Rust `1.100.0` (pinned in `rust-toolchain.toml`) is used for CI, releases, and installs. On Linux, install `mold`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, and `libx11-dev` first.
 
-# Run headless visual snapshot
-RUSTUP_TOOLCHAIN=ohm make snap
+```sh
+# Full check suite (pins, path deps, perf guards, scripts, fmt, clippy, tests + budget)
+make check
+
+# Run paired wall-clock benchmarks
+make climb AREA=search
+
+# Run the Linux end-to-end smoke suite
+make qa-linux
+
+# Render a headless visual snapshot
+make snap SCENE=default THEME=dark
 
 # Install pre-commit hooks
 make hooks
 ```
+
+Install the desktop app and CLI with `make install` (or build just the optional helper with `make install-sense`).

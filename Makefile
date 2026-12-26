@@ -32,7 +32,7 @@ THEME ?= dark
 SNAP_OUT ?= /tmp/shelf-$(SCENE)-$(THEME).png
 INSTALL_DIR ?= /Applications
 QA_OUT ?= /tmp/shelf-linux-qa
-QA_HOST ?= maybe
+QA_HOST ?= linux-host
 
 run:
 	$(CARGO) run -p shelf-desktop
@@ -133,9 +133,9 @@ qa-linux:
 		--out "$(QA_OUT)"
 
 qa-remote:
-	ssh "$(QA_HOST)" 'cd ~/Development/fairly-certain/shelf && git pull --ff-only && RUSTUP_TOOLCHAIN=ohm make check && RUSTUP_TOOLCHAIN=ohm make qa-linux'
+	ssh "$(QA_HOST)" 'cd ~/shelf && git pull --ff-only && RUSTUP_TOOLCHAIN=ohm make check && RUSTUP_TOOLCHAIN=ohm make qa-linux'
 
-PASTE_BACKUP ?= $(HOME)/Backups/paste-setapp-2026-12-24
+PASTE_BACKUP ?= $(HOME)/Backups/paste-export
 SHELF_DATA ?= $(HOME)/Library/Application Support/dev.fairlycertain.shelf
 
 migrate:

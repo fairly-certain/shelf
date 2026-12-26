@@ -195,8 +195,8 @@ mod tests {
     #[test]
     fn percent_decodes_file_urls_cleanly() {
         assert_eq!(
-            decode_file_url("file:///Users/micheal/My%20Docs/caf%C3%A9.pdf"),
-            "/Users/micheal/My Docs/café.pdf"
+            decode_file_url("file:///Users/alex/My%20Docs/caf%C3%A9.pdf"),
+            "/Users/alex/My Docs/café.pdf"
         );
     }
 
