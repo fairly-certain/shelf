@@ -9,10 +9,8 @@ description = "Pure wire, storage, and sync-journal contract types for Shelf."
 
 [dependencies]
 serde.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 serde_json.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

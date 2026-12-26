@@ -32,6 +32,10 @@ pub const WEB_CUSTOM_DATA_MIME: &str = "chromium/x-web-custom-data";
 pub const PASTEBOARD_SOURCE_UTI: &str = "org.nspasteboard.source";
 /// Linux MIME equivalent for nspasteboard.org source marker.
 pub const PASTEBOARD_SOURCE_MIME: &str = "application/x-nspasteboard-source";
+/// Immutable multi-artefact bundle manifest UTI (non-textual; conforms to `public.data`).
+pub const HANDFUL_UTI: &str = "dev.fairlycertain.shelf.handful";
+/// Canonical MIME type for a Shelf Handful manifest.
+pub const HANDFUL_MIME: &str = "application/vnd.shelf.handful+json";
 
 /// Canonical format table. When multiple rows share a MIME type, the first row is the canonical
 /// UTI stored by Shelf. Order is files -> HTML/RTF -> UTF-8 plain -> structured text -> images ->
@@ -213,6 +217,13 @@ pub const CANONICAL_FORMATS: &[CanonicalFormat] = &[
         rank: 85,
     },
     CanonicalFormat {
+        uti: HANDFUL_UTI,
+        mime: HANDFUL_MIME,
+        extension: "json",
+        is_textual: false,
+        rank: 88,
+    },
+    CanonicalFormat {
         uti: PASTEBOARD_SOURCE_UTI,
         mime: PASTEBOARD_SOURCE_MIME,
         extension: "txt",
@@ -335,6 +346,9 @@ pub fn is_textual_mime(mime: &str) -> bool {
         .unwrap_or_default()
         .trim()
         .to_ascii_lowercase();
+    if base == HANDFUL_MIME {
+        return false;
+    }
     base.starts_with("text/")
         || matches!(
             base.as_str(),
@@ -422,6 +436,7 @@ mod tests {
         assert!(!is_textual_mime("image/png"));
         assert!(!is_textual_mime("application/octet-stream"));
         assert!(!is_textual_mime("application/pdf"));
+        assert!(!is_textual_mime(HANDFUL_MIME));
     }
 
     #[test]

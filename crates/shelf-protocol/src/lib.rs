@@ -10,6 +10,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod formats;
+pub mod handful;
+
+pub use formats::{HANDFUL_MIME, HANDFUL_UTI};
+pub use handful::{
+    HANDFUL_SCHEMA_VERSION, HandfulManifest, HandfulMember, HandfulPlainSummary,
+    MAX_HANDFUL_MEMBERS, MAX_HANDFUL_ROLE_LEN, render_handful_plain_text, validate_handful_role,
+};
 
 /// Parse errors for protocol identifiers and digests.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
