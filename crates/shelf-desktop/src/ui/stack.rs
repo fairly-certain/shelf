@@ -141,10 +141,14 @@ fn stack_list(s: &ShelfState, look: &Look) -> El {
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(TEXT_FADE);
     let slots = s.list.slots();
+    let meaning_div = s.list.meaning_divider();
     for (at, slot) in slots.iter().enumerate() {
         let Some(item) = slot.card.as_deref() else {
             continue;
         };
+        if meaning_div == Some(at) {
+            list = list.child(meaning_row_divider(look));
+        }
         let chosen = s.list.selected() == Some(slot.id);
         let row_el = if chosen {
             expanded_row(
@@ -162,6 +166,20 @@ fn stack_list(s: &ShelfState, look: &Look) -> El {
         list = list.child(row_el);
     }
     list
+}
+
+fn meaning_row_divider(look: &Look) -> El {
+    let p = look.p;
+    row()
+        .key("meaning-divider")
+        .w_full()
+        .py(SNUG)
+        .gap(NEAR)
+        .center_y()
+        .a11y_hidden()
+        .child(el().h(HAIRLINE).grow(1.0).fill(p.session_rule))
+        .child(words("By meaning", look.detail(), p.tertiary))
+        .child(el().h(HAIRLINE).grow(1.0).fill(p.session_rule))
 }
 
 fn compact_row(

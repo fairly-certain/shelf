@@ -15,8 +15,9 @@ use crate::model::{
 use crate::state::{CardStrings, ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
     APP_ICON, APP_ICON_RADIUS, AWAY_DIM, CARD_GAP, CARD_GLOW_ALPHA, CARD_GLOW_HEIGHT, CARD_RADIUS,
-    DETAIL_CHAR, Faint, HAIRLINE, INSET, Look, NEAR, RING, RING_GAP, SESSION_DIVIDER_WIDTH, SNUG,
-    TEXT_FADE, TILE_INSET, format_bytes, format_session_gap, swatch_fill, swatch_wash, text_on,
+    DETAIL_CHAR, Faint, HAIRLINE, INSET, Look, MEANING_DIVIDER_WIDTH, NEAR, RING, RING_GAP,
+    SESSION_DIVIDER_WIDTH, SNUG, TEXT_FADE, TILE_INSET, format_bytes, format_session_gap,
+    swatch_fill, swatch_wash, text_on,
 };
 
 /// Files named on a card before the rest are counted.
@@ -25,14 +26,25 @@ const NAMED_FILES: usize = 6;
 pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
     let slots = s.list.slots();
     let slot = &slots[at];
+    let built = build_card(s, at, slot, look.card_width(slot.width), look);
+    let meaning_div = s.list.meaning_divider();
+    if meaning_div == Some(at) {
+        return row()
+            .h_full()
+            .gap(CARD_GAP)
+            .center_y()
+            .child(meaning_divider(&look))
+            .child(built);
+    }
+    if meaning_div.is_some_and(|d| at > d) {
+        return built;
+    }
     let session_gap = (at > 0).then(|| {
         let prev = slots[at - 1].recency_ms;
         should_show_session_gap(prev, slot.recency_ms)
             .then(|| format_session_gap(prev, slot.recency_ms))
     });
-    let session_label = session_gap.flatten();
-    let built = build_card(s, at, slot, look.card_width(slot.width), look);
-    let Some(gap_label) = session_label else {
+    let Some(gap_label) = session_gap.flatten() else {
         return built;
     };
     row()
@@ -41,6 +53,20 @@ pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
         .center_y()
         .child(session_divider(&gap_label, &look))
         .child(built)
+}
+
+pub(super) fn meaning_divider(look: &Look) -> El {
+    let p = look.p;
+    col()
+        .key("meaning-divider")
+        .w(look.with_text(MEANING_DIVIDER_WIDTH))
+        .h_full()
+        .center()
+        .gap(SNUG)
+        .a11y_hidden()
+        .child(el().w(HAIRLINE).grow(1.0).fill(p.session_rule))
+        .child(words("By meaning", look.detail(), p.tertiary))
+        .child(el().w(HAIRLINE).grow(1.0).fill(p.session_rule))
 }
 
 pub(super) fn session_divider(label: &str, look: &Look) -> El {

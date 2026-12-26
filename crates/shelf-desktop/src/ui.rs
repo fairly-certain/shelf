@@ -21,9 +21,10 @@ use crate::notice::Notice;
 use crate::state::{Panel, ShelfState, ViewMode};
 use crate::theme::{
     APART, BADGE_DOT, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CHIP_HEIGHT, CHIP_PAD_X,
-    CONTROL_RADIUS, DIVIDER_HEIGHT, EDGE, HAIRLINE, Look, NEAR, PANEL_RADIUS, PREVIEW_ROOM, RING,
-    RING_GAP, SCOPE_BAR_HEIGHT, SEARCH_PAD, SEARCH_SHARE, SEARCH_WIDTH, SESSION_DIVIDER_WIDTH,
-    SESSION_GAP_MS, SHELF_HEIGHT, SNUG, STRIP_FADE, TIGHT, format_count, format_span, pill,
+    CONTROL_RADIUS, DIVIDER_HEIGHT, EDGE, HAIRLINE, Look, MEANING_DIVIDER_WIDTH, NEAR,
+    PANEL_RADIUS, PREVIEW_ROOM, RING, RING_GAP, SCOPE_BAR_HEIGHT, SEARCH_PAD, SEARCH_SHARE,
+    SEARCH_WIDTH, SESSION_DIVIDER_WIDTH, SESSION_GAP_MS, SHELF_HEIGHT, SNUG, STRIP_FADE, TIGHT,
+    format_count, format_span, pill,
 };
 
 pub(super) const fn should_show_session_gap(prev_ms: u64, curr_ms: u64) -> bool {
@@ -613,7 +614,12 @@ fn strip(s: &ShelfState, look: Look) -> El {
                 )
                 .virtual_row_heights(move |st: &ShelfState, i| {
                     let slots = st.list.slots();
-                    let gap = if i > 0
+                    let meaning_div = st.list.meaning_divider();
+                    let gap = if meaning_div == Some(i) {
+                        look.with_text(MEANING_DIVIDER_WIDTH) + CARD_GAP
+                    } else if meaning_div.is_some_and(|d| i > d) {
+                        0.0
+                    } else if i > 0
                         && should_show_session_gap(slots[i - 1].recency_ms, slots[i].recency_ms)
                     {
                         SESSION_DIVIDER_WIDTH + CARD_GAP

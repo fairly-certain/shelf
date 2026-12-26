@@ -11,7 +11,7 @@ use rune::{
     AppHandle, DisplayTarget, Haptic, Image, ImageCache, ImpactStrength, Key, KeyEvent,
     OverlayPlacement, PopupAnchor, PopupMenuRequest, Span, TextEdit, Tx, WakeKey, Waker,
 };
-use shelf_core::{AgentPolicy, Clock, LocalTime, SystemClock};
+use shelf_core::{AgentPolicy, Clock, LocalTime, ParsedQuery, QueryTerm, SystemClock};
 use shelf_platform::{
     CaretBounds, ClipboardBackend, ClipboardRepresentation, FakePlatform, PasteOutcome,
 };
@@ -64,6 +64,15 @@ const EXTRA_FACTS_CACHE_CAP: usize = 16;
 const HOLD_SETTLE_MS: u64 = 45;
 /// Rune wake key for settling cold preview/prefetch requests after rapid key repeat.
 const HOLD_SETTLE_WAKE_KEY: WakeKey = WakeKey::new(0x5348_454C_4600_0002);
+/// Debounce window before sending a semantic `MeaningSearch` request to `sense.sock`.
+const MEANING_DEBOUNCE_MS: u64 = 150;
+/// Minimum trimmed query length (in chars) for meaning search and miss-audition tracking.
+const MIN_MEANING_QUERY_CHARS: usize = 3;
+/// Maximum number of semantic hits appended below exact matches.
+const MEANING_RESULT_LIMIT: usize = 8;
+/// Window after closing Shelf without picking within which re-copying an older clip logs a miss.
+const SEARCH_MISS_WINDOW_MS: u64 = 10 * 60 * 1_000;
+
 /// Minimum interval between automatic background status refreshes on hotkey open (30 s).
 const STATUS_REFRESH_INTERVAL_MS: u64 = 30_000;
 /// Cards whose pictures stay ready while hidden, so the next open is complete on its first frame.
@@ -775,6 +784,48 @@ const fn has_failed(state: &FetchState) -> bool {
     )
 }
 
+/// Debounced semantic query waiting for `Timer::MeaningSearch` and settled exact results.
+#[derive(Debug, Clone)]
+struct PendingMeaningQuery {
+    generation: u64,
+    query: String,
+    filter: Box<ParsedQuery>,
+    timer_fired: bool,
+}
+
+fn embedding_query_text(parsed: &ParsedQuery) -> String {
+    let mut parts = Vec::with_capacity(parsed.terms.len());
+    for term in &parsed.terms {
+        match term {
+            QueryTerm::Token(s) | QueryTerm::Phrase(s) => {
+                let t = s.trim();
+                if !t.is_empty() {
+                    parts.push(t);
+                }
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+fn looks_like_secret_query(query: &str) -> bool {
+    if query.len() > 64 && !query.contains(' ') {
+        return true;
+    }
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "github_pat_",
+        "sk-",
+        "AKIA",
+        "eyJ",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "Bearer ",
+    ];
+    PREFIXES.iter().any(|prefix| query.starts_with(prefix))
+}
+
 /// Top-level Shelf desktop application state.
 pub(crate) struct ShelfState {
     pub(crate) panel: Panel,
@@ -930,6 +981,16 @@ pub(crate) struct ShelfState {
     idle_evict_at_ms: Option<u64>,
     /// Next offset when paginating directly from `MemIndex`.
     mem_next_offset: Option<usize>,
+    /// Monotonic generation guarding async `MeaningResults` replies against stale queries.
+    pub(crate) meaning_gen: u64,
+    /// Deduplicated semantic hits currently appended below exact matches in `self.list`.
+    pub(crate) meaning_hits: Vec<CardItem>,
+    /// Debounced query waiting for `Timer::MeaningSearch`.
+    pending_meaning_query: Option<PendingMeaningQuery>,
+    /// In-memory record of the last abandoned search query and close timestamp in unix ms.
+    last_failed_search: Option<(String, u64)>,
+    /// Whether the user picked a clip (paste or copy) during the current open session.
+    picked_in_open: bool,
 }
 
 impl std::fmt::Debug for ShelfState {
@@ -1054,6 +1115,11 @@ impl ShelfState {
             facets_evicted_while_hidden: false,
             idle_evict_at_ms: None,
             mem_next_offset: None,
+            meaning_gen: 0,
+            meaning_hits: Vec::new(),
+            pending_meaning_query: None,
+            last_failed_search: None,
+            picked_in_open: false,
         }
     }
 
@@ -1299,6 +1365,13 @@ impl ShelfState {
                 self.refresh();
                 false
             }
+            WorkerEvent::ClipCaptured { id, created_at_ms } => {
+                self.check_search_miss_on_capture(id, created_at_ms);
+                false
+            }
+            WorkerEvent::MeaningResults { generation, cards } => {
+                self.on_meaning_results(generation, cards)
+            }
             WorkerEvent::NotKept(why) => {
                 self.tell(Notice::NotKept(why), tx);
                 true
@@ -1354,6 +1427,26 @@ impl ShelfState {
                 false
             }
             WorkerEvent::Due(Timer::KeysHeld) => self.close_once_let_go(tx),
+            WorkerEvent::Due(Timer::MeaningSearch(generation)) => {
+                if !self.is_open() || generation != self.meaning_gen {
+                    return false;
+                }
+                if self.readings.awaiting {
+                    if let Some(pending) = self.pending_meaning_query.as_mut()
+                        && pending.generation == generation
+                    {
+                        pending.timer_fired = true;
+                    }
+                    return false;
+                }
+                if let Some(pending) = self
+                    .pending_meaning_query
+                    .take_if(|p| p.generation == generation)
+                {
+                    self.dispatch_meaning_search(pending);
+                }
+                false
+            }
             WorkerEvent::Due(Timer::PasteCheck) => {
                 self.finish_paste(true, tx);
                 true
@@ -1481,12 +1574,30 @@ impl ShelfState {
         let ringed = self.list.selected();
         match reading {
             Reading::New => {
+                let was_awaiting = self.readings.awaiting;
+                let prev_exact_len = self.list.exact_len();
+                let prev_exact_ids: Vec<ItemId> = self.list.slots()[..prev_exact_len]
+                    .iter()
+                    .map(|s| s.id)
+                    .collect();
                 for row in &rows {
                     if let Some(card) = &row.card {
                         self.card_cache.insert(Rc::new((**card).clone()));
                     }
                 }
                 self.list.replace(rows, next);
+                let exact_changed = self.list.slots().len() != prev_exact_ids.len()
+                    || self
+                        .list
+                        .slots()
+                        .iter()
+                        .zip(&prev_exact_ids)
+                        .any(|(s, id)| s.id != *id);
+                if !was_awaiting && exact_changed {
+                    self.reset_meaning_results();
+                } else {
+                    self.meaning_hits.clear();
+                }
                 self.readings.awaiting = false;
                 if self.shown != self.readings.searched {
                     self.shown.clone_from(&self.readings.searched);
@@ -1507,6 +1618,13 @@ impl ShelfState {
                     if !complete {
                         self.send(WorkerCommand::LoadFullPreview { id });
                     }
+                }
+                if let Some(pending) = self
+                    .pending_meaning_query
+                    .take_if(|p| p.timer_fired && p.generation == self.meaning_gen)
+                    && self.is_open()
+                {
+                    self.dispatch_meaning_search(pending);
                 }
             }
             Reading::Again => {
@@ -1736,6 +1854,18 @@ impl ShelfState {
 
     fn search(&mut self) {
         let search = self.current_search();
+        let parsed = self.parse_local_search(&search);
+        self.reset_meaning_results();
+        let embed_query = embedding_query_text(&parsed);
+        if self.is_open() && embed_query.chars().count() >= MIN_MEANING_QUERY_CHARS {
+            self.pending_meaning_query = Some(PendingMeaningQuery {
+                generation: self.meaning_gen,
+                query: embed_query,
+                filter: Box::new(parsed.clone()),
+                timer_fired: false,
+            });
+            self.start_timer(Timer::MeaningSearch(self.meaning_gen), MEANING_DEBOUNCE_MS);
+        }
         // A context menu opened in this same turn anchors to its card's key at the end of the
         // frame, so let the worker answer on the next tick instead of removing the anchor now.
         if self.menu.is_none()
@@ -1747,7 +1877,6 @@ impl ShelfState {
                 Err(std::sync::TryLockError::WouldBlock) => None,
             };
             if let Some(guard) = guard {
-                let parsed = self.parse_local_search(&search);
                 self.has_other_device_clips = guard.has_other_device_clips();
                 let res = guard.search_with_options(
                     &parsed,
@@ -1991,6 +2120,68 @@ impl ShelfState {
         }
     }
 
+    fn reset_meaning_results(&mut self) {
+        self.meaning_gen = self.meaning_gen.wrapping_add(1);
+        self.pending_meaning_query = None;
+        self.meaning_hits.clear();
+        self.list.clear_meaning_cards();
+    }
+
+    fn dispatch_meaning_search(&self, pending: PendingMeaningQuery) {
+        let exact_len = self.list.exact_len();
+        let exclude: Vec<ItemId> = self.list.slots()[..exact_len]
+            .iter()
+            .map(|s| s.id)
+            .collect();
+        self.send(WorkerCommand::MeaningSearch {
+            generation: pending.generation,
+            query: pending.query,
+            filter: pending.filter,
+            exclude,
+            limit: MEANING_RESULT_LIMIT,
+        });
+    }
+
+    fn on_meaning_results(&mut self, generation: u64, cards: Vec<CardItem>) -> bool {
+        if generation != self.meaning_gen || !self.is_open() {
+            return false;
+        }
+        let exact_count = self.list.exact_len();
+        let prev_selected = self.list.selected();
+        let kept = self.list.set_meaning_cards(cards);
+        for card in &kept {
+            self.card_cache.insert(Rc::new(card.clone()));
+        }
+        self.meaning_hits = kept;
+        if exact_count == 0 && self.list.selected() != prev_selected {
+            self.reset_preview_payload();
+            if let Some(id) = self.list.selected().filter(|_| self.preview_open) {
+                let complete = self.restore_preview_from_cache(id);
+                if !complete {
+                    self.send(WorkerCommand::LoadFullPreview { id });
+                }
+            }
+        }
+        self.load_pictures();
+        self.maybe_prefetch_selected();
+        true
+    }
+
+    fn check_search_miss_on_capture(&mut self, id: ItemId, created_at_ms: u64) {
+        let Some((query, closed_at_ms)) = self.last_failed_search.clone() else {
+            return;
+        };
+        let now_ms = self.clock.now_unix_ms();
+        if now_ms.saturating_sub(closed_at_ms) > SEARCH_MISS_WINDOW_MS {
+            self.last_failed_search = None;
+            return;
+        }
+        if created_at_ms < closed_at_ms {
+            self.last_failed_search = None;
+            self.send(WorkerCommand::RecordSearchMiss { query, item_id: id });
+        }
+    }
+
     /// Copies a literal plain-text representation directly (e.g. a colour format button).
     pub(crate) fn copy_raw_text(&mut self, value: String, tx: &mut Tx) {
         let items = vec![vec![ClipboardRepresentation {
@@ -1998,7 +2189,12 @@ impl ShelfState {
             bytes: value.into_bytes(),
         }]];
         if self.desktop.write_items(&items) {
+            self.picked_in_open = true;
+            self.last_failed_search = None;
             self.tell(Notice::Copied, tx);
+            if self.is_open() {
+                self.hide_shelf(tx);
+            }
         } else {
             self.tell(Notice::NotDone(Purpose::Copy, WhyNot::Refused), tx);
         }
@@ -2419,6 +2615,8 @@ impl ShelfState {
             self.timings.cancel(Wait::Paste);
             return self.say(Notice::NotDone(Purpose::Paste, why));
         }
+        self.picked_in_open = true;
+        self.last_failed_search = None;
         self.on_clipboard_id = Some(id);
         self.on_clipboard_mark = Some(self.clipboard_mark());
         let target = self.previous_app_pid;
@@ -2585,11 +2783,16 @@ impl ShelfState {
             });
         match put {
             Ok(()) => {
+                self.picked_in_open = true;
+                self.last_failed_search = None;
                 self.on_clipboard_id = Some(id);
                 self.on_clipboard_mark = Some(self.clipboard_mark());
                 self.order_changed = true;
                 self.send(WorkerCommand::Copied { id });
                 self.tell(Notice::Copied, tx);
+                if self.is_open() {
+                    self.hide_shelf(tx);
+                }
             }
             Err(why) => self.tell(Notice::NotDone(Purpose::Copy, why), tx),
         }
@@ -3129,6 +3332,7 @@ impl ShelfState {
         // A paste still waiting for its app is over. It must not arrive in the panel or later.
         self.paste = None;
         self.panel = Panel::Waiting;
+        self.picked_in_open = false;
         self.shown_at_ms = now_ms;
         self.now_ms = now_ms;
         self.deleted.retain(|d| d.until_ms > now_ms);
@@ -3240,6 +3444,19 @@ impl ShelfState {
         // query clear, reorder, or new copy while hidden explicitly demands returning to the top).
         let now_ms = self.clock.now_unix_ms();
         self.hidden_at_ms = Some(now_ms);
+        let typed = self.search_edit.text.trim();
+        let should_arm_miss = reason != CloseReason::Paste
+            && !self.picked_in_open
+            && self.list.exact_len() == 0
+            && typed.chars().count() >= MIN_MEANING_QUERY_CHARS
+            && !looks_like_secret_query(typed);
+        if should_arm_miss {
+            self.last_failed_search = Some((typed.to_owned(), now_ms));
+        } else {
+            self.last_failed_search = None;
+        }
+        self.picked_in_open = false;
+        self.reset_meaning_results();
         let had_query = self.filters.is_narrowed() || !self.search_edit.text.is_empty();
         if had_query || self.order_changed {
             self.order_changed = false;

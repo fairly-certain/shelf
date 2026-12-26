@@ -62,6 +62,8 @@ pub(crate) const MICRO_GAP: f32 = 2.0;
 /// Vertical rail separating clip sessions >= 20 min apart in the strip.
 pub(crate) const SESSION_DIVIDER_WIDTH: f32 = 32.0;
 pub(crate) const SESSION_GAP_MS: u64 = 20 * 60 * 1_000;
+/// Quiet divider width introducing similarity-ranked meaning hits after exact matches.
+pub(crate) const MEANING_DIVIDER_WIDTH: f32 = 76.0;
 /// Subtle accent wash strip along the top edge of the selected card ("Clip as light").
 pub(crate) const CARD_GLOW_HEIGHT: f32 = 3.0;
 pub(crate) const CARD_GLOW_ALPHA: f32 = 0.34;

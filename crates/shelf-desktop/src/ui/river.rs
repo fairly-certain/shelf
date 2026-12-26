@@ -4,15 +4,15 @@ use std::borrow::Cow;
 
 use rune::{El, Tx, col, el, row};
 
-use super::card::{build_card, session_divider};
+use super::card::{build_card, meaning_divider, session_divider};
 use super::{nothing_here, should_show_session_gap, words};
 use crate::filters::FilterEvent;
 use crate::state::ShelfState;
 use crate::theme::{
-    CARD_GAP, EDGE, Look, MICRO_GAP, NEAR, RING, RING_GAP, RIVER_BAR_BUCKET_WIDTH,
-    RIVER_BAR_MAX_HEIGHT, RIVER_BAR_MIN_HEIGHT, RIVER_BAR_RADIUS, RIVER_BAR_WIDTH,
-    RIVER_CARD_MAX_WIDTH, RIVER_CARD_MIN_WIDTH, RIVER_SPARKLINE_HEIGHT, SESSION_DIVIDER_WIDTH,
-    SNUG, STRIP_FADE, format_count, format_session_gap,
+    CARD_GAP, EDGE, Look, MEANING_DIVIDER_WIDTH, MICRO_GAP, NEAR, RING, RING_GAP,
+    RIVER_BAR_BUCKET_WIDTH, RIVER_BAR_MAX_HEIGHT, RIVER_BAR_MIN_HEIGHT, RIVER_BAR_RADIUS,
+    RIVER_BAR_WIDTH, RIVER_CARD_MAX_WIDTH, RIVER_CARD_MIN_WIDTH, RIVER_SPARKLINE_HEIGHT,
+    SESSION_DIVIDER_WIDTH, SNUG, STRIP_FADE, format_count, format_session_gap,
 };
 use crate::time::civil_from_days;
 
@@ -71,7 +71,12 @@ fn river_strip(s: &ShelfState, look: Look) -> El {
                 )
                 .virtual_row_heights(move |st: &ShelfState, i| {
                     let slots = st.list.slots();
-                    let gap = if i > 0
+                    let meaning_div = st.list.meaning_divider();
+                    let gap = if meaning_div == Some(i) {
+                        look.with_text(MEANING_DIVIDER_WIDTH) + CARD_GAP
+                    } else if meaning_div.is_some_and(|d| i > d) {
+                        0.0
+                    } else if i > 0
                         && should_show_session_gap(slots[i - 1].recency_ms, slots[i].recency_ms)
                     {
                         SESSION_DIVIDER_WIDTH + CARD_GAP
@@ -94,6 +99,18 @@ fn river_card(s: &ShelfState, at: usize, look: Look) -> El {
     let slot = &slots[at];
     let width = compact_width(&look, slot.width.points);
     let built = build_card(s, at, slot, width, look);
+    let meaning_div = s.list.meaning_divider();
+    if meaning_div == Some(at) {
+        return row()
+            .h_full()
+            .gap(CARD_GAP)
+            .center_y()
+            .child(meaning_divider(&look))
+            .child(built);
+    }
+    if meaning_div.is_some_and(|d| at > d) {
+        return built;
+    }
     if at > 0 && should_show_session_gap(slots[at - 1].recency_ms, slot.recency_ms) {
         let gap_label = format_session_gap(slots[at - 1].recency_ms, slot.recency_ms);
         return row()

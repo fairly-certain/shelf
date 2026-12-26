@@ -19,6 +19,7 @@ mod model;
 mod notice;
 mod pictures;
 mod press;
+mod sense_client;
 mod site_icons;
 mod state;
 mod sync_bridge;

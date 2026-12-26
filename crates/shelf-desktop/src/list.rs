@@ -96,6 +96,8 @@ pub(crate) struct ResultList {
     next: Option<SearchCursor>,
     /// Kept through a refresh even when the store no longer lists them (unstarred under "Saved").
     held: HashSet<ItemId>,
+    /// Index where appended meaning-search hits begin (exact hits sit at `0..divider`).
+    meaning_divider: Option<usize>,
     /// Changes when an ID or its place changes. Lets the strip skip rereading 23,000 keys.
     order_version: u64,
 }
@@ -119,6 +121,15 @@ impl ResultList {
 
     pub(crate) const fn order_version(&self) -> u64 {
         self.order_version
+    }
+
+    pub(crate) const fn meaning_divider(&self) -> Option<usize> {
+        self.meaning_divider
+    }
+
+    pub(crate) fn exact_len(&self) -> usize {
+        self.meaning_divider
+            .map_or(self.slots.len(), |d| d.min(self.slots.len()))
     }
 
     pub(crate) const fn selected(&self) -> Option<ItemId> {
@@ -260,9 +271,107 @@ impl ResultList {
             .collect();
         self.next = next;
         self.held.clear();
+        self.meaning_divider = None;
         self.rebuild_positions();
         self.order_version += 1;
         self.forget_missing_selection(at);
+    }
+
+    /// Removes any appended meaning-search slots while preserving exact results and selection.
+    pub(crate) fn clear_meaning_cards(&mut self) {
+        let Some(div) = self.meaning_divider.take() else {
+            return;
+        };
+        let at = self.selected_index();
+        self.slots.truncate(div);
+        self.rebuild_positions();
+        self.order_version += 1;
+        if at.is_some_and(|idx| idx >= div) {
+            self.selected = None;
+            self.resume_at = div;
+        }
+    }
+
+    /// Replaces any appended meaning-search slots with deduplicated `cards` below exact matches.
+    ///
+    /// Never moves selection when exact results already exist and one is selected. When exact
+    /// results are empty (`0` exact hits), selects the first meaning hit so Return / ⌘C work
+    /// immediately. Returns the kept deduplicated cards in display order.
+    pub(crate) fn set_meaning_cards(&mut self, cards: Vec<CardItem>) -> Vec<CardItem> {
+        let had_meaning = self.meaning_divider.take();
+        let prev_sel_idx = self.selected_index();
+        if let Some(div) = had_meaning {
+            self.slots.truncate(div);
+            self.rebuild_positions();
+            if prev_sel_idx.is_some_and(|idx| idx >= div) {
+                self.selected = None;
+                self.resume_at = div;
+            }
+        }
+        let exact_end = self.slots.len();
+        let mut kept = Vec::new();
+        let mut seen = HashSet::with_capacity(cards.len());
+        for card in cards {
+            if self.positions.contains_key(&card.id) || !seen.insert(card.id) {
+                continue;
+            }
+            let slot = Slot {
+                id: card.id,
+                recency_ms: card.recency_ms,
+                width: card.width,
+                spans: card.code.as_ref().map(CodeSpans::share),
+                card: Some(Rc::new(card.clone())),
+            };
+            let idx = self.slots.len();
+            self.positions.insert(slot.id, idx);
+            self.slots.push(slot);
+            kept.push(card);
+        }
+        if !kept.is_empty() {
+            self.meaning_divider = Some(exact_end);
+            self.order_version += 1;
+            if exact_end == 0 && self.selected.is_none() {
+                self.select_index(0);
+            }
+        } else if had_meaning.is_some() {
+            self.order_version += 1;
+        }
+        kept
+    }
+
+    fn detach_meaning(&mut self) -> Vec<Slot> {
+        let Some(div) = self.meaning_divider.take() else {
+            return Vec::new();
+        };
+        let saved = self.slots.split_off(div);
+        self.rebuild_positions();
+        saved
+    }
+
+    fn reattach_meaning(&mut self, saved: Vec<Slot>, prev_selected: Option<ItemId>) {
+        if saved.is_empty() {
+            return;
+        }
+        let exact_end = self.slots.len();
+        let mut added = false;
+        for slot in saved {
+            if !self.positions.contains_key(&slot.id) {
+                let idx = self.slots.len();
+                self.positions.insert(slot.id, idx);
+                self.slots.push(slot);
+                added = true;
+            }
+        }
+        if added {
+            self.meaning_divider = Some(exact_end);
+            self.order_version += 1;
+        }
+        if self.selected.is_none()
+            && let Some(id) = prev_selected
+            && self.positions.contains_key(&id)
+        {
+            self.selected = Some(id);
+        }
     }
 
     /// Takes in a fresh reading of the newest part of the same search. Clips already listed keep
@@ -271,6 +380,8 @@ impl ResultList {
     ///
     /// Returns `false` if more arrived than the reading holds, which leaves some out.
     pub(crate) fn refresh(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) -> bool {
+        let prev_selected = self.selected;
+        let saved_meaning = self.detach_meaning();
         let at = self.selected_index();
         let asked = rows.len();
         let mut fresh: HashMap<ItemId, Row> = HashMap::with_capacity(asked);
@@ -314,6 +425,7 @@ impl ResultList {
             self.rebuild_positions();
             self.order_version += 1;
         }
+        self.reattach_meaning(saved_meaning, prev_selected);
         self.forget_missing_selection(at);
         is_whole
     }
@@ -324,7 +436,23 @@ impl ResultList {
             return;
         }
         let at = self.selected_index();
-        self.slots.retain(|s| !gone.contains(&s.id));
+        let mut div = self.meaning_divider;
+        let mut idx = 0usize;
+        self.slots.retain(|s| {
+            let keep = !gone.contains(&s.id);
+            if !keep
+                && let Some(d) = div.as_mut()
+                && idx < *d
+            {
+                *d -= 1;
+            }
+            idx += 1;
+            keep
+        });
+        if div.is_some_and(|d| d >= self.slots.len()) {
+            div = None;
+        }
+        self.meaning_divider = div;
         self.rebuild_positions();
         self.order_version += 1;
         self.forget_missing_selection(at);
@@ -332,6 +460,8 @@ impl ResultList {
 
     /// Adds the next page.
     pub(crate) fn append(&mut self, rows: Vec<Row>, next: Option<SearchCursor>) {
+        let prev_selected = self.selected;
+        let saved_meaning = self.detach_meaning();
         let mut seen: HashSet<ItemId> = HashSet::with_capacity(rows.len());
         for row in rows {
             if !self.positions.contains_key(&row.id) && seen.insert(row.id) {
@@ -341,12 +471,21 @@ impl ResultList {
             }
         }
         self.next = next;
+        self.reattach_meaning(saved_meaning, prev_selected);
     }
 
     /// Takes `id` off the strip and selects what moved into its place.
     pub(crate) fn remove(&mut self, id: ItemId) -> Option<Slot> {
         let at = self.position(id)?;
         let slot = self.slots.remove(at);
+        if let Some(div) = self.meaning_divider.as_mut() {
+            if at < *div {
+                *div -= 1;
+            }
+            if *div >= self.slots.len() {
+                self.meaning_divider = None;
+            }
+        }
         self.rebuild_positions();
         self.order_version += 1;
         if self.selected == Some(id) {
@@ -356,20 +495,34 @@ impl ResultList {
         Some(slot)
     }
 
-    /// Puts a slot where its time says it belongs.
+    /// Puts a slot where its time says it belongs, deduplicating against any trailing meaning hits.
     pub(crate) fn insert(&mut self, slot: Slot) {
-        let at = self
-            .slots
+        let exact_end = self.exact_len();
+        if let Some(rel) = self.slots[exact_end..].iter().position(|s| s.id == slot.id) {
+            self.slots.remove(exact_end + rel);
+            if self
+                .meaning_divider
+                .is_some_and(|div| div >= self.slots.len())
+            {
+                self.meaning_divider = None;
+            }
+        }
+        let exact_end = self.exact_len();
+        let at = self.slots[..exact_end]
             .iter()
             .position(|s| s.recency_ms <= slot.recency_ms)
-            .unwrap_or(self.slots.len());
+            .unwrap_or(exact_end);
         self.slots.insert(at, slot);
+        if let Some(div) = self.meaning_divider.as_mut() {
+            *div += 1;
+        }
         self.rebuild_positions();
         self.order_version += 1;
     }
 
     /// Keeps only the first page, for when the panel is put away.
     pub(crate) fn rewind(&mut self) {
+        self.meaning_divider = None;
         if self.slots.len() > PAGE {
             self.slots.truncate(PAGE);
             self.slots.shrink_to_fit();

@@ -4,7 +4,7 @@
 //! blocks on SQLite queries, compression, syntax highlighting or thumbnail reads. Never calls
 //! AppKit. Strictly joins on `Drop`.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -38,10 +38,10 @@ use shelf_protocol::{
     ItemDetails, ItemId, ItemPresence, SourceContext,
 };
 use shelf_store::{
-    DurableEvent, EVENT_KIND_COPIED_OUT, IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp,
-    MemIndex, RawRepresentation, SOURCE_URL_UTI, SearchCursor, ShelfStore, SiteIcon, StoreConfig,
-    StoreError, SyncPeerRecord, Unfinished, Wait, WallTime, copied_from, dots_of,
-    ingest_clipboard_items, ingest_clipboard_items_with_provenance,
+    DEFAULT_MEANING_MIN_SCORE, DurableEvent, EVENT_KIND_COPIED_OUT, IngestMeta, IngestOptions,
+    IngestOutcome, IngestSourceApp, MemIndex, RawRepresentation, SOURCE_URL_UTI, SearchCursor,
+    ShelfStore, SiteIcon, StoreConfig, StoreError, SyncPeerRecord, Unfinished, VectorIndex, Wait,
+    WallTime, copied_from, dots_of, ingest_clipboard_items, ingest_clipboard_items_with_provenance,
 };
 
 use shelf_sync::{PairingRequest, SyncNodeConfig, pending_pairings};
@@ -50,6 +50,7 @@ use crate::away::Away;
 use crate::filters::FilterState;
 use crate::model::{CardItem, CodeSpans, Row, card_width, highlight_code};
 use crate::notice::UNDO_WINDOW_MS;
+use crate::sense_client::{EmbedQueryReply, SenseClient, SenseQueryJob};
 use crate::site_icons::{Answer, Ask, Net, SiteIcons};
 use crate::state::ViewMode;
 use crate::sync_bridge::SyncBridge;
@@ -60,6 +61,8 @@ use crate::time::{offset_secs_from_wall, parse_query_with_offset, wall_time_with
 const WATCH_STORE_MS: u64 = 1_000;
 /// Quiet time before old files are swept and SQLite is asked to give memory back.
 const HOUSEKEEP_MS: u64 = 60_000;
+/// Retention period for local `search_miss` rows pruned at startup (90 days).
+const SEARCH_MISS_RETENTION_MS: u64 = 90 * 86_400_000;
 /// Grace after the undo window, so a last-moment ⌘Z always wins.
 const ERASE_GRACE_MS: u64 = 1_000;
 /// How long to leave a site alone that has no icon or may not be asked, and one that did not answer.
@@ -160,6 +163,8 @@ pub(crate) enum Timer {
     Keyboard(u64),
     /// Look again whether the shortcut has come up.
     KeysHeld,
+    /// Debounce timer before dispatching a semantic `MeaningSearch` for `generation`.
+    MeaningSearch(u64),
 }
 
 /// Requests sent from the UI thread to the background [`ShelfWorker`].
@@ -269,6 +274,24 @@ pub(crate) enum WorkerCommand {
     RemoteMutated,
     /// Retry rebuilding `MemIndex` after a transient store error.
     RebuildIndex,
+    /// Run a debounced semantic search against `<data_dir>/sense.sock` and `VectorIndex`.
+    MeaningSearch {
+        generation: u64,
+        query: String,
+        filter: Box<ParsedQuery>,
+        exclude: Vec<ItemId>,
+        limit: usize,
+    },
+    /// Internal callback from [`SenseClient`] once `sense.sock` returns a query embedding.
+    MeaningEmbedded {
+        generation: u64,
+        filter: Box<ParsedQuery>,
+        exclude: Vec<ItemId>,
+        limit: usize,
+        reply: EmbedQueryReply,
+    },
+    /// Record a local `search_miss` event pairing a failed search with a re-copied older clip.
+    RecordSearchMiss { query: String, item_id: ItemId },
     /// GNOME's overview keeps the keyboard from every window.
     #[cfg(target_os = "linux")]
     LeaveOverview,
@@ -365,6 +388,16 @@ pub(crate) enum WorkerEvent {
     },
     /// Clips changed for a reason other than a command from the UI.
     StoreMutated,
+    /// A clipboard copy was ingested (new or deduplicated) with its original creation timestamp.
+    ClipCaptured {
+        id: ItemId,
+        created_at_ms: u64,
+    },
+    /// Semantic meaning search hits ranked below exact `MemIndex` results.
+    MeaningResults {
+        generation: u64,
+        cards: Vec<CardItem>,
+    },
     /// Something was copied that Shelf could not keep, or not all of it.
     NotKept(NotKept),
     /// A star, a delete or an undo did not make it into the history, and why.
@@ -614,6 +647,9 @@ struct Worker {
     last_broadcast_seq: i64,
     sync: Option<SyncBridge>,
     site_icons: SiteIcons,
+    vector_index: Option<VectorIndex>,
+    vector_revision: (u64, u64),
+    sense_client: SenseClient,
     show_site_icons: bool,
     view_mode: ViewMode,
     view_mode_gen: u64,
@@ -675,6 +711,24 @@ impl Worker {
         let site_icons = SiteIcons::new(net, move |site, answer| {
             drop(answers.send(WorkerCommand::SiteAnswered { site, answer }));
         });
+        let vector_revision = store.vector_revision().unwrap_or((0, 0));
+        let vector_index = if vector_revision.0 > 0 {
+            VectorIndex::load_active(&store, None, None).ok().flatten()
+        } else {
+            None
+        };
+        drop(store.prune_old_search_misses(now_ms.saturating_sub(SEARCH_MISS_RETENTION_MS)));
+        let sense_inbox = inbox.clone();
+        let sense_client =
+            SenseClient::new(data_dir.clone(), Arc::clone(&clock), move |job, reply| {
+                drop(sense_inbox.send(WorkerCommand::MeaningEmbedded {
+                    generation: job.generation,
+                    filter: job.filter,
+                    exclude: job.exclude,
+                    limit: job.limit,
+                    reply,
+                }));
+            });
         let event_inbox = inbox.clone();
         let toggle_out = out.clone();
         let to_inbox = move |event| match event {
@@ -773,6 +827,9 @@ impl Worker {
             },
             view_mode_gen: 0,
             site_icons,
+            vector_index,
+            vector_revision,
+            sense_client,
             store,
             mem_index,
             local_utc_offset_secs,
@@ -854,6 +911,7 @@ impl Worker {
             sync.shutdown();
         }
         self.site_icons.stop();
+        self.sense_client.stop();
         drop(self.store.trim_memory());
     }
 
@@ -961,6 +1019,7 @@ impl Worker {
                 self.drain_and_broadcast_events();
             }
             ShelfNotifyEvent::SyncUpdated => {
+                self.refresh_vector_index_if_changed();
                 self.reconcile_sync();
                 self.emit_status();
             }
@@ -1246,6 +1305,72 @@ impl Worker {
                     self.read_later(WorkerCommand::RebuildIndex);
                 }
             }
+            WorkerCommand::MeaningSearch {
+                generation,
+                query,
+                filter,
+                exclude,
+                limit,
+            } => {
+                let trimmed = query.trim();
+                if self.vector_index.is_none() || trimmed.is_empty() {
+                    return;
+                }
+                self.sense_client.submit(SenseQueryJob {
+                    generation,
+                    query: trimmed.to_owned(),
+                    filter,
+                    exclude,
+                    limit,
+                });
+            }
+            WorkerCommand::MeaningEmbedded {
+                generation,
+                filter,
+                exclude,
+                limit,
+                reply,
+            } => {
+                let Some(ref index) = self.vector_index else {
+                    return;
+                };
+                if reply.model_name != index.model_name()
+                    || reply.model_version != index.model_version()
+                    || usize::from(reply.dim) != index.dim()
+                {
+                    return;
+                }
+                let cap = limit.min(8);
+                let exclude_set: HashSet<ItemId> = exclude.into_iter().collect();
+                let hits = index.search(
+                    &reply.vec,
+                    index.len(),
+                    DEFAULT_MEANING_MIN_SCORE,
+                    &exclude_set,
+                );
+                let mut items = Vec::with_capacity(cap);
+                for hit in hits {
+                    if items.len() >= cap {
+                        break;
+                    }
+                    if let Ok(Some(item)) = self.store.get_item(hit.item_id)
+                        && item.deleted_at_ms.is_none()
+                        && self.item_matches_meaning_filter(&item, &filter)
+                    {
+                        items.push(item);
+                    }
+                }
+                let cards = self.build_cards(&items);
+                self.highlighter.shrink_idle();
+                self.out
+                    .send(WorkerEvent::MeaningResults { generation, cards });
+            }
+            WorkerCommand::RecordSearchMiss { query, item_id } => {
+                drop(
+                    self.store
+                        .record_search_miss(&query, item_id, self.clock.now_unix_ms()),
+                );
+            }
             #[cfg(target_os = "linux")]
             WorkerCommand::LeaveOverview => shelf_platform::linux::app::leave_overview(),
             WorkerCommand::Shutdown => {}
@@ -1412,6 +1537,104 @@ impl Worker {
         Ok(())
     }
 
+    fn refresh_vector_index_if_changed(&mut self) {
+        let Ok(rev) = self.store.vector_revision() else {
+            return;
+        };
+        if rev == self.vector_revision {
+            return;
+        }
+        self.vector_revision = rev;
+        self.vector_index = if rev.0 > 0 {
+            VectorIndex::load_active(&self.store, None, None)
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+    }
+
+    fn prune_vector_index(&mut self, erased_ids: &[ItemId]) {
+        if erased_ids.is_empty() {
+            return;
+        }
+        let drop_index = if let Some(index) = self.vector_index.as_mut() {
+            index.remove_ids(erased_ids);
+            index.is_empty()
+        } else {
+            false
+        };
+        if drop_index {
+            self.vector_index = None;
+        }
+        self.vector_revision = self.store.vector_revision().unwrap_or((0, 0));
+    }
+
+    fn item_matches_meaning_filter(&self, item: &ClipItem, filter: &ParsedQuery) -> bool {
+        let mut base = filter.clone();
+        base.agent_only = false;
+        base.human_only = false;
+        base.away_only = false;
+        base.sources = shelf_core::SourceFilter::default();
+        base.device = None;
+        if !shelf_store::item_matches_query(item, &base) {
+            return false;
+        }
+        if let Some(device) = &filter.device {
+            let needle = device.to_lowercase();
+            let id_match = item.origin_device.as_str().to_lowercase().contains(&needle);
+            let name_match = self
+                .device_name(&item.origin_device)
+                .is_some_and(|name| name.to_lowercase().contains(&needle));
+            if !id_match && !name_match {
+                return false;
+            }
+        }
+        if filter.away_only && self.store.item_presence(item) == ItemPresence::Here {
+            return false;
+        }
+        let need_prov = filter.agent_only
+            || filter.human_only
+            || filter.sources.agent
+            || filter.sources.other_device;
+        let (actor, received) = if need_prov {
+            match self
+                .store
+                .get_item_provenances(&[item.id])
+                .ok()
+                .and_then(|mut m| m.remove(&item.id))
+            {
+                Some((actor, _, received)) => (actor, received),
+                None => (None, false),
+            }
+        } else {
+            (None, false)
+        };
+        let is_agent = actor.as_ref().is_some_and(|a| a.kind == ActorKind::Agent)
+            || item.source_app.as_ref().is_some_and(|a| {
+                a.bundle_id
+                    .get(..6)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent."))
+            });
+        if filter.human_only && is_agent {
+            return false;
+        }
+        if filter.agent_only && !is_agent {
+            return false;
+        }
+        if filter.sources.any() {
+            let has_web = item.source_url.as_deref().and_then(Page::parse).is_some();
+            let is_other_device = received || item.origin_device != self.device_id;
+            let matched = (filter.sources.web && has_web)
+                || (filter.sources.agent && is_agent)
+                || (filter.sources.other_device && is_other_device);
+            if !matched {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Erases every deleted clip whose undo time is over.
     fn erase_hidden(&mut self) {
         if let Some(at) = self.write_at {
@@ -1433,8 +1656,8 @@ impl Worker {
                     .erase_hidden_older_than(ago(UNDO_TIME_MS), clock)?;
                 Ok((own, others))
             });
-        let (erased, unfinished) = match reports {
-            Ok((own, others)) => (own.erased + others.erased, others.unfinished),
+        let (own_erased, others_erased, unfinished) = match reports {
+            Ok((own, others)) => (own.erased, others.erased, others.unfinished),
             Err(err) => {
                 eprintln!("shelf-desktop: could not erase deleted clips ({err})");
                 return;
@@ -1447,7 +1670,17 @@ impl Worker {
                 self.erase_at.push(at);
             }
         }
-        if erased > 0 {
+        if own_erased > 0 || others_erased > 0 {
+            if others_erased > 0 {
+                self.refresh_vector_index_if_changed();
+            } else {
+                let erased_ids: Vec<ItemId> = due
+                    .iter()
+                    .copied()
+                    .filter(|id| matches!(self.store.get_item(*id), Ok(None)))
+                    .collect();
+                self.prune_vector_index(&erased_ids);
+            }
             if self.rebuild_mem_index().is_err() {
                 self.read_later(WorkerCommand::RebuildIndex);
             }
@@ -1772,6 +2005,10 @@ impl Worker {
                     self.want_site_icon(page, true);
                 }
                 self.sync_soon();
+                self.out.send(WorkerEvent::ClipCaptured {
+                    id: item.id,
+                    created_at_ms: item.created_at_ms,
+                });
                 self.out.send(WorkerEvent::StoreMutated);
                 copied.lost.clone()
             }
@@ -2166,6 +2403,10 @@ impl Worker {
                     }));
                 }
                 self.sync_soon();
+                self.out.send(WorkerEvent::ClipCaptured {
+                    id: item.id,
+                    created_at_ms: item.created_at_ms,
+                });
                 self.out.send(WorkerEvent::StoreMutated);
                 self.drain_and_broadcast_events();
                 self.record_socket_audit(

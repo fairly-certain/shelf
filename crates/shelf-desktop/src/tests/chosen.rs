@@ -459,6 +459,9 @@ fn news_of_shelfs_own_copy_does_not_call_off_the_next_one() {
     rig.command('c');
     rig.settle();
     assert_eq!(rig.clipboard_text(), "charlie");
+    assert!(!rig.rt.state.is_open());
+    rig.toggle();
+    rig.settle();
     rig.press(Key::Right);
     rig.at_once(move |s, tx| {
         let (key, mods) = (Key::Command('c'), command());

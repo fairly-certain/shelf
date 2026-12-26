@@ -92,13 +92,11 @@ fn a_clip_copied_from_the_shelf_becomes_the_newest_even_with_a_twin_or_from_anot
         rig.other.clock.advance(1_000);
         rig.command('c');
         rig.settle();
-        assert_eq!(rig.rt.state.notice, Some(Notice::Copied));
+        assert!(!rig.rt.state.is_open());
         let latest = rig.other.store.latest_item(None, None).unwrap().unwrap();
         assert_eq!(latest.id, id, "it was just used");
         let news = rig.other.store.sync_ops_since(0, 1_000).unwrap();
         assert_eq!(news.last().unwrap().1.item_id, id, "others hear of it");
-        rig.toggle();
-        rig.settle();
         rig.toggle();
         rig.settle();
         assert_eq!(rig.order()[0], id);
@@ -329,17 +327,13 @@ fn says_the_disk_is_full(rig: &Rig) -> bool {
 
 #[test]
 fn a_lost_copy_is_said_until_there_was_time_to_read_it() {
-    // With the shelf open, something else is said a moment later.
+    // Closed by copy before the loss was read, it is said at the next open. Read once, it is not.
     let (other, _) = abc();
     let mut rig = other.open_shelf();
     lose_a_copy(&mut rig);
     rig.command('c');
     rig.settle();
-    assert_eq!(rig.rt.state.notice, Some(Notice::Copied));
-    rig.pass(6_000);
-    rig.until("the loss is said again", says_the_disk_is_full);
-    // Closed too soon, it is said at the next open. Read once, it is not.
-    rig.toggle();
+    assert!(!rig.rt.state.is_open());
     rig.toggle();
     assert!(says_the_disk_is_full(&rig));
     rig.other.clock.advance(3_000);
@@ -432,7 +426,7 @@ fn a_reading_that_fails_is_tried_again() {
     rig.until("the key found its clip", |r| r.clipboard_text() == "bravo");
 
     // The same search read again because something changed.
-    rig.press(Key::Escape);
+    rig.toggle();
     rig.settle();
     meddle(&rig, hide);
     rig.announce_change();

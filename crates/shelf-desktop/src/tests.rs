@@ -1448,7 +1448,7 @@ impl Rig {
 }
 
 #[test]
-fn command_c_copies_the_whole_clip_and_leaves_the_shelf_as_it_was() {
+fn command_c_copies_the_whole_clip_and_closes_the_shelf() {
     let (other, [alpha, bravo, charlie]) = abc_with_formatting();
     let mut rig = other.open_shelf();
     rig.press(Key::Right);
@@ -1456,8 +1456,8 @@ fn command_c_copies_the_whole_clip_and_leaves_the_shelf_as_it_was() {
     rig.until("it is copied", |r| r.clipboard_text() == "bravo");
     rig.settle();
     assert_eq!(rig.formats(), [RTF, TEXT], "every format");
-    assert_eq!(rig.rt.state.notice, Some(Notice::Copied));
-    assert!(rig.rt.state.is_open());
+    assert_eq!(rig.rt.state.notice, None);
+    assert!(!rig.rt.state.is_open());
     assert_eq!(rig.desk.paste_count(), 0);
     assert_eq!(rig.selected(), Some(bravo));
     assert_eq!(rig.order(), [charlie, bravo, alpha], "nothing moved");
@@ -1467,8 +1467,8 @@ fn command_c_copies_the_whole_clip_and_leaves_the_shelf_as_it_was() {
     rig.settle();
     assert_eq!(rig.other.store.count_items(None).unwrap(), 3);
     rig.toggle();
-    rig.toggle();
     rig.settle();
+    assert_eq!(rig.rt.state.notice, None);
     assert_eq!(rig.order(), [bravo, charlie, alpha], "now the most recent");
 }
 
@@ -1536,6 +1536,10 @@ fn a_right_click_menu_acts_on_the_clip_it_was_opened_on() {
     rig.rt.update(|s, tx| s.handle_focus_change(true, tx));
     rig.until("bravo is copied", |r| r.clipboard_text() == "bravo");
     assert_eq!(rig.formats(), [TEXT], "without its formatting");
+    assert!(!rig.rt.state.is_open(), "copy closes the shelf");
+    assert_eq!(rig.desk.paste_count(), 0);
+    rig.toggle();
+    rig.settle();
 
     // A clip that is only plain text has nothing to leave behind.
     rig.right_click(charlie);
@@ -1598,7 +1602,79 @@ fn a_menu_shelf_draws_itself_works_from_the_keyboard_and_is_read_out() {
     assert!(read.contains("menu/Copy"), "the lit entry is announced");
     rig.press(Key::Enter);
     rig.until("bravo is copied", |r| r.clipboard_text() == "bravo");
+    assert!(!rig.rt.state.is_open(), "copy closes the shelf");
+    assert_eq!(rig.desk.paste_count(), 0);
     assert_eq!(rig.selected(), Some(bravo));
+}
+
+#[test]
+fn right_click_copy_closes_shelf_without_waiting_for_focus_or_pasting() {
+    let (other, [_, bravo, _]) = abc_with_formatting();
+    let mut rig = other.open_shelf();
+    rig.right_click(bravo);
+    rig.lose_focus();
+    rig.rt.resolve_popup(Some("Copy")).unwrap();
+    rig.until("bravo is copied", |r| r.clipboard_text() == "bravo");
+    rig.settle();
+    assert_eq!(rig.formats(), [RTF, TEXT], "every format");
+    assert!(!rig.rt.state.is_open(), "copy closes the shelf");
+    assert_eq!(rig.desk.paste_count(), 0);
+    assert_eq!(rig.rt.state.notice, None);
+
+    // Reopening after the stale keyboard wait timer expires stays open.
+    rig.toggle();
+    rig.pass(1_000);
+    rig.settle();
+    assert!(rig.rt.state.is_open());
+}
+
+#[test]
+fn copy_raw_text_closes_shelf_without_pasting() {
+    let (other, _) = abc();
+    let mut rig = other.open_shelf();
+    rig.rt
+        .update(|s, tx| s.copy_raw_text("#ff00aa".to_owned(), tx));
+    rig.settle();
+    assert_eq!(rig.clipboard_text(), "#ff00aa");
+    assert!(!rig.rt.state.is_open());
+    assert_eq!(rig.desk.paste_count(), 0);
+    assert_eq!(rig.rt.state.notice, None);
+
+    rig.toggle();
+    rig.settle();
+    assert_eq!(rig.rt.state.notice, None);
+}
+
+#[test]
+fn failed_copy_keeps_shelf_open_and_shows_notice() {
+    // Local clip whose bytes were lost.
+    let (other, [_, _, charlie]) = abc();
+    other.lose_bytes(charlie);
+    let mut rig = other.open_shelf();
+    rig.command('c');
+    rig.until("failure is shown", |r| {
+        r.rt.state.notice == Some(Notice::NotDone(Purpose::Copy, WhyNot::NotHere))
+    });
+    assert!(rig.rt.state.is_open());
+    assert_eq!(rig.clipboard_text(), "");
+    assert_eq!(rig.desk.paste_count(), 0);
+
+    // Away clip waiting to arrive keeps Shelf open; once it arrives it copies and closes.
+    let mut remote = Remote::new();
+    remote.rig.command('c');
+    remote.rig.settle();
+    assert!(remote.rig.rt.state.is_open());
+    assert_eq!(remote.rig.rt.state.notice, Some(Notice::CopiesOnArrival));
+    remote.answer(FetchState::Fetching {
+        received_bytes: 1,
+        total_bytes: 7,
+    });
+    remote.arrive();
+    remote
+        .rig
+        .until("it is copied", |r| r.clipboard_text() == "charlie");
+    assert!(!remote.rig.rt.state.is_open());
+    assert_eq!(remote.rig.desk.paste_count(), 0);
 }
 
 #[test]
@@ -3704,4 +3780,537 @@ fn repeated_escape_does_not_step_back_or_close() {
     rig.rt.repeat_key(Key::Escape.into());
     rig.turn();
     assert!(rig.rt.state.is_open());
+}
+
+fn card_for_test(other: &Elsewhere, id: ItemId) -> crate::model::CardItem {
+    let item = other.item(id);
+    let mut hl = rune_highlights::Highlighter::new();
+    crate::model::CardItem::from_clip(&item, None, &mut hl)
+}
+
+#[test]
+fn meaning_results_stay_below_exact_hits_without_jumping_selection_and_deduplicate() {
+    let mut other = Elsewhere::new();
+    let alpha = other.copy_text("quarterly invoice summary");
+    let bravo = other.copy_text("monthly receipt ledger");
+    let charlie = other.copy_text("quarterly invoice receipt");
+    let mut rig = other.open_shelf();
+
+    rig.rt.state.search_edit = rune::TextEdit::new("quarterly");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+
+    let exact_order = rig.order();
+    assert_eq!(exact_order, vec![charlie, alpha]);
+    assert_eq!(rig.selected(), Some(charlie));
+    let meaning_gen = rig.rt.state.meaning_gen;
+
+    // Include duplicate exact hit `alpha` plus unique meaning hit `bravo`.
+    let alpha_card = card_for_test(&rig.other, alpha);
+    let bravo_card = card_for_test(&rig.other, bravo);
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::MeaningResults {
+                generation: meaning_gen,
+                cards: vec![alpha_card, bravo_card],
+            },
+            tx,
+        );
+    });
+
+    assert_eq!(
+        rig.order(),
+        vec![charlie, alpha, bravo],
+        "exact hits stay first and duplicates are removed"
+    );
+    assert_eq!(
+        rig.rt.state.list.meaning_divider(),
+        Some(2),
+        "divider sits immediately after exact hits"
+    );
+    assert_eq!(
+        rig.selected(),
+        Some(charlie),
+        "selection must never jump when meaning hits arrive below exact matches"
+    );
+    assert_eq!(rig.rt.state.meaning_hits.len(), 1);
+    assert_eq!(rig.rt.state.meaning_hits[0].id, bravo);
+
+    // Arrow navigation reaches the meaning hit seamlessly.
+    rig.press(Key::Right);
+    assert_eq!(rig.selected(), Some(alpha));
+    rig.press(Key::Right);
+    assert_eq!(rig.selected(), Some(bravo));
+}
+
+#[test]
+fn stale_meaning_results_are_discarded() {
+    let mut other = Elsewhere::new();
+    let alpha = other.copy_text("billing receipt archive");
+    let mut rig = other.open_shelf();
+
+    rig.rt.state.search_edit = rune::TextEdit::new("unmatched");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    let stale_gen = rig.rt.state.meaning_gen;
+
+    // User edits the search query again, invalidating `stale_gen`.
+    rig.rt.state.search_edit = rune::TextEdit::new("still unmatched");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    assert!(rig.rt.state.meaning_gen > stale_gen);
+
+    let card = card_for_test(&rig.other, alpha);
+    let mut changed = false;
+    rig.rt.update(|s, tx| {
+        changed = s.on_event(
+            WorkerEvent::MeaningResults {
+                generation: stale_gen,
+                cards: vec![card],
+            },
+            tx,
+        );
+    });
+    assert!(!changed, "stale generation must be ignored");
+    assert!(rig.order().is_empty());
+    assert!(rig.rt.state.meaning_hits.is_empty());
+    assert_eq!(rig.rt.state.list.meaning_divider(), None);
+}
+
+#[test]
+fn meaning_results_with_no_exact_hits_select_first_and_copy_auto_closes() {
+    let mut other = Elsewhere::new();
+    let receipt = other.copy_text("hotel booking confirmation");
+    let mut rig = other.open_shelf();
+
+    rig.rt.state.search_edit = rune::TextEdit::new("lodging");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    assert!(rig.order().is_empty());
+    assert_eq!(rig.selected(), None);
+
+    let meaning_gen = rig.rt.state.meaning_gen;
+    let card = card_for_test(&rig.other, receipt);
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::MeaningResults {
+                generation: meaning_gen,
+                cards: vec![card],
+            },
+            tx,
+        );
+    });
+
+    assert_eq!(rig.order(), vec![receipt]);
+    assert_eq!(rig.rt.state.list.meaning_divider(), Some(0));
+    assert_eq!(
+        rig.selected(),
+        Some(receipt),
+        "first meaning hit is selected when exact results are empty"
+    );
+
+    // ⌘C copies the meaning hit and auto-closes Shelf.
+    rig.command('c');
+    rig.until("meaning hit copied", |r| {
+        r.clipboard_text() == "hotel booking confirmation"
+    });
+    assert!(
+        !rig.rt.state.is_open(),
+        "copying a meaning hit closes Shelf"
+    );
+    assert_eq!(rig.desk.paste_count(), 0);
+}
+
+#[test]
+fn miss_audition_logs_only_old_recopy_within_ten_minutes() {
+    let mut other = Elsewhere::new();
+    let old_clip = other.copy_text("original database credentials guide");
+    let old_created_at = other.item(old_clip).created_at_ms;
+    let mut rig = other.open_shelf();
+
+    // 1. User searches "postgres setup", closes without picking, then copies a BRAND-NEW clip.
+    rig.rt.state.search_edit = rune::TextEdit::new("postgres setup");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    rig.toggle(); // Close without picking.
+    rig.settle();
+    rig.other.clock.advance(5_000);
+    let new_clip = rig.other.copy_text("freshly written note");
+    let new_created_at = rig.other.item(new_clip).created_at_ms;
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::ClipCaptured {
+                id: new_clip,
+                created_at_ms: new_created_at,
+            },
+            tx,
+        );
+    });
+    rig.settle();
+    assert!(
+        rig.other.store.list_search_misses(10).unwrap().is_empty(),
+        "brand-new clip copied after closing must not record a search_miss"
+    );
+
+    // 2. Re-copying the older clip within 10 min DOES record a search_miss.
+    rig.other.clock.advance(30_000);
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::ClipCaptured {
+                id: old_clip,
+                created_at_ms: old_created_at,
+            },
+            tx,
+        );
+    });
+    rig.settle();
+    let misses = rig.other.store.list_search_misses(10).unwrap();
+    assert_eq!(misses.len(), 1);
+    assert_eq!(misses[0].query, "postgres setup");
+    assert_eq!(misses[0].item_id, old_clip);
+
+    // 3. After > 10 min, an abandoned search expires and does NOT log a miss.
+    rig.toggle();
+    rig.settle();
+    rig.rt.state.search_edit = rune::TextEdit::new("expired query");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    rig.toggle(); // Close without picking.
+    rig.settle();
+    rig.other.clock.advance(11 * 60 * 1_000);
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::ClipCaptured {
+                id: old_clip,
+                created_at_ms: old_created_at,
+            },
+            tx,
+        );
+    });
+    rig.settle();
+    assert_eq!(
+        rig.other.store.list_search_misses(10).unwrap().len(),
+        1,
+        "re-copy after > 10 minutes must not log a search_miss"
+    );
+
+    // 4. Closing after picking (copy/paste) does NOT record a failed search.
+    rig.toggle();
+    rig.settle();
+    rig.rt.state.search_edit = rune::TextEdit::new("database");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    rig.command('c');
+    rig.until("picked clip copied", |r| !r.rt.state.is_open());
+    rig.other.clock.advance(5_000);
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::ClipCaptured {
+                id: old_clip,
+                created_at_ms: old_created_at,
+            },
+            tx,
+        );
+    });
+    rig.settle();
+    assert_eq!(
+        rig.other.store.list_search_misses(10).unwrap().len(),
+        1,
+        "picking a clip clears failed-search tracking"
+    );
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test owns and joins its mock sense.sock server thread"
+)]
+fn worker_meaning_search_queries_sense_sock_and_hydrates_ranked_cards() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let mut other = Elsewhere::new();
+    let doc_exact = other.copy_text("exact invoice");
+    let doc_semantic = other.copy_text("travel lodging receipt");
+    let pending = other
+        .store
+        .list_unindexed_vectors("mock-sense", "v1", 64, None, 10)
+        .unwrap();
+    for clip in pending {
+        let mut vec = vec![0.0f32; 64];
+        if clip.item_id == doc_semantic {
+            vec[0] = 1.0;
+        } else {
+            vec[1] = 1.0;
+        }
+        let (scale, bytes) = shelf_store::quantise_int8(&vec, 64).unwrap();
+        other
+            .store
+            .set_item_vector(
+                clip.item_id,
+                &clip.text_hash,
+                "mock-sense",
+                "v1",
+                64,
+                scale,
+                &bytes,
+                other.clock.now_unix_ms(),
+            )
+            .unwrap();
+    }
+
+    let sock_path = other
+        .dir
+        .path()
+        .join(crate::sense_client::SENSE_SOCKET_FILENAME);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["op"], "embed_query");
+        assert_eq!(req["query"], "hotel bill");
+        let mut vec = vec![0.0f32; 64];
+        vec[0] = 1.0;
+        let resp = serde_json::json!({
+            "ok": true,
+            "model_name": "mock-sense",
+            "model_version": "v1",
+            "dim": 64,
+            "vec": vec,
+        });
+        writeln!(stream, "{resp}").unwrap();
+        stream.flush().unwrap();
+    });
+
+    let mut rig = other.open_shelf();
+    rig.rt.state.search_edit = rune::TextEdit::new("exact invoice");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    assert_eq!(rig.order(), vec![doc_exact]);
+
+    let meaning_gen = rig.rt.state.meaning_gen;
+    rig.rt
+        .state
+        .worker
+        .as_ref()
+        .unwrap()
+        .send(WorkerCommand::MeaningSearch {
+            generation: meaning_gen,
+            query: "hotel bill".to_owned(),
+            filter: Box::new(shelf_core::ParsedQuery::default()),
+            exclude: vec![doc_exact],
+            limit: 8,
+        });
+    rig.until("meaning results arrive from sense.sock", |r| {
+        !r.rt.state.meaning_hits.is_empty()
+    });
+    assert_eq!(rig.rt.state.meaning_hits.len(), 1);
+    assert_eq!(rig.rt.state.meaning_hits[0].id, doc_semantic);
+    assert_eq!(rig.order(), vec![doc_exact, doc_semantic]);
+    assert_eq!(rig.rt.state.list.meaning_divider(), Some(1));
+    assert_eq!(rig.selected(), Some(doc_exact));
+    server.join().unwrap();
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "integration test owns and joins its mock sense.sock server thread"
+)]
+fn worker_meaning_search_respects_active_filters_and_skips_deleted_without_starving() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    let mut other = Elsewhere::new();
+    let doc_deleted = other.copy_text("deleted lodging receipt");
+    let _doc_unsaved = other.copy_text("unsaved lodging receipt");
+    let doc_saved = other.copy_text("saved lodging receipt");
+    other
+        .store
+        .set_saved(doc_saved, true, other.clock.as_ref())
+        .unwrap();
+
+    // Give deleted + unsaved HIGHER cosine scores than saved so pre-filter truncation would starve saved.
+    let pending = other
+        .store
+        .list_unindexed_vectors("mock-sense", "v1", 64, None, 10)
+        .unwrap();
+    for clip in pending {
+        let mut vec = vec![0.0f32; 64];
+        vec[0] = 1.0;
+        if clip.item_id == doc_saved {
+            vec[1] = 0.25;
+        }
+        let (scale, bytes) = shelf_store::quantise_int8(&vec, 64).unwrap();
+        other
+            .store
+            .set_item_vector(
+                clip.item_id,
+                &clip.text_hash,
+                "mock-sense",
+                "v1",
+                64,
+                scale,
+                &bytes,
+                other.clock.now_unix_ms(),
+            )
+            .unwrap();
+    }
+    other
+        .store
+        .hide_item(doc_deleted, other.clock.as_ref())
+        .unwrap();
+
+    let sock_path = other
+        .dir
+        .path()
+        .join(crate::sense_client::SENSE_SOCKET_FILENAME);
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let mut vec = vec![0.0f32; 64];
+        vec[0] = 1.0;
+        let resp = serde_json::json!({
+            "ok": true,
+            "model_name": "mock-sense",
+            "model_version": "v1",
+            "dim": 64,
+            "vec": vec,
+        });
+        writeln!(stream, "{resp}").unwrap();
+        stream.flush().unwrap();
+    });
+
+    let mut rig = other.open_shelf();
+    rig.rt.state.search_edit = rune::TextEdit::new("unmatched");
+    rig.rt.update(|s, tx| {
+        s.dispatch_filter(
+            crate::filters::FilterEvent::SetKind(crate::model::FilterTab::Saved),
+            tx,
+        );
+        s.search_if_edited(tx);
+    });
+    rig.settle();
+    assert!(rig.order().is_empty());
+
+    let meaning_gen = rig.rt.state.meaning_gen;
+    let filter = shelf_core::ParsedQuery {
+        saved_only: true,
+        ..Default::default()
+    };
+    rig.rt
+        .state
+        .worker
+        .as_ref()
+        .unwrap()
+        .send(WorkerCommand::MeaningSearch {
+            generation: meaning_gen,
+            query: "hotel bill".to_owned(),
+            filter: Box::new(filter),
+            exclude: Vec::new(),
+            limit: 1,
+        });
+    rig.until("filtered meaning result arrives", |r| {
+        !r.rt.state.meaning_hits.is_empty()
+    });
+    assert_eq!(rig.rt.state.meaning_hits.len(), 1);
+    assert_eq!(rig.rt.state.meaning_hits[0].id, doc_saved);
+    assert_eq!(rig.order(), vec![doc_saved]);
+    server.join().unwrap();
+}
+
+#[test]
+fn miss_audition_skips_esc_cleared_exact_hits_and_secret_queries() {
+    let mut other = Elsewhere::new();
+    let old_clip = other.copy_text("original database credentials guide");
+    let old_created_at = other.item(old_clip).created_at_ms;
+    let mut rig = other.open_shelf();
+
+    // 1. Query cleared via Esc before close must NOT arm last_failed_search.
+    rig.rt.state.search_edit = rune::TextEdit::new("nonexistent needle");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    rig.press(Key::Escape); // clears search text
+    rig.settle();
+    rig.press(Key::Escape); // closes panel with empty search box
+    rig.settle();
+    rig.other.clock.advance(5_000);
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::ClipCaptured {
+                id: old_clip,
+                created_at_ms: old_created_at,
+            },
+            tx,
+        );
+    });
+    rig.settle();
+    assert!(
+        rig.other.store.list_search_misses(10).unwrap().is_empty(),
+        "query cleared with Esc must not log a search_miss"
+    );
+
+    // 2. Non-zero exact hits must NOT log a search_miss even if closed without picking.
+    rig.toggle();
+    rig.settle();
+    rig.rt.state.search_edit = rune::TextEdit::new("database");
+    rig.rt.update(|s, tx| s.search_if_edited(tx));
+    rig.settle();
+    assert!(!rig.order().is_empty());
+    rig.toggle();
+    rig.settle();
+    rig.other.clock.advance(5_000);
+    rig.rt.update(|s, tx| {
+        s.on_event(
+            WorkerEvent::ClipCaptured {
+                id: old_clip,
+                created_at_ms: old_created_at,
+            },
+            tx,
+        );
+    });
+    rig.settle();
+    assert!(
+        rig.other.store.list_search_misses(10).unwrap().is_empty(),
+        "search with exact hits must not log a search_miss"
+    );
+
+    // 3. Secret-shaped queries must NOT log a search_miss.
+    for secret in [
+        "ghp_1234567890abcdef1234567890abcdef1234",
+        "sk-proj-abcdef1234567890",
+        "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig",
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    ] {
+        rig.toggle();
+        rig.settle();
+        rig.rt.state.search_edit = rune::TextEdit::new(secret);
+        rig.rt.update(|s, tx| s.search_if_edited(tx));
+        rig.settle();
+        rig.toggle();
+        rig.settle();
+        rig.other.clock.advance(5_000);
+        rig.rt.update(|s, tx| {
+            s.on_event(
+                WorkerEvent::ClipCaptured {
+                    id: old_clip,
+                    created_at_ms: old_created_at,
+                },
+                tx,
+            );
+        });
+        rig.settle();
+        assert!(
+            rig.other.store.list_search_misses(10).unwrap().is_empty(),
+            "secret-shaped query {secret:?} must not log a search_miss"
+        );
+    }
 }
