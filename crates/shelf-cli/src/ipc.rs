@@ -944,8 +944,16 @@ pub fn subscribe_events_cancellable(
     let started = std::time::Instant::now();
     let deadline = started + max_wait;
     let mut next_progress = started + Duration::from_secs(15);
+    let poll_slice = Duration::from_millis(200);
+    let max_slice = if cancel_rx.is_some() {
+        poll_slice
+    } else {
+        Duration::from_secs(15)
+    };
+    let initial_slice = max_wait.min(max_slice).max(Duration::from_millis(1));
     let init_timeout = QUERY_WAIT.min(max_wait.max(Duration::from_millis(1)));
     if stream.set_write_timeout(Some(init_timeout)).is_err()
+        || stream.set_read_timeout(Some(initial_slice)).is_err()
         || stream.write_all(line.as_bytes()).is_err()
     {
         return SubscribeOutcome::Unavailable;
@@ -955,7 +963,7 @@ pub fn subscribe_events_cancellable(
     };
     let mut reader = BufReader::new(read_stream);
     let mut saw_frame = false;
-    let poll_slice = Duration::from_millis(200);
+    let mut last_read_timeout = Some(initial_slice);
     loop {
         if let Some(rx) = cancel_rx {
             match rx.try_recv() {
@@ -974,13 +982,16 @@ pub fn subscribe_events_cancellable(
             next_progress = now + Duration::from_secs(15);
         }
         let remaining = deadline.duration_since(now);
-        let slice = if cancel_rx.is_some() {
-            remaining.min(poll_slice)
-        } else {
-            remaining.min(Duration::from_secs(15))
-        };
-        if reader.get_ref().set_read_timeout(Some(slice)).is_err() {
-            return SubscribeOutcome::Disconnected;
+        let slice = remaining.min(max_slice).max(Duration::from_millis(1));
+        if !reader.buffer().contains(&b'\n') && last_read_timeout != Some(slice) {
+            match reader.get_ref().set_read_timeout(Some(slice)) {
+                Ok(()) => last_read_timeout = Some(slice),
+                // macOS XNU rejects `SO_RCVTIMEO` with `EINVAL` once the peer closes an `AF_UNIX`
+                // socket even while unread frames remain in the kernel receive buffer; continue
+                // draining until `read_until` observes EOF (protected by `initial_slice` above).
+                Err(err) if err.kind() == ErrorKind::InvalidInput => {}
+                Err(_) => return SubscribeOutcome::Disconnected,
+            }
         }
         let mut buf = Vec::new();
         match reader.read_until(b'\n', &mut buf) {
@@ -2400,6 +2411,78 @@ mod tests {
         // Stalled subscriber is dropped by full channel or 50 ms write timeout.
         drop(stalled);
         drop(thread);
+    }
+
+    #[test]
+    fn subscribe_drains_buffered_frames_after_peer_closes_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = UnixListener::bind(socket_path(dir.path())).unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (closed_tx, closed_rx) = std::sync::mpsc::channel();
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): test joins peer-close mock server thread"
+        )]
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut sub_line = String::new();
+            BufReader::new(conn.try_clone().unwrap())
+                .read_line(&mut sub_line)
+                .unwrap();
+            let ready = serde_json::to_string(&PushFrame::Ready {
+                current_seq: 0,
+                boot_epoch: 1,
+            })
+            .unwrap();
+            conn.write_all(format!(">{ready}\n").as_bytes()).unwrap();
+            ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            // Write 5 frames then close the server socket immediately while the client's
+            // BufReader is empty; on macOS XNU this triggers `EINVAL` from `SO_RCVTIMEO`
+            // even while unread frames sit in the kernel receive buffer.
+            for seq in 1..=5 {
+                let frame = serde_json::to_string(&PushFrame::Item(PushEvent {
+                    seq,
+                    boot_epoch: 1,
+                    event_id: format!("ev-{seq}"),
+                    kind: "stored".to_owned(),
+                    item_id: None,
+                    source: Some("test".to_owned()),
+                    device: None,
+                    actor_name: None,
+                    app_name: Some("test".to_owned()),
+                    detail: None,
+                    at_ms: seq as u64,
+                }))
+                .unwrap();
+                conn.write_all(format!(">{frame}\n").as_bytes()).unwrap();
+            }
+            drop(conn);
+            closed_tx.send(()).unwrap();
+        });
+
+        let mut seen = Vec::new();
+        let out = subscribe_events(
+            dir.path(),
+            &SubscribeRequest::default(),
+            Duration::from_secs(2),
+            |frame| match frame {
+                PushFrame::Ready { .. } => {
+                    ready_tx.send(()).unwrap();
+                    closed_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                    true
+                }
+                PushFrame::Item(ev) => {
+                    seen.push(ev.seq);
+                    true
+                }
+                PushFrame::Lagged { .. } => false,
+            },
+        );
+        server.join().unwrap();
+        assert_eq!(out, SubscribeOutcome::Disconnected);
+        assert_eq!(seen, vec![1, 2, 3, 4, 5]);
     }
 
     #[test]
