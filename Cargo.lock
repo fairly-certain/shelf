@@ -4840,14 +4840,21 @@ dependencies = [
 name = "shelf-sense"
 version = "0.1.0"
 dependencies = [
+ "ndarray",
  "oar-ocr",
+ "ort",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2",
  "shelf-core",
  "shelf-protocol",
  "shelf-store",
  "tempfile",
  "thiserror 2.0.24",
+ "tokenizers",
+ "tokio",
+ "ureq",
  "zstd",
 ]
 

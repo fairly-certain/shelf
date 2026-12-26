@@ -23,8 +23,15 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 FORBIDDEN_CLI_DEPS = {"rune", "shelf-desktop", "rune-highlights", "rune-gpu"}
-FORBIDDEN_OCR_DEPS = {"shelf-sense", "oar-ocr", "ort"}
-ERASABLE_TABLES = ("inline_blobs", "items", "item_context", "item_ocr", "clip_events")
+FORBIDDEN_OCR_DEPS = {"shelf-sense", "oar-ocr", "ort", "tokenizers", "ndarray"}
+ERASABLE_TABLES = (
+    "inline_blobs",
+    "items",
+    "item_context",
+    "item_ocr",
+    "item_vectors",
+    "clip_events",
+)
 SEARCH_TEXT_STUFF_RE = re.compile(
     r"search_edit\.text\s*\.\s*(?:push_str|push|insert_str)\s*\([^\n]*(?:after:|before:|is:|has:|from:|app:|site:|type:)"
 )
@@ -201,7 +208,7 @@ def self_test() -> None:
         )
         == []
     )
-    for bad in ("shelf-sense", "oar-ocr", "ort"):
+    for bad in ("shelf-sense", "oar-ocr", "ort", "tokenizers", "ndarray"):
         assert (
             check_no_ocr_deps(
                 f'[dependencies]\n{bad} = "0.1"\n',
@@ -233,6 +240,18 @@ def self_test() -> None:
     assert (
         check_no_without_rowid_on_erasable_tables(
             "CREATE TABLE item_ocr (item_seq INTEGER PRIMARY KEY, ocr_text TEXT) WITHOUT ROWID;"
+        )
+        != []
+    )
+    assert (
+        check_no_without_rowid_on_erasable_tables(
+            "CREATE TABLE item_vectors (item_seq INTEGER PRIMARY KEY, vec BLOB);"
+        )
+        == []
+    )
+    assert (
+        check_no_without_rowid_on_erasable_tables(
+            "CREATE TABLE item_vectors (item_seq INTEGER PRIMARY KEY, vec BLOB) WITHOUT ROWID;"
         )
         != []
     )

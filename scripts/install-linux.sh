@@ -151,12 +151,12 @@ if [[ ! -x "$CLI_BIN" ]]; then
   exit 1
 fi
 if [[ "$INSTALL_SENSE" == 1 ]]; then
-  echo "Building shelf-sense with oar-ocr ($PROFILE)..."
+  echo "Building shelf-sense with oar-ocr,embed-onnx ($PROFILE)..."
   if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features oar-ocr "${CARGO_FLAGS[@]}"
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features oar-ocr,embed-onnx "${CARGO_FLAGS[@]}"
   else
     env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-      cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features oar-ocr "${CARGO_FLAGS[@]}"
+      cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features oar-ocr,embed-onnx "${CARGO_FLAGS[@]}"
   fi
   SENSE_BIN="$TARGET_DIR/$TARGET_SUBDIR/shelf-sense"
   if [[ ! -x "$SENSE_BIN" ]]; then
@@ -248,7 +248,7 @@ stop_old_commands() {
       continue
     [[ -n "$(find "$entry/fd" -lname "$LIB_DIR/history.sqlite" -print -quit 2>/dev/null)" ]] || continue
     words="$(tr '\0' ' ' <"$entry/cmdline" 2>/dev/null)" || continue
-    [[ " $words" =~ " mcp "|" watch "|" sync serve "|" ocr "|" rebuild " ]] || continue
+    [[ " $words" =~ " mcp "|" watch "|" sync serve "|" ocr "|" rebuild "|" embed "|" audition "|" search "|" serve " ]] || continue
     if kill "$pid" 2>/dev/null; then
       stopped+="  $words"$'\n'
     fi

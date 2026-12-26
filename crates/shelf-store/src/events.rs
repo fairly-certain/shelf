@@ -22,6 +22,9 @@ pub const EVENT_KIND_STORED: &str = "stored";
 pub const EVENT_KIND_TRIGGER: &str = "trigger";
 /// Local-only before-image record written ahead of a Shelf clipboard copy (`shelf undo-copy`).
 pub const EVENT_KIND_BEFORE_IMAGE: &str = "before_image";
+/// Local-only search-miss pair recorded when a user finds a clip after an unsuccessful search.
+/// Never exposed to push/external event streams or `where` lifecycle lists.
+pub const EVENT_KIND_SEARCH_MISS: &str = "search_miss";
 /// Clip pasted into a target app.
 pub const EVENT_KIND_PASTED: &str = "pasted";
 /// Clip copied out to the live clipboard.
@@ -401,8 +404,11 @@ impl ShelfStore {
     pub fn earliest_event_seq(&self) -> Result<Option<i64>, StoreError> {
         Ok(self
             .conn
-            .prepare_cached("SELECT min(seq) FROM clip_events WHERE kind != ?1")?
-            .query_row(params![EVENT_KIND_BEFORE_IMAGE], |r| r.get(0))?)
+            .prepare_cached("SELECT min(seq) FROM clip_events WHERE kind NOT IN (?1, ?2)")?
+            .query_row(
+                params![EVENT_KIND_BEFORE_IMAGE, EVENT_KIND_SEARCH_MISS],
+                |r| r.get(0),
+            )?)
     }
 
     /// Returns the highest event `seq` explicitly purged by [`Self::clear_events`] (`0` if never
@@ -415,18 +421,22 @@ impl ShelfStore {
     }
 
     /// Returns up to `limit` newest metadata-only durable events (descending `seq`), excluding
-    /// internal `before_image` rows.
+    /// internal `before_image` and local-only `search_miss` rows.
     pub fn recent_durable_events(&self, limit: usize) -> Result<Vec<DurableEvent>, StoreError> {
         let device = self.device_id.as_str();
         let mut stmt = self.conn.prepare_cached(
             "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
              FROM clip_events
-             WHERE kind != ?1
+             WHERE kind NOT IN (?1, ?2)
              ORDER BY seq DESC
-             LIMIT ?2",
+             LIMIT ?3",
         )?;
         let rows = stmt.query_map(
-            params![EVENT_KIND_BEFORE_IMAGE, i64::try_from(limit).unwrap_or(50),],
+            params![
+                EVENT_KIND_BEFORE_IMAGE,
+                EVENT_KIND_SEARCH_MISS,
+                i64::try_from(limit).unwrap_or(50),
+            ],
             |r| row_to_durable_event(r, device),
         )?;
         rows.collect::<Result<Vec<_>, _>>()
@@ -434,8 +444,8 @@ impl ShelfStore {
     }
 
     /// Returns up to `limit` metadata-only durable events with `seq > after_seq`, in ascending
-    /// transaction commit order. Excludes internal `before_image` rows and never returns clip
-    /// bodies or private `item_context`.
+    /// transaction commit order. Excludes internal `before_image` and local-only `search_miss`
+    /// rows and never returns clip bodies or private `item_context`.
     pub fn events_after(
         &self,
         after_seq: i64,
@@ -445,14 +455,15 @@ impl ShelfStore {
         let mut stmt = self.conn.prepare_cached(
             "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
              FROM clip_events
-             WHERE seq > ?1 AND kind != ?2
+             WHERE seq > ?1 AND kind NOT IN (?2, ?3)
              ORDER BY seq ASC
-             LIMIT ?3",
+             LIMIT ?4",
         )?;
         let rows = stmt.query_map(
             params![
                 after_seq,
                 EVENT_KIND_BEFORE_IMAGE,
+                EVENT_KIND_SEARCH_MISS,
                 i64::try_from(limit).unwrap_or(256),
             ],
             |r| row_to_durable_event(r, device),
@@ -462,8 +473,9 @@ impl ShelfStore {
     }
 
     /// Returns up to `limit` lifecycle events recorded for `item_id`, newest first. Filters to
-    /// [`shelf_protocol::ClipEventKind`] values in SQL before applying `LIMIT` so high-volume
-    /// `stored` / `trigger` / `before_image` rows cannot hide `pasted` or `copied_out` events.
+    /// public [`shelf_protocol::ClipEventKind`] values in SQL before applying `LIMIT` so
+    /// high-volume `stored` / `trigger` / `before_image` rows cannot hide `pasted` or `copied_out`
+    /// events. Excludes local-only `search_miss` rows.
     pub fn events_for_item(
         &self,
         item_id: ItemId,
@@ -474,7 +486,7 @@ impl ShelfStore {
             "SELECT at_ms, item_id, kind, app_bundle_id, app_name, detail
              FROM clip_events
              WHERE item_id = ?1
-               AND kind IN ('copied', 'copied_again', 'pasted', 'copied_out', 'agent_read', 'search_miss')
+               AND kind IN ('copied', 'copied_again', 'pasted', 'copied_out', 'agent_read')
              ORDER BY at_ms DESC, seq DESC
              LIMIT ?2",
         )?;
@@ -491,7 +503,6 @@ impl ShelfStore {
                     EVENT_KIND_PASTED => Some(shelf_protocol::ClipEventKind::Pasted),
                     EVENT_KIND_COPIED_OUT => Some(shelf_protocol::ClipEventKind::CopiedOut),
                     "agent_read" => Some(shelf_protocol::ClipEventKind::AgentRead),
-                    "search_miss" => Some(shelf_protocol::ClipEventKind::SearchMiss),
                     _ => None,
                 };
                 let app_bundle_id: Option<String> = r.get(3)?;
@@ -517,8 +528,8 @@ impl ShelfStore {
     }
 
     /// Returns up to `limit` metadata-only durable rows for `item_id`, newest first, excluding
-    /// internal `before_image` rows. Includes kinds outside [`shelf_protocol::ClipEventKind`] such
-    /// as `"stored"` and `"trigger"`.
+    /// internal `before_image` and local-only `search_miss` rows. Includes kinds outside
+    /// [`shelf_protocol::ClipEventKind`] such as `"stored"` and `"trigger"`.
     pub fn durable_events_for_item(
         &self,
         item_id: ItemId,
@@ -529,14 +540,15 @@ impl ShelfStore {
         let mut stmt = self.conn.prepare_cached(
             "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
              FROM clip_events
-             WHERE item_id = ?1 AND kind != ?2
+             WHERE item_id = ?1 AND kind NOT IN (?2, ?3)
              ORDER BY at_ms DESC, seq DESC
-             LIMIT ?3",
+             LIMIT ?4",
         )?;
         let rows = stmt.query_map(
             params![
                 id_str,
                 EVENT_KIND_BEFORE_IMAGE,
+                EVENT_KIND_SEARCH_MISS,
                 i64::try_from(limit).unwrap_or(i64::MAX),
             ],
             |r| row_to_durable_event(r, device),
@@ -546,8 +558,8 @@ impl ShelfStore {
     }
 
     /// Returns up to `limit` lifecycle and `stored` events for `item_id` ordered by
-    /// `(at_ms DESC, seq DESC)` with SQL filtering before `LIMIT`. Does not map `actor_name` into
-    /// `app_bundle_id` for `"stored"` rows.
+    /// `(at_ms DESC, seq DESC)` with SQL filtering before `LIMIT`. Excludes local-only
+    /// `search_miss` rows and does not map `actor_name` into `app_bundle_id` for `"stored"` rows.
     pub fn where_events_for_item(
         &self,
         item_id: ItemId,
@@ -558,7 +570,7 @@ impl ShelfStore {
             "SELECT seq, at_ms, kind, app_bundle_id, app_name, detail
              FROM clip_events
              WHERE item_id = ?1
-               AND kind IN ('copied', 'copied_again', 'pasted', 'copied_out', 'agent_read', 'search_miss', 'stored')
+               AND kind IN ('copied', 'copied_again', 'pasted', 'copied_out', 'agent_read', 'stored')
              ORDER BY at_ms DESC, seq DESC
              LIMIT ?2",
         )?;
@@ -1218,5 +1230,86 @@ mod tests {
 
         let reopened = open_store(dir.path());
         assert_eq!(reopened.boot_epoch(), epoch1);
+    }
+
+    #[test]
+    fn search_miss_never_leaks_into_durable_or_push_events() {
+        const SECRET_QUERY: &str = "PRIVATE_MISS_QUERY_999";
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let mut store = open_store(dir.path());
+
+        let crate::IngestOutcome::Stored { item, .. } = crate::ingest_clipboard_items(
+            &mut store,
+            &[vec![crate::RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"invoice receipt clip".to_vec(),
+            }]],
+            None,
+            &shelf_core::PrivacyPolicy::default(),
+            &DeviceId::new("local:test"),
+            &clock,
+            &crate::IngestOptions::default(),
+        )
+        .unwrap() else {
+            panic!("expected Stored");
+        };
+
+        assert!(
+            store
+                .record_search_miss(SECRET_QUERY, item.id, clock.now_unix_ms())
+                .unwrap()
+        );
+
+        // No subscriber-visible events exist yet.
+        assert_eq!(store.earliest_event_seq().unwrap(), None);
+        assert!(store.events_after(0, 50).unwrap().is_empty());
+        assert!(store.recent_durable_events(50).unwrap().is_empty());
+        assert!(
+            store
+                .durable_events_for_item(item.id, 50)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.events_for_item(item.id, 50).unwrap().is_empty());
+        assert!(store.where_events_for_item(item.id, 50).unwrap().is_empty());
+
+        // Add a normal public event and confirm the secret search_miss is still excluded.
+        let public_seq = store
+            .record_kind_event(
+                clock.advance(100),
+                Some(item.id),
+                EVENT_KIND_COPIED_OUT,
+                Some("app"),
+                None,
+            )
+            .unwrap();
+        assert_eq!(store.earliest_event_seq().unwrap(), Some(public_seq));
+        let after = store.events_after(0, 50).unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].seq, public_seq);
+        assert!(!format!("{after:?}").contains(SECRET_QUERY));
+
+        let recent = store.recent_durable_events(50).unwrap();
+        assert_eq!(recent.len(), 1);
+        assert!(!format!("{recent:?}").contains(SECRET_QUERY));
+
+        let durable_item = store.durable_events_for_item(item.id, 50).unwrap();
+        assert_eq!(durable_item.len(), 1);
+        assert!(!format!("{durable_item:?}").contains(SECRET_QUERY));
+
+        let ev_item = store.events_for_item(item.id, 50).unwrap();
+        assert_eq!(ev_item.len(), 1);
+        assert!(!format!("{ev_item:?}").contains(SECRET_QUERY));
+
+        let where_item = store.where_events_for_item(item.id, 50).unwrap();
+        assert_eq!(where_item.len(), 1);
+        assert!(!format!("{where_item:?}").contains(SECRET_QUERY));
+
+        // Local search-miss reader still returns the pair.
+        let misses = store.list_search_misses(10).unwrap();
+        assert_eq!(misses.len(), 1);
+        assert_eq!(misses[0].query, SECRET_QUERY);
+        assert_eq!(misses[0].item_id, item.id);
     }
 }

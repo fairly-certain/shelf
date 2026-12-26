@@ -7,23 +7,42 @@ use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use serde::Serialize;
 use shelf_core::{Clock, SystemClock};
 use shelf_protocol::{DeviceId, ItemId};
+use shelf_sense::embed::{
+    EmbedBackend, EmbedRunSummary, run_audition, run_embed_pass, run_meaning_search,
+};
+use shelf_sense::serve::{SENSE_SOCKET_FILENAME, serve_socket};
 use shelf_sense::zstd_sniff::sniff_image_ext;
 use shelf_sense::{OcrBackend, SenseError, notify_shelf_sock};
-use shelf_store::{OcrPendingImage, OcrStats, ShelfStore, StoreConfig, default_data_dir};
+use shelf_store::{
+    DEFAULT_MEANING_MIN_SCORE, DEFAULT_VECTOR_DIM, MAX_VECTOR_DIM, MIN_VECTOR_DIM, OcrPendingImage,
+    OcrStats, ShelfStore, StoreConfig, VectorStats, default_data_dir,
+};
 
 const DEFAULT_BATCH: usize = 16;
 const DEFAULT_IDLE_EXIT_SECS: u64 = 30;
 const DEFAULT_POLL_MS: u64 = 1_000;
+const DEFAULT_SEARCH_LIMIT: usize = 10;
+const DEFAULT_AUDITION_LIMIT: usize = 200;
+/// Local `search_miss` query pairs older than 90 days are pruned on `shelf-sense` startup.
+const SEARCH_MISS_RETENTION_MS: u64 = 90 * 86_400_000;
 /// Leftover batch dirs older than this inside `<data_dir>/tmp` are swept on startup (covers
 /// SIGKILL/crash cleanup without requiring `unsafe` signal handlers under `unsafe_code = "forbid"`).
 const STALE_TEMP_DIR_AGE: Duration = Duration::from_secs(300);
 const TEMP_DIR_PREFIX: &str = "shelf-sense-";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RebuildKind {
+    Ocr,
+    Vectors,
+    All,
+}
 
 #[derive(Debug)]
 enum Command {
@@ -34,12 +53,39 @@ enum Command {
         dry_run: bool,
         json: bool,
     },
+    Embed {
+        data_dir: PathBuf,
+        dim: u16,
+        limit: Option<usize>,
+        batch: usize,
+        dry_run: bool,
+        json: bool,
+    },
+    Search {
+        data_dir: PathBuf,
+        query: String,
+        limit: usize,
+        min_score: f32,
+        json: bool,
+    },
+    Serve {
+        data_dir: PathBuf,
+        idle_exit: Duration,
+        json: bool,
+    },
+    Audition {
+        data_dir: PathBuf,
+        limit: usize,
+        json: bool,
+    },
     Watch {
         data_dir: PathBuf,
         idle_exit: Duration,
         poll: Duration,
         batch: usize,
         require_ac: bool,
+        embed: bool,
+        dim: u16,
         json: bool,
     },
     Warm {
@@ -47,11 +93,14 @@ enum Command {
     },
     Status {
         data_dir: PathBuf,
+        dim: u16,
         json: bool,
     },
     Rebuild {
         data_dir: PathBuf,
+        kind: RebuildKind,
         batch: usize,
+        dim: u16,
         yes: bool,
         json: bool,
     },
@@ -72,18 +121,67 @@ struct RunSummary {
     notified_app: bool,
 }
 
+#[derive(Debug, Default, Serialize)]
+struct WatchReport {
+    #[serde(flatten)]
+    ocr: RunSummary,
+    vectors_indexed: usize,
+    vectors_failed: usize,
+}
+
 #[derive(Debug, Serialize)]
 struct StatusReport {
     data_dir: String,
     model_name: String,
     model_version: String,
-    stats: OcrStats,
+    ocr: OcrStats,
+    embed_model_name: String,
+    embed_model_version: String,
+    vectors: VectorStats,
 }
 
 #[derive(Debug, Serialize)]
 struct RebuildReport {
-    cleared: usize,
-    summary: RunSummary,
+    cleared_ocr: usize,
+    cleared_vectors: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ocr: Option<RunSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vectors: Option<EmbedRunSummary>,
+}
+
+fn select_embed_backend() -> Result<(Arc<dyn EmbedBackend + Send + Sync>, &'static str), SenseError>
+{
+    #[cfg(feature = "embed-onnx")]
+    {
+        Ok((
+            Arc::new(shelf_sense::embed_onnx::OnnxGemmaBackend::new()),
+            "onnx-gemma2",
+        ))
+    }
+    #[cfg(not(feature = "embed-onnx"))]
+    {
+        Err(SenseError::Unavailable(
+            "no embedding backend compiled (build with --features embed-onnx)".to_owned(),
+        ))
+    }
+}
+
+fn embed_model_identity() -> (String, String) {
+    #[cfg(feature = "embed-onnx")]
+    {
+        (
+            shelf_sense::embed_onnx::MODEL_NAME.to_owned(),
+            shelf_sense::embed_onnx::MODEL_VERSION.to_owned(),
+        )
+    }
+    #[cfg(not(feature = "embed-onnx"))]
+    {
+        (
+            shelf_sense::embed::DEFAULT_EMBED_MODEL_NAME.to_owned(),
+            shelf_sense::embed::DEFAULT_EMBED_MODEL_VERSION.to_owned(),
+        )
+    }
 }
 
 fn select_backend() -> Result<(Box<dyn OcrBackend>, &'static str), SenseError> {
@@ -143,10 +241,14 @@ fn write_err(msg: &str) {
 fn usage() -> &'static str {
     "Usage:
   shelf-sense ocr [--data-dir PATH] [--limit N] [--batch N] [--dry-run] [--json]
-  shelf-sense watch [--data-dir PATH] [--idle-exit SECS] [--poll-ms MS] [--batch N] [--require-ac] [--json]
+  shelf-sense embed [--data-dir PATH] [--dim 768] [--limit N] [--batch 16] [--dry-run] [--json]
+  shelf-sense search <query> [--data-dir PATH] [--limit 10] [--min-score 0.25] [--json]
+  shelf-sense serve [--data-dir PATH] [--idle-exit 30] [--json]
+  shelf-sense audition [--data-dir PATH] [--limit 200] [--json]
+  shelf-sense watch [--data-dir PATH] [--idle-exit SECS] [--poll-ms MS] [--batch N] [--require-ac] [--embed] [--dim 768] [--json]
   shelf-sense warm [--json]
-  shelf-sense status [--data-dir PATH] [--json]
-  shelf-sense rebuild [--data-dir PATH] [--batch N] [--yes] [--json]"
+  shelf-sense status [--data-dir PATH] [--dim 768] [--json]
+  shelf-sense rebuild [--data-dir PATH] [--kind ocr|vectors|all] [--batch N] [--dim 768] [--yes] [--json]"
 }
 
 fn parse_usize(flag: &str, value: Option<String>) -> Result<usize, String> {
@@ -159,6 +261,42 @@ fn parse_u64(flag: &str, value: Option<String>) -> Result<u64, String> {
     let raw = value.ok_or_else(|| format!("missing value for {flag}"))?;
     raw.parse::<u64>()
         .map_err(|e| format!("invalid {flag} '{raw}': {e}"))
+}
+
+fn parse_dim(value: Option<String>) -> Result<u16, String> {
+    let raw = value.ok_or("missing value for --dim")?;
+    let dim = raw
+        .parse::<u16>()
+        .map_err(|e| format!("invalid --dim '{raw}': {e}"))?;
+    if !(MIN_VECTOR_DIM..=MAX_VECTOR_DIM).contains(&dim) {
+        return Err(format!(
+            "--dim must be between {MIN_VECTOR_DIM} and {MAX_VECTOR_DIM}, got {dim}"
+        ));
+    }
+    Ok(dim)
+}
+
+fn parse_f32(flag: &str, value: Option<String>) -> Result<f32, String> {
+    let raw = value.ok_or_else(|| format!("missing value for {flag}"))?;
+    let val = raw
+        .parse::<f32>()
+        .map_err(|e| format!("invalid {flag} '{raw}': {e}"))?;
+    if !val.is_finite() {
+        return Err(format!("{flag} must be finite, got '{raw}'"));
+    }
+    Ok(val)
+}
+
+fn parse_rebuild_kind(value: Option<String>) -> Result<RebuildKind, String> {
+    let raw = value.ok_or("missing value for --kind")?;
+    match raw.as_str() {
+        "ocr" => Ok(RebuildKind::Ocr),
+        "vectors" => Ok(RebuildKind::Vectors),
+        "all" => Ok(RebuildKind::All),
+        other => Err(format!(
+            "invalid --kind '{other}' (use ocr, vectors, or all)"
+        )),
+    }
 }
 
 fn parse_args() -> Result<Option<Command>, String> {
@@ -174,12 +312,17 @@ fn parse_args() -> Result<Option<Command>, String> {
     let mut data_dir = default_data_dir();
     let mut limit: Option<usize> = None;
     let mut batch = DEFAULT_BATCH;
+    let mut dim = DEFAULT_VECTOR_DIM;
+    let mut min_score = DEFAULT_MEANING_MIN_SCORE;
     let mut dry_run = false;
     let mut json = false;
     let mut idle_exit_secs = DEFAULT_IDLE_EXIT_SECS;
     let mut poll_ms = DEFAULT_POLL_MS;
     let mut require_ac = false;
+    let mut embed = false;
     let mut yes = false;
+    let mut kind = RebuildKind::All;
+    let mut query: Option<String> = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -189,15 +332,22 @@ fn parse_args() -> Result<Option<Command>, String> {
             }
             "--limit" => limit = Some(parse_usize("--limit", args.next())?),
             "--batch" => batch = parse_usize("--batch", args.next())?.max(1),
+            "--dim" => dim = parse_dim(args.next())?,
+            "--min-score" => min_score = parse_f32("--min-score", args.next())?,
+            "--kind" => kind = parse_rebuild_kind(args.next())?,
             "--idle-exit" => idle_exit_secs = parse_u64("--idle-exit", args.next())?,
             "--poll-ms" => poll_ms = parse_u64("--poll-ms", args.next())?.max(50),
             "--dry-run" => dry_run = true,
             "--require-ac" => require_ac = true,
+            "--embed" => embed = true,
             "--yes" => yes = true,
             "--json" => json = true,
             "-h" | "--help" => {
                 drop(write_out(usage()));
                 return Ok(None);
+            }
+            other if !other.starts_with('-') && sub == "search" && query.is_none() => {
+                query = Some(other.to_owned());
             }
             other => return Err(format!("unknown argument '{other}'\n{}", usage())),
         }
@@ -211,19 +361,55 @@ fn parse_args() -> Result<Option<Command>, String> {
             dry_run,
             json,
         },
+        "embed" => Command::Embed {
+            data_dir,
+            dim,
+            limit,
+            batch,
+            dry_run,
+            json,
+        },
+        "search" => {
+            let q = query.ok_or_else(|| format!("missing search query\n{}", usage()))?;
+            Command::Search {
+                data_dir,
+                query: q,
+                limit: limit.unwrap_or(DEFAULT_SEARCH_LIMIT),
+                min_score,
+                json,
+            }
+        }
+        "serve" => Command::Serve {
+            data_dir,
+            idle_exit: Duration::from_secs(idle_exit_secs),
+            json,
+        },
+        "audition" => Command::Audition {
+            data_dir,
+            limit: limit.unwrap_or(DEFAULT_AUDITION_LIMIT),
+            json,
+        },
         "watch" => Command::Watch {
             data_dir,
             idle_exit: Duration::from_secs(idle_exit_secs),
             poll: Duration::from_millis(poll_ms),
             batch,
             require_ac,
+            embed,
+            dim,
             json,
         },
         "warm" => Command::Warm { json },
-        "status" => Command::Status { data_dir, json },
+        "status" => Command::Status {
+            data_dir,
+            dim,
+            json,
+        },
         "rebuild" => Command::Rebuild {
             data_dir,
+            kind,
             batch,
+            dim,
             yes,
             json,
         },
@@ -474,7 +660,8 @@ fn run_rebuild(
     batch: usize,
     clock: &dyn Clock,
 ) -> Result<RebuildReport, SenseError> {
-    let cleared = store.clear_ocr_cache(Some((backend.model_name(), backend.model_version())))?;
+    let cleared_ocr =
+        store.clear_ocr_cache(Some((backend.model_name(), backend.model_version())))?;
     let summary = run_ocr_pass(
         store,
         data_dir,
@@ -485,7 +672,12 @@ fn run_rebuild(
         false,
         clock,
     )?;
-    Ok(RebuildReport { cleared, summary })
+    Ok(RebuildReport {
+        cleared_ocr,
+        cleared_vectors: 0,
+        ocr: Some(summary),
+        vectors: None,
+    })
 }
 
 #[cfg_attr(
@@ -534,6 +726,11 @@ fn is_on_ac_power() -> bool {
     }
 }
 
+fn prune_expired_search_misses(store: &ShelfStore, clock: &dyn Clock) {
+    let cutoff = clock.now_unix_ms().saturating_sub(SEARCH_MISS_RETENTION_MS);
+    drop(store.prune_old_search_misses(cutoff));
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "injectable clock/poll/power hooks keep watch loop deterministically testable"
@@ -543,6 +740,7 @@ fn run_watch_loop<Now, Sleep, OnAc, Stop>(
     data_dir: &Path,
     backend: &dyn OcrBackend,
     label: &str,
+    embed_backend: Option<(&dyn EmbedBackend, &str, u16)>,
     idle_exit: Duration,
     poll: Duration,
     batch: usize,
@@ -552,7 +750,7 @@ fn run_watch_loop<Now, Sleep, OnAc, Stop>(
     mut sleep: Sleep,
     mut is_on_ac: OnAc,
     mut should_stop: Stop,
-) -> Result<RunSummary, SenseError>
+) -> Result<WatchReport, SenseError>
 where
     Now: FnMut() -> Instant,
     Sleep: FnMut(Duration),
@@ -561,11 +759,15 @@ where
 {
     let mut last_activity = now();
     let mut last_data_version = store.data_version()?;
-    let mut total = RunSummary {
-        backend: label.to_owned(),
-        model_name: backend.model_name().to_owned(),
-        model_version: backend.model_version().to_owned(),
-        ..Default::default()
+    let mut total = WatchReport {
+        ocr: RunSummary {
+            backend: label.to_owned(),
+            model_name: backend.model_name().to_owned(),
+            model_version: backend.model_version().to_owned(),
+            ..Default::default()
+        },
+        vectors_indexed: 0,
+        vectors_failed: 0,
     };
 
     let mut check_pending = true;
@@ -578,15 +780,32 @@ where
             // mid-pass trigger another scan on the very next poll (closing the TOCTOU window).
             let version_before = store.data_version()?;
             let pass = run_ocr_pass(store, data_dir, backend, label, None, batch, false, clock)?;
-            total.processed += pass.processed;
-            total.indexed += pass.indexed;
-            total.empty += pass.empty;
-            total.failed += pass.failed;
-            total.skipped_stale += pass.skipped_stale;
-            total.total_words += pass.total_words;
-            total.notified_app |= pass.notified_app;
-            // Only real indexed text resets the idle timer so broken/stale images never spin forever.
-            if pass.indexed > 0 {
+            total.ocr.processed += pass.processed;
+            total.ocr.indexed += pass.indexed;
+            total.ocr.empty += pass.empty;
+            total.ocr.failed += pass.failed;
+            total.ocr.skipped_stale += pass.skipped_stale;
+            total.ocr.total_words += pass.total_words;
+            total.ocr.notified_app |= pass.notified_app;
+
+            let mut embed_indexed = 0usize;
+            if let Some((eb, elabel, dim)) = embed_backend {
+                match run_embed_pass(store, data_dir, eb, elabel, dim, None, batch, false, clock) {
+                    Ok(ep) => {
+                        embed_indexed = ep.indexed;
+                        total.vectors_indexed += ep.indexed;
+                        total.vectors_failed += ep.failed;
+                        total.ocr.notified_app |= ep.notified_app;
+                    }
+                    Err(err) => {
+                        write_err(&format!("embed pass failed during watch: {err}"));
+                    }
+                }
+            }
+
+            // Only real indexed text or vectors reset the idle timer so broken/stale rows never
+            // spin forever.
+            if pass.indexed > 0 || embed_indexed > 0 {
                 last_activity = now();
             }
             last_data_version = version_before;
@@ -608,6 +827,10 @@ where
 }
 
 #[expect(
+    clippy::too_many_arguments,
+    reason = "watch runner forwards explicit CLI options"
+)]
+#[expect(
     clippy::disallowed_methods,
     reason = "home(time): watch loop sleeps between PRAGMA data_version polls and exits when idle"
 )]
@@ -617,16 +840,28 @@ fn run_watch(
     poll: Duration,
     batch: usize,
     require_ac: bool,
+    embed: bool,
+    dim: u16,
     json: bool,
 ) -> Result<(), SenseError> {
     let (backend, label) = select_backend()?;
+    let embed_opt = if embed {
+        Some(select_embed_backend()?)
+    } else {
+        None
+    };
     let mut store = open_store(data_dir)?;
     let clock = SystemClock;
+    prune_expired_search_misses(&store, &clock);
+    let embed_ref = embed_opt
+        .as_ref()
+        .map(|(eb, elabel)| (eb.as_ref() as &dyn EmbedBackend, *elabel, dim));
     let total = run_watch_loop(
         &mut store,
         data_dir,
         backend.as_ref(),
         label,
+        embed_ref,
         idle_exit,
         poll,
         batch,
@@ -642,8 +877,13 @@ fn run_watch(
         write_out(&serde_json::to_string(&total)?)?;
     } else {
         write_out(&format!(
-            "watch idle-exit: indexed={} empty={} failed={} words={}",
-            total.indexed, total.empty, total.failed, total.total_words
+            "watch idle-exit: indexed={} empty={} failed={} words={} vectors_indexed={} vectors_failed={}",
+            total.ocr.indexed,
+            total.ocr.empty,
+            total.ocr.failed,
+            total.ocr.total_words,
+            total.vectors_indexed,
+            total.vectors_failed
         ))?;
     }
     Ok(())
@@ -672,27 +912,159 @@ fn run() -> Result<ExitCode, SenseError> {
                 ))?;
             }
         }
-        Command::Status { data_dir, json } => {
+        Command::Status {
+            data_dir,
+            dim,
+            json,
+        } => {
             let store = open_store(&data_dir)?;
+            prune_expired_search_misses(&store, &SystemClock);
             let (model_name, model_version) = model_identity();
-            let stats = store.ocr_stats(&model_name, &model_version)?;
+            let ocr = store.ocr_stats(&model_name, &model_version)?;
+            let (embed_model_name, embed_model_version) = embed_model_identity();
+            let vectors = store.vector_stats(&embed_model_name, &embed_model_version, dim)?;
             if json {
                 let report = StatusReport {
                     data_dir: data_dir.display().to_string(),
                     model_name,
                     model_version,
-                    stats,
+                    ocr,
+                    embed_model_name,
+                    embed_model_version,
+                    vectors,
                 };
                 write_out(&serde_json::to_string(&report)?)?;
             } else {
                 write_out(&format!(
-                    "model: {model_name}@{model_version}\nimages: {} total, {} indexed, {} other-model, {} pending-local, {} pending-remote, {} words",
-                    stats.total_images,
-                    stats.indexed_current_model,
-                    stats.indexed_other_model,
-                    stats.pending_local,
-                    stats.pending_remote,
-                    stats.total_words
+                    "ocr: {model_name}@{model_version} — {} total, {} indexed, {} other-model, {} pending-local, {} pending-remote, {} words\nvectors: {embed_model_name}@{embed_model_version} ({dim}d) — {} eligible, {} indexed, {} other-model, {} pending, {} bytes",
+                    ocr.total_images,
+                    ocr.indexed_current_model,
+                    ocr.indexed_other_model,
+                    ocr.pending_local,
+                    ocr.pending_remote,
+                    ocr.total_words,
+                    vectors.total_eligible,
+                    vectors.indexed_current_model,
+                    vectors.indexed_other_model,
+                    vectors.pending,
+                    vectors.bytes_stored
+                ))?;
+            }
+        }
+        Command::Embed {
+            data_dir,
+            dim,
+            limit,
+            batch,
+            dry_run,
+            json,
+        } => {
+            let (backend, label) = select_embed_backend()?;
+            let mut store = open_store(&data_dir)?;
+            let clock = SystemClock;
+            prune_expired_search_misses(&store, &clock);
+            let summary = run_embed_pass(
+                &mut store,
+                &data_dir,
+                backend.as_ref(),
+                label,
+                dim,
+                limit,
+                batch,
+                dry_run,
+                &clock,
+            )?;
+            if json {
+                write_out(&serde_json::to_string(&summary)?)?;
+            } else if dry_run {
+                write_out(&format!(
+                    "dry-run: {} clip(s) pending for {}@{} ({dim}d)",
+                    summary.processed, summary.model_name, summary.model_version
+                ))?;
+            } else {
+                write_out(&format!(
+                    "embed done: indexed={} failed={} skipped_stale={} dim={} notified={}",
+                    summary.indexed,
+                    summary.failed,
+                    summary.skipped_stale,
+                    summary.dim,
+                    summary.notified_app
+                ))?;
+            }
+        }
+        Command::Search {
+            data_dir,
+            query,
+            limit,
+            min_score,
+            json,
+        } => {
+            let (backend, _) = select_embed_backend()?;
+            let store = open_store(&data_dir)?;
+            let report = run_meaning_search(&store, backend.as_ref(), &query, limit, min_score)?;
+            if json {
+                write_out(&serde_json::to_string(&report)?)?;
+            } else {
+                let mut lines = Vec::new();
+                lines.push(format!(
+                    "search '{}' ({} vectors, {:.1} ms):",
+                    report.query, report.vector_count, report.search_ms
+                ));
+                for h in &report.exact_hits {
+                    lines.push(format!("  [fts] {} ({}) {}", h.item_id, h.kind, h.preview));
+                }
+                for h in &report.meaning_hits {
+                    lines.push(format!(
+                        "  [vec {:.3}] {} ({}) {}",
+                        h.score.unwrap_or(0.0),
+                        h.item_id,
+                        h.kind,
+                        h.preview
+                    ));
+                }
+                write_out(&lines.join("\n"))?;
+            }
+        }
+        Command::Serve {
+            data_dir,
+            idle_exit,
+            json,
+        } => {
+            let (backend, _) = select_embed_backend()?;
+            let sock_path = data_dir.join(SENSE_SOCKET_FILENAME);
+            let summary = serve_socket(&sock_path, backend, idle_exit)?;
+            if json {
+                write_out(&serde_json::to_string(&summary)?)?;
+            } else {
+                write_out(&format!(
+                    "serve exit ({}): requests={}",
+                    summary.reason, summary.requests_served
+                ))?;
+            }
+        }
+        Command::Audition {
+            data_dir,
+            limit,
+            json,
+        } => {
+            let (backend, _) = select_embed_backend()?;
+            let store = open_store(&data_dir)?;
+            prune_expired_search_misses(&store, &SystemClock);
+            let report = run_audition(&store, backend.as_ref(), limit)?;
+            if json {
+                write_out(&serde_json::to_string(&report)?)?;
+            } else {
+                write_out(&format!(
+                    "audition: pairs={} fts_hit@8={:.3} meaning_hit@8={:.3} lift={:+.3} abs_lift={:+} fts_mrr={:.3} meaning_mrr={:.3} min50={} promote={}",
+                    report.pairs,
+                    report.fts_hit_at_8,
+                    report.meaning_hit_at_8,
+                    report.lift_at_8,
+                    report.abs_lift_at_8,
+                    report.fts_mrr,
+                    report.meaning_mrr,
+                    report.meets_min_pairs_50,
+                    report.meets_promotion_bar
                 ))?;
             }
         }
@@ -709,6 +1081,7 @@ fn run() -> Result<ExitCode, SenseError> {
                 sweep_stale_temp_dirs(&tmp_root, STALE_TEMP_DIR_AGE);
             }
             let clock = SystemClock;
+            prune_expired_search_misses(&store, &clock);
             let summary = run_ocr_pass(
                 &mut store,
                 &data_dir,
@@ -744,47 +1117,75 @@ fn run() -> Result<ExitCode, SenseError> {
             poll,
             batch,
             require_ac,
+            embed,
+            dim,
             json,
         } => {
             if let Ok(tmp_root) = temp_root_dir(&data_dir) {
                 sweep_stale_temp_dirs(&tmp_root, STALE_TEMP_DIR_AGE);
             }
-            run_watch(&data_dir, idle_exit, poll, batch, require_ac, json)?;
+            run_watch(
+                &data_dir, idle_exit, poll, batch, require_ac, embed, dim, json,
+            )?;
         }
         Command::Rebuild {
             data_dir,
+            kind,
             batch,
+            dim,
             yes,
             json,
         } => {
             if !yes {
-                write_err("rebuild clears cached OCR text; pass --yes to confirm");
+                write_err("rebuild clears cached index data; pass --yes to confirm");
                 return Ok(ExitCode::from(2));
             }
-            let (backend, label) = select_backend()?;
             let mut store = open_store(&data_dir)?;
-            if let Ok(tmp_root) = temp_root_dir(&data_dir) {
-                sweep_stale_temp_dirs(&tmp_root, STALE_TEMP_DIR_AGE);
-            }
             let clock = SystemClock;
-            let report = run_rebuild(
-                &mut store,
-                &data_dir,
-                backend.as_ref(),
-                label,
-                batch,
-                &clock,
-            )?;
+            let mut report = RebuildReport {
+                cleared_ocr: 0,
+                cleared_vectors: 0,
+                ocr: None,
+                vectors: None,
+            };
+            if matches!(kind, RebuildKind::Ocr | RebuildKind::All) {
+                let (backend, label) = select_backend()?;
+                if let Ok(tmp_root) = temp_root_dir(&data_dir) {
+                    sweep_stale_temp_dirs(&tmp_root, STALE_TEMP_DIR_AGE);
+                }
+                let ocr_report = run_rebuild(
+                    &mut store,
+                    &data_dir,
+                    backend.as_ref(),
+                    label,
+                    batch,
+                    &clock,
+                )?;
+                report.cleared_ocr = ocr_report.cleared_ocr;
+                report.ocr = ocr_report.ocr;
+            }
+            if matches!(kind, RebuildKind::Vectors | RebuildKind::All) {
+                let (backend, label) = select_embed_backend()?;
+                report.cleared_vectors = store
+                    .clear_vector_cache(Some((backend.model_name(), backend.model_version())))?;
+                report.vectors = Some(run_embed_pass(
+                    &mut store,
+                    &data_dir,
+                    backend.as_ref(),
+                    label,
+                    dim,
+                    None,
+                    batch,
+                    false,
+                    &clock,
+                )?);
+            }
             if json {
                 write_out(&serde_json::to_string(&report)?)?;
             } else {
                 write_out(&format!(
-                    "rebuild done: cleared={} indexed={} empty={} failed={} words={}",
-                    report.cleared,
-                    report.summary.indexed,
-                    report.summary.empty,
-                    report.summary.failed,
-                    report.summary.total_words
+                    "rebuild done: cleared_ocr={} cleared_vectors={}",
+                    report.cleared_ocr, report.cleared_vectors
                 ))?;
             }
         }
@@ -1146,6 +1547,7 @@ mod tests {
             dir.path(),
             &backend_fail,
             "mock",
+            None,
             Duration::from_secs(30),
             Duration::from_secs(10),
             16,
@@ -1157,8 +1559,8 @@ mod tests {
             || false,
         )
         .unwrap();
-        assert_eq!(summary.failed, 1);
-        assert_eq!(summary.indexed, 0);
+        assert_eq!(summary.ocr.failed, 1);
+        assert_eq!(summary.ocr.indexed, 0);
 
         // Second: with --require-ac, starting on battery keeps check_pending = true so plugging in
         // AC runs the pending work immediately.
@@ -1173,6 +1575,7 @@ mod tests {
             dir.path(),
             &backend_ac,
             "mock",
+            None,
             Duration::from_secs(30),
             Duration::from_secs(10),
             16,
@@ -1189,7 +1592,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ac_checks.get(), 2);
-        assert_eq!(summary_ac.indexed, 1);
+        assert_eq!(summary_ac.ocr.indexed, 1);
         assert_eq!(
             store
                 .search(&ParsedQuery::parse("AC_RESUMED_TOKEN"), 10, 0)
@@ -1198,6 +1601,139 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test seeds fake monotonic Instant clock for watch loop"
+    )]
+    fn watch_with_embed_indexes_vectors_and_respects_require_ac() {
+        struct MockEmbed {
+            calls: Cell<usize>,
+            fail: bool,
+        }
+
+        impl EmbedBackend for MockEmbed {
+            fn model_name(&self) -> &str {
+                "mock-embed"
+            }
+
+            fn model_version(&self) -> &str {
+                "v1"
+            }
+
+            fn native_dim(&self) -> u16 {
+                64
+            }
+
+            fn embed_documents(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, SenseError> {
+                self.calls.set(self.calls.get() + 1);
+                if self.fail {
+                    return Err(SenseError::Backend("embed down".to_owned()));
+                }
+                Ok(texts
+                    .iter()
+                    .map(|_| {
+                        let mut v = vec![0.0f32; 64];
+                        v[0] = 1.0;
+                        v
+                    })
+                    .collect())
+            }
+
+            fn embed_query(&self, _query: &str) -> Result<Vec<f32>, SenseError> {
+                let mut v = vec![0.0f32; 64];
+                v[0] = 1.0;
+                Ok(v)
+            }
+
+            fn warm(&self) -> Result<WarmReport, SenseError> {
+                Ok(WarmReport {
+                    backend: "mock".to_owned(),
+                    model_name: "mock-embed".to_owned(),
+                    model_version: "v1".to_owned(),
+                    warmed: true,
+                    ms: 0.1,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_586_000_000);
+        let mut store = open_test_store(dir.path());
+        let _img = add_image(&mut store, &clock, 11);
+
+        // On battery with --require-ac, neither OCR nor embed runs until AC is present.
+        let fake_now = Cell::new(Instant::now());
+        let ac_checks = Cell::new(0usize);
+        let ocr_backend = MockBackend::new(vec![Ok(vec![ok_result(
+            Path::new("ac.png"),
+            "EMBEDDED_ON_AC",
+        )])]);
+        let embed_ok = MockEmbed {
+            calls: Cell::new(0),
+            fail: false,
+        };
+        let report = run_watch_loop(
+            &mut store,
+            dir.path(),
+            &ocr_backend,
+            "mock",
+            Some((&embed_ok, "mock-embed", 64)),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            16,
+            true,
+            &clock,
+            || fake_now.get(),
+            |d| fake_now.set(fake_now.get() + d),
+            || {
+                let n = ac_checks.get();
+                ac_checks.set(n + 1);
+                n >= 1
+            },
+            || false,
+        )
+        .unwrap();
+        assert_eq!(ac_checks.get(), 2);
+        assert_eq!(report.ocr.indexed, 1);
+        assert_eq!(report.vectors_indexed, 1);
+        assert_eq!(report.vectors_failed, 0);
+        assert_eq!(embed_ok.calls.get(), 1);
+        assert_eq!(store.vector_revision().unwrap().0, 1);
+
+        // A failing embed pass logs to stderr instead of failing the OCR watch loop.
+        let _img2 = add_image(&mut store, &clock, 12);
+        let ocr_backend2 = MockBackend::new(vec![Ok(vec![ok_result(
+            Path::new("ok2.png"),
+            "OCR_STILL_WORKS",
+        )])]);
+        let embed_fail = MockEmbed {
+            calls: Cell::new(0),
+            fail: true,
+        };
+        let fake_now2 = Cell::new(Instant::now());
+        let report2 = run_watch_loop(
+            &mut store,
+            dir.path(),
+            &ocr_backend2,
+            "mock",
+            Some((&embed_fail, "mock-embed", 64)),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+            16,
+            false,
+            &clock,
+            || fake_now2.get(),
+            |d| fake_now2.set(fake_now2.get() + d),
+            || true,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(report2.ocr.indexed, 1);
+        assert_eq!(report2.vectors_indexed, 0);
+        assert_eq!(embed_fail.calls.get(), 1);
     }
 
     #[test]
@@ -1232,8 +1768,8 @@ mod tests {
         );
 
         let report = run_rebuild(&mut store, dir.path(), &backend, "mock", 16, &clock).unwrap();
-        assert_eq!(report.cleared, 1);
-        assert_eq!(report.summary.indexed, 1);
+        assert_eq!(report.cleared_ocr, 1);
+        assert_eq!(report.ocr.as_ref().unwrap().indexed, 1);
         assert!(
             store
                 .search(&ParsedQuery::parse("OLD_MODEL_TOKEN"), 10, 0)

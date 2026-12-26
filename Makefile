@@ -149,12 +149,12 @@ install-cli:
 
 install-sense:
 ifeq ($(UNAME_S),Linux)
-	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-sense --features oar-ocr
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-sense --features oar-ocr,embed-onnx
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/shelf-sense" "$(HOME)/.local/bin/.shelf-sense.new"
 	mv -f "$(HOME)/.local/bin/.shelf-sense.new" "$(HOME)/.local/bin/shelf-sense"
 else
-	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-sense
+	$(DIST_CARGO_ENV) $(CARGO) build --release -p shelf-sense --features embed-onnx
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/shelf-sense" "$(HOME)/.local/bin/.shelf-sense.new"
 	mv -f "$(HOME)/.local/bin/.shelf-sense.new" "$(HOME)/.local/bin/shelf-sense"

@@ -20,7 +20,7 @@ use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
-pub(crate) const SCHEMA_VERSION: i64 = 10;
+pub(crate) const SCHEMA_VERSION: i64 = 11;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
@@ -99,6 +99,9 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         }
         if found < 10 {
             apply_step_10(&tx)?;
+        }
+        if found < 11 {
+            apply_step_11(&tx)?;
         }
         tx.commit()?;
     } else if is_any_left_behind(conn)? || has_missing_filter_indexes(conn)? {
@@ -390,6 +393,30 @@ pub(crate) fn apply_step_10(tx: &Transaction<'_>) -> Result<(), StoreError> {
              indexed_at_ms    INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_item_ocr_item_id ON item_ocr (item_id);",
+    )?;
+    tx.pragma_update(None, "user_version", 10)?;
+    Ok(())
+}
+
+/// Applies schema step 11 idempotently inside `tx`: creates the local-only rowid-safe
+/// `item_vectors` sidecar table for quantised `int8` semantic embeddings keyed by
+/// `(item_seq, content_hash, model_name, model_version, dim)`. Kept as a standard rowid table
+/// (`INTEGER PRIMARY KEY`, never `WITHOUT ROWID`) so erased clip vector bytes are zeroed cleanly
+/// under `PRAGMA secure_delete = ON`.
+pub(crate) fn apply_step_11(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS item_vectors (
+             item_seq      INTEGER PRIMARY KEY REFERENCES items(seq) ON DELETE CASCADE,
+             item_id       TEXT NOT NULL,
+             content_hash  TEXT NOT NULL,
+             model_name    TEXT NOT NULL,
+             model_version TEXT NOT NULL,
+             dim           INTEGER NOT NULL,
+             scale         REAL NOT NULL,
+             vec           BLOB NOT NULL,
+             indexed_at_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_item_vectors_item_id ON item_vectors (item_id);",
     )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -2023,6 +2050,55 @@ mod tests {
         let mut conn = raw(dir.path());
         let tx = conn.transaction().unwrap();
         apply_step_10(&tx).unwrap();
+        tx.commit().unwrap();
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn upgrading_from_schema_10_to_11_adds_item_vectors_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        build_v4(dir.path(), 10);
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
+        apply_step_6(&tx, &blobs).unwrap();
+        apply_step_7(&tx).unwrap();
+        apply_step_8(&tx).unwrap();
+        apply_step_9(&tx).unwrap();
+        apply_step_10(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 10);
+        drop(conn);
+
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        let ddl: String = store
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'item_vectors'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !ddl.to_ascii_uppercase().contains("WITHOUT ROWID"),
+            "item_vectors must remain a standard rowid table: {ddl}"
+        );
+        let has_idx: bool = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = 'idx_item_vectors_item_id')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(has_idx);
+
+        // Re-running step 11 directly is idempotent.
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        apply_step_11(&tx).unwrap();
         tx.commit().unwrap();
         check_index(&store.conn);
     }

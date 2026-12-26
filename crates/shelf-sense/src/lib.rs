@@ -1,11 +1,15 @@
-//! Out-of-process on-demand OCR helper for Shelf.
+//! Out-of-process on-demand OCR and semantic embedding helper for Shelf.
 //!
 //! Runs completely outside `shelf-desktop` and `shelf-cli` so CoreML, Vision, and ONNX Runtime
 //! memory returns to `0 MiB` on process exit and never touches live clipboard capture.
 
+pub mod embed;
+#[cfg(feature = "embed-onnx")]
+pub mod embed_onnx;
 #[cfg(feature = "oar-ocr")]
 pub mod linux_oar;
 pub mod macos_vision;
+pub mod serve;
 pub mod zstd_sniff;
 
 use std::io::{ErrorKind, Read, Write};
@@ -22,7 +26,7 @@ const NOTIFY_TIMEOUT: Duration = Duration::from_millis(500);
 /// Listener acknowledgement byte (`shelf-cli/src/ipc.rs`).
 const NOTIFY_TAKEN: u8 = b'+';
 
-/// Errors returned by OCR backends and the `shelf-sense` runner.
+/// Errors returned by OCR/embedding backends and the `shelf-sense` runner.
 #[derive(Debug, Error)]
 pub enum SenseError {
     /// Local SQLite/blob store failure.
@@ -37,14 +41,14 @@ pub enum SenseError {
     /// Zstd decompression or payload cap failure.
     #[error("decompression error: {0}")]
     Decompress(String),
-    /// OCR helper binary missing or unconfigured.
-    #[error("OCR backend unavailable: {0}")]
+    /// Backend binary or model missing or unconfigured.
+    #[error("backend unavailable: {0}")]
     Unavailable(String),
-    /// OCR helper exceeded its hard deadline and was killed.
-    #[error("OCR backend timed out after {0:?}")]
+    /// Backend exceeded its hard deadline and was killed.
+    #[error("backend timed out after {0:?}")]
     Timeout(Duration),
-    /// OCR helper exited non-zero or returned malformed output.
-    #[error("OCR backend failed: {0}")]
+    /// Backend exited non-zero or returned malformed output.
+    #[error("backend failed: {0}")]
     Backend(String),
 }
 
@@ -59,7 +63,7 @@ pub struct OcrFileResult {
     pub error: Option<String>,
 }
 
-/// Outcome of warming an OCR backend (compiling CoreML graphs or loading ONNX models).
+/// Outcome of warming an OCR or embedding backend (compiling graphs or loading ONNX models).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WarmReport {
     pub backend: String,
@@ -82,7 +86,7 @@ pub trait OcrBackend {
 }
 
 /// Best-effort notification sent to `<data_dir>/shelf.sock` so a live `Shelf.app` rebuilds its
-/// `MemIndex` after OCR text is committed. Returns `true` if a live listener acknowledged it.
+/// `MemIndex` after OCR or vector updates are committed. Returns `true` if acknowledged.
 #[must_use]
 pub fn notify_shelf_sock(data_dir: &Path) -> bool {
     let sock_path = data_dir.join("shelf.sock");

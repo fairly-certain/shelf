@@ -447,6 +447,8 @@ pub(crate) fn erase_in_tx(
         .execute(params![seq])?;
     tx.prepare_cached("DELETE FROM item_ocr WHERE item_seq = ?1 OR item_id = ?2")?
         .execute(params![seq, id_str])?;
+    tx.prepare_cached("DELETE FROM item_vectors WHERE item_seq = ?1 OR item_id = ?2")?
+        .execute(params![seq, id_str])?;
     tx.prepare_cached("DELETE FROM item_occurrences WHERE item_id = ?1")?
         .execute(params![id_str])?;
     tx.prepare_cached("DELETE FROM clip_events WHERE item_id = ?1")?

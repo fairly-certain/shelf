@@ -19,6 +19,7 @@ mod site_icons;
 #[cfg(test)]
 mod tests;
 pub mod transfer;
+pub mod vectors;
 
 use thiserror::Error;
 
@@ -33,7 +34,7 @@ pub use erase::{EraseReport, Unfinished};
 pub use events::{
     AgentReadsSummary, BeforeImageRecord, DurableEvent, EVENT_KIND_BEFORE_IMAGE, EVENT_KIND_COPIED,
     EVENT_KIND_COPIED_AGAIN, EVENT_KIND_COPIED_OUT, EVENT_KIND_ERASED, EVENT_KIND_PASTED,
-    EVENT_KIND_STORED, EVENT_KIND_TRIGGER,
+    EVENT_KIND_SEARCH_MISS, EVENT_KIND_STORED, EVENT_KIND_TRIGGER,
 };
 pub use ingest::{
     IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation,
@@ -46,6 +47,11 @@ pub use site_icons::{MAX_SITE_ICON_BYTES, SiteIcon, Wait, clean_icon, dots_of};
 pub use transfer::{
     ContentPart, ContentSource, Grant, MissingPart, Partial, PartialAccess, Received, Unavailable,
     UnreadPartial,
+};
+pub use vectors::{
+    DEFAULT_MEANING_MIN_SCORE, DEFAULT_VECTOR_DIM, MAX_EMBED_INPUT_BYTES, MAX_VECTOR_DIM,
+    MIN_VECTOR_DIM, SearchMissPair, VectorHit, VectorIndex, VectorPendingClip, VectorStats,
+    embed_input_for_item, embed_text_hash, item_matches_query, quantise_int8,
 };
 
 /// Errors produced by local SQLite, blob, or thumbnail operations.
