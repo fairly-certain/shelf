@@ -6,14 +6,17 @@ Native macOS and Linux clipboard shelf and cross-device pasteboard engine, built
 - **Strip and Stack layouts**: open or close Shelf with a global hotkey (`⌘⇧B` on macOS, `Ctrl+Shift+B` on Linux), toggle between horizontal **Strip** and vertical **Stack** views with `⌘\` (`Ctrl+\` on Linux), and paste straight back into the previous app.
 - **Instant search**: filter across 23,000+ clips using SQLite FTS5 paired with a tiered hot/cold in-memory SIMD index (`MemIndex`), orthogonal filter pills, and zero-sort covering indexes.
 - **Rich content recognition**: colours (swatches and conversions), code (syntax-highlighted with `rune-highlights`), links, images, files (QuickLook thumbnails and live path status), and structured tokens (UUIDs, JWTs, Git SHAs, emails).
-- **Agent-first CLI and MCP**: ship structured clipboard workflows to local coding agents through the `shelf` CLI and a 5-tool stdio MCP server (`shelf mcp serve`) with explicit privacy boundaries.
-- **Sovereign E2EE sync and phone inbox**: pair your own machines directly over Iroh with no cloud account, and optionally receive clips from a phone over Tailscale HTTPS.
+- **Agent-first CLI and MCP**: ship structured clipboard workflows to local coding agents through the `shelf` CLI and a 5-tool stdio MCP server (`shelf mcp serve`) with explicit privacy boundaries, polymorphic representations, immutable bundles (`Handful`), and an opt-in `latest.*` mirror.
+- **Sovereign E2EE sync, phone inbox, and Android companion**: pair your own machines directly over Iroh with no cloud account, connect a native Android app (`mobile/android`) or mobile web UI over Tailscale HTTPS, and receive live events without polling.
 
 ## Agent CLI & MCP
 
 `shelf` exposes a compact, bounded CLI and a 5-tool stdio MCP server (`shelf_find`, `shelf_get`, `shelf_put`, `shelf_wait`, `shelf_copy`). Large text and binary payloads spill cleanly to `<data-dir>/exports/` instead of flooding context windows, and `shelf_put` never overwrites your clipboard unless you explicitly call `shelf_copy`.
 
 Day-to-day commands include:
+- `shelf put --also TYPE=VAL|@PATH` — attach extra representations (such as `text/html=@page.html`) alongside the primary payload; `--also-html-from-md` renders Markdown text to clean HTML automatically.
+- `shelf put --handful ID[:ROLE]` — group existing clips into an immutable multi-artefact **Handful** bundle (repeatable or comma-separated); reading the bundle expands its members in a single call.
+- `shelf mirror [DIR | --off]` — opt-in mirror writing the latest clip to `<dir>/latest.*` (for example `~/Shelf/latest.*`) as independent `0o600` files, unlinked automatically when erased or hidden.
 - `shelf back` — show where a clip came from, where it was pasted, and whether its files changed.
 - `shelf where` — show where a clip landed (pastes and copies out) and where it was captured.
 - `shelf trigger` — emit a neutral event (for example from PopClip or a launcher) that agents can wait on.
@@ -21,10 +24,11 @@ Day-to-day commands include:
 
 See [docs/agent-skill.md](docs/agent-skill.md) for the agent skill reference.
 
-## Sync & Phone Inbox
+## Sync, Phone Inbox & Android App
 
 - **Peer-to-peer sync (`shelf-sync`)**: end-to-end encrypted direct sync powered by Iroh, with no cloud account or central server. Pairing requires explicit human approval on both machines using a matching verification code. See [docs/sync.md](docs/sync.md) for full details.
-- **Phone inbox (`shelf inbox`)**: loopback HTTP server (`127.0.0.1:47832`) designed to sit behind `tailscale serve` HTTPS. Includes a mobile web UI and per-device revocable tokens stored only as BLAKE3 hashes (`shelf inbox token create|list|revoke`).
+- **Phone inbox (`shelf inbox`)**: loopback HTTP server (`127.0.0.1:47832`) designed to sit behind `tailscale serve` HTTPS. Includes a PWA mobile web UI with Web Share Target support, per-device revocable tokens stored only as BLAKE3 hashes (`shelf inbox token create|list|revoke`), streaming SSE updates (`GET /events`), hybrid exact/meaning/OCR search (`GET /search?mode=hybrid`), multipart uploads, neutral `/trigger` events, and target-owned `/handoff` offers.
+- **Native Android companion (`mobile/android`)**: Kotlin + Jetpack Compose app with `play` and `personal` flavours, QR pairing (`#token=` fragment only), live `Now` view, hybrid meaning/OCR search, `ACTION_PROCESS_TEXT` capture, Direct Share, Quick Settings Tile, CameraX Snap & Paste, and an optional Clipboard-Only IME (`personal` flavour). Static Android security guards run in `make check` and CI (`check (android)`).
 
 ## Optional OCR & Meaning Search (`shelf-sense`)
 
@@ -59,7 +63,7 @@ A browser says which page something was copied on. Shelf keeps that address besi
 Stock Rust `1.100.0` (pinned in `rust-toolchain.toml`) is used for CI, releases, and installs. On Linux, install `mold`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, and `libx11-dev` first.
 
 ```sh
-# Full check suite (pins, path deps, perf guards, scripts, fmt, clippy, tests + budget)
+# Full check suite (pins, path deps, perf guards, public hygiene, Android guards, scripts, fmt, clippy, tests + budget)
 make check
 
 # Run paired wall-clock benchmarks
