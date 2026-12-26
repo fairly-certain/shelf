@@ -1,12 +1,11 @@
-#![expect(
-    clippy::print_stdout,
-    reason = "Cargo build script link directives are emitted on stdout"
-)]
-
 use std::env;
 use std::path::Path;
 use std::process::Command;
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "build script queries clang for macOS compiler runtime library path"
+)]
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     let is_macos = env::var("CARGO_CFG_TARGET_OS").ok().as_deref() == Some("macos");
