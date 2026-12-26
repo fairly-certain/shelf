@@ -613,12 +613,7 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
                 .and_then(|n| n.to_str())
                 .unwrap_or("clip");
             let uri = file_uri(path);
-            // `reply.text` already holds compact provenance (`id`, `kind`, `age`, `actor`,
-            // attestation, `freshness`, and short sha256 prefix) with no duplicated file path.
-            let mut header = reply.text.trim_end().to_owned();
-            if header.is_empty() {
-                header = format!("spilled {short_id} {bytes} B {mime}");
-            }
+            let mut header = format!("spilled {short_id} {bytes} B {mime}");
             if let Some(warnings) = reply.json["warnings"].as_array() {
                 for warning in warnings.iter().filter_map(Value::as_str) {
                     header.push('\n');
@@ -644,9 +639,8 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
                     content.push(block(clipped));
                 }
             }
-            let structured = json!({
+            let mut structured = json!({
                 "id": reply.json["item"]["id"],
-                "short_id": reply.json["item"]["short_id"],
                 "spilled": true,
                 "truncated": true,
                 "path": path,
@@ -654,6 +648,22 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
                 "sha256": reply.json["sha256"],
                 "mime": mime
             });
+            if let Some(obj) = structured.as_object_mut() {
+                if let Some(total) = reply.json.get("total_lines").filter(|v| !v.is_null()) {
+                    obj.insert("total_lines".to_owned(), total.clone());
+                }
+                if let Some(range) = reply.json.get("line_range").filter(|v| !v.is_null()) {
+                    obj.insert("line_range".to_owned(), range.clone());
+                }
+                if let Some(actor) = reply.json.get("actor").filter(|v| !v.is_null()) {
+                    obj.insert("actor".to_owned(), actor.clone());
+                }
+                if let Some(staleness) =
+                    reply.json.get("staleness_verdict").filter(|v| !v.is_null())
+                {
+                    obj.insert("staleness".to_owned(), staleness.clone());
+                }
+            }
             json!({
                 "content": content,
                 "structuredContent": structured,
@@ -884,12 +894,17 @@ mod tests {
         assert_eq!(got_big[0]["result"]["isError"], false);
         assert_eq!(got_big[0]["result"]["structuredContent"]["spilled"], true);
         assert_eq!(got_big[0]["result"]["structuredContent"]["truncated"], true);
+        let exported = got_big[0]["result"]["structuredContent"]["path"]
+            .as_str()
+            .unwrap();
         let blocks = got_big[0]["result"]["content"].as_array().unwrap();
         assert!(
             blocks[0]["text"]
                 .as_str()
-                .is_some_and(|h| h.contains("actor=codex") && h.contains("spilled=")),
-            "spilled header should keep provenance summary: {}",
+                .is_some_and(|h| h.starts_with("spilled ")
+                    && h.contains(&format!("{} B ", big.len()))
+                    && !h.contains(exported)),
+            "spilled header should stay compact without duplicating path: {}",
             blocks[0]
         );
         assert!(
@@ -897,9 +912,6 @@ mod tests {
             "missing resource_link block: {}",
             got_big[0]
         );
-        let exported = got_big[0]["result"]["structuredContent"]["path"]
-            .as_str()
-            .unwrap();
         assert_eq!(std::fs::read_to_string(exported).unwrap(), big);
         assert!(
             got_bytes <= 1_050,
@@ -1371,6 +1383,68 @@ mod tests {
         assert_eq!(
             answers[2]["error"]["data"]["supported"],
             json!(MODERN_VERSIONS)
+        );
+    }
+
+    #[test]
+    fn spilled_get_envelope_stays_under_1400_bytes_without_duplication() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let big = format!("HEADER_LINE\n{}", "fn x() { let y = 42; }\n".repeat(1_800));
+        assert!(big.len() >= 40_000);
+        let put = talk(&mut ops, &[call("shelf_put", &json!({"text": big}))]);
+        let id = text(&put[0]).to_owned();
+        let got = talk(&mut ops, &[call("shelf_get", &json!({"id": id}))]);
+        let serialised = serde_json::to_string(&got[0]).unwrap();
+        assert!(
+            serialised.len() < 1_400,
+            "spilled 41 KiB shelf_get response too large: {} bytes:\n{serialised}",
+            serialised.len()
+        );
+        let result = &got[0]["result"];
+        assert_eq!(result["isError"], false);
+
+        let sc = &result["structuredContent"];
+        assert_eq!(sc["spilled"], true);
+        assert_eq!(sc["truncated"], true);
+        assert_eq!(sc["bytes"], big.len());
+        assert!(sc.get("short_id").is_none());
+        let path = sc["path"].as_str().unwrap();
+        let sha = sc["sha256"].as_str().unwrap();
+        let mime = sc["mime"].as_str().unwrap();
+        assert_eq!(sha.len(), 64);
+        assert!(sha.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(!mime.is_empty());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), big);
+
+        let blocks = result["content"].as_array().unwrap();
+        assert_eq!(blocks.len(), 3);
+        let header = blocks[0]["text"].as_str().unwrap();
+        assert!(header.starts_with("spilled "));
+        assert!(header.contains(&format!("{} B {mime}", big.len())));
+        assert!(!header.contains(path));
+        assert!(!header.contains(sha));
+        assert!(!header.contains("HEADER_LINE"));
+
+        assert_eq!(blocks[1]["type"], "resource_link");
+        assert_eq!(blocks[1]["mimeType"], mime);
+        assert!(
+            blocks[1]["uri"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("file://"))
+        );
+        assert!(blocks[1]["name"].as_str().is_some_and(|n| !n.is_empty()));
+
+        assert_eq!(blocks[2]["type"], "text");
+        assert!(
+            blocks[2]["text"]
+                .as_str()
+                .is_some_and(|p| p.starts_with("HEADER_LINE\n"))
+        );
+        let preview_json_len = serde_json::to_string(&blocks[2]["text"]).unwrap().len();
+        assert!(
+            preview_json_len <= 182,
+            "preview exceeded JSON budget: {preview_json_len} bytes"
         );
     }
 }
