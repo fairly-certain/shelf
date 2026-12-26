@@ -1155,6 +1155,12 @@ impl Worker {
                 self.refresh_vector_index_if_changed();
                 self.emit_status();
             }
+            ShelfNotifyEvent::MirrorConfigChanged => {
+                if let Err(err) = self.store.reload_mirror_latest_dir() {
+                    eprintln!("shelf-desktop: could not reload mirror_latest_dir ({err})");
+                }
+                return;
+            }
             _ => {}
         }
         if self.rebuild_mem_index().is_err() {

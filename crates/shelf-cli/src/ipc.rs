@@ -109,6 +109,9 @@ pub enum ShelfNotifyEvent {
     /// Emitted by `shelf-sense` after committing OCR or vector updates so the desktop worker
     /// refreshes its in-memory indexes without re-spawning `shelf-sense`.
     SenseUpdated,
+    /// Emitted by `shelf mirror` after updating `mirror_latest_dir` so the desktop worker reloads
+    /// the mirror target directory immediately.
+    MirrorConfigChanged,
     ToggleShelf {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         activation_token: Option<String>,

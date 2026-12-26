@@ -9,20 +9,27 @@ use serde_json::Value;
 use shelf_core::page::site_filter;
 use shelf_core::{AgentAction, ParsedQuery, WireErrorCode, format_utc_timestamp};
 use shelf_platform::ClipboardRepresentation;
-use shelf_protocol::{CodeLanguage, ContentKind, ItemId};
+use shelf_protocol::formats::{
+    HANDFUL_UTI, SHELF_INTERNAL_UTI, SOURCE_URL_UTI, is_textual_mime, uti_to_mime,
+};
+use shelf_protocol::{
+    CodeLanguage, ContentKind, HandfulManifest, HandfulMember, HandfulPlainSummary, ItemId,
+    render_handful_plain_text, validate_handful_role,
+};
 use shelf_store::{RawRepresentation, SearchCursor, ShelfStore, StoreConfig};
 
 use crate::args::{Args, Command, MAX_WAIT_SECS, Surface};
-use crate::content::{representations, resolve_type, type_name};
+use crate::content::{PLAIN_TEXT, is_plain_text, representations, resolve_type, type_name};
 use crate::files;
 use crate::ipc::{
     MAX_SOCKET_PUT_RAW_BYTES, MUTATE_WAIT, PushEvent, PushFrame, SOCKET_ERR_FALLBACK_TOO_LARGE,
-    SocketCallOutcome, SocketQuery, SocketRep, SocketReply, SubscribeOutcome, SubscribeRequest,
-    query_listener, query_listener_with_timeout, subscribe_events_cancellable,
+    ShelfNotifyEvent, SocketCallOutcome, SocketQuery, SocketRep, SocketReply, SubscribeOutcome,
+    SubscribeRequest, notify_listener, query_listener, query_listener_with_timeout,
+    subscribe_events_cancellable,
 };
 use crate::ops::{
-    AppStatus, AuditRow, CmdError, ItemSummary, ListResult, Offer, PagedListResult, PathCheck,
-    PutResult, ShelfOps, StalenessStatus, StatusResult, WhyResult,
+    AppStatus, AuditRow, CmdError, HandfulMemberResult, ItemSummary, ListResult, Offer,
+    PagedListResult, PathCheck, PutResult, ShelfOps, StalenessStatus, StatusResult, WhyResult,
 };
 
 const DEFAULT_LIMIT: u64 = 20;
@@ -132,6 +139,18 @@ pub fn try_socket_query(
             return match query_listener(data_dir, &query)? {
                 SocketReply::Ok { payload_json } => {
                     let value: Value = serde_json::from_str(&payload_json).ok()?;
+                    // Handful clips need policy-filtered `handful_members` from SQLite.
+                    if value
+                        .get("representations")
+                        .and_then(Value::as_array)
+                        .is_some_and(|reps| {
+                            reps.iter().any(|rep| {
+                                rep.get("uti").and_then(Value::as_str) == Some(HANDFUL_UTI)
+                            })
+                        })
+                    {
+                        return None;
+                    }
                     let body = format!("{value}\n");
                     Some(Ok(Reply {
                         json: value,
@@ -270,9 +289,10 @@ fn try_socket_put(
     args: &Args,
     agent: Option<String>,
 ) -> Option<Result<Reply, CmdError>> {
-    if args.text("path").is_some()
+    if args.switch("stdin")
+        || !args.list("handful").is_empty()
+        || args.text("path").is_some()
         || args.text("base64").is_some()
-        || !args.list("also").is_empty()
         || args
             .any_text("idempotency-key", "idempotency_key")
             .is_some()
@@ -303,7 +323,7 @@ fn try_socket_put(
         _ => return None,
     };
     let in_reply_to = match args
-        .text("in-reply-to")
+        .any_text("in-reply-to", "in_reply_to")
         .map(|raw| {
             ItemId::from_str(raw.trim()).map_err(|_| {
                 CmdError::new(
@@ -321,7 +341,14 @@ fn try_socket_put(
         Ok(d) => d,
         Err(e) => return Some(Err(e)),
     };
-    let raw_reps = match representations(bytes, declared, file_name.as_deref()) {
+    let raw_reps = match build_put_representations(
+        args,
+        data_dir,
+        bytes,
+        declared,
+        file_name.as_deref(),
+        Surface::Cli,
+    ) {
         Ok(r) => r,
         Err(e) => return Some(Err(e)),
     };
@@ -444,22 +471,27 @@ pub fn run(
         "get" if args.switch("meta") => {
             let item = ops.describe(id)?;
             let mut reply = Reply::new(&item, String::new())?;
-            if let Ok(parsed_id) = ItemId::from_str(&item.id)
-                && let Ok((actor, provenance)) = ops.store.item_provenance(parsed_id)
-            {
-                if let Some(actor) = actor
-                    && let Ok(val) = serde_json::to_value(&actor)
-                {
-                    reply.json["actor"] = val;
+            if let Ok(parsed_id) = ItemId::from_str(&item.id) {
+                if let Ok((actor, provenance)) = ops.store.item_provenance(parsed_id) {
+                    if let Some(actor) = actor
+                        && let Ok(val) = serde_json::to_value(&actor)
+                    {
+                        reply.json["actor"] = val;
+                    }
+                    if let Some(prov) = provenance {
+                        if let Some(sref) = &prov.source_ref {
+                            let verdict = crate::provenance::verify_source_ref(sref, None);
+                            reply.json["staleness_verdict"] = serde_json::json!(verdict);
+                        }
+                        if let Ok(val) = serde_json::to_value(&prov) {
+                            reply.json["provenance"] = val;
+                        }
+                    }
                 }
-                if let Some(prov) = provenance {
-                    if let Some(sref) = &prov.source_ref {
-                        let verdict = crate::provenance::verify_source_ref(sref, None);
-                        reply.json["staleness_verdict"] = serde_json::json!(verdict);
-                    }
-                    if let Ok(val) = serde_json::to_value(&prov) {
-                        reply.json["provenance"] = val;
-                    }
+                if let Ok(Some(members)) = ops.describe_handful_members(parsed_id)
+                    && let Ok(val) = serde_json::to_value(&members)
+                {
+                    reply.json["handful_members"] = val;
                 }
             }
             reply.body = Some(format!("{}\n", reply.json));
@@ -835,10 +867,10 @@ fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError>
     if let (Some((start, end)), Some(total)) = (got.line_range, got.total_lines) {
         header.push_str(&format!(" lines={start}..{end}/{total}"));
     }
-    let size = size(got.byte_size);
+    let size_label = size(got.byte_size);
     if got.spilled {
         header.push_str(&format!(
-            " spilled={} ({size}, {})",
+            " spilled={} ({size_label}, {})",
             type_name(&got.mime),
             got.sha256.as_deref().map_or("-", |s| &s[..s.len().min(12)])
         ));
@@ -846,10 +878,28 @@ fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError>
     header.push('\n');
 
     let mut reply = Reply::new(&got, header)?;
+    if let Some(ref members) = got.handful_members {
+        for member in members {
+            if let (Some(path), Some(mime)) = (&member.path, &member.mime) {
+                let bytes = member.byte_size.unwrap_or(0);
+                reply.notes.push(format!(
+                    "{} ({}) saved in {} (24h)",
+                    size(bytes),
+                    type_name(mime),
+                    path.display()
+                ));
+            }
+        }
+        for warning in &got.warnings {
+            reply.notes.push(warning.clone());
+        }
+        reply.body = Some(format_handful_body(got.item.title.as_deref(), members));
+        return Ok(reply);
+    }
     if let Some(path) = &got.path {
         let path_str = path.display();
         reply.notes.push(format!(
-            "{size} of {} saved in {path_str} (24h)",
+            "{size_label} of {} saved in {path_str} (24h)",
             type_name(&got.mime)
         ));
     }
@@ -860,7 +910,142 @@ fn get(ops: &mut ShelfOps<'_>, args: &Args, id: &str) -> Result<Reply, CmdError>
     Ok(reply)
 }
 
+fn format_handful_body(title: Option<&str>, members: &[HandfulMemberResult]) -> String {
+    let mut out = String::new();
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => out.push_str(&format!("Handful: {t} ({} items)\n", members.len())),
+        None => out.push_str(&format!("Handful ({} items)\n", members.len())),
+    }
+    for (idx, m) in members.iter().enumerate() {
+        let tag = m
+            .role
+            .as_deref()
+            .or_else(|| m.kind.map(ContentKind::as_str))
+            .unwrap_or("clip");
+        out.push_str(&format!(
+            "\n--- {}. [{}] {} ({}) ---\n",
+            idx + 1,
+            tag,
+            m.short_id,
+            m.status
+        ));
+        match m.status {
+            "missing" => out.push_str("(missing or erased)\n"),
+            _ => {
+                if let Some(ref path) = m.path {
+                    let mime = m.mime.as_deref().unwrap_or("application/octet-stream");
+                    let bytes = m.byte_size.unwrap_or(0);
+                    out.push_str(&format!(
+                        "[spilled {} B {mime}] {}\n",
+                        bytes,
+                        path.display()
+                    ));
+                }
+                if let Some(ref text) = m.text {
+                    out.push_str(text);
+                    if !text.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Shows, enables, or disables mirroring the latest clip to a directory (`shelf mirror`).
+pub fn mirror(store: &mut ShelfStore, data_dir: &Path, args: &Args) -> Result<Reply, CmdError> {
+    let dir_arg = args.text("dir");
+    let off = args.switch("off");
+    if off && dir_arg.is_some() {
+        return Err(CmdError::new(
+            WireErrorCode::InvalidArgument,
+            "pass either DIR or --off, not both",
+        ));
+    }
+    if off {
+        store.set_mirror_latest_dir(None)?;
+        let notified = notify_listener(data_dir, &ShelfNotifyEvent::MirrorConfigChanged);
+        return Reply::new(
+            &serde_json::json!({
+                "enabled": false,
+                "dir": serde_json::Value::Null,
+                "listener_notified": notified,
+            }),
+            "off\n".to_owned(),
+        );
+    }
+    if let Some(raw_dir) = dir_arg {
+        let trimmed = raw_dir.trim();
+        if trimmed.is_empty() {
+            return Err(CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "mirror directory must not be empty",
+            ));
+        }
+        let expanded = expand_tilde_path(trimmed)?;
+        let saved = store.set_mirror_latest_dir(Some(&expanded))?;
+        let display = saved
+            .as_deref()
+            .unwrap_or(expanded.as_path())
+            .to_string_lossy()
+            .into_owned();
+        let notified = notify_listener(data_dir, &ShelfNotifyEvent::MirrorConfigChanged);
+        return Reply::new(
+            &serde_json::json!({
+                "enabled": true,
+                "dir": display,
+                "listener_notified": notified,
+            }),
+            format!("{display}\n"),
+        );
+    }
+    match store.mirror_latest_dir() {
+        Some(dir) => {
+            let display = dir.to_string_lossy().into_owned();
+            Reply::new(
+                &serde_json::json!({
+                    "enabled": true,
+                    "dir": display,
+                }),
+                format!("{display}\n"),
+            )
+        }
+        None => Reply::new(
+            &serde_json::json!({
+                "enabled": false,
+                "dir": serde_json::Value::Null,
+            }),
+            "off\n".to_owned(),
+        ),
+    }
+}
+
+fn expand_tilde_path(raw: &str) -> Result<std::path::PathBuf, CmdError> {
+    if raw == "~" {
+        return std::env::home_dir().ok_or_else(|| {
+            CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "cannot expand `~`: home directory is unavailable",
+            )
+        });
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        let home = std::env::home_dir().ok_or_else(|| {
+            CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "cannot expand `~/`: home directory is unavailable",
+            )
+        })?;
+        return Ok(home.join(rest));
+    }
+    Ok(std::path::PathBuf::from(raw))
+}
+
 fn put(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Reply, CmdError> {
+    if !args.list("handful").is_empty() {
+        return put_handful(ops, args, asked_by);
+    }
     let bad = |message: &str| CmdError::new(WireErrorCode::InvalidArgument, message);
     let declared = args.text("type").map(resolve_type).transpose()?;
     let given = ["text", "file", "path", "base64"]
@@ -887,6 +1072,146 @@ fn put(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Reply, 
     )
 }
 
+fn put_handful(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Reply, CmdError> {
+    let bad = |message: &str| CmdError::new(WireErrorCode::InvalidArgument, message);
+    for conflict in ["text", "file", "path", "base64", "type"] {
+        if args.text(conflict).is_some() {
+            return Err(bad(&format!(
+                "--handful cannot be combined with {conflict}"
+            )));
+        }
+    }
+    if args.switch("stdin") {
+        return Err(bad("--handful cannot be combined with --stdin"));
+    }
+    if args.any_switch("also-html-from-md", "also_html_from_md") {
+        return Err(bad("--handful cannot be combined with --also-html-from-md"));
+    }
+
+    let mut raw_specs = Vec::new();
+    for entry in args.list("handful") {
+        let Some(raw) = entry.as_str() else {
+            return Err(bad("handful entries must be strings of the form ID[:ROLE]"));
+        };
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err(bad("handful member reference must not be empty"));
+            }
+            raw_specs.push(trimmed.to_owned());
+        }
+    }
+    if raw_specs.is_empty() {
+        return Err(bad("handful must contain at least one member clip"));
+    }
+
+    let mut members = Vec::with_capacity(raw_specs.len());
+    let mut owned_summaries: Vec<(String, Option<String>, &'static str, String)> =
+        Vec::with_capacity(raw_specs.len());
+    for spec in &raw_specs {
+        let (id_part, role_opt) = match spec.split_once(':') {
+            Some((id_s, role_s)) => (id_s.trim(), Some(role_s)),
+            None => (spec.as_str(), None),
+        };
+        if id_part.is_empty() {
+            return Err(bad(&format!("missing clip ID in handful spec {spec:?}")));
+        }
+        let role = role_opt
+            .map(validate_handful_role)
+            .transpose()
+            .map_err(|msg| CmdError::new(WireErrorCode::InvalidArgument, msg))?;
+        let (item, short_id) = ops.resolve_handful_member(id_part)?;
+        members.push(HandfulMember {
+            item_id: item.id,
+            role: role.clone(),
+        });
+        owned_summaries.push((short_id, role, item.kind.as_str(), item.preview_text));
+    }
+
+    let title = args.text("title").map(str::to_owned);
+    let manifest = HandfulManifest::new(title, members)
+        .map_err(|msg| CmdError::new(WireErrorCode::InvalidArgument, msg))?;
+    let manifest_json = manifest
+        .to_json_bytes()
+        .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
+    let plain_summaries: Vec<HandfulPlainSummary<'_>> = owned_summaries
+        .iter()
+        .map(|(short_id, role, kind, preview)| HandfulPlainSummary {
+            short_id: short_id.as_str(),
+            role: role.as_deref(),
+            kind,
+            preview: preview.as_str(),
+        })
+        .collect();
+    let plain_text = render_handful_plain_text(manifest.title.as_deref(), &plain_summaries);
+
+    let mut reps = vec![
+        RawRepresentation {
+            uti: PLAIN_TEXT.to_owned(),
+            bytes: plain_text.into_bytes(),
+        },
+        RawRepresentation {
+            uti: HANDFUL_UTI.to_owned(),
+            bytes: manifest_json,
+        },
+    ];
+    let extras = parse_also_reps_with_data_dir(args, &ops.data_dir, asked_by)?;
+    let mut seen_utis: std::collections::BTreeSet<String> =
+        reps.iter().map(|r| r.uti.clone()).collect();
+    for extra in extras {
+        if !seen_utis.insert(extra.uti.clone()) {
+            return Err(CmdError::new(
+                WireErrorCode::InvalidArgument,
+                format!("duplicate representation type in also: {}", extra.uti),
+            ));
+        }
+        reps.push(extra);
+    }
+
+    let in_reply_to = args
+        .any_text("in-reply-to", "in_reply_to")
+        .map(|raw| {
+            ItemId::from_str(raw.trim()).map_err(|_| {
+                CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    format!("--in-reply-to must be a full clip UUID; got {raw}"),
+                )
+            })
+        })
+        .transpose()?;
+    let idempotency_key = args
+        .any_text("idempotency-key", "idempotency_key")
+        .map(str::to_owned);
+    let explicit_agent = args.text("agent").is_some()
+        || std::env::var("SHELF_AGENT").is_ok_and(|v| !v.trim().is_empty());
+    let copy_requested = asked_by == Surface::Cli && args.switch("copy");
+    let done = ops.put(Offer {
+        representations: reps,
+        title: manifest.title,
+        save: args.switch("save"),
+        copy: copy_requested,
+        source_path: None,
+        in_reply_to,
+        explicit_agent,
+        is_mcp: asked_by == Surface::Mcp,
+        idempotency_key,
+    })?;
+    let mut reply = Reply::new(&done, format!("{}\n", done.item.id))?;
+    reply.json["copied_live"] = serde_json::json!(done.copied_to_clipboard);
+    if done.deduplicated {
+        reply
+            .notes
+            .push("already on the shelf; moved to the top".to_owned());
+    }
+    if let Some(why) = &done.copy_error {
+        reply.notes.push(format!(
+            "stored, but not copied: no clipboard here ({why}). Do not put it again"
+        ));
+        reply.exit_code = 0;
+    }
+    Ok(reply)
+}
+
 /// Stores `bytes`, from a file when `path` is given. The CLI also calls this for stdin.
 pub fn put_bytes(
     ops: &mut ShelfOps<'_>,
@@ -908,19 +1233,14 @@ fn put_bytes_with_surface(
         .and_then(Path::file_name)
         .map(|name| name.to_string_lossy().into_owned());
     let declared = args.text("type").map(resolve_type).transpose()?;
-    let mut reps = representations(bytes, declared, file_name.as_deref())?;
-    let extras = parse_also_reps(args, ops, asked_by)?;
-    let mut seen_utis: std::collections::BTreeSet<String> =
-        reps.iter().map(|r| r.uti.clone()).collect();
-    for extra in extras {
-        if !seen_utis.insert(extra.uti.clone()) {
-            return Err(CmdError::new(
-                WireErrorCode::InvalidArgument,
-                format!("duplicate representation type in also: {}", extra.uti),
-            ));
-        }
-        reps.push(extra);
-    }
+    let reps = build_put_representations(
+        args,
+        &ops.data_dir,
+        bytes,
+        declared,
+        file_name.as_deref(),
+        asked_by,
+    )?;
     let in_reply_to = args
         .any_text("in-reply-to", "in_reply_to")
         .map(|raw| {
@@ -965,9 +1285,94 @@ fn put_bytes_with_surface(
     Ok(reply)
 }
 
-fn parse_also_reps(
+fn reject_reserved_uti(uti: &str) -> Result<(), CmdError> {
+    if uti.eq_ignore_ascii_case(HANDFUL_UTI)
+        || uti.eq_ignore_ascii_case(SHELF_INTERNAL_UTI)
+        || uti.eq_ignore_ascii_case(SOURCE_URL_UTI)
+    {
+        return Err(CmdError::new(
+            WireErrorCode::InvalidArgument,
+            "reserved internal type cannot be set directly; use --handful for bundles",
+        ));
+    }
+    Ok(())
+}
+
+fn build_put_representations(
     args: &Args,
-    ops: &ShelfOps<'_>,
+    data_dir: &Path,
+    bytes: Vec<u8>,
+    declared: Option<&str>,
+    file_name: Option<&str>,
+    asked_by: Surface,
+) -> Result<Vec<RawRepresentation>, CmdError> {
+    if let Some(uti) = declared {
+        reject_reserved_uti(uti)?;
+    }
+    let mut reps = representations(bytes, declared, file_name)?;
+    for rep in &reps {
+        reject_reserved_uti(&rep.uti)?;
+    }
+    let extras = parse_also_reps_with_data_dir(args, data_dir, asked_by)?;
+    let mut seen_utis: std::collections::BTreeSet<String> =
+        reps.iter().map(|r| r.uti.clone()).collect();
+    for extra in extras {
+        if !seen_utis.insert(extra.uti.clone()) {
+            return Err(CmdError::new(
+                WireErrorCode::InvalidArgument,
+                format!("duplicate representation type in also: {}", extra.uti),
+            ));
+        }
+        reps.push(extra);
+    }
+    if args.any_switch("also-html-from-md", "also_html_from_md") {
+        let Some(primary) = reps.first() else {
+            return Err(CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "--also-html-from-md requires valid UTF-8 text content",
+            ));
+        };
+        if primary.uti == "public.utf16-plain-text"
+            || primary.uti == "public.utf16-external-plain-text"
+            || !is_textual_mime(uti_to_mime(&primary.uti))
+        {
+            return Err(CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "--also-html-from-md requires valid UTF-8 text content",
+            ));
+        }
+        let primary_text = std::str::from_utf8(&primary.bytes).map_err(|_| {
+            CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "--also-html-from-md requires valid UTF-8 text content",
+            )
+        })?;
+        if !seen_utis.insert("public.html".to_owned()) {
+            return Err(CmdError::new(
+                WireErrorCode::InvalidArgument,
+                "duplicate representation type: public.html is already present",
+            ));
+        }
+        let html = crate::md_html::markdown_to_html(primary_text);
+        if !is_plain_text(&primary.uti) && !seen_utis.contains(PLAIN_TEXT) {
+            let md_bytes = primary.bytes.clone();
+            reps.push(RawRepresentation {
+                uti: PLAIN_TEXT.to_owned(),
+                bytes: md_bytes,
+            });
+            seen_utis.insert(PLAIN_TEXT.to_owned());
+        }
+        reps.push(RawRepresentation {
+            uti: "public.html".to_owned(),
+            bytes: html.into_bytes(),
+        });
+    }
+    Ok(reps)
+}
+
+fn parse_also_reps_with_data_dir(
+    args: &Args,
+    data_dir: &Path,
     asked_by: Surface,
 ) -> Result<Vec<RawRepresentation>, CmdError> {
     let bad = |msg: String| CmdError::new(WireErrorCode::InvalidArgument, msg);
@@ -984,7 +1389,7 @@ fn parse_also_reps(
                 let bytes = if let Some(path_str) = val.strip_prefix('@') {
                     let path = Path::new(path_str);
                     if asked_by == Surface::Mcp {
-                        files::read_offered(path, &ops.data_dir, home.as_deref())?
+                        files::read_offered(path, data_dir, home.as_deref())?
                     } else {
                         files::read(path)?
                     }
@@ -1005,7 +1410,7 @@ fn parse_also_reps(
                     (None | Some(Value::Null), Some(Value::String(p))) => {
                         let path = Path::new(p);
                         if asked_by == Surface::Mcp {
-                            files::read_offered(path, &ops.data_dir, home.as_deref())?
+                            files::read_offered(path, data_dir, home.as_deref())?
                         } else {
                             files::read(path)?
                         }
@@ -1024,6 +1429,7 @@ fn parse_also_reps(
             return Err(bad(format!("empty payload for also type {type_str}")));
         }
         let uti = resolve_type(&type_str)?.to_owned();
+        reject_reserved_uti(&uti)?;
         out.push(RawRepresentation {
             uti,
             bytes: payload,
@@ -1986,5 +2392,438 @@ mod tests {
         );
         assert_eq!(age(0, 59_999), "59s");
         assert_eq!(age(0, 7_200_000), "2h");
+    }
+
+    fn run_cli_args(ops: &mut ShelfOps<'_>, words: &[&str]) -> Result<Reply, CmdError> {
+        let owned: Vec<String> = words.iter().map(|s| (*s).to_owned()).collect();
+        let crate::args::Invocation::Run { command, args, .. } = crate::args::parse_cli(&owned)?
+        else {
+            panic!("expected Run invocation for {words:?}");
+        };
+        run(ops, command, &args, Surface::Cli)
+    }
+
+    fn tiny_png() -> Vec<u8> {
+        let mut png = vec![0u8; 24];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[16..20].copy_from_slice(&16u32.to_be_bytes());
+        png[20..24].copy_from_slice(&16u32.to_be_bytes());
+        png
+    }
+
+    #[test]
+    fn also_html_from_md_preserves_markdown_escapes_html_and_rejects_invalid_inputs() {
+        let mut bench = crate::ops::tests::Bench::new();
+        let mut ops = bench.ops("codex");
+        let md = "# Heading\n\n<script>bad()</script> [ok](https://example.com) [nope](data:text/html,x)";
+        let put = run_cli_args(&mut ops, &["put", "--also-html-from-md", md]).unwrap();
+        let id = put.json["item"]["id"].as_str().unwrap().to_owned();
+
+        let plain = ops.read(&id, Some("text/plain")).unwrap();
+        assert_eq!(String::from_utf8(plain.bytes).unwrap(), md);
+        let html = ops.read(&id, Some("text/html")).unwrap();
+        let html_str = String::from_utf8(html.bytes).unwrap();
+        assert!(html_str.contains("<h1>Heading</h1>"));
+        assert!(html_str.contains("&lt;script&gt;bad()&lt;/script&gt;"));
+        assert!(html_str.contains("<a href=\"https://example.com\">ok</a>"));
+        assert!(!html_str.contains("href=\"data:"));
+
+        // Duplicate public.html rejected cleanly.
+        let dup_err = run_cli_args(
+            &mut ops,
+            &[
+                "put",
+                "--also-html-from-md",
+                "--also",
+                "text/html=<p>manual</p>",
+                "# dup",
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.code, WireErrorCode::InvalidArgument);
+        assert!(dup_err.message.contains("public.html"));
+
+        // Binary PNG rejected cleanly.
+        let png_path = ops.data_dir.join("sample.png");
+        shelf_store::durable::write_atomic(&png_path, &tiny_png()).unwrap();
+        let bin_err = run_cli_args(
+            &mut ops,
+            &[
+                "put",
+                "--also-html-from-md",
+                "--file",
+                png_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(bin_err.code, WireErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn warm_socket_put_routes_also_and_also_html_from_md() {
+        use crate::ipc::IpcListener;
+        let dir = tempfile::tempdir().unwrap();
+        let (ev_tx, _ev_rx) = std::sync::mpsc::channel();
+        let (q_tx, q_rx) = std::sync::mpsc::channel();
+        let _listener = IpcListener::bind(dir.path())
+            .unwrap()
+            .spawn_with_queries(
+                move |ev| drop(ev_tx.send(ev)),
+                move |query| {
+                    drop(q_tx.send(query));
+                    let item_id = ItemId::from_unix_ms(1_766_586_000_000, [7; 10]);
+                    let payload = serde_json::json!({
+                        "item": {
+                            "id": item_id.to_string(),
+                            "short_id": "019b51691d40",
+                            "kind": "text",
+                            "created_at_ms": 1_766_586_000_000u64,
+                            "updated_at_ms": 1_766_586_000_000u64,
+                            "preview_text": "# Hello",
+                            "is_saved": false,
+                            "details": {"type": "text"},
+                            "representations": []
+                        },
+                        "deduplicated": false,
+                        "copied_to_clipboard": false,
+                        "listener_notified": true
+                    });
+                    SocketReply::Ok {
+                        payload_json: payload.to_string(),
+                    }
+                },
+            )
+            .unwrap();
+
+        let words: Vec<String> = [
+            "put",
+            "--also",
+            "application/json={\"k\":1}",
+            "--also-html-from-md",
+            "# Hello",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let crate::args::Invocation::Run { command, args, .. } =
+            crate::args::parse_cli(&words).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let reply = try_socket_query(dir.path(), command, &args, Some("codex"), 1_766_586_000_000)
+            .expect("expected warm socket fast path to handle --also and --also-html-from-md")
+            .unwrap();
+        assert_eq!(reply.exit_code, 0);
+
+        let SocketQuery::Put { reps, .. } = q_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap()
+        else {
+            panic!("expected SocketQuery::Put");
+        };
+        let decoded: Vec<(String, String)> = reps
+            .into_iter()
+            .map(|r| {
+                let (u, b) = r.into_raw().unwrap();
+                (u, String::from_utf8(b).unwrap())
+            })
+            .collect();
+        assert!(
+            decoded
+                .iter()
+                .any(|(u, b)| u == "public.utf8-plain-text" && b == "# Hello")
+        );
+        assert!(
+            decoded
+                .iter()
+                .any(|(u, b)| u == "public.json" && b == "{\"k\":1}")
+        );
+        assert!(
+            decoded
+                .iter()
+                .any(|(u, b)| u == "public.html" && b == "<h1>Hello</h1>")
+        );
+
+        // --handful must skip try_socket_put because it requires store lookup.
+        let handful_words: Vec<String> = ["put", "--handful", "019b51691d40:log"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let crate::args::Invocation::Run { command, args, .. } =
+            crate::args::parse_cli(&handful_words).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(
+            try_socket_query(dir.path(), command, &args, Some("codex"), 1_766_586_000_000)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn handful_creation_validation_expansion_and_resilience() {
+        let mut bench = crate::ops::tests::Bench::new();
+        let mut ops = bench.ops("codex");
+        let log_id = run_cli_args(&mut ops, &["put", "error: boom"])
+            .unwrap()
+            .json["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let gone_id = run_cli_args(&mut ops, &["put", "will be erased"])
+            .unwrap()
+            .json["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let png_path = ops.data_dir.join("shot.png");
+        shelf_store::durable::write_atomic(&png_path, &tiny_png()).unwrap();
+        let img_id = run_cli_args(&mut ops, &["put", "--file", png_path.to_str().unwrap()])
+            .unwrap()
+            .json["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Duplicate member rejected.
+        let dup_err = run_cli_args(
+            &mut ops,
+            &[
+                "put",
+                "--handful",
+                &format!("{log_id}:log"),
+                "--handful",
+                &format!("{log_id}:other"),
+            ],
+        )
+        .unwrap_err();
+        assert_eq!(dup_err.code, WireErrorCode::InvalidArgument);
+
+        // Conflicting text flag rejected.
+        let conflict_err =
+            run_cli_args(&mut ops, &["put", "--handful", &log_id, "extra"]).unwrap_err();
+        assert_eq!(conflict_err.code, WireErrorCode::InvalidArgument);
+
+        // Create bundle.
+        let bundle_id = run_cli_args(
+            &mut ops,
+            &[
+                "put",
+                "--handful",
+                &format!("{log_id}:log"),
+                "--handful",
+                &format!("{gone_id}:note"),
+                "--handful",
+                &format!("{img_id}:screenshot"),
+                "--title",
+                "Crash report",
+            ],
+        )
+        .unwrap()
+        .json["item"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Nested handful rejected.
+        let nest_err = run_cli_args(&mut ops, &["put", "--handful", &bundle_id]).unwrap_err();
+        assert_eq!(nest_err.code, WireErrorCode::InvalidArgument);
+        assert!(nest_err.message.contains("nest"));
+
+        // Erase one member and confirm expansion still succeeds with status="missing".
+        ops.delete(&gone_id, true).unwrap();
+
+        // --meta lists members without spilling image bytes.
+        let meta = run_cli_args(&mut ops, &["get", "--meta", &bundle_id]).unwrap();
+        let meta_members = meta.json["handful_members"].as_array().unwrap();
+        assert_eq!(meta_members.len(), 3);
+        assert_eq!(meta_members[0]["status"], "ok");
+        assert!(meta_members[0].get("text").is_none());
+        assert_eq!(meta_members[1]["status"], "missing");
+        assert_eq!(meta_members[2]["status"], "ok");
+        assert!(meta_members[2].get("path").is_none());
+
+        // Normal get expands text inline, marks erased member missing, and spills screenshot.
+        let got = run_cli_args(&mut ops, &["get", &bundle_id]).unwrap();
+        let members = got.json["handful_members"].as_array().unwrap();
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0]["role"], "log");
+        assert_eq!(members[0]["status"], "ok");
+        assert_eq!(members[0]["text"], "error: boom");
+        assert_eq!(members[1]["role"], "note");
+        assert_eq!(members[1]["status"], "missing");
+        assert_eq!(members[2]["role"], "screenshot");
+        assert_eq!(members[2]["status"], "ok");
+        assert_eq!(members[2]["spilled"], true);
+        let spilled_path = members[2]["path"].as_str().unwrap();
+        assert_eq!(std::fs::read(spilled_path).unwrap(), tiny_png());
+        let body = got.body.unwrap();
+        assert!(body.contains("Handful: Crash report (3 items)"));
+        assert!(body.contains("error: boom"));
+        assert!(body.contains("(missing or erased)"));
+    }
+
+    #[test]
+    fn mirror_cli_shows_sets_notifies_and_disables() {
+        use crate::ipc::IpcListener;
+        let dir = tempfile::tempdir().unwrap();
+        let mirror_dir = dir.path().join("latest-mirror");
+        let (ev_tx, ev_rx) = std::sync::mpsc::channel();
+        let _listener = IpcListener::bind(dir.path())
+            .unwrap()
+            .spawn(move |ev| drop(ev_tx.send(ev)))
+            .unwrap();
+        let mut store = ShelfStore::open(
+            &StoreConfig::new(dir.path().to_path_buf()),
+            shelf_protocol::DeviceId::new("mac-test"),
+        )
+        .unwrap();
+
+        let parse_mirror = |words: &[&str]| {
+            let owned: Vec<String> = words.iter().map(|s| (*s).to_owned()).collect();
+            let crate::args::Invocation::Run { args, .. } = crate::args::parse_cli(&owned).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            args
+        };
+
+        // Initially off.
+        let initial = mirror(&mut store, dir.path(), &parse_mirror(&["mirror"])).unwrap();
+        assert_eq!(initial.text, "off\n");
+        assert_eq!(initial.json["enabled"], false);
+
+        // Enable mirror dir and verify desktop live notification.
+        let set_reply = mirror(
+            &mut store,
+            dir.path(),
+            &parse_mirror(&["mirror", mirror_dir.to_str().unwrap()]),
+        )
+        .unwrap();
+        assert_eq!(set_reply.json["enabled"], true);
+        assert_eq!(set_reply.json["listener_notified"], true);
+        assert_eq!(
+            ev_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            ShelfNotifyEvent::MirrorConfigChanged
+        );
+        assert!(store.mirror_latest_dir().is_some());
+
+        // Reject combining DIR and --off.
+        let bad = mirror(
+            &mut store,
+            dir.path(),
+            &parse_mirror(&["mirror", mirror_dir.to_str().unwrap(), "--off"]),
+        )
+        .unwrap_err();
+        assert_eq!(bad.code, WireErrorCode::InvalidArgument);
+
+        // Disable mirror and verify second live notification.
+        let off_reply =
+            mirror(&mut store, dir.path(), &parse_mirror(&["mirror", "--off"])).unwrap();
+        assert_eq!(off_reply.text, "off\n");
+        assert_eq!(off_reply.json["enabled"], false);
+        assert_eq!(
+            ev_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap(),
+            ShelfNotifyEvent::MirrorConfigChanged
+        );
+        assert!(store.mirror_latest_dir().is_none());
+    }
+
+    #[test]
+    fn rejects_forged_internal_utis_via_type_and_also() {
+        let mut bench = crate::ops::tests::Bench::new();
+        let mut ops = bench.ops("codex");
+        for reserved in [HANDFUL_UTI, SHELF_INTERNAL_UTI, SOURCE_URL_UTI] {
+            let type_err = run_cli_args(&mut ops, &["put", "--type", reserved, "{}"]).unwrap_err();
+            assert_eq!(type_err.code, WireErrorCode::InvalidArgument, "{reserved}");
+            assert!(
+                type_err.message.contains("reserved internal type"),
+                "{}",
+                type_err.message
+            );
+
+            let also_arg = format!("{reserved}={{}}");
+            let also_err = run_cli_args(&mut ops, &["put", "--also", &also_arg, "hi"]).unwrap_err();
+            assert_eq!(also_err.code, WireErrorCode::InvalidArgument, "{reserved}");
+            assert!(
+                also_err.message.contains("reserved internal type"),
+                "{}",
+                also_err.message
+            );
+        }
+    }
+
+    #[test]
+    fn warm_socket_put_skips_stdin_and_get_meta_skips_handful() {
+        use crate::ipc::IpcListener;
+        let dir = tempfile::tempdir().unwrap();
+        let (ev_tx, _ev_rx) = std::sync::mpsc::channel();
+        let bundle_id = ItemId::from_unix_ms(1_766_586_000_000, [9; 10]);
+        let _listener = IpcListener::bind(dir.path())
+            .unwrap()
+            .spawn_with_queries(
+                move |ev| drop(ev_tx.send(ev)),
+                move |query| match query {
+                    SocketQuery::Get { .. } => {
+                        let payload = serde_json::json!({
+                            "id": bundle_id.to_string(),
+                            "short_id": "019b51691d40",
+                            "kind": "text",
+                            "created_at_ms": 1_766_586_000_000u64,
+                            "updated_at_ms": 1_766_586_000_000u64,
+                            "preview_text": "Handful (1 items)",
+                            "is_saved": false,
+                            "details": {"type": "text"},
+                            "representations": [
+                                {"uti": "public.utf8-plain-text", "mime": "text/plain", "byte_size": 17},
+                                {"uti": HANDFUL_UTI, "mime": "application/vnd.fairlycertain.shelf-handful+json", "byte_size": 42}
+                            ]
+                        });
+                        SocketReply::Ok {
+                            payload_json: payload.to_string(),
+                        }
+                    }
+                    _ => SocketReply::Err {
+                        code: 1,
+                        message: "unexpected query".to_owned(),
+                    },
+                },
+            )
+            .unwrap();
+
+        // --stdin must skip try_socket_put cleanly.
+        let stdin_words: Vec<String> = ["put", "--stdin", "conflicting"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let crate::args::Invocation::Run { command, args, .. } =
+            crate::args::parse_cli(&stdin_words).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(
+            try_socket_query(dir.path(), command, &args, Some("codex"), 1_766_586_000_000)
+                .is_none()
+        );
+
+        // get --meta on a Handful full UUID must fall back to SQLite for handful_members.
+        let id_str = bundle_id.to_string();
+        let get_words: Vec<String> = ["get", "--meta", &id_str]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let crate::args::Invocation::Run { command, args, .. } =
+            crate::args::parse_cli(&get_words).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        assert!(
+            try_socket_query(dir.path(), command, &args, Some("codex"), 1_766_586_000_000)
+                .is_none()
+        );
     }
 }

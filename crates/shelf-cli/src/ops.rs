@@ -11,11 +11,11 @@ use shelf_core::{
 use shelf_platform::{
     ClipboardBackend, ClipboardRepresentation, PasteInjectorBackend, resolve_git_context,
 };
-use shelf_protocol::formats::is_textual_mime;
+use shelf_protocol::formats::{HANDFUL_UTI, is_textual_mime};
 use shelf_protocol::{
     ActorMeta, ClipEventKind, ClipItem, ClipProvenance, ClipTrailSummary, ContentKind, DeviceId,
-    FileMeta, ImageMeta, ItemDetails, ItemId, ItemOccurrence, ItemPresence, RepresentationMeta,
-    SourceContext, StalenessVerdict,
+    FileMeta, HandfulManifest, ImageMeta, ItemDetails, ItemId, ItemOccurrence, ItemPresence,
+    RepresentationMeta, SourceContext, StalenessVerdict,
 };
 use shelf_store::{
     IngestMeta, IngestOptions, IngestOutcome, IngestSourceApp, RawRepresentation, SOURCE_URL_UTI,
@@ -38,6 +38,10 @@ pub const SHORT_ID_DIGITS: usize = 12;
 pub const DEFAULT_GET_INLINE_BYTES: usize = 8 * 1024;
 /// Maximum head preview bytes sent inline when a clip spills to `<data-dir>/exports/`.
 pub const SPILL_PREVIEW_BYTES: usize = 512;
+/// Hard cap for reading a Handful manifest blob before parsing.
+const MAX_HANDFUL_MANIFEST_BYTES: usize = 64 * 1024;
+/// Tight character cap for fallback member `preview_text` when `text` is omitted.
+const HANDFUL_FALLBACK_PREVIEW_CHARS: usize = 120;
 /// Settings key storing bounded MCP idempotency keys (`Vec<(key, item_id, at_ms)>`).
 const SETTING_IDEMPOTENCY_KEYS: &str = "mcp_idempotency_keys";
 /// Maximum recent idempotency keys retained in `settings`.
@@ -158,6 +162,37 @@ pub struct Content {
     pub bytes: Vec<u8>,
 }
 
+/// One expanded member inside a Handful bundle returned by `get` / `shelf_get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HandfulMemberResult {
+    pub item_id: String,
+    pub short_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// `"ok"` or `"missing"` (policy-denied members collapse to `"missing"`).
+    pub status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ContentKind>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub byte_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub spilled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+}
+
 /// Result of `get`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GetResult {
@@ -187,6 +222,8 @@ pub struct GetResult {
     pub staleness_verdict: Option<StalenessVerdict>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handful_members: Option<Vec<HandfulMemberResult>>,
 }
 
 /// What to add with [`ShelfOps::put`].
@@ -614,6 +651,466 @@ impl ShelfOps<'_> {
         self.get_with_options(target, wanted, None, None, None)
     }
 
+    /// Resolves a candidate Handful member clip under the active [`AgentPolicy`] and rejects
+    /// nested Handful bundles so manifests stay acyclic and single-hop.
+    pub fn resolve_handful_member(&mut self, target: &str) -> Result<(ClipItem, String), CmdError> {
+        let policy = self.reading_policy()?;
+        let item = self.resolve_item(target, &policy)?;
+        if item.representations.iter().any(|r| r.uti == HANDFUL_UTI) {
+            return Err(invalid(format!(
+                "cannot nest handful {} inside another handful",
+                item.id
+            )));
+        }
+        let short_id = self.short_id(item.id)?;
+        Ok((item, short_id))
+    }
+
+    /// Returns metadata-only member descriptions for a Handful clip (no export spills or member
+    /// body reads) for `shelf get --meta`.
+    pub fn describe_handful_members(
+        &self,
+        id: ItemId,
+    ) -> Result<Option<Vec<HandfulMemberResult>>, CmdError> {
+        let policy = self.reading_policy()?;
+        let Some(item) = self.readable(id, &policy)? else {
+            return Ok(None);
+        };
+        let Some(manifest_rep) = item.representations.iter().find(|r| r.uti == HANDFUL_UTI) else {
+            return Ok(None);
+        };
+        let manifest = self.read_handful_manifest(&item, manifest_rep)?;
+        let mut results = Vec::with_capacity(manifest.members.len());
+        for member in manifest.members {
+            let stored = self.store.get_item(member.item_id)?;
+            let Some(m) = stored.filter(|it| it.deleted_at_ms.is_none()) else {
+                results.push(missing_handful_member(member.item_id, member.role));
+                continue;
+            };
+            let app = m.source_app.as_ref().map(|a| a.bundle_id.as_str());
+            if !policy.can_read_item(m.is_local_only, app) {
+                // Collapse denied members to "missing" so callers cannot probe blocked apps.
+                results.push(missing_handful_member(member.item_id, member.role));
+                continue;
+            }
+            let rep = select_representation(&m, None);
+            let short_id = self.short_id(m.id)?;
+            results.push(HandfulMemberResult {
+                item_id: m.id.to_string(),
+                short_id,
+                role: member.role,
+                status: "ok",
+                kind: Some(m.kind),
+                title: m.title.clone(),
+                mime: rep.map(|r| r.mime.clone()),
+                byte_size: rep.and_then(|r| usize::try_from(r.byte_size).ok()),
+                preview_text: cap_preview(&m.preview_text, HANDFUL_FALLBACK_PREVIEW_CHARS, 480),
+                text: None,
+                truncated: false,
+                spilled: false,
+                path: None,
+                sha256: None,
+            });
+        }
+        Ok(Some(results))
+    }
+
+    fn read_handful_manifest(
+        &self,
+        item: &ClipItem,
+        manifest_rep: &RepresentationMeta,
+    ) -> Result<HandfulManifest, CmdError> {
+        let Some((manifest_bytes, was_truncated)) = self.store.content_prefix(
+            item.id,
+            manifest_rep.blob_hash,
+            MAX_HANDFUL_MANIFEST_BYTES,
+        )?
+        else {
+            return Err(not_here(item));
+        };
+        if was_truncated {
+            return Err(invalid("handful manifest exceeds maximum allowed size"));
+        }
+        HandfulManifest::from_json_bytes(&manifest_bytes).map_err(invalid)
+    }
+
+    fn expand_handful_members(
+        &self,
+        item: &ClipItem,
+        manifest_rep: &RepresentationMeta,
+        policy: &AgentPolicy,
+        line_offset: Option<usize>,
+        line_limit: Option<usize>,
+        inline_limit: usize,
+    ) -> Result<HandfulExpansion, CmdError> {
+        let manifest = self.read_handful_manifest(item, manifest_rep)?;
+        let slicing = line_offset.is_some() || line_limit.is_some();
+        let slice_start = line_offset.unwrap_or(0);
+        let slice_end = line_limit.map_or(usize::MAX, |n| slice_start.saturating_add(n));
+        let mut line_cursor = 0usize;
+        let mut remaining_inline = inline_limit;
+        let mut any_truncated = false;
+        let mut warnings = Vec::new();
+        push_unique_warnings(
+            &mut warnings,
+            crate::provenance::scan_secret_warnings(None, item.source_url.as_deref()),
+        );
+        let mut results = Vec::with_capacity(manifest.members.len());
+        for member in manifest.members {
+            let stored = self.store.get_item(member.item_id)?;
+            let Some(m) = stored.filter(|it| it.deleted_at_ms.is_none()) else {
+                results.push(missing_handful_member(member.item_id, member.role));
+                continue;
+            };
+            let app = m.source_app.as_ref().map(|a| a.bundle_id.as_str());
+            if !policy.can_read_item(m.is_local_only, app) {
+                // Collapse denied members to "missing" so callers cannot probe blocked apps.
+                results.push(missing_handful_member(member.item_id, member.role));
+                continue;
+            }
+            let short_id = self.short_id(m.id)?;
+            // Guard against any corrupted nested handful: do not recurse.
+            let is_nested = m.representations.iter().any(|r| r.uti == HANDFUL_UTI);
+            let rep_opt = if is_nested {
+                select_representation(&m, Some(PLAIN_TEXT))
+            } else {
+                select_representation(&m, None)
+            };
+            let (uti, mime, bytes) = if !is_nested && matches!(m.details, ItemDetails::File(_)) {
+                if self.store.item_presence(&m) != ItemPresence::Here {
+                    let preview = cap_preview(
+                        &m.preview_text,
+                        HANDFUL_FALLBACK_PREVIEW_CHARS,
+                        remaining_inline,
+                    );
+                    if let Some(ref p) = preview {
+                        remaining_inline = remaining_inline.saturating_sub(p.len());
+                    }
+                    results.push(HandfulMemberResult {
+                        item_id: m.id.to_string(),
+                        short_id,
+                        role: member.role,
+                        status: "missing",
+                        kind: Some(m.kind),
+                        title: m.title.clone(),
+                        mime: None,
+                        byte_size: None,
+                        preview_text: preview,
+                        text: None,
+                        truncated: false,
+                        spilled: false,
+                        path: None,
+                        sha256: None,
+                    });
+                    continue;
+                }
+                let paths = self.store.local_file_paths(&m);
+                let (u, mm) = plain_text();
+                (u, mm, one_per_line(&paths).into_bytes())
+            } else if let Some(rep) = rep_opt {
+                let Some(bytes) = self.store.content(m.id, rep.blob_hash)? else {
+                    let preview = cap_preview(
+                        &m.preview_text,
+                        HANDFUL_FALLBACK_PREVIEW_CHARS,
+                        remaining_inline,
+                    );
+                    if let Some(ref p) = preview {
+                        remaining_inline = remaining_inline.saturating_sub(p.len());
+                    }
+                    results.push(HandfulMemberResult {
+                        item_id: m.id.to_string(),
+                        short_id,
+                        role: member.role,
+                        status: "missing",
+                        kind: Some(m.kind),
+                        title: m.title.clone(),
+                        mime: Some(rep.mime.clone()),
+                        byte_size: usize::try_from(rep.byte_size).ok(),
+                        preview_text: preview,
+                        text: None,
+                        truncated: false,
+                        spilled: false,
+                        path: None,
+                        sha256: None,
+                    });
+                    continue;
+                };
+                (rep.uti.clone(), rep.mime.clone(), bytes)
+            } else {
+                let preview = cap_preview(
+                    &m.preview_text,
+                    HANDFUL_FALLBACK_PREVIEW_CHARS,
+                    remaining_inline,
+                );
+                if let Some(ref p) = preview {
+                    remaining_inline = remaining_inline.saturating_sub(p.len());
+                }
+                results.push(HandfulMemberResult {
+                    item_id: m.id.to_string(),
+                    short_id,
+                    role: member.role,
+                    status: "missing",
+                    kind: Some(m.kind),
+                    title: m.title.clone(),
+                    mime: None,
+                    byte_size: None,
+                    preview_text: preview,
+                    text: None,
+                    truncated: false,
+                    spilled: false,
+                    path: None,
+                    sha256: None,
+                });
+                continue;
+            };
+
+            let byte_size = bytes.len();
+            let member_text = is_textual(&mime).then(|| decode_text(&uti, &bytes));
+            push_unique_warnings(
+                &mut warnings,
+                crate::provenance::scan_secret_warnings(
+                    member_text.as_deref(),
+                    m.source_url.as_deref(),
+                ),
+            );
+            if let Some(full_text) = member_text {
+                if slicing {
+                    let lines: Vec<&str> = full_text.split_inclusive('\n').collect();
+                    let m_start = line_cursor;
+                    let m_end = m_start.saturating_add(lines.len());
+                    line_cursor = m_end;
+                    let lo = slice_start.max(m_start);
+                    let hi = slice_end.min(m_end);
+                    if lo >= hi {
+                        any_truncated = true;
+                        results.push(HandfulMemberResult {
+                            item_id: m.id.to_string(),
+                            short_id,
+                            role: member.role,
+                            status: "ok",
+                            kind: Some(m.kind),
+                            title: m.title.clone(),
+                            mime: Some(mime),
+                            byte_size: Some(byte_size),
+                            preview_text: None,
+                            text: None,
+                            truncated: false,
+                            spilled: false,
+                            path: None,
+                            sha256: None,
+                        });
+                        continue;
+                    }
+                    let selected = lines[lo - m_start..hi - m_start].concat();
+                    if selected.len() <= remaining_inline {
+                        remaining_inline = remaining_inline.saturating_sub(selected.len());
+                        results.push(HandfulMemberResult {
+                            item_id: m.id.to_string(),
+                            short_id,
+                            role: member.role,
+                            status: "ok",
+                            kind: Some(m.kind),
+                            title: m.title.clone(),
+                            mime: Some(mime),
+                            byte_size: Some(byte_size),
+                            preview_text: None,
+                            text: Some(selected),
+                            truncated: false,
+                            spilled: false,
+                            path: None,
+                            sha256: None,
+                        });
+                    } else {
+                        any_truncated = true;
+                        let digest = crate::provenance::sha256_hex(&bytes);
+                        let exported = self.store.while_kept(m.id, || {
+                            files::export(
+                                &self.data_dir,
+                                m.id,
+                                &uti,
+                                &bytes,
+                                self.clock.now_unix_ms(),
+                            )
+                        })?;
+                        let (path, sha256) = match exported {
+                            Some(Ok(p)) => (Some(p), Some(digest)),
+                            Some(Err(err)) => return Err(err),
+                            None => {
+                                results.push(missing_handful_member(m.id, member.role));
+                                continue;
+                            }
+                        };
+                        let clipped = truncate_utf8(&selected, remaining_inline);
+                        remaining_inline = remaining_inline.saturating_sub(clipped.len());
+                        let text = (!clipped.is_empty()).then_some(clipped);
+                        results.push(HandfulMemberResult {
+                            item_id: m.id.to_string(),
+                            short_id,
+                            role: member.role,
+                            status: "ok",
+                            kind: Some(m.kind),
+                            title: m.title.clone(),
+                            mime: Some(mime),
+                            byte_size: Some(byte_size),
+                            preview_text: None,
+                            text,
+                            truncated: true,
+                            spilled: true,
+                            path,
+                            sha256,
+                        });
+                    }
+                    continue;
+                }
+
+                line_cursor = line_cursor.saturating_add(full_text.split_inclusive('\n').count());
+                if full_text.len() <= remaining_inline {
+                    remaining_inline = remaining_inline.saturating_sub(full_text.len());
+                    results.push(HandfulMemberResult {
+                        item_id: m.id.to_string(),
+                        short_id,
+                        role: member.role,
+                        status: "ok",
+                        kind: Some(m.kind),
+                        title: m.title.clone(),
+                        mime: Some(mime),
+                        byte_size: Some(byte_size),
+                        preview_text: None,
+                        text: Some(full_text),
+                        truncated: false,
+                        spilled: false,
+                        path: None,
+                        sha256: None,
+                    });
+                } else {
+                    any_truncated = true;
+                    let digest = crate::provenance::sha256_hex(&bytes);
+                    let exported = self.store.while_kept(m.id, || {
+                        files::export(&self.data_dir, m.id, &uti, &bytes, self.clock.now_unix_ms())
+                    })?;
+                    let (path, sha256) = match exported {
+                        Some(Ok(p)) => (Some(p), Some(digest)),
+                        Some(Err(err)) => return Err(err),
+                        None => {
+                            results.push(missing_handful_member(m.id, member.role));
+                            continue;
+                        }
+                    };
+                    let cap = SPILL_PREVIEW_BYTES.min(remaining_inline);
+                    let inline_text = if cap >= 64 {
+                        let clipped = truncate_utf8(&full_text, cap);
+                        remaining_inline = remaining_inline.saturating_sub(clipped.len());
+                        (!clipped.is_empty()).then_some(clipped)
+                    } else {
+                        None
+                    };
+                    let preview_text = if inline_text.is_none() {
+                        let p = cap_preview(
+                            &m.preview_text,
+                            HANDFUL_FALLBACK_PREVIEW_CHARS,
+                            remaining_inline,
+                        );
+                        if let Some(ref text) = p {
+                            remaining_inline = remaining_inline.saturating_sub(text.len());
+                        }
+                        p
+                    } else {
+                        None
+                    };
+                    results.push(HandfulMemberResult {
+                        item_id: m.id.to_string(),
+                        short_id,
+                        role: member.role,
+                        status: "ok",
+                        kind: Some(m.kind),
+                        title: m.title.clone(),
+                        mime: Some(mime),
+                        byte_size: Some(byte_size),
+                        preview_text,
+                        text: inline_text,
+                        truncated: true,
+                        spilled: true,
+                        path,
+                        sha256,
+                    });
+                }
+            } else if slicing {
+                results.push(HandfulMemberResult {
+                    item_id: m.id.to_string(),
+                    short_id,
+                    role: member.role,
+                    status: "ok",
+                    kind: Some(m.kind),
+                    title: m.title.clone(),
+                    mime: Some(mime),
+                    byte_size: Some(byte_size),
+                    preview_text: None,
+                    text: None,
+                    truncated: false,
+                    spilled: false,
+                    path: None,
+                    sha256: None,
+                });
+            } else {
+                any_truncated = true;
+                let digest = crate::provenance::sha256_hex(&bytes);
+                let exported = self.store.while_kept(m.id, || {
+                    files::export(&self.data_dir, m.id, &uti, &bytes, self.clock.now_unix_ms())
+                })?;
+                let (path, sha256) = match exported {
+                    Some(Ok(p)) => (Some(p), Some(digest)),
+                    Some(Err(err)) => return Err(err),
+                    None => {
+                        results.push(missing_handful_member(m.id, member.role));
+                        continue;
+                    }
+                };
+                let preview_text = cap_preview(
+                    &m.preview_text,
+                    HANDFUL_FALLBACK_PREVIEW_CHARS,
+                    remaining_inline,
+                );
+                if let Some(ref p) = preview_text {
+                    remaining_inline = remaining_inline.saturating_sub(p.len());
+                }
+                results.push(HandfulMemberResult {
+                    item_id: m.id.to_string(),
+                    short_id,
+                    role: member.role,
+                    status: "ok",
+                    kind: Some(m.kind),
+                    title: m.title.clone(),
+                    mime: Some(mime),
+                    byte_size: Some(byte_size),
+                    preview_text,
+                    text: None,
+                    truncated: true,
+                    spilled: true,
+                    path,
+                    sha256,
+                });
+            }
+        }
+        let total_lines = line_cursor;
+        let line_range = slicing.then(|| {
+            let s = slice_start.min(total_lines);
+            let e = slice_end.min(total_lines);
+            (s, e)
+        });
+        if let Some((s, e)) = line_range
+            && (s > 0 || e < total_lines)
+        {
+            any_truncated = true;
+        }
+        Ok(HandfulExpansion {
+            members: results,
+            warnings,
+            total_lines,
+            line_range,
+            truncated: any_truncated,
+        })
+    }
+
     /// Reads a clip with optional line slicing (`offset`, `limit`) and inline byte ceiling
     /// (`max_bytes`, default [`DEFAULT_GET_INLINE_BYTES`]).
     pub fn get_with_options(
@@ -625,11 +1122,56 @@ impl ShelfOps<'_> {
         max_bytes: Option<usize>,
     ) -> Result<GetResult, CmdError> {
         let mut content = self.read(target, wanted)?;
-        let policy_limit = self.store.load_agent_policy()?.max_inline_bytes;
+        let policy = self.store.load_agent_policy()?;
+        let policy_limit = policy.max_inline_bytes;
         let inline_limit = max_bytes
             .unwrap_or(DEFAULT_GET_INLINE_BYTES)
             .min(policy_limit)
             .clamp(256, 65_536);
+
+        if wanted.is_none()
+            && let Some(manifest_rep) = content
+                .item
+                .representations
+                .iter()
+                .find(|r| r.uti == HANDFUL_UTI)
+        {
+            let expanded = self.expand_handful_members(
+                &content.item,
+                manifest_rep,
+                &policy,
+                line_offset,
+                line_limit,
+                inline_limit,
+            )?;
+            let (actor, provenance) = self
+                .store
+                .item_provenance(content.item.id)
+                .unwrap_or((None, None));
+            let staleness_verdict = provenance
+                .as_ref()
+                .and_then(|p| p.source_ref.as_ref())
+                .map(|sref| crate::provenance::verify_source_ref(sref, None));
+            return Ok(GetResult {
+                item: self.full_summary(&content.item)?,
+                byte_size: content.bytes.len(),
+                uti: content.uti,
+                mime: content.mime,
+                // Never expose stale baked member previews from the plain-text representation.
+                text: None,
+                truncated: expanded.truncated,
+                spilled: false,
+                path: None,
+                sha256: None,
+                total_lines: Some(expanded.total_lines),
+                line_range: expanded.line_range,
+                actor,
+                provenance,
+                staleness_verdict,
+                warnings: expanded.warnings,
+                handful_members: Some(expanded.members),
+            });
+        }
 
         if wanted.is_none() && matches!(content.item.details, ItemDetails::File(_)) {
             if self.store.item_presence(&content.item) != ItemPresence::Here {
@@ -720,6 +1262,7 @@ impl ShelfOps<'_> {
             provenance,
             staleness_verdict,
             warnings,
+            handful_members: None,
         })
     }
 
@@ -1348,8 +1891,7 @@ impl ShelfOps<'_> {
     /// The first [`SHORT_ID_DIGITS`] of the ID, or all of it when another clip shares them or did.
     fn short_id(&self, id: ItemId) -> Result<String, CmdError> {
         let full = id.to_string();
-        let mut short = full.replace('-', "");
-        short.truncate(SHORT_ID_DIGITS);
+        let short = short_prefix(id);
         Ok(if self.store.ids_ever_starting_with(&short, 2)?.len() > 1 {
             full
         } else {
@@ -1692,6 +2234,56 @@ fn select_representation<'a>(
             let mut formats = item.representations.iter();
             formats.find(|rep| rep.uti != SOURCE_URL_UTI)
         })
+}
+
+struct HandfulExpansion {
+    members: Vec<HandfulMemberResult>,
+    warnings: Vec<String>,
+    total_lines: usize,
+    line_range: Option<(usize, usize)>,
+    truncated: bool,
+}
+
+fn missing_handful_member(item_id: ItemId, role: Option<String>) -> HandfulMemberResult {
+    HandfulMemberResult {
+        item_id: item_id.to_string(),
+        short_id: short_prefix(item_id),
+        role,
+        status: "missing",
+        kind: None,
+        title: None,
+        mime: None,
+        byte_size: None,
+        preview_text: None,
+        text: None,
+        truncated: false,
+        spilled: false,
+        path: None,
+        sha256: None,
+    }
+}
+
+fn cap_preview(raw: &str, max_chars: usize, max_bytes: usize) -> Option<String> {
+    if max_chars == 0 || max_bytes == 0 || raw.is_empty() {
+        return None;
+    }
+    let by_chars: String = raw.chars().take(max_chars).collect();
+    let clipped = truncate_utf8(&by_chars, max_bytes);
+    (!clipped.is_empty()).then_some(clipped)
+}
+
+fn push_unique_warnings(dst: &mut Vec<String>, incoming: Vec<String>) {
+    for warning in incoming {
+        if !dst.contains(&warning) {
+            dst.push(warning);
+        }
+    }
+}
+
+fn short_prefix(id: ItemId) -> String {
+    let mut short = id.to_string().replace('-', "");
+    short.truncate(SHORT_ID_DIGITS);
+    short
 }
 
 fn is_textual(mime: &str) -> bool {

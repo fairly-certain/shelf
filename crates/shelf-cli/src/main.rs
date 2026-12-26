@@ -174,6 +174,10 @@ fn execute(
     if command.name == "agents" {
         return run_agents(&store, raw);
     }
+    if command.name == "mirror" {
+        return shelf_cli::commands::mirror(&mut store, &data_dir, args)
+            .and_then(|reply| show(&reply, json));
+    }
     let (clipboard, injector): (Box<dyn ClipboardBackend>, Box<dyn PasteInjectorBackend>) =
         if fake_platform {
             let fake = FakePlatform::new();
@@ -260,7 +264,13 @@ fn execute(
         }
         "put" => {
             let explicit_stdin = args.switch("stdin") || args.text("text") == Some("-");
-            if explicit_stdin {
+            let has_handful = !args.list("handful").is_empty();
+            if has_handful {
+                if explicit_stdin {
+                    return Err(usage("--handful cannot be combined with --stdin or `-`"));
+                }
+                run(&mut ops, command, args, Surface::Cli)?
+            } else if explicit_stdin {
                 if args.text("file").is_some() || args.text("text").is_some_and(|t| t != "-") {
                     return Err(usage("pass only one of text, --file, or --stdin / `-`"));
                 }

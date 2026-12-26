@@ -35,13 +35,14 @@ use hyper_util::rt::{TokioIo, TokioTimer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use shelf_core::{
-    AgentPolicy, Clock, Page, ParsedQuery, PrivacyPolicy, SystemClock, WireErrorCode,
+    AgentPolicy, Clock, Page, ParsedQuery, PrivacyPolicy, SystemClock, WireErrorCode, hash_bytes,
 };
 use shelf_platform::FakePlatform;
 use shelf_protocol::formats::{SOURCE_URL_UTI, mime_to_uti};
 use shelf_protocol::{
     ActorAttestation, ActorKind, ActorMeta, ClipEvent, ClipEventKind, ClipItem, ContentKind,
-    DeviceId, ItemDetails, ItemId, ItemPresence,
+    DeviceId, HANDFUL_UTI, HandfulManifest, HandfulMember, HandfulPlainSummary, ItemDetails,
+    ItemId, ItemPresence, MAX_HANDFUL_MEMBERS, render_handful_plain_text, validate_handful_role,
 };
 use shelf_store::{
     DEFAULT_MEANING_MIN_SCORE, DurableEvent, EVENT_KIND_BEFORE_IMAGE, EVENT_KIND_ERASED,
@@ -99,6 +100,8 @@ const MAX_MULTIPART_PARTS: usize = 16;
 const MAX_JSON_BODY_BYTES: usize = 24 * 1024 * 1024;
 /// Maximum items accepted in a single JSON batch `POST /clip` request.
 const MAX_BATCH_ITEMS: usize = 12;
+/// Maximum persisted Handful manifest JSON bytes read when expanding `GET /item/:id`.
+const MAX_HANDFUL_MANIFEST_BYTES: usize = 64 * 1024;
 /// Maximum JSON body size for lightweight control endpoints (`POST /trigger`, `POST /handoff`).
 const MAX_CONTROL_BODY_BYTES: usize = 16 * 1024;
 /// Maximum inline UTF-8 text bytes returned in `GET /now`.
@@ -1947,8 +1950,9 @@ async fn handle_item_detail(
             .store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let policy = phone_read_policy(&store)?;
         let cutoff = recent_or_saved_cutoff(&token, state.clock.now_unix_ms());
-        let Some(item) = load_phone_visible_item(&store, item_id, cutoff)? else {
+        let Some(item) = item_visible_under_policy(&store, &policy, item_id, cutoff)? else {
             return Ok::<Option<InboxItemView>, shelf_store::StoreError>(None);
         };
         let mut views = build_item_views(
@@ -1958,7 +1962,19 @@ async fn handle_item_detail(
             Some(ITEM_INLINE_TEXT_BYTES),
             true,
         )?;
-        Ok(views.pop())
+        let Some(mut view) = views.pop() else {
+            return Ok(None);
+        };
+        if let Some(members) =
+            expand_handful_members(&store, &state.device_id, &item, &policy, cutoff)?
+        {
+            let summary = render_filtered_handful_summary(view.title.as_deref(), &members);
+            view.preview_text = preview_from_summary(&summary);
+            view.text = Some(summary);
+            view.truncated = false;
+            view.handful_members = Some(members);
+        }
+        Ok(Some(view))
     })
     .await;
 
@@ -2111,6 +2127,10 @@ struct JsonClipInput {
     #[serde(default)]
     idempotency_key: Option<String>,
     #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    handful: bool,
+    #[serde(default)]
     items: Option<Vec<JsonClipInput>>,
 }
 
@@ -2125,6 +2145,7 @@ enum PostSingleOutcome {
         id: ItemId,
         kind: ContentKind,
         byte_size: u64,
+        replayed: bool,
         notify_id: Option<ItemId>,
     },
     IdempotencyConflict,
@@ -2136,6 +2157,7 @@ enum PostWriteOutcome {
     Single(PostSingleOutcome),
     Batch {
         entries: Vec<Value>,
+        handful: Option<Value>,
         notify_ids: Vec<ItemId>,
         first_id: Option<ItemId>,
         all_deduplicated: bool,
@@ -2312,6 +2334,11 @@ async fn handle_post_clip(
             return Ok(PostWriteOutcome::TokenRevoked);
         }
 
+        // Observe out-of-process `shelf mirror` toggles before ingesting writes.
+        if let Err(err) = store.refresh_mirror_if_changed() {
+            eprintln!("shelf inbox: mirror config refresh failed: {err}");
+        }
+
         match parsed_submission {
             ClipSubmission::Single(clip) => Ok(PostWriteOutcome::Single(ingest_one_clip(
                 &mut store,
@@ -2320,10 +2347,73 @@ async fn handle_post_clip(
                 can_read,
                 clip,
             )?)),
-            ClipSubmission::Batch(clips) => {
-                // Pre-check idempotency conflicts across the whole batch before writing any item.
+            ClipSubmission::Batch {
+                clips,
+                handful,
+                title: batch_title,
+                save: batch_save,
+                idempotency_key: batch_idem,
+            } => {
+                // Reject duplicate non-empty per-item idempotency keys before any mutation.
+                let mut seen_item_idems: HashSet<&str> = HashSet::with_capacity(clips.len());
                 for clip in &clips {
-                    if let Some(ref key) = clip.idempotency_key {
+                    if let Some(ref item_key) = clip.idempotency_key
+                        && !seen_item_idems.insert(item_key.as_str())
+                    {
+                        return Ok(PostWriteOutcome::Batch {
+                            entries: vec![json!({ "error": "duplicate_item_idempotency_key" })],
+                            handful: None,
+                            notify_ids: Vec::new(),
+                            first_id: None,
+                            all_deduplicated: false,
+                            had_conflict: true,
+                        });
+                    }
+                }
+
+                // Compute canonical batch digest and pre-check batch receipt BEFORE storing any clip.
+                let batch_digest_hex = batch_idem.as_ref().map(|_| {
+                    canonical_batch_digest(handful, batch_title.as_deref(), batch_save, &clips)
+                });
+                if let (Some(b_key), Some(b_digest)) =
+                    (batch_idem.as_deref(), batch_digest_hex.as_deref())
+                {
+                    let receipt_key = batch_receipt_idem_key(b_key);
+                    match store.lookup_inbox_idempotency(&fresh_tok.id, &receipt_key, b_digest)? {
+                        InboxIdempotencyLookup::Conflict => {
+                            return Ok(PostWriteOutcome::Batch {
+                                entries: vec![json!({ "error": "idempotency_conflict" })],
+                                handful: None,
+                                notify_ids: Vec::new(),
+                                first_id: None,
+                                all_deduplicated: false,
+                                had_conflict: true,
+                            });
+                        }
+                        InboxIdempotencyLookup::Match(receipt) => {
+                            return build_batch_replay_outcome(
+                                &store,
+                                &write_state,
+                                &fresh_tok,
+                                can_read,
+                                handful,
+                                receipt,
+                                b_key,
+                                &clips,
+                            );
+                        }
+                        InboxIdempotencyLookup::Miss => {}
+                    }
+                }
+
+                // Pre-check idempotency conflicts across every item before writing any item.
+                for (idx, clip) in clips.iter().enumerate() {
+                    let eff_key = clip
+                        .idempotency_key
+                        .as_deref()
+                        .map(str::to_owned)
+                        .or_else(|| batch_idem.as_deref().map(|k| batch_item_idem_key(k, idx)));
+                    if let Some(ref key) = eff_key {
                         let digest_hex = hex_encode(&clip.digest());
                         if matches!(
                             store.lookup_inbox_idempotency(&fresh_tok.id, key, &digest_hex)?,
@@ -2331,6 +2421,7 @@ async fn handle_post_clip(
                         ) {
                             return Ok(PostWriteOutcome::Batch {
                                 entries: vec![json!({ "error": "idempotency_conflict" })],
+                                handful: None,
                                 notify_ids: Vec::new(),
                                 first_id: None,
                                 all_deduplicated: false,
@@ -2339,12 +2430,33 @@ async fn handle_post_clip(
                         }
                     }
                 }
+                struct CollectedMember {
+                    item_id: ItemId,
+                    role: Option<String>,
+                    short_id: String,
+                    kind: &'static str,
+                    preview: String,
+                }
                 let mut entries = Vec::with_capacity(clips.len());
-                let mut notify_ids = Vec::with_capacity(clips.len());
-                let mut first_id = None;
+                let mut notify_ids = Vec::with_capacity(clips.len() + usize::from(handful));
+                let mut first_meta: Option<(ItemId, ContentKind, u64)> = None;
+                let mut handful_meta: Option<(ItemId, ContentKind, u64)> = None;
                 let mut all_deduplicated = !clips.is_empty();
                 let mut had_conflict = false;
-                for clip in clips {
+                let mut had_incomplete = false;
+                let mut seen_member_ids: HashSet<ItemId> = HashSet::with_capacity(clips.len());
+                let mut collected_members: Vec<CollectedMember> = if handful {
+                    Vec::with_capacity(clips.len())
+                } else {
+                    Vec::new()
+                };
+                for (idx, mut clip) in clips.into_iter().enumerate() {
+                    let role = clip.role.take();
+                    if clip.idempotency_key.is_none()
+                        && let Some(ref b_key) = batch_idem
+                    {
+                        clip.idempotency_key = Some(batch_item_idem_key(b_key, idx));
+                    }
                     match ingest_one_clip(&mut store, &write_state, &fresh_tok, can_read, clip)? {
                         PostSingleOutcome::View {
                             id,
@@ -2352,14 +2464,23 @@ async fn handle_post_clip(
                             deduplicated,
                             notify_id,
                         } => {
-                            if first_id.is_none() {
-                                first_id = Some(id);
+                            if first_meta.is_none() {
+                                first_meta = Some((id, view.kind, view.byte_size));
                             }
                             if let Some(nid) = notify_id {
                                 notify_ids.push(nid);
                             }
                             if !deduplicated {
                                 all_deduplicated = false;
+                            }
+                            if handful && seen_member_ids.insert(id) {
+                                collected_members.push(CollectedMember {
+                                    item_id: id,
+                                    role,
+                                    short_id: view.short_id.clone(),
+                                    kind: view.kind.as_str(),
+                                    preview: view.preview_text.clone(),
+                                });
                             }
                             entries.push(json!({
                                 "item": view,
@@ -2370,15 +2491,27 @@ async fn handle_post_clip(
                             id,
                             kind,
                             byte_size,
+                            replayed,
                             notify_id,
                         } => {
-                            if first_id.is_none() {
-                                first_id = Some(id);
+                            if first_meta.is_none() {
+                                first_meta = Some((id, kind, byte_size));
                             }
                             if let Some(nid) = notify_id {
                                 notify_ids.push(nid);
                             }
-                            all_deduplicated = false;
+                            if !replayed {
+                                all_deduplicated = false;
+                            }
+                            if handful && seen_member_ids.insert(id) {
+                                collected_members.push(CollectedMember {
+                                    item_id: id,
+                                    role,
+                                    short_id: short_id(id),
+                                    kind: kind.as_str(),
+                                    preview: String::new(),
+                                });
+                            }
                             entries.push(json!({
                                 "item": {
                                     "id": id.to_string(),
@@ -2387,6 +2520,7 @@ async fn handle_post_clip(
                                     "byte_size": byte_size,
                                 },
                                 "stored": true,
+                                "deduplicated": replayed,
                             }));
                         }
                         PostSingleOutcome::IdempotencyConflict => {
@@ -2398,19 +2532,157 @@ async fn handle_post_clip(
                         }
                         PostSingleOutcome::IdempotencyGone => {
                             all_deduplicated = false;
+                            had_incomplete = true;
                             entries.push(json!({
                                 "error": "clip_deleted",
                             }));
                         }
                         PostSingleOutcome::Empty => {
                             all_deduplicated = false;
+                            had_incomplete = true;
                         }
                     }
                 }
+                let mut handful_json: Option<Value> = None;
+                if handful && !had_conflict && !collected_members.is_empty() {
+                    let manifest_members: Vec<HandfulMember> = collected_members
+                        .iter()
+                        .map(|m| HandfulMember {
+                            item_id: m.item_id,
+                            role: m.role.clone(),
+                        })
+                        .collect();
+                    let manifest =
+                        HandfulManifest::new(batch_title, manifest_members).map_err(|msg| {
+                            shelf_store::StoreError::Io(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                msg,
+                            ))
+                        })?;
+                    let manifest_json = manifest
+                        .to_json_bytes()
+                        .map_err(|e| shelf_store::StoreError::Io(std::io::Error::other(e)))?;
+                    let summaries: Vec<HandfulPlainSummary<'_>> = collected_members
+                        .iter()
+                        .map(|m| HandfulPlainSummary {
+                            short_id: m.short_id.as_str(),
+                            role: m.role.as_deref(),
+                            kind: m.kind,
+                            preview: m.preview.as_str(),
+                        })
+                        .collect();
+                    let plain_text =
+                        render_handful_plain_text(manifest.title.as_deref(), &summaries);
+                    let handful_clip = ParsedClip {
+                        representations: vec![
+                            RawRepresentation {
+                                uti: PLAIN_TEXT.to_owned(),
+                                bytes: plain_text.into_bytes(),
+                            },
+                            RawRepresentation {
+                                uti: HANDFUL_UTI.to_owned(),
+                                bytes: manifest_json,
+                            },
+                        ],
+                        title: manifest.title,
+                        save: batch_save,
+                        role: None,
+                        idempotency_key: batch_idem.as_deref().map(batch_handful_idem_key),
+                    };
+                    match ingest_one_clip(
+                        &mut store,
+                        &write_state,
+                        &fresh_tok,
+                        can_read,
+                        handful_clip,
+                    )? {
+                        PostSingleOutcome::View {
+                            id,
+                            view,
+                            deduplicated,
+                            notify_id,
+                        } => {
+                            handful_meta = Some((id, view.kind, view.byte_size));
+                            if let Some(nid) = notify_id {
+                                notify_ids.push(nid);
+                            }
+                            if !deduplicated {
+                                all_deduplicated = false;
+                            }
+                            handful_json = Some(json!({
+                                "item": view,
+                                "members": manifest.members,
+                            }));
+                        }
+                        PostSingleOutcome::MinimalReceipt {
+                            id,
+                            kind,
+                            byte_size,
+                            replayed,
+                            notify_id,
+                        } => {
+                            handful_meta = Some((id, kind, byte_size));
+                            if let Some(nid) = notify_id {
+                                notify_ids.push(nid);
+                            }
+                            if !replayed {
+                                all_deduplicated = false;
+                            }
+                            handful_json = Some(json!({
+                                "item": {
+                                    "id": id.to_string(),
+                                    "short_id": short_id(id),
+                                    "kind": kind,
+                                    "byte_size": byte_size,
+                                },
+                                "members": manifest.members,
+                            }));
+                        }
+                        PostSingleOutcome::IdempotencyConflict => {
+                            all_deduplicated = false;
+                            had_conflict = true;
+                            handful_json = Some(json!({
+                                "error": "idempotency_conflict",
+                            }));
+                        }
+                        PostSingleOutcome::IdempotencyGone => {
+                            all_deduplicated = false;
+                            had_incomplete = true;
+                            handful_json = Some(json!({
+                                "error": "clip_deleted",
+                                "members": manifest.members,
+                            }));
+                        }
+                        PostSingleOutcome::Empty => {
+                            all_deduplicated = false;
+                            had_incomplete = true;
+                        }
+                    }
+                }
+                let receipt_target = if handful { handful_meta } else { first_meta };
+                if let (Some(b_key), Some(b_digest), Some((rid, rkind, rbytes))) = (
+                    batch_idem.as_deref(),
+                    batch_digest_hex.as_deref(),
+                    receipt_target,
+                ) && !had_conflict
+                    && !had_incomplete
+                {
+                    let receipt_key = batch_receipt_idem_key(b_key);
+                    store.record_inbox_idempotency(
+                        &fresh_tok.id,
+                        &receipt_key,
+                        b_digest,
+                        rid,
+                        rkind,
+                        rbytes,
+                        write_state.clock.as_ref(),
+                    )?;
+                }
                 Ok(PostWriteOutcome::Batch {
                     entries,
+                    handful: handful_json,
                     notify_ids,
-                    first_id,
+                    first_id: receipt_target.map(|(id, _, _)| id),
                     all_deduplicated,
                     had_conflict,
                 })
@@ -2464,6 +2736,7 @@ async fn handle_post_clip(
             id,
             kind,
             byte_size,
+            replayed,
             notify_id,
         }))) => {
             let listener_notified = match notify_id {
@@ -2482,19 +2755,27 @@ async fn handle_post_clip(
             if notify_id.is_some() {
                 state.wake_events();
             }
+            let mut body = json!({
+                "item": {
+                    "id": id.to_string(),
+                    "short_id": short_id(id),
+                    "kind": kind,
+                    "byte_size": byte_size,
+                },
+                "stored": true,
+                "listener_notified": listener_notified,
+            });
+            if replayed {
+                body["deduplicated"] = json!(true);
+            }
             (
                 json_response(
-                    StatusCode::CREATED,
-                    &json!({
-                        "item": {
-                            "id": id.to_string(),
-                            "short_id": short_id(id),
-                            "kind": kind,
-                            "byte_size": byte_size,
-                        },
-                        "stored": true,
-                        "listener_notified": listener_notified,
-                    }),
+                    if replayed {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::CREATED
+                    },
+                    &body,
                     &[],
                 ),
                 Some(id),
@@ -2502,6 +2783,7 @@ async fn handle_post_clip(
         }
         Ok(Ok(PostWriteOutcome::Batch {
             entries,
+            handful,
             notify_ids,
             first_id,
             all_deduplicated,
@@ -2520,19 +2802,16 @@ async fn handle_post_clip(
             } else {
                 StatusCode::CREATED
             };
-            (
-                json_response(
-                    status,
-                    &json!({
-                        "count": entries.len(),
-                        "items": entries,
-                        "deduplicated": all_deduplicated,
-                        "listener_notified": listener_notified,
-                    }),
-                    &[],
-                ),
-                first_id,
-            )
+            let mut payload = json!({
+                "count": entries.len(),
+                "items": entries,
+                "deduplicated": all_deduplicated,
+                "listener_notified": listener_notified,
+            });
+            if let Some(handful_payload) = handful {
+                payload["handful"] = handful_payload;
+            }
+            (json_response(status, &payload, &[]), first_id)
         }
         Ok(Ok(PostWriteOutcome::Single(PostSingleOutcome::IdempotencyConflict))) => (
             json_response(
@@ -2592,6 +2871,7 @@ fn ingest_one_clip(
                         id: entry.item_id,
                         kind: entry.kind,
                         byte_size: entry.byte_size,
+                        replayed: true,
                         notify_id: None,
                     });
                 }
@@ -2614,6 +2894,7 @@ fn ingest_one_clip(
                         id: entry.item_id,
                         kind: entry.kind,
                         byte_size: entry.byte_size,
+                        replayed: true,
                         notify_id: None,
                     });
                 }
@@ -2717,6 +2998,7 @@ fn ingest_one_clip(
             id: item.id,
             kind: item.kind,
             byte_size: submitted_bytes,
+            replayed: false,
             notify_id: Some(item.id),
         });
     }
@@ -2733,6 +3015,7 @@ fn ingest_one_clip(
             id: item.id,
             kind: item.kind,
             byte_size: submitted_bytes,
+            replayed: false,
             notify_id: Some(item.id),
         });
     };
@@ -3381,15 +3664,315 @@ async fn read_bounded_json_body(req: Request<Incoming>) -> Result<Bytes, Respons
     Ok(body)
 }
 
+fn batch_idem_hash_prefix(batch_idem: &str) -> String {
+    let hash = hash_bytes(batch_idem.as_bytes());
+    let mut prefix = [0u8; 16];
+    prefix.copy_from_slice(&hash.0[..16]);
+    hex_encode(&prefix)
+}
+
+fn batch_receipt_idem_key(batch_idem: &str) -> String {
+    format!("b:{}:receipt", batch_idem_hash_prefix(batch_idem))
+}
+
+fn batch_item_idem_key(batch_idem: &str, idx: usize) -> String {
+    format!("b:{}:{idx}", batch_idem_hash_prefix(batch_idem))
+}
+
+fn batch_handful_idem_key(batch_idem: &str) -> String {
+    format!("b:{}:handful", batch_idem_hash_prefix(batch_idem))
+}
+
+fn push_opt_str(buf: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn canonical_batch_digest(
+    handful: bool,
+    batch_title: Option<&str>,
+    batch_save: bool,
+    clips: &[ParsedClip],
+) -> String {
+    let mut buf = Vec::with_capacity(128 + clips.len() * 64);
+    buf.extend_from_slice(b"shelf-batch-v1\0");
+    buf.push(u8::from(handful));
+    push_opt_str(&mut buf, batch_title);
+    buf.push(u8::from(batch_save));
+    buf.extend_from_slice(&(clips.len() as u64).to_le_bytes());
+    for clip in clips {
+        buf.extend_from_slice(&clip.digest());
+        push_opt_str(&mut buf, clip.role.as_deref());
+        push_opt_str(&mut buf, clip.title.as_deref());
+        let url_bytes = clip
+            .representations
+            .iter()
+            .find(|r| r.uti == SOURCE_URL_UTI)
+            .map(|r| r.bytes.as_slice());
+        match url_bytes {
+            Some(u) => {
+                buf.push(1);
+                buf.extend_from_slice(&(u.len() as u64).to_le_bytes());
+                buf.extend_from_slice(u);
+            }
+            None => buf.push(0),
+        }
+        buf.push(u8::from(clip.save));
+        push_opt_str(&mut buf, clip.idempotency_key.as_deref());
+    }
+    hash_bytes(&buf).to_hex()
+}
+
+fn render_filtered_handful_summary(title: Option<&str>, members: &[HandfulMemberView]) -> String {
+    let mut out = String::new();
+    match title.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => {
+            out.push_str("Handful: ");
+            out.push_str(t);
+            out.push_str(&format!(" ({} items)\n", members.len()));
+        }
+        None => {
+            out.push_str(&format!("Handful ({} items)\n", members.len()));
+        }
+    }
+    for (idx, m) in members.iter().enumerate() {
+        let tag = m
+            .role
+            .as_deref()
+            .or_else(|| m.item.as_ref().map(|i| i.kind.as_str()))
+            .unwrap_or("clip");
+        out.push_str(&format!(
+            "{}. [{}] {} ({})\n",
+            idx + 1,
+            tag,
+            m.short_id,
+            m.status
+        ));
+    }
+    out
+}
+
+fn preview_from_summary(summary: &str) -> String {
+    const MAX_PREVIEW_CHARS: usize = 200;
+    let one_line = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    one_line.chars().take(MAX_PREVIEW_CHARS).collect()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "batch replay takes store, state, token, read flag, manifest flag, receipt, batch key, and clips"
+)]
+fn build_batch_replay_outcome(
+    store: &ShelfStore,
+    state: &InboxState,
+    token: &InboxTokenRecord,
+    can_read: bool,
+    handful: bool,
+    receipt: shelf_store::InboxIdempotencyRecord,
+    batch_idem: &str,
+    clips: &[ParsedClip],
+) -> Result<PostWriteOutcome, shelf_store::StoreError> {
+    let policy = phone_read_policy(store)?;
+    let cutoff = recent_or_saved_cutoff(token, state.clock.now_unix_ms());
+    let mut entries = Vec::with_capacity(clips.len());
+    let mut handful_json: Option<Value> = None;
+
+    if handful {
+        let handful_item = if can_read {
+            item_visible_under_policy(store, &policy, receipt.item_id, cutoff)?
+        } else {
+            None
+        };
+        if let Some(hf_item) = handful_item {
+            let mut hf_view_opt = build_item_views(
+                store,
+                &state.device_id,
+                std::slice::from_ref(&hf_item),
+                Some(NOW_INLINE_TEXT_BYTES),
+                true,
+            )?
+            .into_iter()
+            .next();
+            let mut manifest_opt: Option<HandfulManifest> = None;
+            if let Some(rep) = hf_item
+                .representations
+                .iter()
+                .find(|r| r.uti == HANDFUL_UTI)
+                && let Some((bytes, truncated)) =
+                    store.content_prefix(hf_item.id, rep.blob_hash, MAX_HANDFUL_MANIFEST_BYTES)?
+                && !truncated
+            {
+                manifest_opt = HandfulManifest::from_json_bytes(&bytes).ok();
+            }
+
+            if let Some(ref manifest) = manifest_opt {
+                let mut filtered_views = Vec::with_capacity(manifest.members.len());
+                for member in &manifest.members {
+                    if let Some(member_item) =
+                        item_visible_under_policy(store, &policy, member.item_id, cutoff)?
+                        && let Some(member_view) = build_item_views(
+                            store,
+                            &state.device_id,
+                            std::slice::from_ref(&member_item),
+                            Some(NOW_INLINE_TEXT_BYTES),
+                            true,
+                        )?
+                        .into_iter()
+                        .next()
+                    {
+                        filtered_views.push(HandfulMemberView {
+                            item_id: member.item_id.to_string(),
+                            short_id: short_id(member.item_id),
+                            role: member.role.clone(),
+                            status: "ok",
+                            item: None,
+                        });
+                        entries.push(json!({
+                            "item": member_view,
+                            "deduplicated": true,
+                        }));
+                    } else {
+                        filtered_views.push(HandfulMemberView {
+                            item_id: member.item_id.to_string(),
+                            short_id: short_id(member.item_id),
+                            role: member.role.clone(),
+                            status: "unavailable",
+                            item: None,
+                        });
+                        entries.push(json!({
+                            "item": {
+                                "id": member.item_id.to_string(),
+                                "short_id": short_id(member.item_id),
+                                "status": "unavailable",
+                            },
+                            "deduplicated": true,
+                        }));
+                    }
+                }
+                if let Some(ref mut view) = hf_view_opt {
+                    let summary =
+                        render_filtered_handful_summary(view.title.as_deref(), &filtered_views);
+                    view.preview_text = preview_from_summary(&summary);
+                    view.text = Some(summary);
+                    view.truncated = false;
+                }
+            }
+            let item_payload = match hf_view_opt {
+                Some(view) => json!(view),
+                None => json!({
+                    "id": receipt.item_id.to_string(),
+                    "short_id": short_id(receipt.item_id),
+                    "kind": receipt.kind,
+                    "byte_size": receipt.byte_size,
+                }),
+            };
+            handful_json = Some(match manifest_opt {
+                Some(manifest) => json!({
+                    "item": item_payload,
+                    "members": manifest.members,
+                }),
+                None => json!({
+                    "item": item_payload,
+                    "replayed": true,
+                }),
+            });
+        } else {
+            handful_json = Some(json!({
+                "item": {
+                    "id": receipt.item_id.to_string(),
+                    "short_id": short_id(receipt.item_id),
+                    "kind": receipt.kind,
+                    "byte_size": receipt.byte_size,
+                },
+                "replayed": true,
+            }));
+        }
+    }
+
+    if entries.is_empty() {
+        for (idx, clip) in clips.iter().enumerate() {
+            let item_key = clip
+                .idempotency_key
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| batch_item_idem_key(batch_idem, idx));
+            let digest_hex = hex_encode(&clip.digest());
+            match store.lookup_inbox_idempotency(&token.id, &item_key, &digest_hex)? {
+                InboxIdempotencyLookup::Match(entry) => {
+                    let visible = if can_read {
+                        item_visible_under_policy(store, &policy, entry.item_id, cutoff)?
+                    } else {
+                        None
+                    };
+                    if let Some(item) = visible
+                        && let Some(view) = build_item_views(
+                            store,
+                            &state.device_id,
+                            std::slice::from_ref(&item),
+                            Some(NOW_INLINE_TEXT_BYTES),
+                            true,
+                        )?
+                        .into_iter()
+                        .next()
+                    {
+                        entries.push(json!({
+                            "item": view,
+                            "deduplicated": true,
+                        }));
+                    } else {
+                        entries.push(json!({
+                            "item": {
+                                "id": entry.item_id.to_string(),
+                                "short_id": short_id(entry.item_id),
+                                "kind": entry.kind,
+                                "byte_size": entry.byte_size,
+                            },
+                            "deduplicated": true,
+                        }));
+                    }
+                }
+                InboxIdempotencyLookup::Miss | InboxIdempotencyLookup::Conflict => {
+                    entries.push(json!({
+                        "status": "unavailable",
+                        "deduplicated": true,
+                    }));
+                }
+            }
+        }
+    }
+
+    Ok(PostWriteOutcome::Batch {
+        entries,
+        handful: handful_json,
+        notify_ids: Vec::new(),
+        first_id: Some(receipt.item_id),
+        all_deduplicated: true,
+        had_conflict: false,
+    })
+}
+
 enum ClipSubmission {
     Single(ParsedClip),
-    Batch(Vec<ParsedClip>),
+    Batch {
+        clips: Vec<ParsedClip>,
+        handful: bool,
+        title: Option<String>,
+        save: bool,
+        idempotency_key: Option<String>,
+    },
 }
 
 struct ParsedClip {
     representations: Vec<RawRepresentation>,
     title: Option<String>,
     save: bool,
+    role: Option<String>,
     idempotency_key: Option<String>,
 }
 
@@ -3445,6 +4028,7 @@ fn parse_clip_submission(
                 representations: reps,
                 title,
                 save: header_save,
+                role: None,
                 idempotency_key: idem,
             }))
         }
@@ -3478,6 +4062,7 @@ fn parse_clip_submission(
                 representations: reps,
                 title,
                 save: header_save,
+                role: None,
                 idempotency_key: idem,
             }))
         }
@@ -3510,31 +4095,63 @@ fn parse_clip_submission(
                         "items batch must contain at least one clip".to_owned(),
                     ));
                 }
-                if batch.len() > MAX_BATCH_ITEMS {
+                let max_items = if input.handful {
+                    MAX_BATCH_ITEMS.min(MAX_HANDFUL_MEMBERS)
+                } else {
+                    MAX_BATCH_ITEMS
+                };
+                if batch.len() > max_items {
                     return Err((
                         StatusCode::BAD_REQUEST,
-                        format!("items batch exceeds maximum of {MAX_BATCH_ITEMS} clips"),
+                        format!("items batch exceeds maximum of {max_items} clips"),
                     ));
                 }
-                let batch_idem = clean_optional_idempotency(header_idem)?;
+                let batch_title = if input.handful {
+                    clean_optional_title(input.title.or(header_title))?
+                } else {
+                    None
+                };
+                let batch_idem = clean_optional_idempotency(input.idempotency_key.or(header_idem))?;
+                let batch_save = input.save || header_save;
                 let mut parsed = Vec::with_capacity(batch.len());
-                for (idx, item) in batch.into_iter().enumerate() {
+                let mut seen_item_idems: HashSet<String> = HashSet::with_capacity(batch.len());
+                for item in batch {
                     if item.items.is_some() {
                         return Err((
                             StatusCode::BAD_REQUEST,
                             "nested items[] batches are not allowed".to_owned(),
                         ));
                     }
-                    let derived_idem = batch_idem.as_ref().map(|k| format!("{k}#{idx}"));
-                    parsed.push(parse_json_clip_item(
-                        item,
-                        None,
-                        None,
-                        header_save,
-                        derived_idem,
-                    )?);
+                    if item.handful {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "nested handful flags are not allowed".to_owned(),
+                        ));
+                    }
+                    let parsed_item = parse_json_clip_item(item, None, None, batch_save, None)?;
+                    if let Some(ref item_key) = parsed_item.idempotency_key
+                        && !seen_item_idems.insert(item_key.clone())
+                    {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            format!("duplicate idempotency_key {item_key:?} within batch"),
+                        ));
+                    }
+                    parsed.push(parsed_item);
                 }
-                return Ok(ClipSubmission::Batch(parsed));
+                return Ok(ClipSubmission::Batch {
+                    clips: parsed,
+                    handful: input.handful,
+                    title: batch_title,
+                    save: batch_save,
+                    idempotency_key: batch_idem,
+                });
+            }
+            if input.handful {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "handful requires an items[] batch".to_owned(),
+                ));
             }
             Ok(ClipSubmission::Single(parse_json_clip_item(
                 input,
@@ -3561,6 +4178,12 @@ fn parse_json_clip_item(
     let title = clean_optional_title(input.title.or(header_title))?;
     let url = clean_optional_url(input.url.or(header_url))?;
     let idem = clean_optional_idempotency(input.idempotency_key.or(header_idem))?;
+    let role = input
+        .role
+        .as_deref()
+        .map(validate_handful_role)
+        .transpose()
+        .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?;
     let save = input.save || header_save;
     let mut reps = match (input.text, input.base64) {
         (Some(text), None) => {
@@ -3667,6 +4290,7 @@ fn parse_json_clip_item(
         representations: reps,
         title,
         save,
+        role,
         idempotency_key: idem,
     })
 }
@@ -4122,6 +4746,7 @@ fn parse_multipart_clip(
             representations: reps,
             title,
             save,
+            role: None,
             idempotency_key: idem,
         });
     }
@@ -4163,6 +4788,7 @@ fn parse_multipart_clip(
         representations: reps,
         title,
         save,
+        role: None,
         idempotency_key: idem,
     })
 }
@@ -4434,6 +5060,17 @@ struct ActorView {
 }
 
 #[derive(Debug, Serialize)]
+struct HandfulMemberView {
+    item_id: String,
+    short_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+    status: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item: Option<InboxItemView>,
+}
+
+#[derive(Debug, Serialize)]
 struct InboxItemView {
     id: String,
     short_id: String,
@@ -4466,6 +5103,106 @@ struct InboxItemView {
     match_source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     score: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handful_members: Option<Vec<HandfulMemberView>>,
+}
+
+fn expand_handful_members(
+    store: &ShelfStore,
+    local_device_id: &DeviceId,
+    item: &ClipItem,
+    policy: &AgentPolicy,
+    cutoff_ms: Option<u64>,
+) -> Result<Option<Vec<HandfulMemberView>>, shelf_store::StoreError> {
+    let Some(rep) = item.representations.iter().find(|r| r.uti == HANDFUL_UTI) else {
+        return Ok(None);
+    };
+    let Some((bytes, truncated)) =
+        store.content_prefix(item.id, rep.blob_hash, MAX_HANDFUL_MANIFEST_BYTES)?
+    else {
+        return Ok(None);
+    };
+    if truncated {
+        return Ok(None);
+    }
+    let Ok(manifest) = HandfulManifest::from_json_bytes(&bytes) else {
+        return Ok(None);
+    };
+
+    enum MemberState {
+        Missing,
+        OutsideWindow,
+        Allowed(usize),
+    }
+
+    let mut allowed_items: Vec<ClipItem> = Vec::with_capacity(manifest.members.len());
+    let mut states: Vec<(&HandfulMember, MemberState)> = Vec::with_capacity(manifest.members.len());
+
+    for member in &manifest.members {
+        let Some(member_item) = store.get_item(member.item_id)? else {
+            states.push((member, MemberState::Missing));
+            continue;
+        };
+        if member_item.deleted_at_ms.is_some()
+            || !policy.can_read_item(
+                member_item.is_local_only,
+                member_item
+                    .source_app
+                    .as_ref()
+                    .map(|a| a.bundle_id.as_str()),
+            )
+        {
+            states.push((member, MemberState::Missing));
+            continue;
+        }
+        if let Some(c) = cutoff_ms
+            && member_item.updated_at_ms < c
+            && !member_item.is_saved
+        {
+            states.push((member, MemberState::OutsideWindow));
+            continue;
+        }
+        let idx = allowed_items.len();
+        allowed_items.push(member_item);
+        states.push((member, MemberState::Allowed(idx)));
+    }
+
+    let mut views: Vec<Option<InboxItemView>> =
+        build_item_views(store, local_device_id, &allowed_items, None, false)?
+            .into_iter()
+            .map(Some)
+            .collect();
+
+    let mut out = Vec::with_capacity(states.len());
+    for (member, state) in states {
+        match state {
+            MemberState::Missing => out.push(HandfulMemberView {
+                item_id: member.item_id.to_string(),
+                short_id: short_id(member.item_id),
+                role: member.role.clone(),
+                status: "missing",
+                item: None,
+            }),
+            MemberState::OutsideWindow => out.push(HandfulMemberView {
+                item_id: member.item_id.to_string(),
+                short_id: short_id(member.item_id),
+                role: member.role.clone(),
+                status: "outside_window",
+                item: None,
+            }),
+            MemberState::Allowed(idx) => {
+                let item_view = views.get_mut(idx).and_then(Option::take);
+                out.push(HandfulMemberView {
+                    item_id: member.item_id.to_string(),
+                    short_id: short_id(member.item_id),
+                    role: member.role.clone(),
+                    status: "ok",
+                    item: item_view,
+                });
+            }
+        }
+    }
+    Ok(Some(out))
 }
 
 fn build_item_views(
@@ -4545,6 +5282,7 @@ fn build_item_views(
             from_device,
             match_source: None,
             score: None,
+            handful_members: None,
         });
     }
     Ok(out)
@@ -6486,6 +7224,697 @@ mod tests {
         assert_eq!(st, 200);
         let hj: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(hj["count"], 1);
+
+        tx.send_replace(true);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handful_batch_create_expand_replay_and_invalid_role() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+        let mut store = ShelfStore::open(
+            &StoreConfig::new(dir.path().to_path_buf()),
+            DeviceId::new("box"),
+        )
+        .unwrap();
+        let tok = store
+            .create_inbox_token("Handful Phone", InboxTokenScope::ReadWrite, clock.as_ref())
+            .unwrap();
+        let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+        // 1. handful: true on a single non-batch clip is rejected with 400.
+        let (st, _, body) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[],
+            json!({ "text": "solo clip", "handful": true })
+                .to_string()
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 400);
+        assert!(String::from_utf8_lossy(&body).contains("handful requires an items[] batch"));
+
+        // 2. Invalid role rejects atomically with 400 and stores ZERO clips.
+        let bad_batch = json!({
+            "handful": true,
+            "title": "Bad bundle",
+            "items": [
+                { "text": "should-never-be-stored-log", "role": "log" },
+                { "text": "should-never-be-stored-bad", "role": "invalid role!" }
+            ]
+        })
+        .to_string();
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[],
+            bad_batch.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        let (st, _, now_body) =
+            http_call(addr, "GET", "/now", Some(&tok.token), None, &[], b"").await;
+        assert_eq!(st, 200);
+        assert!(serde_json::from_slice::<Value>(&now_body).unwrap()["item"].is_null());
+
+        // 3. Valid Handful batch with title, roles, and PNG screenshot.
+        let png_b64 = BASE64_STANDARD.encode(tiny_png());
+        let good_batch = json!({
+            "handful": true,
+            "title": "Bug capture",
+            "items": [
+                { "text": "panic: index out of bounds", "role": "Log" },
+                { "base64": png_b64, "mime": "image/png", "title": "Failure screen", "role": "screenshot" }
+            ]
+        })
+        .to_string();
+        let (st, _, body1) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "hf-key-1")],
+            good_batch.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let j1: Value = serde_json::from_slice(&body1).unwrap();
+        assert_eq!(j1["count"], 2);
+        assert_eq!(j1["deduplicated"], false);
+        let handful_id = j1["handful"]["item"]["id"].as_str().unwrap().to_owned();
+        let log_id = j1["items"][0]["item"]["id"].as_str().unwrap().to_owned();
+        let shot_id = j1["items"][1]["item"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(j1["handful"]["item"]["title"], "Bug capture");
+        let summary_text = j1["handful"]["item"]["text"].as_str().unwrap();
+        assert!(summary_text.contains("Handful: Bug capture"));
+        assert!(summary_text.contains("[log]"));
+        assert!(summary_text.contains("[screenshot]"));
+        assert_eq!(j1["handful"]["members"].as_array().unwrap().len(), 2);
+        assert_eq!(j1["handful"]["members"][0]["item_id"], log_id);
+        assert_eq!(j1["handful"]["members"][0]["role"], "log");
+        assert_eq!(j1["handful"]["members"][1]["item_id"], shot_id);
+        assert_eq!(j1["handful"]["members"][1]["role"], "screenshot");
+
+        // Stored Handful clip carries both plain-text summary and HANDFUL_UTI manifest.
+        let stored_hf = store
+            .get_item(ItemId::from_str(&handful_id).unwrap())
+            .unwrap()
+            .unwrap();
+        assert!(
+            stored_hf
+                .representations
+                .iter()
+                .any(|r| r.uti == PLAIN_TEXT)
+        );
+        assert!(
+            stored_hf
+                .representations
+                .iter()
+                .any(|r| r.uti == HANDFUL_UTI)
+        );
+
+        // 4. Idempotent replay returns 200 and the exact same Handful ID.
+        let (st, _, body2) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "hf-key-1")],
+            good_batch.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let j2: Value = serde_json::from_slice(&body2).unwrap();
+        assert_eq!(j2["deduplicated"], true);
+        assert_eq!(j2["handful"]["item"]["id"], handful_id);
+
+        // Replaying with the same batch key but a different title returns 409 Conflict.
+        let renamed_batch = json!({
+            "handful": true,
+            "title": "Different title",
+            "items": [
+                { "text": "panic: index out of bounds", "role": "Log" },
+                { "base64": png_b64, "mime": "image/png", "title": "Failure screen", "role": "screenshot" }
+            ]
+        })
+        .to_string();
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "hf-key-1")],
+            renamed_batch.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 409);
+
+        // 5. GET /item/:id expands handful_members in order.
+        let (st, _, detail_body) = http_call(
+            addr,
+            "GET",
+            &format!("/item/{handful_id}"),
+            Some(&tok.token),
+            None,
+            &[],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let dj: Value = serde_json::from_slice(&detail_body).unwrap();
+        let members = dj["handful_members"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["item_id"], log_id);
+        assert_eq!(members[0]["role"], "log");
+        assert_eq!(members[0]["status"], "ok");
+        assert_eq!(members[0]["item"]["kind"], "text");
+        assert_eq!(
+            members[0]["item"]["preview_text"],
+            "panic: index out of bounds"
+        );
+        assert_eq!(members[0]["item"]["source_app"], "Handful Phone");
+        assert_eq!(members[1]["item_id"], shot_id);
+        assert_eq!(members[1]["role"], "screenshot");
+        assert_eq!(members[1]["status"], "ok");
+        assert_eq!(members[1]["item"]["kind"], "image");
+        assert_eq!(members[1]["item"]["mime"], "image/png");
+        assert_eq!(members[1]["item"]["title"], "Failure screen");
+
+        // 6. Duplicate identical items in one batch deduplicate member IDs preserving first role.
+        let dup_batch = json!({
+            "handful": true,
+            "title": "Deduped",
+            "items": [
+                { "text": "repeated line", "role": "log" },
+                { "text": "repeated line", "role": "diff" }
+            ]
+        })
+        .to_string();
+        let (st, _, dup_body) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[],
+            dup_batch.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let dup_json: Value = serde_json::from_slice(&dup_body).unwrap();
+        let dup_members = dup_json["handful"]["members"].as_array().unwrap();
+        assert_eq!(dup_members.len(), 1);
+        assert_eq!(dup_members[0]["role"], "log");
+
+        // 7. Erasing a member makes GET /item/:id report status "missing" with no item payload.
+        let report = store
+            .erase_item(ItemId::from_str(&shot_id).unwrap(), clock.as_ref())
+            .unwrap();
+        assert_eq!(report.erased, 1);
+        let (st, _, detail_after_erase) = http_call(
+            addr,
+            "GET",
+            &format!("/item/{handful_id}"),
+            Some(&tok.token),
+            None,
+            &[],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let ej: Value = serde_json::from_slice(&detail_after_erase).unwrap();
+        let emembers = ej["handful_members"].as_array().unwrap();
+        assert_eq!(emembers[0]["status"], "ok");
+        assert_eq!(emembers[1]["item_id"], shot_id);
+        assert_eq!(emembers[1]["status"], "missing");
+        assert!(emembers[1].get("item").is_none());
+
+        tx.send_replace(true);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handful_expand_enforces_token_retention_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+        let mut store = ShelfStore::open(
+            &StoreConfig::new(dir.path().to_path_buf()),
+            DeviceId::new("box"),
+        )
+        .unwrap();
+        let phone_tok = store
+            .create_inbox_token("Phone 24h", InboxTokenScope::ReadWrite, clock.as_ref())
+            .unwrap();
+        let archive_tok = store
+            .create_inbox_token_with_options(
+                "Archive Phone",
+                InboxTokenScope::ReadWrite,
+                Some(vec![
+                    InboxCapability::NowRead,
+                    InboxCapability::SearchRead,
+                    InboxCapability::ArchiveRead,
+                ]),
+                None,
+                clock.as_ref(),
+            )
+            .unwrap();
+
+        let old_secret = "ancient-handful-secret-do-not-leak";
+        let old_id = store_text(&mut store, clock.as_ref(), old_secret, false, false, None);
+
+        // Advance past the default 24h retention window.
+        clock.advance(25 * 3_600 * 1_000);
+        let fresh_id = store_text(&mut store, clock.as_ref(), "fresh note", false, false, None);
+
+        let manifest = HandfulManifest::new(
+            Some("Mixed age".to_owned()),
+            vec![
+                HandfulMember {
+                    item_id: old_id,
+                    role: Some("log".to_owned()),
+                },
+                HandfulMember {
+                    item_id: fresh_id,
+                    role: Some("url".to_owned()),
+                },
+            ],
+        )
+        .unwrap();
+        let manifest_json = manifest.to_json_bytes().unwrap();
+        let old_short = short_id(old_id);
+        let fresh_short = short_id(fresh_id);
+        // Simulate a legacy Handful whose baked plain text still contained raw member secrets.
+        let legacy_plain_text = format!(
+            "Handful: Mixed age (2 items)\n1. [log] {old_short} - {old_secret}\n2. [url] {fresh_short} - fresh note\n"
+        );
+        let res = ingest_clipboard_items_with_provenance(
+            &mut store,
+            &[vec![
+                RawRepresentation {
+                    uti: PLAIN_TEXT.to_owned(),
+                    bytes: legacy_plain_text.into_bytes(),
+                },
+                RawRepresentation {
+                    uti: HANDFUL_UTI.to_owned(),
+                    bytes: manifest_json,
+                },
+            ]],
+            None,
+            &PrivacyPolicy::default(),
+            &DeviceId::new("box"),
+            clock.as_ref(),
+            &IngestMeta {
+                options: &IngestOptions {
+                    title_override: Some("Mixed age".to_owned()),
+                    mark_saved: true,
+                    bypass_privacy_policy: true,
+                    ..Default::default()
+                },
+                actor: None,
+                provenance: None,
+            },
+        )
+        .unwrap();
+        let IngestOutcome::Stored {
+            item: handful_item, ..
+        } = res
+        else {
+            panic!("expected stored handful item");
+        };
+        let handful_id = handful_item.id;
+
+        let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+        // 24h token sees outside_window for old unsaved member and zero leaked content anywhere
+        // in the entire JSON response (including synthesised `text` and `preview_text`).
+        let (st, _, body) = http_call(
+            addr,
+            "GET",
+            &format!("/item/{handful_id}"),
+            Some(&phone_tok.token),
+            None,
+            &[],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let raw_text = String::from_utf8_lossy(&body);
+        assert!(!raw_text.contains(old_secret));
+        let pj: Value = serde_json::from_slice(&body).unwrap();
+        assert!(!pj["text"].as_str().unwrap().contains(old_secret));
+        assert!(!pj["preview_text"].as_str().unwrap().contains(old_secret));
+        assert!(pj["text"].as_str().unwrap().contains("outside_window"));
+        let pmembers = pj["handful_members"].as_array().unwrap();
+        assert_eq!(pmembers.len(), 2);
+        assert_eq!(pmembers[0]["item_id"], old_id.to_string());
+        assert_eq!(pmembers[0]["role"], "log");
+        assert_eq!(pmembers[0]["status"], "outside_window");
+        assert!(pmembers[0].get("item").is_none());
+        assert_eq!(pmembers[1]["item_id"], fresh_id.to_string());
+        assert_eq!(pmembers[1]["status"], "ok");
+        assert_eq!(pmembers[1]["item"]["preview_text"], "fresh note");
+
+        // archive:read token sees both members as ok with content.
+        let (st, _, abody) = http_call(
+            addr,
+            "GET",
+            &format!("/item/{handful_id}"),
+            Some(&archive_tok.token),
+            None,
+            &[],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let aj: Value = serde_json::from_slice(&abody).unwrap();
+        let amembers = aj["handful_members"].as_array().unwrap();
+        assert_eq!(amembers[0]["status"], "ok");
+        assert_eq!(amembers[0]["item"]["preview_text"], old_secret);
+        assert_eq!(amembers[1]["status"], "ok");
+
+        tx.send_replace(true);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handful_append_conflict_leaves_zero_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+        let mut store = ShelfStore::open(
+            &StoreConfig::new(dir.path().to_path_buf()),
+            DeviceId::new("box"),
+        )
+        .unwrap();
+        let tok = store
+            .create_inbox_token("Append Phone", InboxTokenScope::ReadWrite, clock.as_ref())
+            .unwrap();
+        let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+        let one_member = json!({
+            "handful": true,
+            "title": "Single bundle",
+            "items": [
+                { "text": "first member", "role": "log" }
+            ]
+        })
+        .to_string();
+
+        let (st, _, b1) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "k-append")],
+            one_member.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let j1: Value = serde_json::from_slice(&b1).unwrap();
+        let hf_id = j1["handful"]["item"]["id"].as_str().unwrap().to_owned();
+
+        // Identical replay returns 200 with the same Handful ID.
+        let (st, _, b2) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "k-append")],
+            one_member.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let j2: Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["deduplicated"], true);
+        assert_eq!(j2["handful"]["item"]["id"], hf_id);
+
+        // Appending a 2nd member under the same key returns 409 and stores zero new clips.
+        let two_members = json!({
+            "handful": true,
+            "title": "Single bundle",
+            "items": [
+                { "text": "first member", "role": "log" },
+                { "text": "appended-phantom-member", "role": "note" }
+            ]
+        })
+        .to_string();
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "k-append")],
+            two_members.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 409);
+
+        let (st, _, sb) = http_call(
+            addr,
+            "GET",
+            "/search?q=appended-phantom-member",
+            Some(&tok.token),
+            None,
+            &[],
+            b"",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let sj: Value = serde_json::from_slice(&sb).unwrap();
+        assert_eq!(sj["count"], 0);
+
+        tx.send_replace(true);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handful_128_char_idempotency_key_and_hidden_member_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+        let mut store = ShelfStore::open(
+            &StoreConfig::new(dir.path().to_path_buf()),
+            DeviceId::new("box"),
+        )
+        .unwrap();
+        let tok = store
+            .create_inbox_token("LongKey Phone", InboxTokenScope::ReadWrite, clock.as_ref())
+            .unwrap();
+        let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+        let max_key = "x".repeat(128);
+        let payload = json!({
+            "handful": true,
+            "title": "Max key bundle",
+            "items": [
+                { "text": "member alpha", "role": "log" },
+                { "text": "member beta", "role": "note" }
+            ]
+        })
+        .to_string();
+
+        let (st, _, b1) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", &max_key)],
+            payload.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let j1: Value = serde_json::from_slice(&b1).unwrap();
+        let hf_id = j1["handful"]["item"]["id"].as_str().unwrap().to_owned();
+        let alpha_id = j1["items"][0]["item"]["id"].as_str().unwrap().to_owned();
+
+        // Hide one member and verify identical replay still returns 200 (never 409).
+        assert!(
+            store
+                .hide_item(ItemId::from_str(&alpha_id).unwrap(), clock.as_ref())
+                .unwrap()
+        );
+        let (st, _, b2) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", &max_key)],
+            payload.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let j2: Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["deduplicated"], true);
+        assert_eq!(j2["handful"]["item"]["id"], hf_id);
+        assert_eq!(j2["items"][0]["item"]["status"], "unavailable");
+
+        tx.send_replace(true);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_intra_batch_item_idempotency_keys_rejected_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+        let mut store = ShelfStore::open(
+            &StoreConfig::new(dir.path().to_path_buf()),
+            DeviceId::new("box"),
+        )
+        .unwrap();
+        let tok = store
+            .create_inbox_token("DupKey Phone", InboxTokenScope::ReadWrite, clock.as_ref())
+            .unwrap();
+        let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+        let bad_batch = json!({
+            "handful": true,
+            "items": [
+                { "text": "dup-never-stored-1", "idempotency_key": "same-item-key" },
+                { "text": "dup-never-stored-2", "idempotency_key": "same-item-key" }
+            ]
+        })
+        .to_string();
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&tok.token),
+            Some("application/json"),
+            &[],
+            bad_batch.as_bytes(),
+        )
+        .await;
+        assert!(st == 400 || st == 409, "unexpected status {st}");
+
+        let (st, _, now_body) =
+            http_call(addr, "GET", "/now", Some(&tok.token), None, &[], b"").await;
+        assert_eq!(st, 200);
+        assert!(serde_json::from_slice::<Value>(&now_body).unwrap()["item"].is_null());
+
+        tx.send_replace(true);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_only_token_replays_return_200() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+        let mut store = ShelfStore::open(
+            &StoreConfig::new(dir.path().to_path_buf()),
+            DeviceId::new("box"),
+        )
+        .unwrap();
+        let wo = store
+            .create_inbox_token(
+                "WriteOnly Replay",
+                InboxTokenScope::WriteOnly,
+                clock.as_ref(),
+            )
+            .unwrap();
+        let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+        // Single clip replay.
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&wo.token),
+            Some("text/plain"),
+            &[("X-Shelf-Idempotency-Key", "wo-single-1")],
+            b"write-only single payload",
+        )
+        .await;
+        assert_eq!(st, 201);
+        let (st, _, rb) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&wo.token),
+            Some("text/plain"),
+            &[("X-Shelf-Idempotency-Key", "wo-single-1")],
+            b"write-only single payload",
+        )
+        .await;
+        assert_eq!(st, 200);
+        let rj: Value = serde_json::from_slice(&rb).unwrap();
+        assert_eq!(rj["deduplicated"], true);
+
+        // Handful batch replay.
+        let batch = json!({
+            "handful": true,
+            "title": "WO bundle",
+            "items": [
+                { "text": "wo item one", "role": "log" },
+                { "text": "wo item two", "role": "note" }
+            ]
+        })
+        .to_string();
+        let (st, _, b1) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&wo.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "wo-batch-1")],
+            batch.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 201);
+        let j1: Value = serde_json::from_slice(&b1).unwrap();
+        let hf_id = j1["handful"]["item"]["id"].as_str().unwrap().to_owned();
+
+        let (st, _, b2) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&wo.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "wo-batch-1")],
+            batch.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let j2: Value = serde_json::from_slice(&b2).unwrap();
+        assert_eq!(j2["deduplicated"], true);
+        assert_eq!(j2["handful"]["item"]["id"], hf_id);
+
+        // Conflicting batch replay returns 409 even for WriteOnly tokens.
+        let conflict_batch = json!({
+            "handful": true,
+            "title": "WO bundle",
+            "items": [
+                { "text": "wo item one", "role": "log" },
+                { "text": "wo item two", "role": "note" },
+                { "text": "wo item three", "role": "diff" }
+            ]
+        })
+        .to_string();
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/clip",
+            Some(&wo.token),
+            Some("application/json"),
+            &[("X-Shelf-Idempotency-Key", "wo-batch-1")],
+            conflict_batch.as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 409);
 
         tx.send_replace(true);
         handle.await.unwrap();

@@ -499,6 +499,9 @@ fn respond(
                 {
                     ops.agent_name = name;
                 }
+                if let Err(err) = ops.store.refresh_mirror_if_changed() {
+                    eprintln!("shelf mcp: mirror config refresh failed: {err}");
+                }
                 let done = run(ops, command, &args, Surface::Mcp);
                 ops.agent_name = usual;
                 done
@@ -670,6 +673,111 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
                 "isError": false
             })
         }
+        Ok(reply)
+            if cmd_name == "get"
+                && reply
+                    .json
+                    .get("handful_members")
+                    .is_some_and(|v| !v.is_null()) =>
+        {
+            let members = &reply.json["handful_members"];
+            let mut header = reply.text.trim_end().to_owned();
+            if let Some(warnings) = reply.json["warnings"].as_array() {
+                for warning in warnings.iter().filter_map(Value::as_str) {
+                    if !header.is_empty() {
+                        header.push('\n');
+                    }
+                    header.push_str(warning);
+                }
+            }
+            let mut links = Vec::new();
+            if let Some(arr) = members.as_array() {
+                if !header.is_empty() {
+                    header.push('\n');
+                }
+                header.push_str(&format!("handful ({} items)", arr.len()));
+                for (idx, member) in arr.iter().enumerate() {
+                    let role = member["role"]
+                        .as_str()
+                        .or_else(|| member["kind"].as_str())
+                        .unwrap_or("clip");
+                    let short_id = member["short_id"].as_str().unwrap_or("-");
+                    let status = member["status"].as_str().unwrap_or("missing");
+                    let kind = member["kind"].as_str().unwrap_or("-");
+                    let size = member["byte_size"]
+                        .as_u64()
+                        .map_or_else(|| "-".to_owned(), |b| format!("{b}B"));
+                    let flags = if member["spilled"].as_bool() == Some(true) {
+                        " spilled"
+                    } else if member["truncated"].as_bool() == Some(true) {
+                        " truncated"
+                    } else {
+                        ""
+                    };
+                    header.push_str(&format!(
+                        "\n{}. [{}] {} {} {} {}{}",
+                        idx + 1,
+                        role,
+                        short_id,
+                        status,
+                        kind,
+                        size,
+                        flags
+                    ));
+                    if member["spilled"].as_bool() == Some(true)
+                        && let Some(path) = member["path"].as_str()
+                    {
+                        let mime = member["mime"]
+                            .as_str()
+                            .unwrap_or("application/octet-stream");
+                        let name = std::path::Path::new(path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("member");
+                        links.push(json!({
+                            "type": "resource_link",
+                            "uri": file_uri(path),
+                            "name": name,
+                            "mimeType": mime
+                        }));
+                    }
+                }
+            }
+            let mut content = vec![block(&header)];
+            content.extend(links);
+            let mut sc = json!({
+                "id": reply.json["item"]["id"],
+                "handful_members": members
+            });
+            if let Some(meta_id) = reply.json.get("id").filter(|v| !v.is_null())
+                && sc["id"].is_null()
+            {
+                sc["id"] = meta_id.clone();
+            }
+            if let Some(obj) = sc.as_object_mut() {
+                if reply.json.get("truncated").and_then(Value::as_bool) == Some(true) {
+                    obj.insert("truncated".to_owned(), json!(true));
+                }
+                if let Some(total) = reply.json.get("total_lines").filter(|v| !v.is_null()) {
+                    obj.insert("total_lines".to_owned(), total.clone());
+                }
+                if let Some(range) = reply.json.get("line_range").filter(|v| !v.is_null()) {
+                    obj.insert("line_range".to_owned(), range.clone());
+                }
+                if let Some(warnings) = reply
+                    .json
+                    .get("warnings")
+                    .filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+                {
+                    obj.insert("warnings".to_owned(), warnings.clone());
+                }
+            }
+            json!({
+                "content": content,
+                "structuredContent": sc,
+                "isError": false
+            })
+        }
         Ok(reply) => {
             let said = if reply.notes.is_empty() {
                 reply.text
@@ -682,7 +790,7 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
                 .filter(|text| !text.is_empty())
                 .map(block)
                 .collect();
-            let mut out = json!({ "content": content, "isError": false });
+            let mut out = json!({ "isError": false });
             if cmd_name == "find" {
                 let mut sc = json!({
                     "count": reply.json["count"],
@@ -693,6 +801,7 @@ fn tool_result(cmd_name: &str, done: Result<Reply, CmdError>) -> Value {
                 }
                 out["structuredContent"] = sc;
             }
+            out["content"] = Value::Array(content);
             out
         }
         Err(err) => error_tool_result(&err),
@@ -1446,5 +1555,234 @@ mod tests {
             preview_json_len <= 182,
             "preview exceeded JSON budget: {preview_json_len} bytes"
         );
+    }
+
+    #[test]
+    fn mcp_also_html_from_md_and_handful_round_trip() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+
+        // 1. also_html_from_md attaches clean escaped HTML and keeps plain Markdown.
+        let md = "# Hi\n\n<script>alert(1)</script> [bad](javascript:alert(1))";
+        let put_md = talk(
+            &mut ops,
+            &[call(
+                "shelf_put",
+                &json!({"text": md, "also_html_from_md": true}),
+            )],
+        );
+        assert_eq!(put_md[0]["result"]["isError"], false);
+        let md_id = text(&put_md[0]).trim().to_owned();
+        let html_got = talk(
+            &mut ops,
+            &[call(
+                "shelf_get",
+                &json!({"id": md_id, "type": "text/html"}),
+            )],
+        );
+        let html_text = html_got[0]["result"]["content"][1]["text"]
+            .as_str()
+            .unwrap();
+        assert!(html_text.contains("<h1>Hi</h1>"));
+        assert!(!html_text.contains("<script"));
+        assert!(!html_text.contains("<a "));
+        let plain_got = talk(
+            &mut ops,
+            &[call(
+                "shelf_get",
+                &json!({"id": md_id, "type": "text/plain"}),
+            )],
+        );
+        assert_eq!(
+            plain_got[0]["result"]["content"][1]["text"].as_str(),
+            Some(md)
+        );
+
+        // Duplicate public.html rejected cleanly.
+        let dup_html = talk(
+            &mut ops,
+            &[call(
+                "shelf_put",
+                &json!({
+                    "text": "# dup",
+                    "also": ["text/html=<p>manual</p>"],
+                    "also_html_from_md": true
+                }),
+            )],
+        );
+        assert_eq!(dup_html[0]["result"]["isError"], true);
+        assert_eq!(
+            dup_html[0]["result"]["structuredContent"]["error"]["code"],
+            "bad_arg"
+        );
+
+        // 2. Handful creation with text + spilled PNG member, expanded in one shelf_get.
+        use base64::Engine;
+        let png_b64 = base64::engine::general_purpose::STANDARD.encode(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\x9cc`\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82",
+        );
+        let put_img = talk(
+            &mut ops,
+            &[call(
+                "shelf_put",
+                &json!({"base64": png_b64, "type": "image/png", "title": "shot.png"}),
+            )],
+        );
+        let img_id = text(&put_img[0]).trim().to_owned();
+        let put_bundle = talk(
+            &mut ops,
+            &[call(
+                "shelf_put",
+                &json!({
+                    "handful": [format!("{md_id}:note"), format!("{img_id}:screenshot")],
+                    "title": "Bug bundle"
+                }),
+            )],
+        );
+        assert_eq!(put_bundle[0]["result"]["isError"], false);
+        let bundle_id = text(&put_bundle[0]).trim().to_owned();
+
+        let got_bundle = talk(&mut ops, &[call("shelf_get", &json!({"id": bundle_id}))]);
+        assert_eq!(got_bundle[0]["result"]["isError"], false);
+        let members = got_bundle[0]["result"]["structuredContent"]["handful_members"]
+            .as_array()
+            .unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["role"], "note");
+        assert_eq!(members[0]["status"], "ok");
+        assert_eq!(members[0]["text"], md);
+        assert!(members[0].get("preview_text").is_none());
+        assert_eq!(members[1]["role"], "screenshot");
+        assert_eq!(members[1]["status"], "ok");
+        assert_eq!(members[1]["spilled"], true);
+        let content_blocks = got_bundle[0]["result"]["content"].as_array().unwrap();
+        assert!(
+            !content_blocks[0]["text"].as_str().unwrap().contains(md),
+            "handful member inline text must not be duplicated inside content[0]: {}",
+            content_blocks[0]
+        );
+        assert!(
+            content_blocks.iter().any(|b| b["type"] == "resource_link"),
+            "expected resource_link for spilled image member: {}",
+            got_bundle[0]
+        );
+        assert_eq!(tool_definitions().len(), 5);
+    }
+
+    #[test]
+    fn handful_budget_line_slice_secret_warnings_and_no_denied_oracle() {
+        let mut bench = Bench::new();
+        let mut ops = bench.ops("codex");
+        let lines_text =
+            "alpha line\nsecret ghp_123456789012345678901234567890123456\nthird line\n";
+        let put_a = talk(&mut ops, &[call("shelf_put", &json!({"text": lines_text}))]);
+        let id_a = text(&put_a[0]).trim().to_owned();
+        let filler = "x".repeat(400);
+        let put_b = talk(&mut ops, &[call("shelf_put", &json!({"text": filler}))]);
+        let id_b = text(&put_b[0]).trim().to_owned();
+
+        // Create a clip from a blocked app so we can verify denied collapses to "missing".
+        let mut ops_priv = bench.ops("blocked-app");
+        let put_blocked = talk(
+            &mut ops_priv,
+            &[call("shelf_put", &json!({"text": "top secret blocked"}))],
+        );
+        let id_blocked = text(&put_blocked[0]).trim().to_owned();
+
+        let mut ops = bench.ops("codex");
+        let put_bundle = talk(
+            &mut ops,
+            &[call(
+                "shelf_put",
+                &json!({
+                    "handful": [
+                        format!("{id_a}:note"),
+                        format!("{id_b}:filler"),
+                        format!("{id_blocked}:hidden")
+                    ],
+                    "title": "Slice test"
+                }),
+            )],
+        );
+        assert_eq!(put_bundle[0]["result"]["isError"], false);
+        let bundle_id = text(&put_bundle[0]).trim().to_owned();
+
+        // Now deny reading clips from agent.blocked-app.
+        let mut policy = ops.store.load_agent_policy().unwrap();
+        policy
+            .blocked_bundles
+            .insert("agent.blocked-app".to_owned());
+        ops.store.save_agent_policy(&policy).unwrap();
+
+        // Request offset=1, limit=1, max_bytes=256.
+        let got = talk(
+            &mut ops,
+            &[call(
+                "shelf_get",
+                &json!({
+                    "id": bundle_id,
+                    "offset": 1,
+                    "limit": 1,
+                    "max_bytes": 256
+                }),
+            )],
+        );
+        assert_eq!(got[0]["result"]["isError"], false);
+        let sc = &got[0]["result"]["structuredContent"];
+        assert_eq!(sc["truncated"], true);
+        assert_eq!(sc["total_lines"], 4);
+        assert_eq!(sc["line_range"], json!([1, 2]));
+        assert!(
+            sc["warnings"].as_array().is_some_and(|w| !w.is_empty()),
+            "expected secret warning in handful structuredContent: {sc}"
+        );
+        let members = sc["handful_members"].as_array().unwrap();
+        assert_eq!(members[0]["status"], "ok");
+        assert_eq!(
+            members[0]["text"],
+            "secret ghp_123456789012345678901234567890123456\n"
+        );
+        assert!(members[0].get("preview_text").is_none());
+        assert_eq!(members[1]["status"], "ok");
+        assert!(members[1].get("text").is_none());
+        assert_eq!(members[2]["status"], "missing");
+        assert!(members[2].get("kind").is_none());
+        assert!(members[2].get("preview_text").is_none());
+
+        // Total inline text + preview_text across all members must stay <= 256 bytes.
+        let total_inline: usize = members
+            .iter()
+            .map(|m| {
+                m["text"].as_str().map_or(0, str::len)
+                    + m["preview_text"].as_str().map_or(0, str::len)
+            })
+            .sum();
+        assert!(total_inline <= 256, "total_inline={total_inline} > 256");
+
+        // Header must surface warning without duplicating inline member text.
+        let header = got[0]["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!header.contains("ghp_123456789012345678901234567890123456"));
+        assert!(!header.contains("denied"));
+
+        // Verify --max-bytes 256 without slicing also caps total inline <= 256 bytes.
+        let full_capped = talk(
+            &mut ops,
+            &[call(
+                "shelf_get",
+                &json!({"id": bundle_id, "max_bytes": 256}),
+            )],
+        );
+        assert_eq!(full_capped[0]["result"]["isError"], false);
+        let capped_sc = &full_capped[0]["result"]["structuredContent"];
+        assert_eq!(capped_sc["truncated"], true);
+        let capped_members = capped_sc["handful_members"].as_array().unwrap();
+        let capped_inline: usize = capped_members
+            .iter()
+            .map(|m| {
+                m["text"].as_str().map_or(0, str::len)
+                    + m["preview_text"].as_str().map_or(0, str::len)
+            })
+            .sum();
+        assert!(capped_inline <= 256, "capped_inline={capped_inline} > 256");
     }
 }

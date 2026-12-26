@@ -42,6 +42,8 @@ pub enum Accepts {
     Choice(&'static [&'static str]),
     /// Additional representations: `"TYPE=LITERAL"`, `"TYPE=@PATH"`, or `{type, text?, path?}` on MCP.
     Also,
+    /// Non-empty string items (repeatable flag on CLI, array of strings on MCP).
+    Strings,
 }
 
 /// Where a parameter exists.
@@ -455,6 +457,30 @@ pub const COMMANDS: &[Command] = &[
                 Accepts::Also,
                 Surface::Mcp,
                 "TYPE=LITERAL, TYPE=@PATH, or {type,text?,path?}",
+            ),
+            param(
+                "also-html-from-md",
+                Accepts::Switch,
+                Surface::Cli,
+                "render Markdown text as clean public.html alongside plain text",
+            ),
+            param(
+                "also_html_from_md",
+                Accepts::Switch,
+                Surface::Mcp,
+                "attach HTML from markdown",
+            ),
+            repeatable(param(
+                "handful",
+                Accepts::Strings,
+                Surface::Cli,
+                "bundle existing clip ID[:ROLE] refs (repeatable or comma-separated)",
+            )),
+            param(
+                "handful",
+                Accepts::Strings,
+                Surface::Mcp,
+                "bundle clip ID[:role] refs",
             ),
             param(
                 "in-reply-to",
@@ -894,6 +920,26 @@ pub const COMMANDS: &[Command] = &[
         params: &[],
     },
     Command {
+        name: "mirror",
+        words: Words::One("dir"),
+        about: "Show, set, or turn off mirroring the latest clip to a directory",
+        tool: None,
+        params: &[
+            param(
+                "dir",
+                Accepts::Text,
+                Surface::Cli,
+                "directory to mirror the latest clip into",
+            ),
+            param(
+                "off",
+                Accepts::Switch,
+                Surface::Cli,
+                "stop mirroring the latest clip",
+            ),
+        ],
+    },
+    Command {
         name: "mcp",
         words: Words::One("serve"),
         about: "`shelf mcp serve` runs the MCP server on stdin and stdout",
@@ -950,6 +996,11 @@ impl Args {
     #[must_use]
     pub fn switch(&self, name: &str) -> bool {
         self.switch_or(name, false)
+    }
+
+    #[must_use]
+    pub fn any_switch(&self, first: &str, second: &str) -> bool {
+        self.switch(first) || self.switch(second)
     }
 
     #[must_use]
@@ -1315,6 +1366,27 @@ fn checked(p: &Param, value: &Value, dashes: &str) -> Result<Value, CmdError> {
                 Err(usage("also must be an array".to_owned()))
             }
         }
+        Accepts::Strings => {
+            if dashes == "--" {
+                value
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|_| value.clone())
+                    .ok_or_else(|| usage(format!("{dashes}{name} must not be empty")))
+            } else if let Some(arr) = value.as_array() {
+                if arr
+                    .iter()
+                    .all(|v| v.as_str().is_some_and(|s| !s.trim().is_empty()))
+                {
+                    Ok(value.clone())
+                } else {
+                    Err(usage(format!("{name} entries must be non-empty strings")))
+                }
+            } else {
+                Err(usage(format!("{name} must be an array of strings")))
+            }
+        }
     }
 }
 
@@ -1402,6 +1474,7 @@ fn command_help(cmd: &'static Command) -> String {
             Accepts::Switch => format!("--{}", p.name),
             Accepts::Count { .. } => format!("--{} N", p.name),
             Accepts::Also => "--also TYPE=VAL".to_owned(),
+            Accepts::Strings => format!("--{} ID[:ROLE]", p.name),
             Accepts::Text | Accepts::Kind | Accepts::Choice(_) => {
                 format!("--{} {}", p.name, p.name.to_uppercase())
             }
@@ -1464,6 +1537,9 @@ fn schema(p: &Param) -> Value {
             json!({ "type": "string", "enum": options, "description": p.help })
         }
         Accepts::Also => json!({ "type": "array", "description": p.help }),
+        Accepts::Strings => {
+            json!({ "type": "array", "items": { "type": "string" }, "description": p.help })
+        }
     }
 }
 
@@ -1506,6 +1582,10 @@ mod tests {
 
         // shelf_put must never offer `copy` on MCP so destructiveHint=false stays truthful.
         assert!(defs[2]["inputSchema"]["properties"].get("copy").is_none());
+        assert_eq!(
+            defs[2]["inputSchema"]["properties"]["handful"]["items"]["type"],
+            "string"
+        );
         assert_eq!(defs[2]["annotations"]["destructiveHint"], false);
         assert_eq!(defs[4]["annotations"]["destructiveHint"], true);
 
@@ -1631,6 +1711,7 @@ mod tests {
                     "text/html=<b>hello</b>",
                     {"type": "text/markdown", "text": "**hello**"}
                 ],
+                "also_html_from_md": true,
                 "idempotency_key": "req-1"
             })
             .as_object()
@@ -1638,6 +1719,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.list("also").len(), 2);
+        assert!(parsed.switch("also_html_from_md"));
         assert_eq!(parsed.text("idempotency_key"), Some("req-1"));
+
+        let Ok(Invocation::Run { args, .. }) = cli(&["put", "--also-html-from-md", "# heading"])
+        else {
+            panic!("did not parse --also-html-from-md");
+        };
+        assert!(args.switch("also-html-from-md"));
+        assert_eq!(args.text("text"), Some("# heading"));
+
+        let Ok(Invocation::Run { args, .. }) = cli(&[
+            "put",
+            "--handful",
+            "01a2b2:log",
+            "--handful",
+            "01a2b3:screenshot",
+            "--title",
+            "Crash",
+        ]) else {
+            panic!("did not parse --handful");
+        };
+        assert_eq!(args.list("handful").len(), 2);
+        assert_eq!(args.text("title"), Some("Crash"));
+
+        let parsed_handful = parse_tool(
+            put,
+            json!({
+                "handful": ["01a2b2:log", "01a2b3"],
+                "title": "Bundle"
+            })
+            .as_object()
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(parsed_handful.list("handful").len(), 2);
+
+        let Ok(Invocation::Run { command, args, .. }) = cli(&["mirror"]) else {
+            panic!("did not parse mirror status");
+        };
+        assert_eq!(command.name, "mirror");
+        assert!(args.text("dir").is_none());
+        assert!(!args.switch("off"));
+
+        let Ok(Invocation::Run { args, .. }) = cli(&["mirror", "~/shelf-latest"]) else {
+            panic!("did not parse mirror dir");
+        };
+        assert_eq!(args.text("dir"), Some("~/shelf-latest"));
+
+        let Ok(Invocation::Run { args, .. }) = cli(&["mirror", "--off"]) else {
+            panic!("did not parse mirror --off");
+        };
+        assert!(args.switch("off"));
     }
 }

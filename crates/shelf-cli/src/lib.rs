@@ -10,6 +10,7 @@ pub mod files;
 pub mod inbox;
 pub mod ipc;
 pub mod mcp;
+pub mod md_html;
 pub mod meaning;
 pub mod ops;
 pub mod provenance;
