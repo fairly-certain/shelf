@@ -67,6 +67,8 @@ scripts-test:
 	python3 scripts/climb.py --self-test
 	python3 scripts/polish.py --self-test
 	python3 scripts/check-design-tokens.py --self-test
+	python3 scripts/check-android-guards.py --self-test
+	python3 scripts/check-android-guards.py
 
 # Work budgets (`perf/budget.json`) are ordinary tests in crates/shelf-climb, so `test` holds them.
 check: pins path-deps perf-guards scripts-test fmt clippy test

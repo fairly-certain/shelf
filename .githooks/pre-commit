@@ -9,7 +9,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 git checkout-index -a -f --prefix="$tmp/"
 
-for s in check-rune-pins.py check-path-deps.py check-perf-guards.py; do
+for s in check-rune-pins.py check-path-deps.py check-perf-guards.py check-android-guards.py; do
   if [ ! -f "$tmp/scripts/$s" ]; then
     echo "pre-commit: required check script missing from staged index: scripts/$s" >&2
     exit 1
