@@ -259,7 +259,7 @@ impl ShelfStore {
             let mut stmt = self.conn.prepare_cached(&page.sql)?;
             let mut rows = stmt
                 .query_map(params_from_iter(page.values), |r| {
-                    Ok((row_to_clip_item(r)?, r.get("recency")?))
+                    Ok((row_to_clip_item(r)?, r.get::<_, i64>(19)?))
                 })?
                 .collect::<Result<Vec<(ClipItem, i64)>, _>>()?;
 
@@ -289,7 +289,7 @@ impl ShelfStore {
             let mut stmt = self.conn.prepare_cached(&page.sql)?;
             let mut rows = stmt
                 .query_map(params_from_iter(page.values), |r| {
-                    Ok((row_to_clip_item(r)?, r.get::<_, i64>("recency")?))
+                    Ok((row_to_clip_item(r)?, r.get::<_, i64>(19)?))
                 })?
                 .collect::<Result<Vec<(ClipItem, i64)>, _>>()?;
             let batch_more = rows.len() > chunk;

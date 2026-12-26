@@ -2593,13 +2593,15 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ClipItem, bool)> {
             _ => Some(lossy_text(row, i)?),
         })
     };
-    let id = lossy_text(row, 0)?;
-    let content_hash = lossy_text(row, 9)?;
+    let id = borrowed_text(row, 0)?;
+    let content_hash = borrowed_text(row, 9)?;
     let search_text = lossy_text(row, 8)?;
-    let details: Option<ItemDetails> = serde_json::from_str(&lossy_text(row, 5)?).ok();
-    let kind = ContentKind::from_str(&lossy_text(row, 4)?).ok();
+    let details_json = borrowed_text(row, 5)?;
+    let details: Option<ItemDetails> = serde_json::from_str(&details_json).ok();
+    let kind_str = borrowed_text(row, 4)?;
+    let kind = ContentKind::from_str(&kind_str).ok();
     let hash = ContentHash::from_str(&content_hash).ok();
-    let representations_json = lossy_text(row, 14)?;
+    let representations_json = borrowed_text(row, 14)?;
     let representations: Option<Vec<RepresentationMeta>> =
         serde_json::from_str(&representations_json).ok();
     let whole = kind.is_some() && details.is_some() && hash.is_some() && representations.is_some();
@@ -2639,10 +2641,12 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ClipItem, bool)> {
                 .get_ref(12)
                 .ok()
                 .and_then(|v| u32::try_from(v.as_i64().ok()?).ok()),
-            icon_hash: optional(13)
-                .ok()
-                .flatten()
-                .and_then(|hash| ContentHash::from_str(&hash).ok()),
+            icon_hash: match row.get_ref(13) {
+                Ok(ValueRef::Null) | Err(_) => None,
+                Ok(_) => borrowed_text(row, 13)
+                    .ok()
+                    .and_then(|hash| ContentHash::from_str(&hash).ok()),
+            },
         }),
         source_url: optional(18)?,
         representations,
@@ -2654,6 +2658,15 @@ fn read_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(ClipItem, bool)> {
         },
     };
     Ok((item, whole))
+}
+
+fn borrowed_text<'a>(row: &'a rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Cow<'a, str>> {
+    Ok(match row.get_ref(column)? {
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => String::from_utf8_lossy(bytes),
+        ValueRef::Integer(number) => Cow::Owned(number.to_string()),
+        ValueRef::Real(number) => Cow::Owned(number.to_string()),
+        ValueRef::Null => Cow::Borrowed(""),
+    })
 }
 
 /// The ID in `text`, or one made from it when it is not an ID.
