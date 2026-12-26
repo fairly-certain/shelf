@@ -20,7 +20,7 @@ use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
-pub(crate) const SCHEMA_VERSION: i64 = 11;
+pub(crate) const SCHEMA_VERSION: i64 = 12;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
@@ -103,13 +103,20 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         if found < 11 {
             apply_step_11(&tx)?;
         }
+        if found < 12 {
+            apply_step_12(&tx)?;
+        }
         tx.commit()?;
-    } else if is_any_left_behind(conn)? || has_missing_filter_indexes(conn)? {
+    } else if is_any_left_behind(conn)?
+        || has_missing_filter_indexes(conn)?
+        || has_missing_inbox_erase_indexes(conn)?
+    {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if is_any_left_behind(&tx)? {
             take_in_left_behind(&tx, blobs)?;
         }
         ensure_filter_indexes(&tx)?;
+        ensure_inbox_erase_indexes(&tx)?;
         tx.commit()?;
     }
     conn.busy_timeout(BUSY_WAIT)?;
@@ -418,7 +425,86 @@ pub(crate) fn apply_step_11(tx: &Transaction<'_>) -> Result<(), StoreError> {
          );
          CREATE INDEX IF NOT EXISTS idx_item_vectors_item_id ON item_vectors (item_id);",
     )?;
+    tx.pragma_update(None, "user_version", 11)?;
+    Ok(())
+}
+
+/// Applies schema step 12 idempotently inside `tx`: creates standard rowid tables for
+/// SQLite-persisted inbox idempotency keys, per-token privacy-safe audit logs (no raw queries,
+/// headers, or clip body text), and target-owned handoff offers. Standard rowid tables keep
+/// erased rows cleanly zeroed under `PRAGMA secure_delete = ON`.
+pub(crate) fn apply_step_12(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inbox_idempotency (
+             seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+             token_id           TEXT NOT NULL,
+             idempotency_key    TEXT NOT NULL,
+             payload_digest_hex TEXT NOT NULL,
+             item_id            TEXT NOT NULL,
+             kind               TEXT NOT NULL,
+             byte_size          INTEGER NOT NULL,
+             created_at_ms      INTEGER NOT NULL,
+             UNIQUE(token_id, idempotency_key)
+         );
+         CREATE INDEX IF NOT EXISTS idx_inbox_idempotency_created
+             ON inbox_idempotency (created_at_ms);
+
+         CREATE TABLE IF NOT EXISTS inbox_audit (
+             seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+             at_ms       INTEGER NOT NULL,
+             token_id    TEXT NOT NULL,
+             device_name TEXT NOT NULL,
+             route       TEXT NOT NULL,
+             method      TEXT NOT NULL,
+             status_code INTEGER NOT NULL,
+             item_id     TEXT
+         );
+         CREATE INDEX IF NOT EXISTS idx_inbox_audit_token_seq
+             ON inbox_audit (token_id, seq);
+
+         CREATE TABLE IF NOT EXISTS handoff_offers (
+             seq           INTEGER PRIMARY KEY AUTOINCREMENT,
+             offer_id      TEXT NOT NULL UNIQUE,
+             item_id       TEXT NOT NULL,
+             from_device   TEXT NOT NULL,
+             to_device     TEXT NOT NULL,
+             status        TEXT NOT NULL,
+             created_at_ms INTEGER NOT NULL,
+             updated_at_ms INTEGER NOT NULL,
+             expires_at_ms INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_handoff_offers_target_status
+             ON handoff_offers (to_device, status, expires_at_ms);",
+    )?;
+    ensure_inbox_erase_indexes(tx)?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
+}
+
+const INBOX_ERASE_INDEXES: &[&str] = &[
+    "idx_handoff_offers_item_id",
+    "idx_inbox_idempotency_item_id",
+];
+
+fn has_missing_inbox_erase_indexes(conn: &Connection) -> Result<bool, StoreError> {
+    let mut exists = conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+    )?;
+    for name in INBOX_ERASE_INDEXES {
+        if !exists.query_row(params![name], |r| r.get::<_, bool>(0))? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn ensure_inbox_erase_indexes(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_handoff_offers_item_id
+             ON handoff_offers (item_id);
+         CREATE INDEX IF NOT EXISTS idx_inbox_idempotency_item_id
+             ON inbox_idempotency (item_id);",
+    )?;
     Ok(())
 }
 
@@ -2100,6 +2186,67 @@ mod tests {
         let tx = conn.transaction().unwrap();
         apply_step_11(&tx).unwrap();
         tx.commit().unwrap();
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn upgrades_v11_to_v12_with_rowid_safe_inbox_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        build_v4(dir.path(), 11);
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
+        apply_step_6(&tx, &blobs).unwrap();
+        apply_step_7(&tx).unwrap();
+        apply_step_8(&tx).unwrap();
+        apply_step_9(&tx).unwrap();
+        apply_step_10(&tx).unwrap();
+        apply_step_11(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 11);
+        drop(conn);
+
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        for table in ["inbox_idempotency", "inbox_audit", "handoff_offers"] {
+            let ddl: String = store
+                .conn
+                .query_row(
+                    "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                    params![table],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                !ddl.to_ascii_uppercase().contains("WITHOUT ROWID"),
+                "{table} must remain a standard rowid table: {ddl}"
+            );
+        }
+        for index in [
+            "idx_inbox_idempotency_created",
+            "idx_inbox_idempotency_item_id",
+            "idx_inbox_audit_token_seq",
+            "idx_handoff_offers_target_status",
+            "idx_handoff_offers_item_id",
+        ] {
+            let has_idx: bool = store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                    params![index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has_idx, "missing index {index}");
+        }
+
+        // Re-running step 12 directly is idempotent.
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        apply_step_12(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
         check_index(&store.conn);
     }
 }

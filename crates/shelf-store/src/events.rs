@@ -33,8 +33,10 @@ pub const EVENT_KIND_COPIED_OUT: &str = "copied_out";
 pub const EVENT_KIND_COPIED: &str = "copied";
 /// Clip copied again (legacy/desktop lifecycle kind).
 pub const EVENT_KIND_COPIED_AGAIN: &str = "copied_again";
-/// Clip erased locally.
+/// Clip erased locally or via remote sync tombstone.
 pub const EVENT_KIND_ERASED: &str = "erased";
+/// Metadata-only target-owned handoff offer recorded when a device offers a clip to another.
+pub const EVENT_KIND_HANDOFF: &str = "handoff_offered";
 
 /// Metadata-only durable event row exposed to push subscribers and `shelf wait` / `shelf events`.
 ///
@@ -304,7 +306,10 @@ fn row_to_durable_event(
             None => (format!("ev-{seq}"), app_name, app_bundle_id, detail),
         }
     } else {
-        let actor = if kind == EVENT_KIND_STORED || kind == EVENT_KIND_COPIED_OUT {
+        let actor = if kind == EVENT_KIND_STORED
+            || kind == EVENT_KIND_COPIED_OUT
+            || kind == EVENT_KIND_HANDOFF
+        {
             app_bundle_id
         } else {
             None
@@ -1311,5 +1316,242 @@ mod tests {
         assert_eq!(misses.len(), 1);
         assert_eq!(misses[0].query, SECRET_QUERY);
         assert_eq!(misses[0].item_id, item.id);
+    }
+
+    #[test]
+    fn remote_sync_insert_recency_bump_and_tombstone_emit_durable_events() {
+        use shelf_protocol::{
+            ClipItem, ContentHash, ContentKind, Hlc, ItemDetails, SourceAppMeta, SyncOp,
+            SyncOpKind, TextMeta,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open_store(dir.path());
+        let clock = FakeClock::new(1_766_800_000_000);
+        let peer = DeviceId::new("mac:remote");
+        let item_id = ItemId::from_unix_ms(1_766_799_990_000, [1; 10]);
+        let mut item = ClipItem {
+            id: item_id,
+            content_hash: ContentHash([0x42; 32]),
+            kind: ContentKind::Text,
+            created_at_ms: 1_766_799_990_000,
+            updated_at_ms: 1_766_799_990_000,
+            deleted_at_ms: None,
+            is_saved: false,
+            is_local_only: false,
+            title: Some("Remote clip".to_owned()),
+            preview_text: "hello from remote".to_owned(),
+            search_text: "hello from remote".to_owned(),
+            source_app: Some(SourceAppMeta {
+                bundle_id: "com.apple.Safari".to_owned(),
+                name: "Safari".to_owned(),
+                accent_argb: None,
+                icon_hash: None,
+            }),
+            source_url: None,
+            origin_device: peer.clone(),
+            representations: Vec::new(),
+            details: ItemDetails::Text(TextMeta {
+                char_count: 17,
+                word_count: 3,
+                line_count: 1,
+                token_hint: None,
+            }),
+        };
+
+        let insert_op = SyncOp {
+            op_id: ItemId::from_unix_ms(1_766_799_990_000, [2; 10]),
+            hlc: Hlc::new(1_766_799_990_000, 1, peer.clone()),
+            item_id,
+            kind: SyncOpKind::InsertItem {
+                item: Box::new(item.clone()),
+            },
+        };
+        let outcome = store
+            .apply_remote_sync_ops_batch(&[(1, insert_op.clone())], &[], &clock)
+            .unwrap();
+        assert_eq!(outcome.applied, 1);
+
+        let after_insert = store.events_after(0, 20).unwrap();
+        assert_eq!(after_insert.len(), 1);
+        assert_eq!(after_insert[0].kind, EVENT_KIND_STORED);
+        assert_eq!(after_insert[0].item_id, Some(item_id));
+        assert_eq!(after_insert[0].source.as_deref(), Some("Safari"));
+        assert_eq!(after_insert[0].actor_name, None);
+        assert_eq!(after_insert[0].detail.as_deref(), Some("remote_sync"));
+        let seq1 = after_insert[0].seq;
+
+        // Replaying the exact same InsertItem without recency bump emits no duplicate event.
+        store
+            .apply_remote_sync_ops_batch(&[(2, insert_op)], &[], &clock)
+            .unwrap();
+        assert!(store.events_after(seq1, 20).unwrap().is_empty());
+
+        // Bumping recency on an existing item via InsertItem emits another stored event.
+        item.updated_at_ms = 1_766_800_005_000;
+        let bump_op = SyncOp {
+            op_id: ItemId::from_unix_ms(1_766_800_005_000, [3; 10]),
+            hlc: Hlc::new(1_766_800_005_000, 1, peer.clone()),
+            item_id,
+            kind: SyncOpKind::InsertItem {
+                item: Box::new(item),
+            },
+        };
+        store
+            .apply_remote_sync_ops_batch(&[(3, bump_op)], &[], &clock)
+            .unwrap();
+        let after_bump = store.events_after(seq1, 20).unwrap();
+        assert_eq!(after_bump.len(), 1);
+        assert_eq!(after_bump[0].kind, EVENT_KIND_STORED);
+        assert_eq!(after_bump[0].item_id, Some(item_id));
+        assert_eq!(after_bump[0].detail.as_deref(), Some("remote_sync"));
+        let seq2 = after_bump[0].seq;
+
+        // Remote tombstone erasing a live item emits an erased event that survives cleanup.
+        clock.advance(10_000);
+        let tombstone_op = SyncOp {
+            op_id: ItemId::from_unix_ms(1_766_800_010_000, [4; 10]),
+            hlc: Hlc::new(1_766_800_010_000, 1, peer),
+            item_id,
+            kind: SyncOpKind::TombstoneItem {
+                deleted_at_ms: 1_766_800_010_000,
+            },
+        };
+        let del_outcome = store
+            .apply_remote_sync_ops_batch(&[(4, tombstone_op)], &[], &clock)
+            .unwrap();
+        assert_eq!(del_outcome.applied, 1);
+
+        let after_del = store.events_after(seq2, 20).unwrap();
+        assert_eq!(after_del.len(), 1);
+        assert_eq!(after_del[0].kind, EVENT_KIND_ERASED);
+        assert_eq!(after_del[0].item_id, Some(item_id));
+        assert_eq!(after_del[0].detail.as_deref(), Some("remote_sync"));
+    }
+
+    #[test]
+    fn remote_sync_used_emits_stored_and_bulk_batches_skip_event_flood() {
+        use shelf_protocol::{
+            ClipItem, ContentHash, ContentKind, Hlc, ItemDetails, SourceAppMeta, SyncOp,
+            SyncOpKind, TextMeta,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open_store(dir.path());
+        let clock = FakeClock::new(1_766_800_000_000);
+        let peer = DeviceId::new("mac:remote");
+        let item_id = ItemId::from_unix_ms(1_766_799_990_000, [11; 10]);
+        let item = ClipItem {
+            id: item_id,
+            content_hash: ContentHash([0x55; 32]),
+            kind: ContentKind::Text,
+            created_at_ms: 1_766_799_990_000,
+            updated_at_ms: 1_766_799_990_000,
+            deleted_at_ms: None,
+            is_saved: false,
+            is_local_only: false,
+            title: Some("Used remote clip".to_owned()),
+            preview_text: "hello used".to_owned(),
+            search_text: "hello used".to_owned(),
+            source_app: Some(SourceAppMeta {
+                bundle_id: "com.apple.Notes".to_owned(),
+                name: "Notes".to_owned(),
+                accent_argb: None,
+                icon_hash: None,
+            }),
+            source_url: None,
+            origin_device: peer.clone(),
+            representations: Vec::new(),
+            details: ItemDetails::Text(TextMeta {
+                char_count: 10,
+                word_count: 2,
+                line_count: 1,
+                token_hint: None,
+            }),
+        };
+
+        let insert_op = SyncOp {
+            op_id: ItemId::from_unix_ms(1_766_799_990_000, [12; 10]),
+            hlc: Hlc::new(1_766_799_990_000, 1, peer.clone()),
+            item_id,
+            kind: SyncOpKind::InsertItem {
+                item: Box::new(item),
+            },
+        };
+        store
+            .apply_remote_sync_ops_batch(&[(1, insert_op)], &[], &clock)
+            .unwrap();
+        let after_insert = store.events_after(0, 20).unwrap();
+        assert_eq!(after_insert.len(), 1);
+        let seq1 = after_insert[0].seq;
+
+        let used_op = SyncOp {
+            op_id: ItemId::from_unix_ms(1_766_800_020_000, [13; 10]),
+            hlc: Hlc::new(1_766_800_020_000, 1, peer.clone()),
+            item_id,
+            kind: SyncOpKind::Used {
+                at_ms: 1_766_800_020_000,
+            },
+        };
+        store
+            .apply_remote_sync_ops_batch(&[(2, used_op)], &[], &clock)
+            .unwrap();
+        let after_used = store.events_after(seq1, 20).unwrap();
+        assert_eq!(after_used.len(), 1);
+        assert_eq!(after_used[0].kind, EVENT_KIND_STORED);
+        assert_eq!(after_used[0].item_id, Some(item_id));
+        assert_eq!(after_used[0].source.as_deref(), Some("Notes"));
+        assert_eq!(after_used[0].actor_name, None);
+        assert_eq!(after_used[0].detail.as_deref(), Some("remote_sync"));
+        let seq2 = after_used[0].seq;
+
+        // A bulk batch > 32 ops applies items without flooding clip_events.
+        let mut bulk_ops = Vec::new();
+        for i in 0u8..33 {
+            let id =
+                ItemId::from_unix_ms(1_766_800_030_000 + u64::from(i), [i.wrapping_add(30); 10]);
+            let bulk_item = ClipItem {
+                id,
+                content_hash: ContentHash([i.wrapping_add(100); 32]),
+                kind: ContentKind::Text,
+                created_at_ms: 1_766_800_030_000,
+                updated_at_ms: 1_766_800_030_000,
+                deleted_at_ms: None,
+                is_saved: false,
+                is_local_only: false,
+                title: None,
+                preview_text: format!("bulk {i}"),
+                search_text: format!("bulk {i}"),
+                source_app: None,
+                source_url: None,
+                origin_device: peer.clone(),
+                representations: Vec::new(),
+                details: ItemDetails::Text(TextMeta {
+                    char_count: 6,
+                    word_count: 2,
+                    line_count: 1,
+                    token_hint: None,
+                }),
+            };
+            bulk_ops.push((
+                100 + i64::from(i),
+                SyncOp {
+                    op_id: ItemId::from_unix_ms(
+                        1_766_800_030_000 + u64::from(i),
+                        [i.wrapping_add(80); 10],
+                    ),
+                    hlc: Hlc::new(1_766_800_030_000, u16::from(i), peer.clone()),
+                    item_id: id,
+                    kind: SyncOpKind::InsertItem {
+                        item: Box::new(bulk_item),
+                    },
+                },
+            ));
+        }
+        let bulk_outcome = store
+            .apply_remote_sync_ops_batch(&bulk_ops, &[], &clock)
+            .unwrap();
+        assert_eq!(bulk_outcome.applied, 33);
+        assert!(store.events_after(seq2, 50).unwrap().is_empty());
     }
 }

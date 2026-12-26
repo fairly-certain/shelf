@@ -631,6 +631,10 @@ pub(crate) fn erase_in_tx(
         .execute(params![id_str])?;
     tx.prepare_cached("DELETE FROM clip_events WHERE item_id = ?1")?
         .execute(params![id_str])?;
+    tx.prepare_cached("DELETE FROM handoff_offers WHERE item_id = ?1")?
+        .execute(params![id_str])?;
+    tx.prepare_cached("DELETE FROM inbox_idempotency WHERE item_id = ?1")?
+        .execute(params![id_str])?;
     tx.prepare_cached(
         "DELETE FROM clip_events WHERE kind = 'before_image' AND json_extract(detail, '$.before_item_id') = ?1",
     )?

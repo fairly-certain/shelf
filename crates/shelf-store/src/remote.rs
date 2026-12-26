@@ -14,10 +14,15 @@ use crate::db::{
     record_occurrence_in_tx, set_used, to_i64,
 };
 use crate::erase::{erase_in_tx, is_erased, remember_tombstone};
+use crate::events::{EVENT_KIND_ERASED, EVENT_KIND_STORED, record_event_in_tx};
 use crate::landing::{self, Landing};
 use crate::schema::{ROLE_BLOB, ROLE_THUMB, add_refs, has_ref};
 use crate::transfer::LEGACY_ORIGIN;
 use crate::{BlobStore, StoreError};
+
+/// Maximum batch size for emitting durable `clip_events` during remote sync catch-up.
+/// Live sync batches stay well within this bound; bulk initial-sync imports skip per-row events.
+const MAX_REMOTE_EVENT_BATCH: usize = 32;
 
 impl ShelfStore {
     /// [`Self::apply_remote_sync_ops_batch`] for one operation that brought no content.
@@ -47,12 +52,13 @@ impl ShelfStore {
         clock: &dyn Clock,
     ) -> Result<RemoteBatchOutcome, StoreError> {
         let now = clock.now_unix_ms();
+        let emit_events = ops.len() <= MAX_REMOTE_EVENT_BATCH;
         let mut outcome = RemoteBatchOutcome::default();
         let tx = self.begin_erase()?;
         let mut landing = Landing::plan(&tx, arrived)?;
         for (seq, op) in ops {
             outcome.max_seq = outcome.max_seq.max(*seq);
-            if apply_in_tx(&tx, &self.device_id, op, now)? {
+            if apply_in_tx(&tx, &self.device_id, op, now, emit_events)? {
                 outcome.applied += 1;
             } else {
                 outcome.ignored += 1;
@@ -82,6 +88,7 @@ fn apply_in_tx(
     own_device: &DeviceId,
     op: &SyncOp,
     now_ms: u64,
+    emit_events: bool,
 ) -> Result<bool, StoreError> {
     if op.hlc.device_id == *own_device {
         return Ok(false);
@@ -118,7 +125,17 @@ fn apply_in_tx(
     match &op.kind {
         SyncOpKind::TombstoneItem { .. } => {
             let erased = erase_in_tx(tx, op.item_id, now_ms)?.is_some();
-            if !erased {
+            if erased && emit_events {
+                record_event_in_tx(
+                    tx,
+                    now_ms,
+                    Some(&id),
+                    EVENT_KIND_ERASED,
+                    None,
+                    None,
+                    Some("remote_sync"),
+                )?;
+            } else if !erased {
                 // The delete overtook the clip. Remember it, so the clip is refused when it comes.
                 tx.prepare_cached("DELETE FROM item_sync_state WHERE item_id = ?1")?
                     .execute(params![id])?;
@@ -194,6 +211,38 @@ fn apply_in_tx(
             }
             if used_changed {
                 set_used(tx, seq, to_i64(marks.used_ms))?;
+                if emit_events {
+                    match kind {
+                        SyncOpKind::InsertItem { item } => {
+                            record_event_in_tx(
+                                tx,
+                                marks.used_ms,
+                                Some(&id),
+                                EVENT_KIND_STORED,
+                                None,
+                                item.source_app.as_ref().map(|a| a.name.as_str()),
+                                Some("remote_sync"),
+                            )?;
+                        }
+                        SyncOpKind::Used { .. } => {
+                            let source_name: Option<String> = tx
+                                .prepare_cached("SELECT source_name FROM items WHERE seq = ?1")?
+                                .query_row(params![seq], |r| r.get(0))
+                                .optional()?
+                                .flatten();
+                            record_event_in_tx(
+                                tx,
+                                marks.used_ms,
+                                Some(&id),
+                                EVENT_KIND_STORED,
+                                None,
+                                source_name.as_deref(),
+                                Some("remote_sync"),
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
             }
             let mut thumb_backfilled = false;
             if let SyncOpKind::InsertItem { item: sent } = kind
@@ -294,6 +343,17 @@ fn apply_in_tx(
                 &peer_actor,
                 None,
             )?;
+            if emit_events {
+                record_event_in_tx(
+                    tx,
+                    item.updated_at_ms,
+                    Some(&id),
+                    EVENT_KIND_STORED,
+                    None,
+                    item.source_app.as_ref().map(|a| a.name.as_str()),
+                    Some("remote_sync"),
+                )?;
+            }
             true
         }
         // Kept until the clip itself arrives.

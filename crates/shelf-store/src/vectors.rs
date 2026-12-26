@@ -31,6 +31,41 @@ pub const MAX_EMBED_INPUT_BYTES: usize = 8 * 1024;
 pub const DEFAULT_MEANING_MIN_SCORE: f32 = 0.25;
 /// Maximum UTF-8 character length recorded for a local `search_miss` query string.
 const MAX_SEARCH_MISS_QUERY_CHARS: usize = 256;
+/// Settings key storing a monotonic generation counter for `item_vectors` mutations.
+const SETTING_VECTOR_REVISION_GEN: &str = "vector_revision_gen";
+
+fn read_vector_generation(conn: &rusqlite::Connection) -> Result<u64, StoreError> {
+    let raw: Option<String> = conn
+        .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
+        .query_row(params![SETTING_VECTOR_REVISION_GEN], |r| r.get(0))
+        .optional()?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<u64>(&s).ok())
+        .unwrap_or(0))
+}
+
+fn bump_vector_generation_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<u64, StoreError> {
+    let next = read_vector_generation(tx)?.saturating_add(1);
+    tx.prepare_cached(
+        "INSERT INTO settings (key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+    )?
+    .execute(params![SETTING_VECTOR_REVISION_GEN, next.to_string()])?;
+    Ok(next)
+}
+
+fn mix_vector_stamp(max_ts: u64, generation: u64) -> u64 {
+    if max_ts == 0 && generation == 0 {
+        return 0;
+    }
+    let mut buf = [0u8; 16];
+    buf[..8].copy_from_slice(&max_ts.to_le_bytes());
+    buf[8..].copy_from_slice(&generation.to_le_bytes());
+    let digest = blake3::hash(&buf);
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest.as_bytes()[..8]);
+    u64::from_le_bytes(bytes).max(1)
+}
 
 /// Active clip awaiting embedding with its bounded text input and content hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -512,17 +547,31 @@ impl VectorIndex {
 }
 
 impl ShelfStore {
-    /// Returns `(row_count, max_indexed_at_ms)` from `item_vectors` so callers can detect vector
-    /// cache updates cheaply without reloading the full index.
+    /// Returns `(active_count, revision_stamp)` for `item_vectors` joined with active non-deleted
+    /// `items` so callers can detect hide/restore, deletion, clear, and in-place vector
+    /// replacements cheaply without reloading the full index.
     pub fn vector_revision(&self) -> Result<(u64, u64), StoreError> {
         let (count, max_ts): (i64, i64) = self
             .conn
-            .prepare_cached("SELECT count(*), coalesce(max(indexed_at_ms), 0) FROM item_vectors")?
+            .prepare_cached(
+                "SELECT count(*), coalesce(max(v.indexed_at_ms), 0)
+                 FROM item_vectors v
+                 INNER JOIN items i ON i.seq = v.item_seq
+                 WHERE i.deleted_at_ms IS NULL",
+            )?
             .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let generation = read_vector_generation(&self.conn)?;
+        let active_count = u64::try_from(count.max(0)).unwrap_or(0);
+        let max_indexed_at_ms = u64::try_from(max_ts.max(0)).unwrap_or(0);
         Ok((
-            u64::try_from(count.max(0)).unwrap_or(0),
-            u64::try_from(max_ts.max(0)).unwrap_or(0),
+            active_count,
+            mix_vector_stamp(max_indexed_at_ms, generation),
         ))
+    }
+
+    /// Returns the monotonic mutation generation counter maintained for `item_vectors`.
+    pub fn vector_generation(&self) -> Result<u64, StoreError> {
+        read_vector_generation(&self.conn)
     }
 
     /// Lists up to `limit` active eligible clips (newest `recency` first, strictly older than
@@ -669,6 +718,7 @@ impl ShelfStore {
             vec_bytes,
             to_i64(indexed_at_ms),
         ])?;
+        bump_vector_generation_in_tx(&tx)?;
         tx.commit()?;
         Ok(true)
     }
@@ -733,18 +783,21 @@ impl ShelfStore {
         &mut self,
         only_model: Option<(&str, &str)>,
     ) -> Result<usize, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let deleted = match only_model {
-            Some((model_name, model_version)) => self
-                .conn
+            Some((model_name, model_version)) => tx
                 .prepare_cached(
                     "DELETE FROM item_vectors WHERE model_name = ?1 AND model_version = ?2",
                 )?
                 .execute(params![model_name, model_version])?,
-            None => self
-                .conn
-                .prepare_cached("DELETE FROM item_vectors")?
-                .execute([])?,
+            None => tx.prepare_cached("DELETE FROM item_vectors")?.execute([])?,
         };
+        if deleted > 0 {
+            bump_vector_generation_in_tx(&tx)?;
+        }
+        tx.commit()?;
         Ok(deleted)
     }
 
@@ -1223,9 +1276,63 @@ mod tests {
             );
         }
 
-        let (count, max_ts) = store.vector_revision().unwrap();
+        let (count, stamp_after_insert) = store.vector_revision().unwrap();
         assert_eq!(count, 3);
-        assert_eq!(max_ts, clock.now_unix_ms());
+        assert_ne!(stamp_after_insert, 0);
+        let gen_after_insert = store.vector_generation().unwrap();
+        assert_eq!(gen_after_insert, 3);
+
+        // In-place replacement with the exact same timestamp bumps revision and generation.
+        let p1 = pending.iter().find(|p| p.item_id == c1.id).unwrap();
+        let (scale_rep, vec_rep) = quantise_int8(&make_unit_basis(64, 5), 64).unwrap();
+        let same_ts = clock.now_unix_ms();
+        assert!(
+            store
+                .set_item_vector(
+                    c1.id,
+                    &p1.text_hash,
+                    "m",
+                    "v2",
+                    64,
+                    scale_rep,
+                    &vec_rep,
+                    same_ts
+                )
+                .unwrap()
+        );
+        let (count_rep, stamp_rep) = store.vector_revision().unwrap();
+        assert_eq!(count_rep, 3);
+        assert_ne!(stamp_rep, stamp_after_insert);
+        assert_eq!(store.vector_generation().unwrap(), gen_after_insert + 1);
+
+        // Hiding and restoring an item changes active count in vector_revision immediately.
+        store
+            .conn
+            .execute(
+                "UPDATE items SET deleted_at_ms = ?1 WHERE id = ?2",
+                params![to_i64(same_ts), c2.id.to_string()],
+            )
+            .unwrap();
+        let (count_hidden, _) = store.vector_revision().unwrap();
+        assert_eq!(count_hidden, 2);
+        store
+            .conn
+            .execute(
+                "UPDATE items SET deleted_at_ms = NULL WHERE id = ?1",
+                params![c2.id.to_string()],
+            )
+            .unwrap();
+        let (count_restored, _) = store.vector_revision().unwrap();
+        assert_eq!(count_restored, 3);
+
+        // Restore c1 to ("m", "v1") with basis 0 before VectorIndex checks.
+        let (scale0, vec0) = quantise_int8(&make_unit_basis(64, 0), 64).unwrap();
+        assert!(
+            store
+                .set_item_vector(c1.id, &p1.text_hash, "m", "v1", 64, scale0, &vec0, same_ts)
+                .unwrap()
+        );
+        assert_eq!(store.vector_generation().unwrap(), gen_after_insert + 2);
 
         // Out-of-bounds dim row is skipped by load_active.
         let mut index = VectorIndex::load_active(&store, Some("m"), Some("v1"))
@@ -1252,6 +1359,12 @@ mod tests {
                 .search(&make_unit_basis(64, 1), 5, 0.5, &HashSet::new())
                 .is_empty()
         );
+
+        // Clearing the vector cache bumps generation and drops active count.
+        let cleared = store.clear_vector_cache(Some(("m", "v1"))).unwrap();
+        assert_eq!(cleared, 3);
+        assert_eq!(store.vector_generation().unwrap(), gen_after_insert + 3);
+        assert_eq!(store.vector_revision().unwrap().0, 0);
     }
 
     #[test]
