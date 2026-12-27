@@ -15,6 +15,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import dev.fairlycertain.shelf.PendingClipEntry
 import dev.fairlycertain.shelf.R
 import dev.fairlycertain.shelf.ShelfApp
 import dev.fairlycertain.shelf.data.ApplyDecision
@@ -23,6 +24,8 @@ import dev.fairlycertain.shelf.data.ShelfApiException
 import dev.fairlycertain.shelf.data.ShelfConfig
 import dev.fairlycertain.shelf.data.SseEvent
 import dev.fairlycertain.shelf.ui.ClipboardNotificationReceiver
+import dev.fairlycertain.shelf.ui.ShelfPalette
+import dev.fairlycertain.shelf.ui.kindNotificationLabel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -38,6 +41,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.sse.EventSource
 import java.io.IOException
+import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -143,6 +147,7 @@ class ShelfSyncService : Service() {
             shelfApp.credentialsStore.configFlow.collect { config ->
                 if (config == null) {
                     Log.i(TAG, "Shelf credentials cleared; stopping sync service")
+                    clearPairingCacheAndClipNotifications()
                     stopCleanly()
                     return@collect
                 }
@@ -154,6 +159,7 @@ class ShelfSyncService : Service() {
                 }
 
                 val newStreamKey = StreamKey(
+                    pairingId = config.pairingId,
                     baseUrl = config.baseUrl,
                     token = config.token,
                     hasEventsCap = config.hasCapability(CAP_EVENTS_SUBSCRIBE),
@@ -164,6 +170,7 @@ class ShelfSyncService : Service() {
 
                 if (previousKey != null && previousKey != newStreamKey) {
                     parkedForForbiddenKey = null
+                    clearPairingCacheAndClipNotifications()
                     restartSseLoop()
                 }
             }
@@ -195,11 +202,13 @@ class ShelfSyncService : Service() {
             while (isActive && !isStopping) {
                 val config = shelfApp.credentialsStore.current()
                 if (config == null) {
+                    clearPairingCacheAndClipNotifications()
                     stopCleanly()
                     return@launch
                 }
 
                 val streamKey = StreamKey(
+                    pairingId = config.pairingId,
                     baseUrl = config.baseUrl,
                     token = config.token,
                     hasEventsCap = config.hasCapability(CAP_EVENTS_SUBSCRIBE),
@@ -243,7 +252,7 @@ class ShelfSyncService : Service() {
                         lastEventId = config.lastEventSeq.takeIf { it > 0L },
                         onEvent = { event ->
                             if (sawEvent.compareAndSet(false, true)) {
-                                updateSyncNotification(getString(R.string.personal_sync_connected))
+                                updateSyncNotification(connectedStatusText(config))
                             }
                             shelfApp.liveEvents.tryEmit(event)
                             val sendResult = eventChannel.trySend(event)
@@ -297,7 +306,7 @@ class ShelfSyncService : Service() {
                             if (aliveMs >= HEALTHY_CONNECTION_MS) {
                                 markedHealthy = true
                                 backoffIdx = 0
-                                updateSyncNotification(getString(R.string.personal_sync_connected))
+                                updateSyncNotification(connectedStatusText(config))
                             }
                         }
                     }
@@ -360,7 +369,13 @@ class ShelfSyncService : Service() {
         val processedOk = when (event.eventType) {
             "stored" -> handleStoredEvent(config, event)
             "handoff_offered" -> handleHandoffOfferedEvent(config, event)
-            "used", "erased" -> true
+            "erased" -> {
+                event.itemId?.takeIf { it.isNotBlank() }?.let { erasedId ->
+                    shelfApp.pendingClipCache.remove(erasedId)
+                }
+                true
+            }
+            "used" -> true
             else -> true
         }
 
@@ -404,14 +419,20 @@ class ShelfSyncService : Service() {
         when (decision) {
             ApplyDecision.ApplySilently -> {
                 if (config.notifyOnSyncedClips) {
-                    postAppliedNotification(sourceDevice = sourceDevice)
+                    postAppliedNotification(
+                        sourceDevice = sourceDevice,
+                        itemId = item.id,
+                        itemKind = item.kind,
+                    )
                 }
             }
             is ApplyDecision.ConfirmNotification -> {
                 if (config.notifyOnSyncedClips) {
                     postConfirmCopyNotification(
-                        title = "Clip ready from $sourceDevice",
+                        pairingId = config.pairingId,
+                        sourceDevice = sourceDevice,
                         itemId = item.id,
+                        itemKind = item.kind,
                         text = text,
                         channelId = ShelfApp.CHANNEL_SYNCED_CLIPS,
                         notificationId = NOTIFICATION_ID_SYNCED_CLIP,
@@ -424,7 +445,8 @@ class ShelfSyncService : Service() {
                 Log.w(TAG, "Automatic clipboard write failed for ${item.id}: ${decision.reason}")
                 if (config.notifyOnSyncedClips) {
                     postWriteFailedNotification(
-                        title = "Clip ready from $sourceDevice",
+                        title = "${kindNotificationLabel(item.kind)} from $sourceDevice",
+                        itemId = item.id,
                         channelId = ShelfApp.CHANNEL_SYNCED_CLIPS,
                         notificationId = NOTIFICATION_ID_SYNCED_CLIP,
                         quiet = true,
@@ -451,7 +473,11 @@ class ShelfSyncService : Service() {
 
         val fallbackDevice = event.actorName?.takeIf { it.isNotBlank() } ?: "Desktop"
         if (!canReadItems(config)) {
-            postOpenAppClipNotification(title = "Handed from $fallbackDevice")
+            postOpenAppClipNotification(
+                sourceDevice = fallbackDevice,
+                itemId = itemId,
+                itemKind = "",
+            )
             return true
         }
 
@@ -459,11 +485,19 @@ class ShelfSyncService : Service() {
         val item = when (fetchResult) {
             is FetchResult.Success -> fetchResult.item
             FetchResult.Gone -> {
-                postOpenAppClipNotification(title = "Handed from $fallbackDevice")
+                postOpenAppClipNotification(
+                    sourceDevice = fallbackDevice,
+                    itemId = itemId,
+                    itemKind = "",
+                )
                 return true
             }
             FetchResult.Forbidden -> {
-                postOpenAppClipNotification(title = "Handed from $fallbackDevice")
+                postOpenAppClipNotification(
+                    sourceDevice = fallbackDevice,
+                    itemId = itemId,
+                    itemKind = "",
+                )
                 return false
             }
             FetchResult.Unauthorized,
@@ -477,12 +511,18 @@ class ShelfSyncService : Service() {
         val text = item.text
         if (!text.isNullOrEmpty()) {
             postConfirmCopyNotification(
-                title = "Handed from $sourceDevice",
+                pairingId = config.pairingId,
+                sourceDevice = sourceDevice,
                 itemId = item.id,
+                itemKind = item.kind,
                 text = text,
             )
         } else {
-            postOpenAppClipNotification(title = "Handed from $sourceDevice")
+            postOpenAppClipNotification(
+                sourceDevice = sourceDevice,
+                itemId = item.id,
+                itemKind = item.kind,
+            )
         }
         return true
     }
@@ -543,6 +583,20 @@ class ShelfSyncService : Service() {
         }
     }
 
+    private fun clearPairingCacheAndClipNotifications() {
+        shelfApp.pendingClipCache.evictAll()
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        runCatching {
+            manager.cancel(NOTIFICATION_ID_SYNCED_CLIP)
+            for (active in manager.activeNotifications) {
+                val id = active.id
+                if (id == NOTIFICATION_ID_SYNCED_CLIP || id in CLIP_NOTIFICATION_BASE_ID..CLIP_NOTIFICATION_MAX_ID) {
+                    manager.cancel(id)
+                }
+            }
+        }
+    }
+
     private fun stopCleanly() {
         isStopping = true
         isRunning = false
@@ -558,9 +612,21 @@ class ShelfSyncService : Service() {
         stopSelf()
     }
 
+    private fun connectedStatusText(config: ShelfConfig): String {
+        val host = runCatching {
+            URI(config.baseUrl).host?.takeIf { it.isNotBlank() }
+        }.getOrNull()
+        return if (host != null) {
+            getString(R.string.personal_sync_connected_host, host)
+        } else {
+            getString(R.string.personal_sync_connected)
+        }
+    }
+
     private fun buildSyncNotification(statusText: String): Notification {
         val publicNotification = NotificationCompat.Builder(this, ShelfApp.CHANNEL_SYNC)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
             .setContentTitle(getString(R.string.personal_clip_public_title))
             .setContentText(getString(R.string.personal_sync_public_text))
             .setPriority(NotificationCompat.PRIORITY_LOW)
@@ -569,7 +635,8 @@ class ShelfSyncService : Service() {
             .build()
 
         val builder = NotificationCompat.Builder(this, ShelfApp.CHANNEL_SYNC)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
             .setContentTitle(statusText)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
@@ -593,7 +660,11 @@ class ShelfSyncService : Service() {
         }
     }
 
-    private fun postAppliedNotification(sourceDevice: String) {
+    private fun postAppliedNotification(
+        sourceDevice: String,
+        itemId: String,
+        itemKind: String,
+    ) {
         if (!hasNotificationPermission()) return
         val notificationId = NOTIFICATION_ID_SYNCED_CLIP
         val canUndo = shelfApp.clipboardBridge.guard.canOfferUndo()
@@ -605,8 +676,9 @@ class ShelfSyncService : Service() {
         }
 
         val builder = NotificationCompat.Builder(this, ShelfApp.CHANNEL_SYNCED_CLIPS)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle("Copied from $sourceDevice")
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
+            .setContentTitle("${kindNotificationLabel(itemKind)} copied from $sourceDevice")
             .setContentText(contentText)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOnlyAlertOnce(true)
@@ -632,25 +704,28 @@ class ShelfSyncService : Service() {
             )
         }
 
-        launchAppPendingIntent()?.let { builder.setContentIntent(it) }
+        openItemPendingIntent(itemId, notificationId)?.let { builder.setContentIntent(it) }
         postNotificationSafely(notificationId, builder.build())
     }
 
     private fun postConfirmCopyNotification(
-        title: String,
+        pairingId: String,
+        sourceDevice: String,
         itemId: String,
+        itemKind: String,
         text: String,
         channelId: String = ShelfApp.CHANNEL_HANDOFF,
         notificationId: Int = nextClipNotificationId(),
         quiet: Boolean = false,
     ) {
         if (!hasNotificationPermission()) return
-        // Never place clip plaintext in PendingIntent extras; pass only itemId + notificationId.
-        shelfApp.pendingClipCache.put(itemId, text)
+        // Never place clip plaintext in PendingIntent extras; pass only itemId, pairingId + notificationId.
+        shelfApp.pendingClipCache.put(itemId, PendingClipEntry(pairingId = pairingId, text = text))
 
         val applyIntent = Intent(ClipboardNotificationReceiver.ACTION_APPLY_CLIP)
             .setPackage(packageName)
             .putExtra(ClipboardNotificationReceiver.EXTRA_ITEM_ID, itemId)
+            .putExtra(ClipboardNotificationReceiver.EXTRA_PAIRING_ID, pairingId)
             .putExtra(ClipboardNotificationReceiver.EXTRA_NOTIFICATION_ID, notificationId)
         val applyPending = PendingIntent.getBroadcast(
             this,
@@ -659,20 +734,13 @@ class ShelfSyncService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val dismissIntent = Intent(ClipboardNotificationReceiver.ACTION_DISMISS_CLIP)
-            .setPackage(packageName)
-            .putExtra(ClipboardNotificationReceiver.EXTRA_NOTIFICATION_ID, notificationId)
-        val dismissPending = PendingIntent.getBroadcast(
-            this,
-            requestCode(notificationId, RC_OFFSET_DISMISS),
-            dismissIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val openPending = openItemPendingIntent(itemId, notificationId)
 
         val builder = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle(title)
-            .setContentText("Tap Copy to place this clip on your clipboard.")
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
+            .setContentTitle("${kindNotificationLabel(itemKind)} from $sourceDevice")
+            .setContentText("Ready to copy")
             .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_HIGH)
             .setOnlyAlertOnce(quiet)
             .setSilent(quiet)
@@ -690,35 +758,31 @@ class ShelfSyncService : Service() {
                 getString(R.string.personal_action_copy),
                 applyPending,
             )
-            .addAction(
-                0,
-                getString(R.string.personal_action_dismiss),
-                dismissPending,
-            )
 
-        launchAppPendingIntent()?.let { builder.setContentIntent(it) }
+        if (openPending != null) {
+            builder.addAction(
+                0,
+                getString(R.string.personal_action_open),
+                openPending,
+            )
+            builder.setContentIntent(openPending)
+        }
         postNotificationSafely(notificationId, builder.build())
     }
 
     private fun postWriteFailedNotification(
         title: String,
+        itemId: String,
         channelId: String = ShelfApp.CHANNEL_HANDOFF,
         notificationId: Int = nextClipNotificationId(),
         quiet: Boolean = false,
     ) {
         if (!hasNotificationPermission()) return
-        val dismissIntent = Intent(ClipboardNotificationReceiver.ACTION_DISMISS_CLIP)
-            .setPackage(packageName)
-            .putExtra(ClipboardNotificationReceiver.EXTRA_NOTIFICATION_ID, notificationId)
-        val dismissPending = PendingIntent.getBroadcast(
-            this,
-            requestCode(notificationId, RC_OFFSET_DISMISS),
-            dismissIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val openPending = openItemPendingIntent(itemId, notificationId)
 
         val builder = NotificationCompat.Builder(this, channelId)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
             .setContentTitle(title)
             .setContentText(getString(R.string.personal_clip_write_failed_body))
             .setPriority(if (quiet) NotificationCompat.PRIORITY_LOW else NotificationCompat.PRIORITY_DEFAULT)
@@ -733,44 +797,45 @@ class ShelfSyncService : Service() {
                     buildClipPublicNotification()
                 },
             )
-            .addAction(
-                0,
-                getString(R.string.personal_action_dismiss),
-                dismissPending,
-            )
 
-        launchAppPendingIntent()?.let { builder.setContentIntent(it) }
+        if (openPending != null) {
+            builder.addAction(
+                0,
+                getString(R.string.personal_action_open),
+                openPending,
+            )
+            builder.setContentIntent(openPending)
+        }
         postNotificationSafely(notificationId, builder.build())
     }
 
-    private fun postOpenAppClipNotification(title: String) {
+    private fun postOpenAppClipNotification(
+        sourceDevice: String,
+        itemId: String,
+        itemKind: String,
+    ) {
         if (!hasNotificationPermission()) return
         val notificationId = nextClipNotificationId()
-        val dismissIntent = Intent(ClipboardNotificationReceiver.ACTION_DISMISS_CLIP)
-            .setPackage(packageName)
-            .putExtra(ClipboardNotificationReceiver.EXTRA_NOTIFICATION_ID, notificationId)
-        val dismissPending = PendingIntent.getBroadcast(
-            this,
-            requestCode(notificationId, RC_OFFSET_DISMISS),
-            dismissIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
+        val openPending = openItemPendingIntent(itemId, notificationId)
 
         val builder = NotificationCompat.Builder(this, ShelfApp.CHANNEL_HANDOFF)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
-            .setContentTitle(title)
-            .setContentText("Open Shelf to view or copy this clip.")
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
+            .setContentTitle("${kindNotificationLabel(itemKind)} from $sourceDevice")
+            .setContentText("Open Shelf to view")
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(buildClipPublicNotification())
-            .addAction(
-                0,
-                getString(R.string.personal_action_dismiss),
-                dismissPending,
-            )
 
-        launchAppPendingIntent()?.let { builder.setContentIntent(it) }
+        if (openPending != null) {
+            builder.addAction(
+                0,
+                getString(R.string.personal_action_open),
+                openPending,
+            )
+            builder.setContentIntent(openPending)
+        }
         postNotificationSafely(notificationId, builder.build())
     }
 
@@ -778,6 +843,7 @@ class ShelfSyncService : Service() {
         if (!hasNotificationPermission()) return
         val builder = NotificationCompat.Builder(this, ShelfApp.CHANNEL_HANDOFF)
             .setSmallIcon(android.R.drawable.stat_notify_error)
+            .setColor(ShelfPalette.light.error)
             .setContentTitle(getString(R.string.personal_sync_revoked_title))
             .setContentText(getString(R.string.personal_sync_revoked_body))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
@@ -790,17 +856,32 @@ class ShelfSyncService : Service() {
 
     private fun buildClipPublicNotification(): Notification =
         NotificationCompat.Builder(this, ShelfApp.CHANNEL_HANDOFF)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
             .setContentTitle(getString(R.string.personal_clip_public_title))
             .setContentText(getString(R.string.personal_clip_public_body))
             .build()
 
     private fun buildSyncedClipPublicNotification(): Notification =
         NotificationCompat.Builder(this, ShelfApp.CHANNEL_SYNCED_CLIPS)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
             .setContentTitle(getString(R.string.personal_clip_public_title))
             .setContentText(getString(R.string.personal_clip_public_body))
             .build()
+
+    private fun openItemPendingIntent(itemId: String, notificationId: Int): PendingIntent? {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: return null
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        // Reference-only deep link: never pass clip plaintext in Intent extras.
+        launchIntent.putExtra(EXTRA_OPEN_ITEM_ID, itemId)
+        return PendingIntent.getActivity(
+            this,
+            requestCode(notificationId, RC_OFFSET_OPEN),
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
 
     private fun launchAppPendingIntent(): PendingIntent? {
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName) ?: return null
@@ -843,6 +924,7 @@ class ShelfSyncService : Service() {
         notificationId * 10 + offset
 
     private data class StreamKey(
+        val pairingId: String,
         val baseUrl: String,
         val token: String,
         val hasEventsCap: Boolean,
@@ -873,6 +955,7 @@ class ShelfSyncService : Service() {
         const val ACTION_SYNC_SCREENSHOT_WATCHER =
             "dev.fairlycertain.shelf.personal.action.SYNC_SCREENSHOT_WATCHER"
         const val EXTRA_ENABLED = "enabled"
+        const val EXTRA_OPEN_ITEM_ID = "dev.fairlycertain.shelf.extra.OPEN_ITEM_ID"
 
         private const val NOTIFICATION_ID_SYNC = 1001
         private const val NOTIFICATION_ID_REVOKED = 1002
@@ -882,7 +965,7 @@ class ShelfSyncService : Service() {
         private const val RC_OPEN_APP = 100
         private const val RC_OFFSET_APPLY = 1
         private const val RC_OFFSET_UNDO = 2
-        private const val RC_OFFSET_DISMISS = 3
+        private const val RC_OFFSET_OPEN = 3
 
         private const val SSE_EVENT_CHANNEL_CAPACITY = 128
         private const val HEALTH_CHECK_INTERVAL_MS = 5_000L

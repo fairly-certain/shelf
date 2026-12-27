@@ -94,7 +94,7 @@ class TileCaptureActivity : ComponentActivity() {
                             idempotencyKey = key,
                             pairingId = config.pairingId,
                         )
-                        showToast(R.string.toast_sent)
+                        showToast(R.string.toast_sending)
                     },
                     onFailure = { err ->
                         showToast(
@@ -120,7 +120,7 @@ class TileCaptureActivity : ComponentActivity() {
                                 idempotencyKey = key,
                                 pairingId = config.pairingId,
                             )
-                            showToast(R.string.toast_sent)
+                            showToast(R.string.toast_sending)
                         } catch (_: IllegalArgumentException) {
                             showToast(R.string.toast_text_too_large)
                         }

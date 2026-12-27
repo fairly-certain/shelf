@@ -16,9 +16,10 @@ object DirectShareShortcuts {
 
     private val ALL_IDS = listOf(ID_SHELF, ID_HAND_TO_MAC, ID_SEND_TO_AGENT)
 
-    fun publish(context: Context) {
+    fun publish(context: Context, handoffTarget: String = "MacBook") {
         val appContext = context.applicationContext
         val categories = setOf(SHARE_CATEGORY)
+        val target = handoffTarget.trim().ifEmpty { "MacBook" }
 
         val shortcuts = listOf(
             buildShortcut(
@@ -33,8 +34,8 @@ object DirectShareShortcuts {
             buildShortcut(
                 context = appContext,
                 id = ID_HAND_TO_MAC,
-                shortLabel = appContext.getString(R.string.shortcut_mac_short),
-                longLabel = appContext.getString(R.string.shortcut_mac_long),
+                shortLabel = appContext.getString(R.string.shortcut_target_short, target),
+                longLabel = appContext.getString(R.string.shortcut_target_long, target),
                 iconRes = R.drawable.ic_shortcut_mac,
                 categories = categories,
                 rank = 1,

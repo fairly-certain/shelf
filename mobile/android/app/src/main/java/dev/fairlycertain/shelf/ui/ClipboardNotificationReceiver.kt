@@ -25,28 +25,41 @@ class ClipboardNotificationReceiver : BroadcastReceiver() {
                     cancelNotification(notificationManager, notificationId)
                     return
                 }
-                val cachedText = app.pendingClipCache.get(itemId)
-                if (cachedText != null) {
-                    app.pendingClipCache.remove(itemId)
-                    val decision = app.clipboardBridge.applyFromShelf(itemId = itemId, text = cachedText, force = true)
-                    showApplyResultToast(app, decision)
-                    cancelNotification(notificationManager, notificationId)
-                    return
-                }
+                val intentPairingId = intent.getStringExtra(EXTRA_PAIRING_ID)
 
                 val pendingResult = goAsync()
                 app.appScope.launch {
                     try {
                         val config = app.credentialsStore.current()
                         if (config == null) {
+                            app.pendingClipCache.evictAll()
                             withContext(Dispatchers.Main) {
                                 Toast.makeText(app, R.string.toast_not_connected, Toast.LENGTH_SHORT).show()
                             }
                             return@launch
                         }
+                        if (intentPairingId != null && intentPairingId != config.pairingId) {
+                            app.pendingClipCache.remove(itemId)
+                            return@launch
+                        }
+                        val cached = app.pendingClipCache.get(itemId)
+                        if (cached != null) {
+                            app.pendingClipCache.remove(itemId)
+                            if (cached.pairingId == config.pairingId && cached.text.isNotEmpty()) {
+                                withContext(Dispatchers.Main) {
+                                    val decision = app.clipboardBridge.applyFromShelf(
+                                        itemId = itemId,
+                                        text = cached.text,
+                                        force = true,
+                                    )
+                                    showApplyResultToast(app, decision)
+                                }
+                                return@launch
+                            }
+                        }
                         val item = app.apiClient.getItem(config, itemId).getOrNull()
                         val text = item?.text
-                        if (text.isNullOrEmpty()) {
+                        if (item == null || item.presence != "here" || item.truncated || text.isNullOrEmpty()) {
                             withContext(Dispatchers.Main) {
                                 Toast.makeText(app, R.string.toast_clip_fetch_failed, Toast.LENGTH_SHORT).show()
                             }
@@ -105,6 +118,7 @@ class ClipboardNotificationReceiver : BroadcastReceiver() {
         const val ACTION_DISMISS_CLIP = "dev.fairlycertain.shelf.action.DISMISS_CLIP"
 
         const val EXTRA_ITEM_ID = "item_id"
+        const val EXTRA_PAIRING_ID = "pairing_id"
         const val EXTRA_NOTIFICATION_ID = "notification_id"
 
         const val NO_NOTIFICATION_ID = Int.MIN_VALUE

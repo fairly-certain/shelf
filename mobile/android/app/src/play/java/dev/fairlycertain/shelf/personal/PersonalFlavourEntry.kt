@@ -13,5 +13,7 @@ object PersonalFlavourEntry {
 
     fun syncScreenshotWatcher(context: Context, enabled: Boolean) = Unit
 
+    fun isImeEnabled(context: Context): Boolean = false
+
     fun openImeSettings(context: Context) = Unit
 }

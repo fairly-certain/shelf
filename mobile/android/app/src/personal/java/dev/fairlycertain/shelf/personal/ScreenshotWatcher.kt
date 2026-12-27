@@ -26,6 +26,7 @@ import androidx.core.content.ContextCompat
 import dev.fairlycertain.shelf.R
 import dev.fairlycertain.shelf.ShelfApp
 import dev.fairlycertain.shelf.data.ClipUploadWorker
+import dev.fairlycertain.shelf.ui.ShelfPalette
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -493,14 +494,16 @@ class ScreenshotWatcher(
             appContext,
             ShelfApp.CHANNEL_SCREENSHOTS,
         )
-            .setSmallIcon(android.R.drawable.ic_menu_gallery)
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
             .setContentTitle(appContext.getString(R.string.personal_clip_public_title))
             .setContentText(appContext.getString(R.string.personal_screenshot_public_body))
             .build()
 
         // Generic private notification: never include screenshot thumbnails or previews.
         val notification = NotificationCompat.Builder(appContext, ShelfApp.CHANNEL_SCREENSHOTS)
-            .setSmallIcon(android.R.drawable.ic_menu_gallery)
+            .setSmallIcon(R.drawable.ic_notification_shelf)
+            .setColor(ShelfPalette.light.primary)
             .setContentTitle(appContext.getString(R.string.personal_screenshot_prompt_title))
             .setContentText(appContext.getString(R.string.personal_screenshot_prompt_body))
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)

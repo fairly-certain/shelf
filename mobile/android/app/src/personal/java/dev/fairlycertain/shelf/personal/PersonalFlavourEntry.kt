@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.provider.Settings
 import android.util.Log
+import android.view.inputmethod.InputMethodManager
 import androidx.core.content.ContextCompat
 
 object PersonalFlavourEntry {
@@ -45,6 +46,11 @@ object PersonalFlavourEntry {
         } catch (e: RuntimeException) {
             Log.w(TAG, "Unable to update screenshot watcher state: ${e.message}")
         }
+    }
+
+    fun isImeEnabled(context: Context): Boolean {
+        val imm = context.getSystemService(InputMethodManager::class.java) ?: return false
+        return imm.enabledInputMethodList.any { it.packageName == context.packageName }
     }
 
     fun openImeSettings(context: Context) {

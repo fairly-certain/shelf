@@ -3,14 +3,19 @@ package dev.fairlycertain.shelf.ui
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.util.Size
+import android.view.HapticFeedbackConstants
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -20,12 +25,12 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,11 +38,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -45,23 +52,38 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as ComposeSize
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
@@ -71,6 +93,8 @@ import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import dev.fairlycertain.shelf.BuildConfig
 import dev.fairlycertain.shelf.R
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.util.EnumMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -78,7 +102,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 class QrScannerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
+        )
         setContent {
             ShelfTheme {
                 QrScannerScreen(
@@ -86,6 +113,13 @@ class QrScannerActivity : ComponentActivity() {
                         setResult(
                             RESULT_OK,
                             Intent().putExtra(EXTRA_SCANNED_URI, uri),
+                        )
+                        finish()
+                    },
+                    onPasteRequested = {
+                        setResult(
+                            RESULT_CANCELED,
+                            Intent().putExtra(EXTRA_PASTE_REQUESTED, true),
                         )
                         finish()
                     },
@@ -100,6 +134,7 @@ class QrScannerActivity : ComponentActivity() {
 
     companion object {
         const val EXTRA_SCANNED_URI = "dev.fairlycertain.shelf.extra.SCANNED_URI"
+        const val EXTRA_PASTE_REQUESTED = "dev.fairlycertain.shelf.extra.PASTE_REQUESTED"
         internal const val ANALYSIS_INTERVAL_MS = 100L
     }
 }
@@ -107,16 +142,26 @@ class QrScannerActivity : ComponentActivity() {
 @Composable
 private fun QrScannerScreen(
     onQrScanned: (String) -> Unit,
+    onPasteRequested: () -> Unit,
     onCancel: () -> Unit,
 ) {
     val context = LocalContext.current
+    val activity = context as? ComponentActivity
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
+
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
                 PackageManager.PERMISSION_GRANTED,
         )
     }
-    var permissionRequested by remember { mutableStateOf(false) }
+    var permissionRequested by rememberSaveable { mutableStateOf(false) }
+    var torchEnabled by rememberSaveable { mutableStateOf(false) }
+    var hasFlashUnit by remember { mutableStateOf(false) }
+    var cameraRef by remember { mutableStateOf<Camera?>(null) }
+    var scanSucceeded by remember { mutableStateOf(false) }
     var invalidMessage by remember { mutableStateOf<String?>(null) }
     var cameraError by remember { mutableStateOf<String?>(null) }
 
@@ -127,11 +172,42 @@ private fun QrScannerScreen(
         permissionRequested = true
     }
 
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasCameraPermission = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.CAMERA,
+                ) == PackageManager.PERMISSION_GRANTED
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     LaunchedEffect(Unit) {
         if (!hasCameraPermission && !permissionRequested) {
             permissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
+
+    LaunchedEffect(invalidMessage) {
+        if (invalidMessage != null) {
+            delay(2_000L)
+            invalidMessage = null
+        }
+    }
+
+    LaunchedEffect(cameraRef, torchEnabled, hasFlashUnit) {
+        if (hasFlashUnit) {
+            runCatching { cameraRef?.cameraControl?.enableTorch(torchEnabled) }
+        }
+    }
+
+    val permanentlyDenied = permissionRequested &&
+        !hasCameraPermission &&
+        activity != null &&
+        !ActivityCompat.shouldShowRequestPermissionRationale(activity, Manifest.permission.CAMERA)
 
     Surface(
         modifier = Modifier.fillMaxSize(),
@@ -140,14 +216,37 @@ private fun QrScannerScreen(
         if (!hasCameraPermission) {
             PermissionPromptView(
                 body = stringResource(R.string.qr_permission_body),
-                onAllow = { permissionLauncher.launch(Manifest.permission.CAMERA) },
+                allowLabel = stringResource(
+                    if (permanentlyDenied) {
+                        R.string.camera_permission_open_settings
+                    } else {
+                        R.string.camera_permission_allow
+                    },
+                ),
+                onAllow = {
+                    if (permanentlyDenied) {
+                        openAppSettings(context)
+                    } else {
+                        permissionLauncher.launch(Manifest.permission.CAMERA)
+                    }
+                },
                 onCancel = onCancel,
             )
         } else {
             val invalidLabel = stringResource(R.string.qr_invalid)
             val defaultCameraError = stringResource(R.string.toast_camera_error)
+            val frameBorderColor = if (scanSucceeded) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                Color.White
+            }
+
             Box(modifier = Modifier.fillMaxSize()) {
                 QrCameraPreview(
+                    onCameraReady = { camera ->
+                        cameraRef = camera
+                        hasFlashUnit = camera?.cameraInfo?.hasFlashUnit() == true
+                    },
                     onCodeDetected = { raw ->
                         val parsed = PairingDeepLink.resolvePairingInput(
                             raw = raw,
@@ -155,7 +254,12 @@ private fun QrScannerScreen(
                         )
                         if (parsed.isSuccess) {
                             invalidMessage = null
-                            onQrScanned(raw)
+                            scanSucceeded = true
+                            view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                            scope.launch {
+                                delay(160L)
+                                onQrScanned(raw)
+                            }
                             true
                         } else {
                             invalidMessage = invalidLabel
@@ -163,35 +267,95 @@ private fun QrScannerScreen(
                         }
                     },
                     onError = { msg ->
+                        cameraRef = null
+                        hasFlashUnit = false
                         cameraError = msg.ifBlank { defaultCameraError }
                     },
                 )
 
-                // Top bar overlay
+                // 56% black scrim with punched-out centred viewfinder rounded rect.
+                if (cameraError == null) {
+                    Canvas(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen },
+                    ) {
+                        drawRect(color = Color.Black.copy(alpha = 0.56f))
+                        val frameSize = minOf(
+                            264.dp.toPx(),
+                            (size.width - 48.dp.toPx()).coerceAtLeast(120.dp.toPx()),
+                            (size.height - 200.dp.toPx()).coerceAtLeast(120.dp.toPx()),
+                        )
+                        val left = (size.width - frameSize) / 2f
+                        val top = (size.height - frameSize) / 2f
+                        val radius = CornerRadius(24.dp.toPx(), 24.dp.toPx())
+                        drawRoundRect(
+                            color = Color.Transparent,
+                            topLeft = Offset(left, top),
+                            size = ComposeSize(frameSize, frameSize),
+                            cornerRadius = radius,
+                            blendMode = BlendMode.Clear,
+                        )
+                        drawRoundRect(
+                            color = frameBorderColor,
+                            topLeft = Offset(left, top),
+                            size = ComposeSize(frameSize, frameSize),
+                            cornerRadius = radius,
+                            style = Stroke(width = 3.dp.toPx()),
+                        )
+                    }
+                }
+
+                // Top bar overlay: Close left, title centred, Torch right.
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .windowInsetsPadding(WindowInsets.safeDrawing)
-                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .padding(horizontal = 12.dp, vertical = 12.dp)
                         .align(Alignment.TopCenter),
                 ) {
-                    Text(
-                        text = stringResource(R.string.qr_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                        modifier = Modifier.align(Alignment.CenterStart),
-                    )
                     IconButton(
                         onClick = onCancel,
                         modifier = Modifier
-                            .align(Alignment.CenterEnd)
-                            .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(20.dp)),
+                            .align(Alignment.CenterStart)
+                            .background(Color.Black.copy(alpha = 0.45f), CircleShape),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Close,
                             contentDescription = stringResource(R.string.action_cancel),
                             tint = Color.White,
                         )
+                    }
+                    Text(
+                        text = stringResource(R.string.qr_title),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(horizontal = 56.dp),
+                    )
+                    if (hasFlashUnit && cameraError == null) {
+                        IconButton(
+                            onClick = { torchEnabled = !torchEnabled },
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .background(Color.Black.copy(alpha = 0.45f), CircleShape),
+                        ) {
+                            Icon(
+                                imageVector = if (torchEnabled) {
+                                    Icons.Rounded.FlashOn
+                                } else {
+                                    Icons.Rounded.FlashOff
+                                },
+                                contentDescription = stringResource(
+                                    if (torchEnabled) R.string.qr_torch_on else R.string.qr_torch_off,
+                                ),
+                                tint = Color.White,
+                            )
+                        }
                     }
                 }
 
@@ -202,28 +366,15 @@ private fun QrScannerScreen(
                         modifier = Modifier.align(Alignment.Center),
                     )
                 } else {
-                    // Crisp square target frame
-                    Box(
-                        modifier = Modifier
-                            .size(240.dp)
-                            .align(Alignment.Center)
-                            .border(
-                                border = BorderStroke(2.dp, Color.White.copy(alpha = 0.85f)),
-                                shape = RoundedCornerShape(16.dp),
-                            ),
-                    )
-                }
-
-                // Bottom hint / validation feedback
-                if (cameraError == null) {
+                    // Bottom hint, transient validation pill, and paste fallback.
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .align(Alignment.BottomCenter)
                             .windowInsetsPadding(WindowInsets.safeDrawing)
-                            .padding(horizontal = 24.dp, vertical = 28.dp),
+                            .padding(horizontal = 24.dp, vertical = 24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         if (invalidMessage != null) {
                             Surface(
@@ -250,6 +401,21 @@ private fun QrScannerScreen(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
                             )
                         }
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.55f),
+                            shape = CircleShape,
+                        ) {
+                            TextButton(
+                                onClick = onPasteRequested,
+                                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 10.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.qr_paste_instead),
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelLarge,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -259,11 +425,13 @@ private fun QrScannerScreen(
 
 @Composable
 private fun QrCameraPreview(
+    onCameraReady: (Camera?) -> Unit,
     onCodeDetected: (String) -> Boolean,
     onError: (String) -> Unit,
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val currentOnCameraReady by rememberUpdatedState(onCameraReady)
     val currentOnCodeDetected by rememberUpdatedState(onCodeDetected)
     val currentOnError by rememberUpdatedState(onError)
     val previewView = remember {
@@ -349,7 +517,7 @@ private fun QrCameraPreview(
                     runCatching { provider.unbind(*boundUseCases) }
                     boundUseCases = emptyArray()
                 }
-                provider.bindToLifecycle(
+                val camera = provider.bindToLifecycle(
                     lifecycleOwner,
                     CameraSelector.DEFAULT_BACK_CAMERA,
                     preview,
@@ -357,6 +525,7 @@ private fun QrCameraPreview(
                 )
                 cameraProvider = provider
                 boundUseCases = arrayOf(preview, analysis)
+                currentOnCameraReady(camera)
             } catch (err: Throwable) {
                 if (!disposed.get()) {
                     currentOnError(err.message.orEmpty())
@@ -367,6 +536,7 @@ private fun QrCameraPreview(
 
         onDispose {
             disposed.set(true)
+            currentOnCameraReady(null)
             runCatching { analysisRef?.clearAnalyzer() }
             val owned = boundUseCases
             boundUseCases = emptyArray()
@@ -428,9 +598,22 @@ private fun decodeQrFromImage(
     return runCatching { reader.decode(bitmap, hints).text }.getOrNull()
 }
 
+internal fun openAppSettings(context: android.content.Context) {
+    val intent = Intent(
+        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+        Uri.fromParts("package", context.packageName, null),
+    ).apply {
+        if (context !is ComponentActivity) {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+    }
+    runCatching { context.startActivity(intent) }
+}
+
 @Composable
 internal fun PermissionPromptView(
     body: String,
+    allowLabel: String = stringResource(R.string.camera_permission_allow),
     onAllow: () -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -459,7 +642,7 @@ internal fun PermissionPromptView(
             onClick = onAllow,
             modifier = Modifier.fillMaxWidth(),
         ) {
-            Text(stringResource(R.string.camera_permission_allow))
+            Text(allowLabel)
         }
         Spacer(modifier = Modifier.height(10.dp))
         OutlinedButton(

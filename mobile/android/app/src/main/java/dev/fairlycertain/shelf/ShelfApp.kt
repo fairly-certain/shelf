@@ -10,14 +10,20 @@ import dev.fairlycertain.shelf.data.ClipboardGuard
 import dev.fairlycertain.shelf.data.SecureCredentialsStore
 import dev.fairlycertain.shelf.data.ShelfApiClient
 import dev.fairlycertain.shelf.data.SseEvent
+import dev.fairlycertain.shelf.personal.PersonalFlavourEntry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableSharedFlow
 
+data class PendingClipEntry(
+    val pairingId: String,
+    val text: String,
+)
+
 class ShelfApp : Application() {
     val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    val pendingClipCache: LruCache<String, String> = LruCache(32)
+    val pendingClipCache: LruCache<String, PendingClipEntry> = LruCache(32)
     val liveEvents: MutableSharedFlow<SseEvent> = MutableSharedFlow(extraBufferCapacity = 64)
 
     lateinit var credentialsStore: SecureCredentialsStore
@@ -35,7 +41,9 @@ class ShelfApp : Application() {
         apiClient = ShelfApiClient(allowLoopbackHttp = BuildConfig.ALLOW_LOOPBACK_HTTP)
         clipboardGuard = ClipboardGuard()
         clipboardBridge = AndroidClipboardBridge(this, clipboardGuard)
-        createNotificationChannels()
+        if (BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild) {
+            createNotificationChannels()
+        }
     }
 
     private fun createNotificationChannels() {

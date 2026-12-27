@@ -1,23 +1,27 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">Shelf</string>
-    <string name="channel_sync_name">Shelf Live Sync</string>
+    <string name="channel_sync_name">Connection</string>
     <string name="channel_sync_desc">Connection status for background Tailscale sync</string>
-    <string name="channel_synced_clips_name">Synced Clips</string>
+    <string name="channel_synced_clips_name">Desktop clips</string>
     <string name="channel_synced_clips_desc">Optional quiet notice when a desktop clip syncs in the background</string>
-    <string name="channel_handoff_name">Clipboard Handoffs</string>
+    <string name="channel_handoff_name">Handed to this phone</string>
     <string name="channel_handoff_desc">Explicit desktop handoffs sent directly to this phone</string>
-    <string name="channel_screenshots_name">Screenshot Capture</string>
+    <string name="channel_screenshots_name">Screenshots</string>
     <string name="channel_screenshots_desc">Optional private prompt to send new screenshots to Shelf</string>
 
     <string name="tile_send_to_shelf">Send to Shelf</string>
-    <string name="process_text_shelf">Shelf</string>
+    <string name="tile_subtitle_clipboard">Clipboard</string>
+    <string name="tile_subtitle_not_paired">Not paired</string>
+    <string name="process_text_shelf">Send to Shelf</string>
     <string name="process_text_ask_agent">Ask Agent</string>
 
     <string name="shortcut_shelf_short">Shelf</string>
     <string name="shortcut_shelf_long">Send to Shelf</string>
     <string name="shortcut_mac_short">Hand to Mac</string>
     <string name="shortcut_mac_long">Hand off to MacBook</string>
+    <string name="shortcut_target_short">Hand to %1$s</string>
+    <string name="shortcut_target_long">Hand off to %1$s</string>
     <string name="shortcut_agent_short">Send to Agent</string>
     <string name="shortcut_agent_long">Send to Shelf and ask agent</string>
 
@@ -25,19 +29,26 @@
     <string name="qr_permission_body">Allow camera access to scan the Shelf setup QR code from your computer.</string>
     <string name="snap_permission_body">Allow camera access to snap a photo and send it straight to Shelf.</string>
     <string name="camera_permission_allow">Allow camera</string>
+    <string name="camera_permission_open_settings">Open settings</string>
     <string name="action_cancel">Cancel</string>
     <string name="action_retry">Try again</string>
     <string name="action_shutter">Capture photo</string>
     <string name="qr_title">Scan setup QR code</string>
     <string name="qr_hint">Point at the QR code shown by Shelf on your computer.</string>
     <string name="qr_invalid">Not a valid Shelf pairing QR code.</string>
-    <string name="snap_title">Snap &amp; Paste</string>
+    <string name="qr_paste_instead">Paste link instead</string>
+    <string name="qr_torch_on">Turn off torch</string>
+    <string name="qr_torch_off">Turn on torch</string>
+    <string name="snap_title">Send a photo</string>
     <string name="snap_capturing">Sending photo…</string>
+    <string name="snap_retake">Retake</string>
+    <string name="snap_send">Send</string>
 
     <string name="toast_copied">Copied to clipboard</string>
     <string name="toast_undo_ok">Restored previous clipboard</string>
     <string name="toast_undo_stale">Clipboard already changed</string>
     <string name="toast_sent">Sent to Shelf</string>
+    <string name="toast_sending">Sending to Shelf</string>
     <string name="toast_queued">Queued for Shelf</string>
     <string name="toast_photo_sent">Sent photo to Shelf</string>
     <string name="toast_photo_queued">Queued photo for Shelf</string>

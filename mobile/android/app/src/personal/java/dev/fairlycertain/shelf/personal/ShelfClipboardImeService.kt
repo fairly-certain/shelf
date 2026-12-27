@@ -1,19 +1,31 @@
 package dev.fairlycertain.shelf.personal
 
+import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PixelFormat
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.RippleDrawable
 import android.inputmethodservice.InputMethodService
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.HorizontalScrollView
+import android.widget.ImageButton
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
@@ -21,7 +33,16 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import dev.fairlycertain.shelf.R
 import dev.fairlycertain.shelf.ShelfApp
+import dev.fairlycertain.shelf.data.ClipboardGuard
 import dev.fairlycertain.shelf.data.InboxItem
+import dev.fairlycertain.shelf.data.ShelfApiException
+import dev.fairlycertain.shelf.ui.PaletteTokens
+import dev.fairlycertain.shelf.ui.ShelfPalette
+import dev.fairlycertain.shelf.ui.formatAge
+import dev.fairlycertain.shelf.ui.formatProvenance
+import dev.fairlycertain.shelf.ui.parseColourClip
+import dev.fairlycertain.shelf.ui.toPlainLine
+import dev.fairlycertain.shelf.ui.trimCommonIndent
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,11 +61,14 @@ class ShelfClipboardImeService : InputMethodService() {
     private val sessionGeneration = AtomicLong(0L)
     private var loadJob: Job? = null
     private var fetchClipJob: Job? = null
-    private var hasRenderedClips = false
+    private var cachedClips: List<InboxItem> = emptyList()
+    private var cachedPairingId: String? = null
 
+    private var statusContainer: LinearLayout? = null
     private var statusView: TextView? = null
+    private var retryButton: TextView? = null
     private var rowsContainer: LinearLayout? = null
-    private var scrollView: HorizontalScrollView? = null
+    private var scrollView: CappedHorizontalScrollView? = null
 
     private val shelfApp: ShelfApp
         get() = applicationContext as ShelfApp
@@ -52,8 +76,8 @@ class ShelfClipboardImeService : InputMethodService() {
     override fun onCreateInputView(): View {
         val colors = paletteForCurrentTheme()
         val baseHorizontalPadding = dp(10)
-        val baseTopPadding = dp(8)
-        val baseBottomPadding = dp(12)
+        val baseTopPadding = dp(4)
+        val baseBottomPadding = dp(10)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -81,17 +105,28 @@ class ShelfClipboardImeService : InputMethodService() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(40),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
+
+        val backButton = buildIconBarButton(
+            contentDesc = getString(R.string.personal_ime_back_to_keyboard),
+            icon = BackArrowDrawable(colors.onSurface),
+            colors = colors,
+            onClick = { returnToPreviousKeyboard() },
+        )
+        topBar.addView(backButton)
 
         val title = TextView(this).apply {
             text = getString(R.string.app_name)
             setTextColor(colors.onSurface)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            typeface = Typeface.DEFAULT_BOLD
+            typeface = Typeface.create(Typeface.DEFAULT, 600, false)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(4), 0, dp(8), 0)
         }
         topBar.addView(title)
@@ -101,42 +136,74 @@ class ShelfClipboardImeService : InputMethodService() {
         }
         topBar.addView(spacer)
 
-        val refreshButton = buildBarButton(
-            label = getString(R.string.personal_ime_refresh),
-            colors = colors,
-            onClick = { loadRecentClips() },
-        )
-        topBar.addView(refreshButton)
-
-        val searchButton = buildBarButton(
-            label = getString(R.string.personal_ime_search),
+        val openAppButton = buildIconBarButton(
+            contentDesc = getString(R.string.personal_ime_open_app),
+            icon = OpenInNewDrawable(colors.onSurfaceVariant),
             colors = colors,
             onClick = { openShelfApp() },
         )
-        topBar.addView(searchButton)
-
-        val backButton = buildBarButton(
-            label = getString(R.string.personal_ime_back_to_keyboard),
-            colors = colors,
-            emphasize = true,
-            onClick = { returnToPreviousKeyboard() },
-        )
-        topBar.addView(backButton)
+        topBar.addView(openAppButton)
 
         root.addView(topBar)
 
+        val statusBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            minimumHeight = dp(96)
+            setPadding(dp(16), dp(20), dp(16), dp(20))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+
         val status = TextView(this).apply {
             text = getString(R.string.personal_ime_loading)
-            setTextColor(colors.onSurfaceMuted)
+            setTextColor(colors.onSurfaceVariant)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             gravity = Gravity.CENTER
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(116),
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             )
         }
         statusView = status
-        root.addView(status)
+        statusBox.addView(status)
+
+        val retry = TextView(this).apply {
+            text = getString(R.string.action_retry)
+            setTextColor(colors.onPrimary)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.create(Typeface.DEFAULT, 600, false)
+            gravity = Gravity.CENTER
+            minHeight = dp(40)
+            visibility = View.GONE
+            setPadding(dp(18), dp(8), dp(18), dp(8))
+            isClickable = true
+            isFocusable = true
+            background = buildRippleBackground(
+                fillColor = colors.primary,
+                strokeColor = null,
+                cornerRadiusPx = dp(20).toFloat(),
+                rippleColor = colors.onPrimary,
+                rippleAlpha = 0x26,
+            )
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(12)
+            }
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                loadRecentClips(silent = false)
+            }
+        }
+        retryButton = retry
+        statusBox.addView(retry)
+
+        statusContainer = statusBox
+        root.addView(statusBox)
 
         val strip = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -147,14 +214,15 @@ class ShelfClipboardImeService : InputMethodService() {
         }
         rowsContainer = strip
 
-        val hScroll = HorizontalScrollView(this).apply {
+        val maxHeightPx = (resources.displayMetrics.heightPixels * MAX_STRIP_HEIGHT_RATIO).toInt()
+        val hScroll = CappedHorizontalScrollView(this, maxHeightPx).apply {
             isHorizontalScrollBarEnabled = false
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply {
-                topMargin = dp(8)
+                topMargin = dp(6)
             }
             addView(strip)
         }
@@ -168,13 +236,16 @@ class ShelfClipboardImeService : InputMethodService() {
         super.onStartInputView(info, restarting)
         sessionGeneration.incrementAndGet()
         fetchClipJob?.cancel()
-        loadRecentClips()
+        scrollView?.visibility = View.GONE
+        loadRecentClips(silent = false)
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
         sessionGeneration.incrementAndGet()
         loadJob?.cancel()
         fetchClipJob?.cancel()
+        scrollView?.visibility = View.GONE
+        rowsContainer?.removeAllViews()
         super.onFinishInputView(finishingInput)
     }
 
@@ -183,25 +254,41 @@ class ShelfClipboardImeService : InputMethodService() {
         super.onDestroy()
     }
 
-    private fun loadRecentClips() {
+    private fun loadRecentClips(silent: Boolean) {
         loadJob?.cancel()
         fetchClipJob?.cancel()
-        hasRenderedClips = false
         val loadSession = sessionGeneration.get()
-        showStatus(getString(R.string.personal_ime_loading))
 
         loadJob = imeScope.launch {
             val config = withContext(Dispatchers.IO) { shelfApp.credentialsStore.current() }
             if (sessionGeneration.get() != loadSession) return@launch
             if (config == null) {
-                showStatus(getString(R.string.personal_ime_not_paired))
+                cachedClips = emptyList()
+                cachedPairingId = null
+                rowsContainer?.removeAllViews()
+                showStatus(getString(R.string.personal_ime_not_paired), showRetry = false)
                 return@launch
             }
             val canSearch = config.hasCapability("search:read")
             val canReadNow = config.hasCapability("now:read")
             if (!canSearch && !canReadNow) {
-                showStatus(getString(R.string.personal_ime_no_read_cap))
+                cachedClips = emptyList()
+                cachedPairingId = null
+                rowsContainer?.removeAllViews()
+                showStatus(getString(R.string.personal_ime_no_read_cap), showRetry = false)
                 return@launch
+            }
+            if (cachedPairingId != config.pairingId) {
+                cachedClips = emptyList()
+                cachedPairingId = config.pairingId
+                rowsContainer?.removeAllViews()
+            }
+
+            val hadMatchingCache = cachedClips.isNotEmpty()
+            if (hadMatchingCache) {
+                renderClips(cachedClips)
+            } else if (!silent) {
+                showStatus(getString(R.string.personal_ime_loading), showRetry = false)
             }
 
             val result = withContext(Dispatchers.IO) {
@@ -225,14 +312,25 @@ class ShelfClipboardImeService : InputMethodService() {
                     val textItems = items
                         .filter { isTextCompatibleItem(it) }
                         .take(MAX_CLIP_COUNT)
+                    cachedPairingId = config.pairingId
+                    cachedClips = textItems
                     if (textItems.isEmpty()) {
-                        showStatus(getString(R.string.personal_ime_empty))
+                        rowsContainer?.removeAllViews()
+                        showStatus(getString(R.string.personal_ime_empty), showRetry = false)
                     } else {
                         renderClips(textItems)
                     }
                 },
-                onFailure = {
-                    showStatus(getString(R.string.personal_ime_error))
+                onFailure = { err ->
+                    val isAuthError = err is ShelfApiException && (err.isUnauthorized || err.isForbidden)
+                    if (isAuthError) {
+                        cachedClips = emptyList()
+                        cachedPairingId = null
+                        rowsContainer?.removeAllViews()
+                        showStatus(getString(R.string.personal_ime_error), showRetry = true)
+                    } else if (!hadMatchingCache) {
+                        showStatus(getString(R.string.personal_ime_error), showRetry = true)
+                    }
                 },
             )
         }
@@ -243,17 +341,16 @@ class ShelfClipboardImeService : InputMethodService() {
             !item.kind.equals("file", ignoreCase = true) &&
             (!item.text.isNullOrEmpty() || item.previewText.isNotEmpty())
 
-    private fun showStatus(message: String) {
+    private fun showStatus(message: String, showRetry: Boolean) {
         scrollView?.visibility = View.GONE
-        statusView?.apply {
-            text = message
-            visibility = View.VISIBLE
-        }
+        statusView?.text = message
+        retryButton?.visibility = if (showRetry) View.VISIBLE else View.GONE
+        statusContainer?.visibility = View.VISIBLE
     }
 
     private fun restoreClipsIfAvailable() {
-        if (hasRenderedClips) {
-            statusView?.visibility = View.GONE
+        if (cachedClips.isNotEmpty()) {
+            statusContainer?.visibility = View.GONE
             scrollView?.visibility = View.VISIBLE
         }
     }
@@ -263,7 +360,8 @@ class ShelfClipboardImeService : InputMethodService() {
         val colors = paletteForCurrentTheme()
         container.removeAllViews()
 
-        val rowCount = if (items.size > 1) 2 else 1
+        val useSingleRow = resources.configuration.fontScale >= 1.5f || items.size <= 1
+        val rowCount = if (useSingleRow) 1 else 2
         val rows = Array(rowCount) { rowIndex ->
             LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -282,84 +380,148 @@ class ShelfClipboardImeService : InputMethodService() {
         }
 
         rows.forEach { container.addView(it) }
-        hasRenderedClips = true
-        statusView?.visibility = View.GONE
+        statusContainer?.visibility = View.GONE
         scrollView?.visibility = View.VISIBLE
     }
 
-    private fun buildClipCard(item: InboxItem, colors: Palette): View {
-        val displayText = item.previewText
-            .ifBlank { item.text.orEmpty() }
-            .trim()
-            .replace('\n', ' ')
-        val metaText = listOfNotNull(
-            item.title?.takeIf { it.isNotBlank() },
-            item.fromDevice?.takeIf { it.isNotBlank() },
+    private fun buildClipCard(item: InboxItem, colors: PaletteTokens): View {
+        val isCode = item.kind.equals("code", ignoreCase = true)
+        val isColour = item.kind.equals("colour", ignoreCase = true) ||
+            item.kind.equals("color", ignoreCase = true)
+        val rawBody = item.previewText.ifBlank { item.text.orEmpty() }
+        val displayText = if (isCode) {
+            trimCommonIndent(rawBody).trim()
+        } else {
+            rawBody.trim().replace('\n', ' ')
+        }
+        val parsedColour = if (isColour) parseColourClip(item.text ?: item.previewText) else null
+
+        val provenance = formatProvenance(item, multiDevice = false).toPlainLine()
+        val age = formatAge(item.updatedAtMs.takeIf { it > 0L } ?: item.createdAtMs)
+        val footerText = listOfNotNull(
+            provenance.takeIf { it.isNotBlank() },
+            age.takeIf { it.isNotBlank() },
         ).joinToString(" · ")
 
-        val bg = GradientDrawable().apply {
-            setColor(colors.card)
-            cornerRadius = dp(8).toFloat()
-            setStroke(dp(1), colors.border)
-        }
+        val baseWidthDp = if (resources.configuration.fontScale >= 1.3f) 220 else 188
+        val cardWidthPx = dp(baseWidthDp.coerceIn(168, 240))
 
         return LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = bg
+            background = buildRippleBackground(
+                fillColor = colors.surfaceContainer,
+                strokeColor = colors.outlineVariant,
+                cornerRadiusPx = dp(10).toFloat(),
+                rippleColor = colors.onSurface,
+                rippleAlpha = 0x1F,
+            )
             isClickable = true
             isFocusable = true
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            layoutParams = LinearLayout.LayoutParams(dp(192), dp(64)).apply {
+            setPadding(dp(12), dp(9), dp(12), dp(9))
+            layoutParams = LinearLayout.LayoutParams(
+                cardWidthPx,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
                 marginEnd = dp(8)
             }
             setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 handleClipTap(item)
             }
 
-            val body = TextView(this@ShelfClipboardImeService).apply {
-                text = displayText
-                setTextColor(colors.onSurface)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                maxLines = if (metaText.isNotEmpty()) 1 else 2
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            addView(body)
-
-            if (metaText.isNotEmpty()) {
-                val meta = TextView(this@ShelfClipboardImeService).apply {
-                    text = metaText
-                    setTextColor(colors.onSurfaceMuted)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    maxLines = 1
-                    ellipsize = TextUtils.TruncateAt.END
-                    setPadding(0, dp(3), 0, 0)
+            if (parsedColour != null) {
+                val swatchRow = LinearLayout(this@ShelfClipboardImeService).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    )
                 }
-                addView(meta)
+                val swatch = View(this@ShelfClipboardImeService).apply {
+                    background = GradientDrawable().apply {
+                        setColor(parsedColour.argb)
+                        cornerRadius = dp(4).toFloat()
+                        setStroke(dp(1), colors.outline)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply {
+                        marginEnd = dp(8)
+                    }
+                }
+                swatchRow.addView(swatch)
+
+                val hexLabel = TextView(this@ShelfClipboardImeService).apply {
+                    text = parsedColour.hexLabel
+                    setTextColor(colors.onSurface)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                    typeface = Typeface.MONOSPACE
+                    setLines(2)
+                    gravity = Gravity.CENTER_VERTICAL
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(
+                        0,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        1f,
+                    )
+                }
+                swatchRow.addView(hexLabel)
+                addView(swatchRow)
+            } else {
+                val body = TextView(this@ShelfClipboardImeService).apply {
+                    text = displayText
+                    setTextColor(colors.onSurface)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, if (isCode) 12.5f else 13f)
+                    if (isCode) {
+                        typeface = Typeface.MONOSPACE
+                    }
+                    setLines(2)
+                    ellipsize = TextUtils.TruncateAt.END
+                }
+                addView(body)
             }
+
+            val meta = TextView(this@ShelfClipboardImeService).apply {
+                text = footerText
+                setTextColor(colors.onSurfaceVariant)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                fontFeatureSettings = "tnum"
+                setLines(1)
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(4), 0, 0)
+            }
+            addView(meta)
         }
     }
 
     private fun handleClipTap(item: InboxItem) {
         fetchClipJob?.cancel()
         val tapSession = sessionGeneration.get()
-        val inlineText = item.text
-        if (inlineText != null && !item.truncated) {
-            commitClipAndReturn(inlineText, tapSession)
-            return
-        }
-
-        showStatus(getString(R.string.personal_ime_fetching_clip))
         fetchClipJob = imeScope.launch {
             val config = withContext(Dispatchers.IO) { shelfApp.credentialsStore.current() }
             if (sessionGeneration.get() != tapSession) {
                 showBriefToast(R.string.personal_ime_session_changed)
                 return@launch
             }
-            if (config == null) {
-                showStatus(getString(R.string.personal_ime_not_paired))
+            if (config == null || config.pairingId != cachedPairingId) {
+                cachedClips = emptyList()
+                cachedPairingId = null
+                rowsContainer?.removeAllViews()
+                showStatus(getString(R.string.personal_ime_not_paired), showRetry = false)
                 return@launch
             }
 
+            val inlineText = item.text
+            if (inlineText != null && item.presence == "here" && !item.truncated && inlineText.isNotEmpty()) {
+                if (inlineText.toByteArray(Charsets.UTF_8).size > ClipboardGuard.MAX_CLIPBOARD_BYTES) {
+                    restoreClipsIfAvailable()
+                    showBriefToast("Could not load full clip.")
+                } else {
+                    commitClipAndReturn(inlineText, tapSession)
+                }
+                return@launch
+            }
+
+            showStatus(getString(R.string.personal_ime_fetching_clip), showRetry = false)
             val result = withContext(Dispatchers.IO) {
                 shelfApp.apiClient.getItem(config, item.id)
             }
@@ -371,52 +533,85 @@ class ShelfClipboardImeService : InputMethodService() {
             result.fold(
                 onSuccess = { fetched ->
                     val fullText = fetched.text
-                    if (fullText.isNullOrEmpty()) {
+                    val isComplete = fullText != null &&
+                        fetched.presence == "here" &&
+                        !fetched.truncated &&
+                        fullText.isNotEmpty() &&
+                        fullText.toByteArray(Charsets.UTF_8).size <= ClipboardGuard.MAX_CLIPBOARD_BYTES
+                    if (!isComplete) {
                         restoreClipsIfAvailable()
-                        showBriefToast(R.string.personal_ime_fetch_failed)
+                        showBriefToast("Could not load full clip.")
                     } else {
                         commitClipAndReturn(fullText, tapSession)
                     }
                 },
-                onFailure = {
-                    restoreClipsIfAvailable()
-                    showBriefToast(R.string.personal_ime_fetch_failed)
+                onFailure = { err ->
+                    val isAuthError = err is ShelfApiException && (err.isUnauthorized || err.isForbidden)
+                    if (isAuthError) {
+                        cachedClips = emptyList()
+                        cachedPairingId = null
+                        rowsContainer?.removeAllViews()
+                        showStatus(getString(R.string.personal_ime_error), showRetry = true)
+                    } else {
+                        restoreClipsIfAvailable()
+                        showBriefToast(R.string.personal_ime_fetch_failed)
+                    }
                 },
             )
         }
     }
 
-    private fun buildBarButton(
-        label: String,
-        colors: Palette,
-        emphasize: Boolean = false,
+    private fun buildIconBarButton(
+        contentDesc: String,
+        icon: Drawable,
+        colors: PaletteTokens,
         onClick: () -> Unit,
-    ): TextView {
-        val bg = GradientDrawable().apply {
-            setColor(if (emphasize) colors.accentSurface else Color.TRANSPARENT)
-            cornerRadius = dp(6).toFloat()
-            if (!emphasize) {
-                setStroke(dp(1), colors.border)
+    ): ImageButton {
+        val rippleMask = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(Color.WHITE)
+        }
+        val rippleColor = withAlpha(colors.onSurface, 0x24)
+        return ImageButton(this).apply {
+            contentDescription = contentDesc
+            setImageDrawable(icon)
+            scaleType = ImageView.ScaleType.CENTER
+            background = RippleDrawable(
+                ColorStateList.valueOf(rippleColor),
+                null,
+                rippleMask,
+            )
+            layoutParams = LinearLayout.LayoutParams(dp(48), dp(48))
+            setOnClickListener {
+                it.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+                onClick()
             }
         }
-        return TextView(this).apply {
-            text = label
-            setTextColor(if (emphasize) colors.accentText else colors.onSurface)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            typeface = if (emphasize) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
-            gravity = Gravity.CENTER
-            background = bg
-            isClickable = true
-            isFocusable = true
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                dp(32),
-            ).apply {
-                marginStart = dp(6)
+    }
+
+    private fun buildRippleBackground(
+        fillColor: Int,
+        strokeColor: Int?,
+        cornerRadiusPx: Float,
+        rippleColor: Int,
+        rippleAlpha: Int,
+    ): RippleDrawable {
+        val content = GradientDrawable().apply {
+            setColor(fillColor)
+            cornerRadius = cornerRadiusPx
+            if (strokeColor != null) {
+                setStroke(dp(1), strokeColor)
             }
-            setOnClickListener { onClick() }
         }
+        val mask = GradientDrawable().apply {
+            setColor(Color.WHITE)
+            cornerRadius = cornerRadiusPx
+        }
+        return RippleDrawable(
+            ColorStateList.valueOf(withAlpha(rippleColor, rippleAlpha)),
+            content,
+            mask,
+        )
     }
 
     private fun commitClipAndReturn(text: String, expectedSession: Long) {
@@ -438,6 +633,10 @@ class ShelfClipboardImeService : InputMethodService() {
         Toast.makeText(this, getString(messageRes), Toast.LENGTH_SHORT).show()
     }
 
+    private fun showBriefToast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+    }
+
     private fun returnToPreviousKeyboard() {
         val switched = switchToPreviousInputMethod()
         if (!switched) {
@@ -451,31 +650,14 @@ class ShelfClipboardImeService : InputMethodService() {
         startActivity(launchIntent)
     }
 
-    private fun paletteForCurrentTheme(): Palette {
+    private fun paletteForCurrentTheme(): PaletteTokens {
         val nightMode = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
         val isDark = nightMode == Configuration.UI_MODE_NIGHT_YES
-        return if (isDark) {
-            Palette(
-                surface = Color.parseColor("#181A1F"),
-                card = Color.parseColor("#23262E"),
-                border = Color.parseColor("#323640"),
-                onSurface = Color.parseColor("#F1F3F5"),
-                onSurfaceMuted = Color.parseColor("#A0A7B4"),
-                accentSurface = Color.parseColor("#E6ECF5"),
-                accentText = Color.parseColor("#181A1F"),
-            )
-        } else {
-            Palette(
-                surface = Color.parseColor("#ECEEF2"),
-                card = Color.parseColor("#FFFFFF"),
-                border = Color.parseColor("#D5D9E2"),
-                onSurface = Color.parseColor("#1A1D24"),
-                onSurfaceMuted = Color.parseColor("#5F6673"),
-                accentSurface = Color.parseColor("#1F2430"),
-                accentText = Color.parseColor("#FFFFFF"),
-            )
-        }
+        return ShelfPalette.forDarkTheme(isDark)
     }
+
+    private fun withAlpha(color: Int, alpha: Int): Int =
+        (color and 0x00FFFFFF) or ((alpha and 0xFF) shl 24)
 
     private fun dp(value: Int): Int =
         TypedValue.applyDimension(
@@ -484,17 +666,109 @@ class ShelfClipboardImeService : InputMethodService() {
             resources.displayMetrics,
         ).toInt()
 
-    private data class Palette(
-        val surface: Int,
-        val card: Int,
-        val border: Int,
-        val onSurface: Int,
-        val onSurfaceMuted: Int,
-        val accentSurface: Int,
-        val accentText: Int,
-    )
+    private class CappedHorizontalScrollView(
+        context: Context,
+        private val maxHeightPx: Int,
+    ) : HorizontalScrollView(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val cappedHeightSpec = if (maxHeightPx > 0) {
+                MeasureSpec.makeMeasureSpec(maxHeightPx, MeasureSpec.AT_MOST)
+            } else {
+                heightMeasureSpec
+            }
+            super.onMeasure(widthMeasureSpec, cappedHeightSpec)
+        }
+    }
+
+    private class BackArrowDrawable(tint: Int) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = tint
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val path = Path()
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val size = minOf(b.width(), b.height()) * 0.42f
+            paint.strokeWidth = (size * 0.14f).coerceAtLeast(1.5f)
+            path.reset()
+            path.moveTo(cx + size * 0.45f, cy)
+            path.lineTo(cx - size * 0.45f, cy)
+            path.moveTo(cx - size * 0.05f, cy - size * 0.4f)
+            path.lineTo(cx - size * 0.45f, cy)
+            path.lineTo(cx - size * 0.05f, cy + size * 0.4f)
+            canvas.drawPath(path, paint)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            paint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            paint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+
+        override fun getIntrinsicWidth(): Int = 24
+        override fun getIntrinsicHeight(): Int = 24
+    }
+
+    private class OpenInNewDrawable(tint: Int) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = tint
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+        private val path = Path()
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            val s = minOf(b.width(), b.height()) * 0.36f
+            paint.strokeWidth = (s * 0.15f).coerceAtLeast(1.5f)
+            path.reset()
+            // Open box
+            path.moveTo(cx, cy - s * 0.42f)
+            path.lineTo(cx - s * 0.42f, cy - s * 0.42f)
+            path.lineTo(cx - s * 0.42f, cy + s * 0.42f)
+            path.lineTo(cx + s * 0.42f, cy + s * 0.42f)
+            path.lineTo(cx + s * 0.42f, cy)
+            // Arrow diagonal
+            path.moveTo(cx - s * 0.08f, cy + s * 0.08f)
+            path.lineTo(cx + s * 0.44f, cy - s * 0.44f)
+            path.moveTo(cx + s * 0.14f, cy - s * 0.44f)
+            path.lineTo(cx + s * 0.44f, cy - s * 0.44f)
+            path.lineTo(cx + s * 0.44f, cy - s * 0.14f)
+            canvas.drawPath(path, paint)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            paint.alpha = alpha
+        }
+
+        override fun setColorFilter(colorFilter: ColorFilter?) {
+            paint.colorFilter = colorFilter
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+
+        override fun getIntrinsicWidth(): Int = 24
+        override fun getIntrinsicHeight(): Int = 24
+    }
 
     companion object {
         private const val MAX_CLIP_COUNT = 12
+        private const val MAX_STRIP_HEIGHT_RATIO = 0.45f
     }
 }
