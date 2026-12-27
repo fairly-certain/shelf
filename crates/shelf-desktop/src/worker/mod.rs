@@ -1932,21 +1932,19 @@ impl Worker {
                     card.source = crate::model::sanitize_label(name);
                 }
             }
-            card.attestation_label = Some(match actor.attestation {
-                ActorAttestation::Observed => "observed on this machine".to_owned(),
-                ActorAttestation::HarnessClaimed => "claimed by harness".to_owned(),
-                ActorAttestation::SelfDeclared => "self-declared".to_owned(),
-                ActorAttestation::PeerAsserted => {
-                    if card.away.is_some() {
-                        "peer-reported".to_owned()
-                    } else {
-                        let m = crate::model::sanitize_label(
-                            card.machine.as_deref().unwrap_or("another device"),
-                        );
-                        format!("reported by {}", crate::model::isolate_ltr(&m))
-                    }
-                }
-            });
+            card.attestation_label = match actor.attestation {
+                ActorAttestation::Observed => None,
+                ActorAttestation::HarnessClaimed => Some("claimed by harness".to_owned()),
+                ActorAttestation::SelfDeclared => Some("self-declared".to_owned()),
+                ActorAttestation::PeerAsserted => Some(if card.away.is_some() {
+                    "peer-reported".to_owned()
+                } else {
+                    let m = crate::model::sanitize_label(
+                        card.machine.as_deref().unwrap_or("another device"),
+                    );
+                    format!("reported by {}", crate::model::isolate_ltr(&m))
+                }),
+            };
         }
         if let Some(prov) = provenance {
             if let Some(parent) = prov.in_reply_to {

@@ -13,7 +13,7 @@ use crate::theme::Faint;
 use crate::worker::{ActivePhonePairing, Purpose, ShelfWorker, Timer, WorkerCommand, WorkerEvent};
 
 use super::caches::count_visual_lines;
-use super::{CloseReason, ShelfState, has_failed};
+use super::{CloseReason, ShelfState, ViewMode, has_failed};
 
 /// A fetch that lands this soon after Return pastes by itself. After that the person has moved on.
 const PASTE_ON_ARRIVAL_MS: u64 = 500;
@@ -48,6 +48,22 @@ impl ShelfState {
                 .is_some_and(|at| self.clock.now_unix_ms() >= at)
         {
             self.evict_idle_caches();
+            changed = true;
+        }
+        if self.pending_settings_refocus.replace(false)
+            && self.settings_open
+            && tx.focused().is_none()
+        {
+            tx.focus(self.settings_page.key(), true);
+            changed = true;
+        }
+        if self.pending_stack_reanchor.replace(false)
+            && self.view_mode == ViewMode::Stack
+            && !self.settings_open
+            && !self.preview_open
+            && let Some(id) = self.list.selected()
+        {
+            tx.scroll_into_view_in("stack-list", id.to_string());
             changed = true;
         }
         changed
@@ -425,6 +441,13 @@ impl ShelfState {
                 {
                     self.phone_pairing = None;
                 }
+                if self
+                    .pending_phone_revoke
+                    .as_ref()
+                    .is_some_and(|p| !targets.contains(&p.target))
+                {
+                    self.pending_phone_revoke = None;
+                }
                 self.phone_pending_targets = targets;
                 self.phone_loading = !self.phone_pending_targets.is_empty();
                 self.phone_error = None;
@@ -442,6 +465,11 @@ impl ShelfState {
                 }
                 self.phone_pending_targets.retain(|t| t != &view.target);
                 self.phone_loading = !self.phone_pending_targets.is_empty();
+                if self.pending_phone_revoke.as_ref().is_some_and(|p| {
+                    p.target == view.target && !view.tokens.iter().any(|t| t.id == p.token_id)
+                }) {
+                    self.pending_phone_revoke = None;
+                }
                 if let Some(existing) = self
                     .phone_hosts
                     .iter_mut()
@@ -510,6 +538,13 @@ impl ShelfState {
                     .is_some_and(|p| p.target == target && p.token_id == token_id)
                 {
                     self.phone_pairing = None;
+                }
+                if self
+                    .pending_phone_revoke
+                    .as_ref()
+                    .is_some_and(|p| p.target == target && p.token_id == token_id)
+                {
+                    self.pending_phone_revoke = None;
                 }
                 if action_gen == self.phone_action_gen {
                     self.phone_busy = false;

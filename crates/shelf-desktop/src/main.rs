@@ -141,7 +141,10 @@ fn main() {
 
     let mut spec = spec();
     if rune::is_headless() {
-        if requested_headless_scene().as_deref() == Some("stack") {
+        if requested_headless_scene()
+            .as_deref()
+            .is_some_and(|s| s.starts_with("stack"))
+        {
             spec.size = (STACK_WIDTH, STACK_HEIGHT);
         }
         // The system draws menus outside the window, where a snapshot cannot see them.

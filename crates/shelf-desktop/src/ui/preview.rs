@@ -14,19 +14,19 @@ use crate::model::{
 };
 use crate::state::{ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
-    APART, CARD_RADIUS, CONTROL_RADIUS, EDGE, HAIRLINE, INSET, Look, NEAR, PAGE_ICON,
-    PREVIEW_FORMAT_HEIGHT, PREVIEW_MEASURE, SNUG, STRIP_FADE, TIGHT, format_count,
+    APART, CARD_RADIUS, CODE_HANGING_INDENT_COLS, CONTROL_RADIUS, EDGE, HAIRLINE, INSET, Look,
+    NEAR, PAGE_ICON, PREVIEW_FORMAT_HEIGHT, PREVIEW_MEASURE, SNUG, STRIP_FADE, TIGHT, format_count,
 };
 
 /// The preview and what is known about the clip. Takes the space it is given.
-pub(super) fn pane(s: &ShelfState, item: &CardItem, look: &Look) -> El {
+pub(super) fn pane(s: &ShelfState, item: &CardItem, in_stack: bool, look: &Look) -> El {
     let p = look.p;
     col()
         .key("preview")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .px(EDGE)
+        .px(if in_stack { INSET } else { EDGE })
         .child(
             col()
                 .key("preview-card")
@@ -49,11 +49,25 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
     match &item.details {
         ItemDetails::Image(_) => {
             let thumb = || item.thumb_hash.and_then(|h| s.thumbs.get(h));
-            let frame = el().key("preview-picture").w_full().grow(1.0).min_h(0.0);
-            match s.preview_image.as_ref().or_else(thumb) {
+            let frame = el()
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .radius(CONTROL_RADIUS)
+                .clip_rounded(CONTROL_RADIUS)
+                .fill(p.search_well);
+            let frame = match s.preview_image.as_ref().or_else(thumb) {
                 Some(image) => frame.child(picture(image, s.whereabouts_of(item).progress())),
                 None => frame,
-            }
+            };
+            col()
+                .key("preview-picture")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(INSET)
+                .pt(INSET)
+                .child(frame)
         }
         ItemDetails::Colour(colour) => swatch(colour, look),
         ItemDetails::Link(link) => reading(link_lines(link, &s.highlight_terms, look), look),
@@ -92,6 +106,9 @@ fn content(s: &ShelfState, item: &CardItem, look: &Look) -> El {
             }
             .wrap_anywhere()
             .selectable(!is_revealed);
+            if is_code {
+                body = body.hanging_indent_leading_whitespace(CODE_HANGING_INDENT_COLS);
+            }
 
             // Apply syntax/search spans only on the raw text so character offsets match exactly.
             if !s.reveal_hidden_chars || !has_hidden_or_control_chars(raw_shown) {
@@ -400,7 +417,10 @@ fn hidden_chars_caution(revealed: bool, look: &Look) -> El {
                 look.detail(),
                 p.secondary,
             )
-            .max_w_full(),
+            .max_w_full()
+            .min_w(0.0)
+            .shrink()
+            .wrap(),
         )
         .child(
             row()

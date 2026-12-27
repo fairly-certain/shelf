@@ -14,14 +14,17 @@ use crate::model::{
 };
 use crate::state::{CardStrings, ShelfState, SpanSlot, SpanTarget};
 use crate::theme::{
-    APP_ICON, APP_ICON_RADIUS, AWAY_DIM, CARD_GAP, CARD_GLOW_ALPHA, CARD_GLOW_HEIGHT, CARD_RADIUS,
-    DETAIL_CHAR, Faint, HAIRLINE, INSET, Look, MEANING_DIVIDER_WIDTH, NEAR, RING, RING_GAP,
-    SESSION_DIVIDER_WIDTH, SNUG, TEXT_FADE, TILE_INSET, format_bytes, format_session_gap,
-    swatch_fill, swatch_wash, text_on,
+    APART, APP_ICON, APP_ICON_RADIUS, AWAY_DIM, BAR_HEIGHT, CARD_GAP, CARD_RADIUS,
+    CODE_HANGING_INDENT_COLS, DETAIL_CHAR, DIVIDER_HEIGHT, Faint, HAIRLINE, INSET, Look,
+    MEANING_DIVIDER_WIDTH, NEAR, PICTURE_CROP, RING, RING_GAP, SCOPE_BAR_HEIGHT,
+    SESSION_DIVIDER_WIDTH, SHELF_HEIGHT, SNUG, TEXT_FADE, TILE_INSET, format_bytes,
+    format_session_gap, swatch_fill, text_on,
 };
 
 /// Files named on a card before the rest are counted.
 const NAMED_FILES: usize = 6;
+/// Characters reserved for the `"Agent"` label plus its trailing gap.
+const AGENT_LABEL_CHARS: usize = 6;
 
 pub(super) fn card(s: &ShelfState, at: usize, look: Look) -> El {
     let slots = s.list.slots();
@@ -72,7 +75,7 @@ pub(super) fn meaning_divider(look: &Look) -> El {
 pub(super) fn session_divider(label: &str, look: &Look) -> El {
     let p = look.p;
     col()
-        .w(SESSION_DIVIDER_WIDTH)
+        .w(look.with_text(SESSION_DIVIDER_WIDTH))
         .h_full()
         .center()
         .gap(SNUG)
@@ -121,33 +124,22 @@ pub(super) fn build_card(s: &ShelfState, at: usize, slot: &Slot, width: f32, loo
         frame = frame.outline(RING, RING_GAP, p.ring);
     }
     let number = s.number_of(id);
-    let mut inner = col()
+    let inner = col()
         .w_full()
         .h_full()
         .clip_rounded(CARD_RADIUS)
         .a11y_hidden()
-        .child(content(s, slot, item, place, &look))
+        .child(content(s, slot, item, place, width, &look))
         .child(origin(s, item, width, &strings, away, number, &look));
-    if chosen {
-        let glow = match &item.details {
-            ItemDetails::Colour(c) => swatch_wash(c, CARD_GLOW_ALPHA),
-            _ => p.selected_wash,
-        };
-        inner = inner.child(
-            el().h(CARD_GLOW_HEIGHT)
-                .pin(Some(0.0), Some(0.0), None, Some(0.0))
-                .fill(glow),
-        );
-    }
     // Clipped one level in, because the ring is drawn outside the card.
     frame.child(inner)
 }
 
 /// Conditional 2-row card footer (zero pills, fills, or rules).
 ///
-/// Row 1 (mandatory): `[icon] source [monochrome A glyph for Agent only] ★ age/⌘n`
-/// (source truncates; glyph, star, and age never drop).
-/// Row 2 (tertiary text, collapses completely when empty):
+/// Row 1 (mandatory): `[icon] source [monochrome Agent label for Agent only] ★ age/⌘n`
+/// (source truncates; label, star, and age never drop).
+/// Row 2 (tertiary text; space stays reserved when empty so Row 1 aligns across the strip):
 /// `remote_machine  repo@branch  micro_fact` (strict drop order: `micro_fact` -> `@branch` ->
 /// `repo` -> hide row 2; `remote_machine` NEVER drops).
 fn origin(
@@ -190,7 +182,7 @@ fn origin(
             let count = |text: &str| text.chars().count();
             let reserved = count(&right_label)
                 + usize::from(item.is_saved) * 2
-                + usize::from(item.is_agent) * 2;
+                + usize::from(item.is_agent) * AGENT_LABEL_CHARS;
             let short = page.short_name(letters.saturating_sub(reserved));
             from = from
                 .child(site_icon(s, page, APP_ICON, look))
@@ -202,8 +194,8 @@ fn origin(
                 .child(name(item.source.clone()).truncate());
         }
         if item.is_agent {
-            // Monochrome A glyph for Agent only — never a pill, fill, or colour.
-            from = from.child(words("A", look.detail_strong(), p.secondary));
+            // Monochrome Agent label — never a pill, fill, or colour.
+            from = from.child(words("Agent", look.detail_strong(), p.secondary));
         }
         first_row = first_row.child(from);
     }
@@ -240,6 +232,12 @@ fn origin(
         .child(first_row);
     if let Some(meta) = second_row {
         footer = footer.child(words(meta, look.detail(), p.tertiary).w_full().truncate());
+    } else {
+        footer = footer.child(
+            el().w_full()
+                .h(look.with_text(DIVIDER_HEIGHT))
+                .a11y_hidden(),
+        );
     }
     footer
 }
@@ -285,17 +283,42 @@ fn content(
     slot: &Slot,
     item: &CardItem,
     place: Whereabouts<'_>,
+    card_width: f32,
     look: &Look,
 ) -> El {
     let p = look.p;
     match &item.details {
         ItemDetails::Colour(colour) => swatch(colour, look),
         ItemDetails::Image(meta) => match item.thumb_hash.and_then(|h| s.thumbs.get(h)) {
-            Some(image) => fill_rest(el().w_full()).child(picture(image, place.progress())),
+            Some(image) => {
+                let footer_h = look.with_text(DIVIDER_HEIGHT + DIVIDER_HEIGHT) + NEAR + INSET;
+                let chrome_h = APART
+                    + look.with_text(BAR_HEIGHT)
+                    + SNUG
+                    + look.with_text(SCOPE_BAR_HEIGHT)
+                    + (APART - NEAR)
+                    + RING
+                    + RING_GAP
+                    + APART;
+                let box_h = (SHELF_HEIGHT - chrome_h - footer_h).max(1.0);
+                let use_cover = meta.width > 0 && meta.height > 0 && card_width > 0.0 && {
+                    let img_aspect = meta.width as f32 / meta.height as f32;
+                    let box_aspect = card_width / box_h;
+                    ((img_aspect / box_aspect) - 1.0).abs() <= PICTURE_CROP
+                };
+                let (fit, ground) = if use_cover {
+                    (SurfaceFit::Fill, el().w_full())
+                } else {
+                    (SurfaceFit::Fit, el().w_full().fill(p.search_well))
+                };
+                fill_rest(ground).child(picture_fit(image, place.progress(), fit))
+            }
             None => reading(vec![missing_picture(meta, look)]),
         },
         ItemDetails::Code(_) => {
-            let mut el = words(item.excerpt.as_str(), look.code(), p.text).wrap_anywhere();
+            let mut el = words(item.excerpt.as_str(), look.code(), p.text)
+                .wrap_anywhere()
+                .hanging_indent_leading_whitespace(CODE_HANGING_INDENT_COLS);
             if let Some(spans) = s.merged_spans_cached(
                 SpanTarget {
                     id: item.id,
@@ -392,11 +415,15 @@ pub(super) fn swatch(colour: &ColourMeta, look: &Look) -> El {
 
 /// A picture with the share of it that is here in full colour, and the rest dimmed.
 pub(super) fn picture(image: &Image, arrived: f32) -> El {
+    picture_fit(image, arrived, SurfaceFit::Fit)
+}
+
+fn picture_fit(image: &Image, arrived: f32, fit: SurfaceFit) -> El {
     let whole = || {
         el().w_full()
             .h_full()
             .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-            .pixels_fit(image.pixels(), SurfaceFit::Fit)
+            .pixels_fit(image.pixels(), fit)
     };
     if arrived >= 1.0 {
         return whole();

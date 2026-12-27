@@ -275,13 +275,10 @@ impl FilterState {
         self.kind != FilterTab::All || self.has_scopes() || !self.text.trim().is_empty()
     }
 
-    /// Short human-readable labels for active non-text filters, for empty-state messaging.
+    /// Short human-readable labels for active Row 2 scope filters (excluding `kind`).
     #[must_use]
-    pub(crate) fn summary_labels(&self) -> Vec<String> {
+    pub(crate) fn scope_labels(&self) -> Vec<String> {
         let mut labels = Vec::new();
-        if self.kind != FilterTab::All {
-            labels.push(self.kind.label().to_owned());
-        }
         if let Some(time) = self.time.label() {
             labels.push(time.to_owned());
         }
@@ -296,6 +293,17 @@ impl FilterState {
         if let Some(app) = &self.app {
             labels.push(format!("In {app}"));
         }
+        labels
+    }
+
+    /// Short human-readable labels for active non-text filters, for empty-state messaging.
+    #[must_use]
+    pub(crate) fn summary_labels(&self) -> Vec<String> {
+        let mut labels = Vec::new();
+        if self.kind != FilterTab::All {
+            labels.push(self.kind.label().to_owned());
+        }
+        labels.extend(self.scope_labels());
         labels
     }
 
@@ -650,5 +658,43 @@ mod tests {
         state.apply(FilterEvent::ResetAll);
         assert_eq!(state, FilterState::default());
         assert!(!state.is_narrowed());
+    }
+
+    #[test]
+    fn scope_labels_omits_kind_and_preserves_scope_order() {
+        let mut state = FilterState::default();
+        assert!(state.scope_labels().is_empty());
+
+        state.apply(FilterEvent::SetKind(FilterTab::Code));
+        assert!(state.scope_labels().is_empty());
+        assert_eq!(state.summary_labels(), vec!["Code"]);
+
+        state.apply(FilterEvent::ToggleTime(TimeScope::Week));
+        state.apply(FilterEvent::ToggleActor(ActorScope::Agent));
+        state.apply(FilterEvent::ToggleSource(SourceBit::Web));
+        state.apply(FilterEvent::ToggleSource(SourceBit::OtherDevice));
+        state.apply(FilterEvent::ToggleApp("Brave Browser".to_owned()));
+
+        assert_eq!(
+            state.scope_labels(),
+            vec![
+                "7 days",
+                "Agents",
+                "Web",
+                "Other device",
+                "In Brave Browser"
+            ]
+        );
+        assert_eq!(
+            state.summary_labels(),
+            vec![
+                "Code",
+                "7 days",
+                "Agents",
+                "Web",
+                "Other device",
+                "In Brave Browser"
+            ]
+        );
     }
 }

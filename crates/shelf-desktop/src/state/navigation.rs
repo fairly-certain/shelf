@@ -20,7 +20,7 @@ use crate::worker::{Content, MAX_PREFETCH_BYTES, Purpose, Timer, WorkerCommand};
 use super::caches::count_visual_lines;
 use super::{
     ClipboardMark, CloseReason, Copying, Deleted, KEYBOARD_BACK_WITHIN_MS, Panel, Paste, SLICE,
-    ShelfState, ViewMode,
+    SettingsPage, ShelfState, ViewMode,
 };
 
 /// Cards that ⌘1 to ⌘9 paste.
@@ -66,20 +66,23 @@ impl ShelfState {
 
     pub(super) fn apply_view_mode(&mut self, mode: ViewMode, tx: Option<&mut Tx>) {
         self.view_mode = mode;
-        if mode == ViewMode::Stack {
-            self.preview_open = false;
-            self.settings_open = false;
-            self.cancel_retention_preview();
-            self.clear_phone_pairing();
-        }
+        self.clear_preview_state();
         self.place_panel();
-        if let (Some(tx), Some(id)) = (tx, self.list.selected()) {
-            let scroll_key = if mode == ViewMode::Stack {
-                "stack-list"
-            } else {
-                "strip"
-            };
-            tx.scroll_into_view_in(scroll_key, id.to_string());
+        if let Some(tx) = tx {
+            if self.settings_open {
+                if self.settings_page == SettingsPage::General {
+                    let key = match mode {
+                        ViewMode::Strip => "layout-strip",
+                        ViewMode::Stack => "layout-stack",
+                    };
+                    tx.focus(key, true);
+                } else {
+                    tx.focus(self.settings_page.key(), true);
+                }
+                self.pending_settings_refocus.set(true);
+            } else if let Some(id) = self.list.selected() {
+                tx.scroll_into_view_in(self.list_scroll_key(), id.to_string());
+            }
         }
     }
 
@@ -256,6 +259,11 @@ impl ShelfState {
                 "strip"
             };
             tx.scroll_into_view_in(target, id.to_string());
+            if self.preview_open
+                && let Some(selected_idx) = self.list.selected_index()
+            {
+                self.prefetch_around_index(selected_idx);
+            }
             let preview_complete = self.preview_open && self.restore_preview_from_cache(id);
             if is_repeat {
                 self.schedule_hold_settle(tx);
@@ -875,18 +883,23 @@ impl ShelfState {
     }
 
     /// Closes the quick preview and releases what it had loaded.
-    pub(crate) fn close_preview(&mut self) {
+    pub(crate) fn close_preview(&mut self, tx: &mut Tx) {
         if self.preview_open {
             self.clear_preview_state();
             if self.is_open() {
                 self.place_panel();
             }
+            if !self.settings_open
+                && let Some(id) = self.list.selected()
+            {
+                tx.scroll_into_view_in(self.list_scroll_key(), id.to_string());
+            }
         }
     }
 
-    pub(crate) fn toggle_preview(&mut self) {
+    pub(crate) fn toggle_preview(&mut self, tx: &mut Tx) {
         if self.preview_open {
-            self.close_preview();
+            self.close_preview(tx);
             return;
         }
         let Some(id) = self.list.selected() else {
@@ -960,11 +973,80 @@ impl ShelfState {
             self.cycle_view_mode(tx);
             return true;
         }
-        // Settings and the buttons in the bar use the ordinary keys: Tab, Space and Return.
+        // Settings uses native Tab, Space, Return, and radiogroup keys, plus rail/tab category navigation.
+        if self.settings_open {
+            let plain = !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && !ev.mods.ctrl;
+            if plain {
+                let rail = self.settings_rail_mode.get();
+                let focused = tx.focused();
+                if focused.is_some_and(|k| SettingsPage::from_key(k).is_some()) {
+                    if rail {
+                        match ev.key {
+                            Key::Down => {
+                                self.set_settings_page_with_ring(
+                                    self.settings_page.next(),
+                                    true,
+                                    tx,
+                                );
+                                return true;
+                            }
+                            Key::Up => {
+                                self.set_settings_page_with_ring(
+                                    self.settings_page.prev(),
+                                    true,
+                                    tx,
+                                );
+                                return true;
+                            }
+                            Key::Right => {
+                                if let Some(key) = self.first_settings_control_key() {
+                                    tx.focus(key, true);
+                                }
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        match ev.key {
+                            Key::Right => {
+                                self.set_settings_page_with_ring(
+                                    self.settings_page.next(),
+                                    true,
+                                    tx,
+                                );
+                                return true;
+                            }
+                            Key::Left => {
+                                self.set_settings_page_with_ring(
+                                    self.settings_page.prev(),
+                                    true,
+                                    tx,
+                                );
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else if rail
+                    && ev.key == Key::Left
+                    && let Some(k) = focused
+                    && !k.starts_with("settings-page-")
+                    && k != "done"
+                    && !k.starts_with("layout-")
+                    && !k.starts_with("retention-")
+                    && !k.starts_with("phone-host-")
+                {
+                    tx.focus(self.settings_page.key(), true);
+                    return true;
+                }
+            }
+            return false;
+        }
+        // The buttons in the bar use the ordinary keys: Tab, Space and Return.
         let answers_wanted = self.notice.as_ref().is_some_and(|n| n.action().is_some())
             || (self.notice.is_none() && !self.pairing.is_empty());
         let on_a_button = tx.focused().is_some_and(|key| key != "search-input");
-        if self.settings_open || (answers_wanted && (on_a_button || ev.key == Key::Tab)) {
+        if answers_wanted && (on_a_button || ev.key == Key::Tab) {
             return false;
         }
         let plain_key = !ev.mods.cmd && !ev.mods.alt && !ev.mods.shift && !ev.mods.ctrl;
@@ -1033,26 +1115,31 @@ impl ShelfState {
                 return self.press(Act::OpenPage, Pointer::Ring, tx);
             }
             Key::Command('z') if !ev.mods.shift => return self.undo_delete(tx),
-            Key::Text(ref t)
-                if t == " "
-                    && !ev.mods.cmd
-                    && (self.search_edit.text.is_empty() || self.preview_open) =>
-            {
+            Key::Text(ref t) if t == " " && !ev.mods.cmd && self.search_edit.text.is_empty() => {
                 self.cancel_hold_settle(tx);
-                self.toggle_preview();
+                self.toggle_preview(tx);
             }
             _ => return false,
         }
         true
     }
 
-    /// Escape undoes one thing at a time: preview, settings, search, scopes, kind, then the panel.
+    /// Escape undoes one thing at a time: preview, settings sub-state, settings, search, scopes,
+    /// kind, then the panel.
     fn step_back(&mut self, tx: &mut Tx) {
         self.waiting.retain(|(act, _)| !act.is_for_now());
         if self.preview_open {
-            self.close_preview();
+            self.close_preview(tx);
         } else if self.settings_open {
-            self.toggle_settings(tx);
+            if self.phone_pairing.is_some() {
+                self.dismiss_phone_pairing(tx);
+            } else if self.pending_retention_confirm.is_some() {
+                self.cancel_history_retention(tx);
+            } else if self.pending_phone_revoke.is_some() {
+                self.cancel_revoke_phone_token(tx);
+            } else {
+                self.toggle_settings(tx);
+            }
         } else if self.dispatch_filter(FilterEvent::StepBackEsc, tx) == EscStep::ClosePanel {
             self.hide_shelf(tx);
         }

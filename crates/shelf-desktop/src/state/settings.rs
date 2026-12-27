@@ -6,7 +6,7 @@ use shelf_store::HistoryRetention;
 
 use crate::worker::{PhoneHostTarget, PhoneHostView, WorkerCommand, next_default_phone_name};
 
-use super::ShelfState;
+use super::{PendingPhoneRevoke, SettingsPage, ShelfState};
 
 impl ShelfState {
     /// Answers the device the person was shown, which need not be the first in line any more.
@@ -26,18 +26,78 @@ impl ShelfState {
 
     pub(crate) fn toggle_settings(&mut self, tx: &mut Tx) {
         self.settings_open = !self.settings_open;
-        self.close_preview();
+        self.close_preview(tx);
         if self.settings_open {
+            if let Some(page) = self.settings_attention_page() {
+                self.settings_page = page;
+            }
             self.last_status_refresh_ms
                 .set(Some(self.clock.now_unix_ms()));
             self.pending_status_refresh.set(false);
             self.send(WorkerCommand::RefreshStatus);
             self.refresh_phone_pairing(tx);
-            tx.focus("open-at-login", false);
+            tx.focus(self.settings_page.key(), true);
         } else {
             self.cancel_retention_preview();
+            self.pending_phone_revoke = None;
             self.clear_phone_pairing();
+            if let Some(id) = self.list.selected() {
+                tx.scroll_into_view_in(self.list_scroll_key(), id.to_string());
+            }
             tx.focus("search-input", false);
+        }
+    }
+
+    pub(super) fn set_settings_page_with_ring(
+        &mut self,
+        page: SettingsPage,
+        ring: bool,
+        tx: &mut Tx,
+    ) {
+        if self.settings_page != page {
+            self.settings_page = page;
+            self.cancel_retention_preview();
+            self.pending_phone_revoke = None;
+            self.clear_phone_pairing();
+        }
+        tx.focus(page.key(), ring);
+    }
+
+    pub(crate) fn set_settings_page(&mut self, page: SettingsPage, tx: &mut Tx) {
+        self.set_settings_page_with_ring(page, false, tx);
+    }
+
+    /// First interactive control key on the active Settings page, reflecting dynamic Devices state.
+    #[must_use]
+    pub(crate) fn first_settings_control_key(&self) -> Option<String> {
+        match self.settings_page {
+            SettingsPage::General => Some("layout-strip".to_owned()),
+            SettingsPage::History => Some("retention-1w".to_owned()),
+            SettingsPage::Agents => Some("agents-read".to_owned()),
+            SettingsPage::Devices => {
+                if self.phone_pairing.is_some() {
+                    Some("phone-copy-link".to_owned())
+                } else if !self.pairing.is_empty() {
+                    Some("allow".to_owned())
+                } else if self.phone_hosts.iter().filter(|h| h.is_ready()).count() > 1 {
+                    let first_ready = self.phone_hosts.iter().find(|h| h.is_ready())?;
+                    Some(match &first_ready.target {
+                        PhoneHostTarget::Local => "phone-host-local".to_owned(),
+                        PhoneHostTarget::Peer { endpoint_id, .. } => {
+                            format!("phone-host-{endpoint_id}")
+                        }
+                    })
+                } else if self
+                    .selected_phone_host()
+                    .is_some_and(PhoneHostView::is_ready)
+                {
+                    Some("pair-phone".to_owned())
+                } else if !self.phone_loading {
+                    Some("phones-refresh".to_owned())
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -46,6 +106,7 @@ impl ShelfState {
     pub(crate) fn clear_phone_pairing(&mut self) {
         self.phone_action_gen = self.phone_action_gen.wrapping_add(1);
         self.phone_pairing = None;
+        self.pending_phone_revoke = None;
         self.phone_busy = false;
         self.phone_error = None;
     }
@@ -91,6 +152,7 @@ impl ShelfState {
         self.phone_pending_targets.clear();
         self.phone_loading = false;
         self.phone_busy = true;
+        self.pending_phone_revoke = None;
         self.phone_error = None;
         self.send(WorkerCommand::MintPhoneToken {
             action_gen: self.phone_action_gen,
@@ -119,6 +181,37 @@ impl ShelfState {
         }
     }
 
+    pub(crate) fn request_revoke_phone_token(
+        &mut self,
+        target: PhoneHostTarget,
+        token_id: String,
+        token_name: String,
+        _tx: &mut Tx,
+    ) {
+        if self.phone_busy {
+            return;
+        }
+        self.pending_phone_revoke = Some(PendingPhoneRevoke {
+            target,
+            token_id,
+            token_name,
+        });
+    }
+
+    pub(crate) fn cancel_revoke_phone_token(&mut self, _tx: &mut Tx) {
+        self.pending_phone_revoke = None;
+    }
+
+    pub(crate) fn confirm_revoke_phone_token(&mut self, tx: &mut Tx) {
+        if self.phone_busy {
+            return;
+        }
+        let Some(pending) = self.pending_phone_revoke.take() else {
+            return;
+        };
+        self.revoke_phone_token(pending.target, pending.token_id, tx);
+    }
+
     pub(crate) fn revoke_phone_token(
         &mut self,
         target: PhoneHostTarget,
@@ -127,6 +220,13 @@ impl ShelfState {
     ) {
         if self.phone_busy {
             return;
+        }
+        if self
+            .pending_phone_revoke
+            .as_ref()
+            .is_some_and(|p| p.target == target && p.token_id == token_id)
+        {
+            self.pending_phone_revoke = None;
         }
         if self
             .phone_pairing
@@ -140,6 +240,7 @@ impl ShelfState {
         self.phone_pending_targets.clear();
         self.phone_loading = false;
         self.phone_busy = true;
+        self.pending_phone_revoke = None;
         self.phone_error = None;
         self.send(WorkerCommand::RevokePhoneToken {
             action_gen: self.phone_action_gen,

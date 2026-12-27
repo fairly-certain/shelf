@@ -374,7 +374,7 @@ impl CardItem {
         if self.is_agent {
             return Some("self-declared".to_owned());
         }
-        Some("observed on this machine".to_owned())
+        None
     }
 
     /// Short summary of offered clipboard formats (never claiming a global paste winner).
@@ -1267,6 +1267,42 @@ mod tests {
                 ..Default::default()
             }),
             None
+        );
+    }
+
+    #[test]
+    fn attestation_text_omits_ordinary_local_human_clips() {
+        let state = fixtures::scene_default();
+        let mut card = state.list.selected_card().unwrap().as_ref().clone();
+        card.is_agent = false;
+        card.is_remote = false;
+        card.attestation_label = None;
+        card.machine = None;
+        assert_eq!(card.attestation_text(None), None);
+
+        card.is_agent = true;
+        assert_eq!(
+            card.attestation_text(None).as_deref(),
+            Some("self-declared")
+        );
+
+        card.attestation_label = Some("claimed by harness".to_owned());
+        assert_eq!(
+            card.attestation_text(None).as_deref(),
+            Some("claimed by harness")
+        );
+
+        card.attestation_label = None;
+        card.is_agent = false;
+        card.is_remote = true;
+        card.machine = Some("Linux box".to_owned());
+        assert_eq!(
+            card.attestation_text(None).as_deref(),
+            Some("reported by \u{2066}Linux box\u{2069}")
+        );
+        assert_eq!(
+            card.attestation_text(Some("away")).as_deref(),
+            Some("peer-reported")
         );
     }
 }

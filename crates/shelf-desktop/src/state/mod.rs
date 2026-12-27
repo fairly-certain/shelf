@@ -140,6 +140,73 @@ impl ViewMode {
     }
 }
 
+/// Settings category page shown beside the rail (wide) or under the top tabs (compact).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SettingsPage {
+    #[default]
+    General,
+    History,
+    Agents,
+    Devices,
+}
+
+impl SettingsPage {
+    pub(crate) const ALL: [Self; 4] = [Self::General, Self::History, Self::Agents, Self::Devices];
+
+    #[must_use]
+    pub(crate) const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::History => "History",
+            Self::Agents => "Agents",
+            Self::Devices => "Devices",
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn key(self) -> &'static str {
+        match self {
+            Self::General => "settings-page-general",
+            Self::History => "settings-page-history",
+            Self::Agents => "settings-page-agents",
+            Self::Devices => "settings-page-devices",
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|page| page.key() == key)
+    }
+
+    #[must_use]
+    pub(crate) const fn next(self) -> Self {
+        match self {
+            Self::General => Self::History,
+            Self::History => Self::Agents,
+            Self::Agents => Self::Devices,
+            Self::Devices => Self::General,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn prev(self) -> Self {
+        match self {
+            Self::General => Self::Devices,
+            Self::History => Self::General,
+            Self::Agents => Self::History,
+            Self::Devices => Self::Agents,
+        }
+    }
+}
+
+/// Two-step inline confirmation state before revoking an active phone token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PendingPhoneRevoke {
+    pub(crate) target: PhoneHostTarget,
+    pub(crate) token_id: String,
+    pub(crate) token_name: String,
+}
+
 /// Why the panel is being hidden.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CloseReason {
@@ -281,6 +348,11 @@ pub(crate) struct ShelfState {
     /// never clobber a newer user toggle.
     view_mode_gen: u64,
     pub(crate) settings_open: bool,
+    pub(crate) settings_page: SettingsPage,
+    pub(crate) settings_rail_mode: Cell<bool>,
+    pub(crate) last_text_scale: Cell<f32>,
+    pending_settings_refocus: Cell<bool>,
+    pending_stack_reanchor: Cell<bool>,
     pub(crate) agent_policy: AgentPolicy,
     pub(crate) agent_reads_1h: u64,
     pub(crate) active_waiters: Vec<shelf_cli::ipc::ActiveWaiter>,
@@ -294,6 +366,7 @@ pub(crate) struct ShelfState {
     pub(crate) phone_busy: bool,
     pub(crate) phone_error: Option<String>,
     pub(crate) phone_pairing: Option<ActivePhonePairing>,
+    pub(crate) pending_phone_revoke: Option<PendingPhoneRevoke>,
     phone_pending_targets: Vec<PhoneHostTarget>,
     /// Monotonic generation guarding phone-host probe resets and updates against stale replies.
     pub(crate) phone_refresh_gen: u64,
@@ -484,6 +557,11 @@ impl ShelfState {
             view_mode: ViewMode::default(),
             view_mode_gen: 0,
             settings_open: false,
+            settings_page: SettingsPage::default(),
+            settings_rail_mode: Cell::new(true),
+            last_text_scale: Cell::new(1.0),
+            pending_settings_refocus: Cell::new(false),
+            pending_stack_reanchor: Cell::new(false),
             agent_policy: AgentPolicy::default(),
             agent_reads_1h: 0,
             active_waiters: Vec::new(),
@@ -497,6 +575,7 @@ impl ShelfState {
             phone_busy: false,
             phone_error: None,
             phone_pairing: None,
+            pending_phone_revoke: None,
             phone_pending_targets: Vec::new(),
             phone_refresh_gen: 0,
             phone_action_gen: 0,
@@ -1068,13 +1147,50 @@ impl ShelfState {
         );
     }
 
-    fn reset_active_scroll(&self, tx: &mut Tx) {
-        let scroll_key = if self.view_mode == ViewMode::Stack {
-            "stack-list"
+    /// Tracks the system text scale observed during view rendering so `place_panel` sizes
+    /// preview windows accurately without relying on a hardcoded `1.0`.
+    pub(crate) fn set_text_scale(&self, scale: f32) {
+        if scale.is_finite()
+            && scale > 0.0
+            && (self.last_text_scale.replace(scale) - scale).abs() > f32::EPSILON
+            && self.view_mode == ViewMode::Stack
+            && !self.settings_open
+            && !self.preview_open
+        {
+            self.pending_stack_reanchor.set(true);
+        }
+    }
+
+    /// Tracks whether Settings is currently laid out with a side rail (`true`) or top tabs (`false`).
+    pub(crate) fn set_settings_rail_mode(&self, use_rail: bool) {
+        if self.settings_rail_mode.replace(use_rail) != use_rail && self.settings_open {
+            self.pending_settings_refocus.set(true);
+        }
+    }
+
+    /// Returns the Settings page with an actionable fix, if any.
+    #[must_use]
+    pub(crate) fn settings_attention_page(&self) -> Option<SettingsPage> {
+        if !self.pairing.is_empty() {
+            Some(SettingsPage::Devices)
+        } else if cfg!(target_os = "macos") && !self.accessibility_granted {
+            Some(SettingsPage::General)
         } else {
-            "strip"
-        };
-        tx.scroll_to_instant(scroll_key, 0.0, 0.0);
+            None
+        }
+    }
+
+    /// Scroll container key for the active layout's clip list.
+    #[must_use]
+    pub(crate) const fn list_scroll_key(&self) -> &'static str {
+        match self.view_mode {
+            ViewMode::Stack => "stack-list",
+            ViewMode::Strip => "strip",
+        }
+    }
+
+    fn reset_active_scroll(&self, tx: &mut Tx) {
+        tx.scroll_to_instant(self.list_scroll_key(), 0.0, 0.0);
     }
 
     /// Rewinds selection, loaded pages, and scroll offset back to the newest clip on open.
@@ -1251,7 +1367,7 @@ impl ShelfState {
                 .list
                 .selected_card()
                 .map_or(PREVIEW_HEIGHT - SHELF_HEIGHT, |card| {
-                    self.desired_preview_pane_height(card, 1.0)
+                    self.desired_preview_pane_height(card, self.last_text_scale.get())
                 });
             SHELF_HEIGHT + pane
         } else {

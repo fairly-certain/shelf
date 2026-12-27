@@ -506,7 +506,7 @@ fn the_preview_follows_a_number_to_a_clip_that_has_to_be_fetched() {
     let mut remote = Remote::new();
     remote.rig.press(Key::Right);
     remote.rig.at_once(|s, tx| {
-        s.toggle_preview();
+        s.toggle_preview(tx);
         s.search_edit = rune::TextEdit::new("charlie");
         s.search_if_edited(tx);
     });

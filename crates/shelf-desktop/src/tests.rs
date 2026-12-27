@@ -1173,9 +1173,18 @@ fn a_screen_reader_hears_one_label_a_card_which_is_chosen_and_whether_switches_a
     rig.command(',');
     rig.settle();
     let before = rig.rt.state.agent_policy.allow_read;
-    // The ordinary keys work in settings: Tab to the third switch, Space to flip it.
-    rig.press(Key::Tab);
-    rig.press(Key::Tab);
+    // Navigate the Settings rail with arrow keys: General -> History -> Agents -> control -> Space.
+    assert_eq!(
+        rig.rt.state.settings_page,
+        crate::state::SettingsPage::General
+    );
+    rig.press(Key::Down);
+    rig.press(Key::Down);
+    assert_eq!(
+        rig.rt.state.settings_page,
+        crate::state::SettingsPage::Agents
+    );
+    rig.press(Key::Right);
     rig.press(Key::Text(" ".to_owned()));
     rig.settle();
     assert_eq!(rig.rt.state.agent_policy.allow_read, !before);
@@ -1189,7 +1198,16 @@ fn a_screen_reader_hears_one_label_a_card_which_is_chosen_and_whether_switches_a
 #[test]
 fn every_scene_lays_out_cleanly_at_every_size() {
     for (name, scene) in crate::fixtures::SCENES {
-        for width in [900.0, 1440.0, 3440.0] {
+        let sizes: &[(f32, f32)] = if name.starts_with("stack") {
+            &[(crate::theme::STACK_WIDTH, crate::theme::STACK_HEIGHT)]
+        } else {
+            &[
+                (900.0, crate::theme::SHELF_HEIGHT),
+                (1440.0, crate::theme::SHELF_HEIGHT),
+                (3440.0, crate::theme::SHELF_HEIGHT),
+            ]
+        };
+        for &(width, height) in sizes {
             for text_scale in [1.0, 1.5, 2.0] {
                 let mut rt = crate::app(crate::spec())
                     .init(|| {
@@ -1197,12 +1215,12 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                         scene(&mut state);
                         state
                     })
-                    .headless_runtime((width, crate::theme::SHELF_HEIGHT), Env::default());
+                    .headless_runtime((width, height), Env::default());
                 rt.set_system_text_scale(text_scale);
                 for _ in 0..3 {
                     rt.frame(1.0 / 60.0);
                 }
-                let case = format!("{name} at {width} wide, text at {text_scale}");
+                let case = format!("{name} at {width}x{height}, text at {text_scale}");
                 let issues = rt.a11y_audit();
                 let issues: Vec<_> = issues
                     .iter()
@@ -1234,9 +1252,7 @@ fn every_scene_lays_out_cleanly_at_every_size() {
                         assert!(!machine_twice, "{case}: {:?}", e.text);
                     }
                     if e.role == "menu" {
-                        let is_in = e.rect[1] >= 0.0
-                            && bottom <= crate::theme::SHELF_HEIGHT
-                            && right <= width;
+                        let is_in = e.rect[1] >= 0.0 && bottom <= height && right <= width;
                         assert!(is_in, "{case}: the menu is at {:?}", e.rect);
                     }
                     if e.role != "button" && e.role != "switch" {
@@ -4157,6 +4173,9 @@ fn history_retention_confirms_cancels_and_erases_locally_only() {
     let mut rig = other.open_shelf();
     rig.command(',');
     rig.settle();
+    rig.rt
+        .update(|s, tx| s.set_settings_page(crate::state::SettingsPage::History, tx));
+    rig.settle();
     assert_eq!(rig.rt.state.history_retention, HistoryRetention::Forever);
     assert_eq!(rig.rt.state.pending_retention_confirm, None);
 
@@ -4208,6 +4227,9 @@ fn history_retention_confirms_cancels_and_erases_locally_only() {
 
     // Re-open Settings, pick 1 month, and confirm Erase.
     rig.command(',');
+    rig.settle();
+    rig.rt
+        .update(|s, tx| s.set_settings_page(crate::state::SettingsPage::History, tx));
     rig.settle();
     rig.rt
         .update(|s, tx| s.request_history_retention(HistoryRetention::Month, tx));
@@ -4372,6 +4394,9 @@ fn settings_retention_confirm_and_clear_vectors_audit_clean_at_strip_and_stack_w
     rig.command(',');
     rig.settle();
     rig.rt
+        .update(|s, tx| s.set_settings_page(crate::state::SettingsPage::History, tx));
+    rig.settle();
+    rig.rt
         .update(|s, tx| s.request_history_retention(HistoryRetention::Month, tx));
     rig.until("stack retention preview arrives", |r| {
         r.rt.state.pending_retention_confirm == Some((HistoryRetention::Month, 1))
@@ -4383,20 +4408,20 @@ fn settings_retention_confirm_and_clear_vectors_audit_clean_at_strip_and_stack_w
     let issues = rig.rt.a11y_audit();
     assert!(issues.is_empty(), "stack settings a11y audit: {issues:?}");
 
-    for label in [
-        "Keep history for 1 week",
-        "Keep history for 1 month",
-        "Keep history for 6 months",
-        "Keep history for 1 year",
-        "Keep history for Forever",
-        "Cancel",
-        "Erase",
-        "Clear search index",
+    for (role, label) in [
+        ("radio", "Keep history for 1 week"),
+        ("radio", "Keep history for 1 month"),
+        ("radio", "Keep history for 6 months"),
+        ("radio", "Keep history for 1 year"),
+        ("radio", "Keep history for Forever"),
+        ("button", "Cancel"),
+        ("button", "Erase"),
+        ("button", "Clear search index"),
     ] {
         let node = rig
             .rt
-            .find_by_role("button", label)
-            .unwrap_or_else(|e| panic!("missing button {label:?}: {e:?}"));
+            .find_by_role(role, label)
+            .unwrap_or_else(|e| panic!("missing {role} {label:?}: {e:?}"));
         assert!(
             node.rect[0] >= 0.0 && node.rect[0] + node.rect[2] <= STACK_WIDTH + 0.5,
             "{label} overflows {STACK_WIDTH}px stack width: {:?}",
@@ -4479,6 +4504,9 @@ fn sense_meaning_toggle_and_clear_vectors_persist_and_gate_search() {
 
     let mut rig = other.open_shelf();
     rig.command(',');
+    rig.settle();
+    rig.rt
+        .update(|s, tx| s.set_settings_page(crate::state::SettingsPage::History, tx));
     rig.settle();
     assert!(rig.rt.state.sense_meaning_search);
     assert_eq!(rig.rt.state.vectors_indexed, 1);
@@ -4793,6 +4821,8 @@ fn phone_pairing_flow_selects_ready_peer_builds_qr_and_wipes_secret_on_close_and
     // Opening Settings triggers RefreshPhonePairing and sets phone_loading.
     rig.rt.update(|s, tx| s.toggle_settings(tx));
     assert!(rig.rt.state.settings_open);
+    rig.rt
+        .update(|s, tx| s.set_settings_page(crate::state::SettingsPage::Devices, tx));
     rig.settle();
     assert!(
         rig.rt
@@ -4886,10 +4916,15 @@ fn phone_pairing_flow_selects_ready_peer_builds_qr_and_wipes_secret_on_close_and
     for mode in [crate::state::ViewMode::Strip, crate::state::ViewMode::Stack] {
         rig.rt.state.view_mode = mode;
         rig.rt.state.settings_open = true;
+        rig.rt.state.settings_page = crate::state::SettingsPage::Devices;
         rig.rt.frame(1.0 / 60.0);
         assert!(
             rig.rt.find("phone-pairing-qr").is_some(),
             "QR element missing in {mode:?}"
+        );
+        assert!(
+            rig.rt.find("phone-pairing-done").is_some(),
+            "Hide code button missing in {mode:?}"
         );
         assert!(
             rig.rt
@@ -4899,7 +4934,62 @@ fn phone_pairing_flow_selects_ready_peer_builds_qr_and_wipes_secret_on_close_and
         );
     }
 
-    // Closing Settings wipes phone_pairing immediately.
+    // Dismissing the pairing code returns to the Devices list where two-step inline Revoke works.
+    rig.rt.update(|s, tx| s.dismiss_phone_pairing(tx));
+    rig.rt.frame(1.0 / 60.0);
+    assert!(rig.rt.state.phone_pairing.is_none());
+    rig.rt.update(|s, tx| {
+        s.request_revoke_phone_token(
+            peer_target.clone(),
+            token.id.clone(),
+            token.name.clone(),
+            tx,
+        );
+    });
+    rig.rt.frame(1.0 / 60.0);
+    assert!(rig.rt.state.pending_phone_revoke.is_some());
+    assert!(rig.rt.find("phone-revoke-cancel-tok_123456").is_some());
+    assert!(rig.rt.find("phone-revoke-confirm-tok_123456").is_some());
+    rig.rt.update(|s, tx| s.cancel_revoke_phone_token(tx));
+    assert!(rig.rt.state.pending_phone_revoke.is_none());
+    rig.rt.update(|s, tx| {
+        s.request_revoke_phone_token(
+            peer_target.clone(),
+            token.id.clone(),
+            token.name.clone(),
+            tx,
+        );
+    });
+    rig.rt.update(|s, tx| s.confirm_revoke_phone_token(tx));
+    assert!(rig.rt.state.pending_phone_revoke.is_none());
+    assert!(rig.rt.state.phone_busy);
+    rig.rt.update(|s, tx| {
+        let action_gen = s.phone_action_gen;
+        s.on_event(
+            WorkerEvent::PhoneActionError {
+                action_gen,
+                message: "done".to_owned(),
+            },
+            tx,
+        );
+        s.phone_error = None;
+    });
+
+    // Re-install pairing and verify closing Settings wipes phone_pairing immediately.
+    rig.rt.update(|s, tx| {
+        let action_gen = s.phone_action_gen;
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target: peer_target.clone(),
+                host_name: "home-linux".to_owned(),
+                token: token.clone(),
+                setup_url: setup_url.to_owned(),
+            },
+            tx,
+        );
+    });
+    assert!(rig.rt.state.phone_pairing.is_some());
     rig.rt.update(|s, tx| s.toggle_settings(tx));
     assert!(!rig.rt.state.settings_open);
     assert!(rig.rt.state.phone_pairing.is_none());
@@ -5244,11 +5334,14 @@ fn settings_phone_pairing_with_three_long_hosts_has_no_overflow_at_stack_width()
         .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
     rig.command(',');
     rig.settle();
+    rig.rt
+        .update(|s, tx| s.set_settings_page(crate::state::SettingsPage::Devices, tx));
+    rig.settle();
 
     let h1 = PhoneHostTarget::Local;
     let h2 = PhoneHostTarget::Peer {
         endpoint_id: "peer-very-long-1".to_owned(),
-        name: "micheals-primary-development-workstation-linux".to_owned(),
+        name: "engineering-workstation-alpha.example.internal".to_owned(),
     };
     let h3 = PhoneHostTarget::Peer {
         endpoint_id: "peer-very-long-2".to_owned(),
@@ -5264,7 +5357,6 @@ fn settings_phone_pairing_with_three_long_hosts_has_no_overflow_at_stack_width()
     };
     rig.rt.update(|s, tx| {
         let refresh_gen = s.phone_refresh_gen;
-        let action_gen = s.phone_action_gen;
         s.on_event(
             WorkerEvent::PhoneHostsReset {
                 refresh_gen,
@@ -5274,24 +5366,96 @@ fn settings_phone_pairing_with_three_long_hosts_has_no_overflow_at_stack_width()
         );
         for (target, name) in [
             (h1.clone(), "this-very-long-local-computer-hostname-mac"),
-            (h2.clone(), "micheals-primary-development-workstation-linux"),
+            (h2.clone(), "engineering-workstation-alpha.example.internal"),
             (h3.clone(), "studio-secondary-clipboard-relay-macbook-pro"),
         ] {
             s.on_event(
                 WorkerEvent::PhoneHostUpdated {
                     refresh_gen,
                     view: PhoneHostView {
-                        target,
+                        target: target.clone(),
                         host_name: name.to_owned(),
                         inbox_running: true,
                         public_url: Some("https://shelf-host.example.ts.net:8445".to_owned()),
-                        tokens: Vec::new(),
+                        tokens: if target == h1 {
+                            vec![tok.clone()]
+                        } else {
+                            Vec::new()
+                        },
                         error: None,
                     },
                 },
                 tx,
             );
         }
+    });
+    rig.turns(3);
+
+    // 1. Devices list state with three long hostnames and an active token.
+    assert!(rig.rt.find("phone-host-switcher").is_some());
+    assert!(rig.rt.find("pair-phone").is_some());
+    let list_overflow = rig.rt.overflow_warnings();
+    assert!(
+        list_overflow.is_empty(),
+        "400px stack devices list overflowed: {list_overflow:?}"
+    );
+    let list_issues = rig.rt.a11y_audit();
+    assert!(
+        list_issues.is_empty(),
+        "stack devices list a11y: {list_issues:?}"
+    );
+    for (role, label) in [
+        ("button", "Pair a phone"),
+        (
+            "radio",
+            "Use this-very-long-local-computer-hostname-mac for phone pairing",
+        ),
+        (
+            "radio",
+            "Use engineering-workstation-alpha.example.internal for phone pairing",
+        ),
+        (
+            "radio",
+            "Use studio-secondary-clipboard-relay-macbook-pro for phone pairing",
+        ),
+        (
+            "button",
+            "Revoke Phone on a very long device description label",
+        ),
+    ] {
+        let node = rig
+            .rt
+            .find_by_role(role, label)
+            .unwrap_or_else(|e| panic!("missing {role} {label:?}: {e:?}"));
+        assert!(
+            node.rect[0] >= 0.0 && node.rect[0] + node.rect[2] <= STACK_WIDTH + 0.5,
+            "{label} overflows {STACK_WIDTH}px stack width: {:?}",
+            node.rect
+        );
+    }
+
+    // Two-step inline revoke confirmation also audits clean at 400px.
+    rig.rt.update(|s, tx| {
+        s.request_revoke_phone_token(h1.clone(), tok.id.clone(), tok.name.clone(), tx);
+    });
+    rig.turns(2);
+    assert!(rig.rt.find("phone-revoke-cancel-tok_stack_1").is_some());
+    assert!(rig.rt.find("phone-revoke-confirm-tok_stack_1").is_some());
+    assert!(
+        rig.rt.overflow_warnings().is_empty(),
+        "400px stack revoke confirm overflowed: {:?}",
+        rig.rt.overflow_warnings()
+    );
+    assert!(
+        rig.rt.a11y_audit().is_empty(),
+        "stack revoke confirm a11y: {:?}",
+        rig.rt.a11y_audit()
+    );
+    rig.rt.update(|s, tx| s.cancel_revoke_phone_token(tx));
+
+    // 2. Dedicated Pairing state with QR, Copy link, Hide code, and Back button.
+    rig.rt.update(|s, tx| {
+        let action_gen = s.phone_action_gen;
         s.on_event(
             WorkerEvent::PhoneTokenCreated {
                 action_gen,
@@ -5306,44 +5470,639 @@ fn settings_phone_pairing_with_three_long_hosts_has_no_overflow_at_stack_width()
     });
     rig.turns(3);
 
-    assert!(rig.rt.find("phone-host-switcher").is_some());
     assert!(rig.rt.find("phone-pairing-card").is_some());
     assert!(rig.rt.find("phone-pairing-qr").is_some());
+    assert!(rig.rt.find("phone-pairing-back").is_some());
     let overflow = rig.rt.overflow_warnings();
     assert!(
         overflow.is_empty(),
-        "400px stack phone settings overflowed: {overflow:?}"
+        "400px stack phone pairing overflowed: {overflow:?}"
     );
     let issues = rig.rt.a11y_audit();
-    assert!(issues.is_empty(), "stack phone settings a11y: {issues:?}");
+    assert!(issues.is_empty(), "stack phone pairing a11y: {issues:?}");
 
-    for label in [
-        "Pair a phone",
-        "Use this-very-long-local-computer-hostname-mac for phone pairing",
-        "Use micheals-primary-development-workstation-linux for phone pairing",
-        "Use studio-secondary-clipboard-relay-macbook-pro for phone pairing",
-        "Copy link",
-        "Revoke Phone on a very long device description label",
+    for (key, label) in [
+        ("phone-pairing-back", "‹ Devices"),
+        ("phone-copy-link", "Copy link"),
+        ("phone-pairing-done", "Hide code"),
+        ("done", "Done"),
     ] {
         let node = rig
             .rt
-            .find_by_role("button", label)
-            .unwrap_or_else(|e| panic!("missing button {label:?}: {e:?}"));
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing {key} ({label})"));
         assert!(
             node.rect[0] >= 0.0 && node.rect[0] + node.rect[2] <= STACK_WIDTH + 0.5,
-            "{label} overflows {STACK_WIDTH}px stack width: {:?}",
+            "{key} ({label}) overflows {STACK_WIDTH}px stack width: {:?}",
             node.rect
         );
     }
-    let done = rig
-        .rt
-        .elements()
-        .into_iter()
-        .find(|e| e.key.as_deref() == Some("phone-pairing-done"))
-        .expect("missing phone-pairing-done button");
+}
+
+#[test]
+fn layout_switch_inside_settings_keeps_page_confirm_and_pairing_code() {
+    use shelf_store::HistoryRetention;
+    use shelf_sync::InboxTokenSummary;
+
+    use crate::state::{SettingsPage, ViewMode};
+    use crate::worker::PhoneHostTarget;
+
+    let mut rig = Elsewhere::new().open_shelf();
+    rig.command(',');
+    rig.settle();
+
+    // History page with pending retention confirmation survives Strip <-> Stack toggle.
+    rig.rt
+        .update(|s, tx| s.set_settings_page(SettingsPage::History, tx));
+    rig.rt.state.pending_retention_confirm = Some((HistoryRetention::Week, 7));
+    rig.command('\\');
+    rig.settle();
+    assert_eq!(rig.rt.state.view_mode, ViewMode::Stack);
+    assert!(rig.rt.state.settings_open);
+    assert_eq!(rig.rt.state.settings_page, SettingsPage::History);
+    assert_eq!(
+        rig.rt.state.pending_retention_confirm,
+        Some((HistoryRetention::Week, 7))
+    );
+
+    rig.rt.update(|s, tx| s.set_view_mode(ViewMode::Strip, tx));
+    rig.settle();
+    assert_eq!(rig.rt.state.view_mode, ViewMode::Strip);
+    assert!(rig.rt.state.settings_open);
+    assert_eq!(rig.rt.state.settings_page, SettingsPage::History);
+    assert_eq!(
+        rig.rt.state.pending_retention_confirm,
+        Some((HistoryRetention::Week, 7))
+    );
+
+    // Devices page with active phone pairing survives Strip <-> Stack toggle.
+    rig.rt
+        .update(|s, tx| s.set_settings_page(SettingsPage::Devices, tx));
+    rig.rt.update(|s, tx| {
+        let action_gen = s.phone_action_gen;
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target: PhoneHostTarget::Local,
+                host_name: "MacBook".to_owned(),
+                token: InboxTokenSummary {
+                    id: "tok_layout".to_owned(),
+                    name: "Pixel 9".to_owned(),
+                    scope: "read-write".to_owned(),
+                    created_at_ms: 1_766_586_000_000,
+                    revoked_at_ms: None,
+                    max_age_secs: Some(86_400),
+                },
+                setup_url: "https://example.invalid/setup#shelf_layout_token".to_owned(),
+            },
+            tx,
+        );
+    });
+    assert!(rig.rt.state.phone_pairing.is_some());
+
+    rig.command('\\');
+    rig.settle();
+    assert_eq!(rig.rt.state.view_mode, ViewMode::Stack);
+    assert!(rig.rt.state.settings_open);
+    assert_eq!(rig.rt.state.settings_page, SettingsPage::Devices);
+    assert!(rig.rt.state.phone_pairing.is_some());
+
+    rig.command('\\');
+    rig.settle();
+    assert_eq!(rig.rt.state.view_mode, ViewMode::Strip);
+    assert!(rig.rt.state.settings_open);
+    assert_eq!(rig.rt.state.settings_page, SettingsPage::Devices);
+    assert!(rig.rt.state.phone_pairing.is_some());
+}
+
+#[test]
+fn settings_page_change_wipes_pairing_code_and_pending_confirms() {
+    use shelf_store::HistoryRetention;
+    use shelf_sync::InboxTokenSummary;
+
+    use crate::state::SettingsPage;
+    use crate::worker::PhoneHostTarget;
+
+    let mut rig = Elsewhere::new().open_shelf();
+    rig.command(',');
+    rig.settle();
+
+    // Switching away from History clears pending_retention_confirm.
+    rig.rt
+        .update(|s, tx| s.set_settings_page(SettingsPage::History, tx));
+    rig.rt.state.pending_retention_confirm = Some((HistoryRetention::Month, 3));
+    rig.rt
+        .update(|s, tx| s.set_settings_page(SettingsPage::Agents, tx));
+    assert_eq!(rig.rt.state.pending_retention_confirm, None);
+
+    // Switching away from Devices clears phone_pairing and pending_phone_revoke.
+    rig.rt
+        .update(|s, tx| s.set_settings_page(SettingsPage::Devices, tx));
+    rig.rt.update(|s, tx| {
+        let action_gen = s.phone_action_gen;
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target: PhoneHostTarget::Local,
+                host_name: "MacBook".to_owned(),
+                token: InboxTokenSummary {
+                    id: "tok_wipe".to_owned(),
+                    name: "Pixel 9".to_owned(),
+                    scope: "read-write".to_owned(),
+                    created_at_ms: 1_766_586_000_000,
+                    revoked_at_ms: None,
+                    max_age_secs: Some(86_400),
+                },
+                setup_url: "https://example.invalid/setup#shelf_wipe_token".to_owned(),
+            },
+            tx,
+        );
+        s.request_revoke_phone_token(
+            PhoneHostTarget::Local,
+            "tok_wipe".to_owned(),
+            "Pixel 9".to_owned(),
+            tx,
+        );
+    });
+    assert!(rig.rt.state.phone_pairing.is_some());
+    assert!(rig.rt.state.pending_phone_revoke.is_some());
+
+    rig.rt
+        .update(|s, tx| s.set_settings_page(SettingsPage::General, tx));
+    assert!(rig.rt.state.phone_pairing.is_none());
+    assert!(rig.rt.state.pending_phone_revoke.is_none());
+
+    // Escape unwinds step by step: pairing -> pending revoke -> close Settings (and retention confirm -> close).
+    rig.rt
+        .update(|s, tx| s.set_settings_page(SettingsPage::Devices, tx));
+    rig.rt.update(|s, tx| {
+        let action_gen = s.phone_action_gen;
+        s.on_event(
+            WorkerEvent::PhoneTokenCreated {
+                action_gen,
+                target: PhoneHostTarget::Local,
+                host_name: "MacBook".to_owned(),
+                token: InboxTokenSummary {
+                    id: "tok_esc".to_owned(),
+                    name: "Pixel 9".to_owned(),
+                    scope: "read-write".to_owned(),
+                    created_at_ms: 1_766_586_000_000,
+                    revoked_at_ms: None,
+                    max_age_secs: Some(86_400),
+                },
+                setup_url: "https://example.invalid/setup#shelf_esc_token".to_owned(),
+            },
+            tx,
+        );
+        s.request_revoke_phone_token(
+            PhoneHostTarget::Local,
+            "tok_esc".to_owned(),
+            "Pixel 9".to_owned(),
+            tx,
+        );
+    });
+    rig.press(Key::Escape);
+    assert!(rig.rt.state.settings_open);
+    assert!(rig.rt.state.phone_pairing.is_none());
+    assert!(rig.rt.state.pending_phone_revoke.is_some());
+
+    rig.press(Key::Escape);
+    assert!(rig.rt.state.settings_open);
+    assert!(rig.rt.state.pending_phone_revoke.is_none());
+
+    rig.rt.state.pending_retention_confirm = Some((HistoryRetention::Week, 2));
+    rig.press(Key::Escape);
+    assert!(rig.rt.state.settings_open);
+    assert!(rig.rt.state.pending_retention_confirm.is_none());
+
+    rig.press(Key::Escape);
+    assert!(!rig.rt.state.settings_open);
+}
+
+#[test]
+fn stack_virtual_rows_loads_past_first_sixty_clips() {
+    use crate::theme::{STACK_HEIGHT, STACK_WIDTH};
+
+    let mut other = Elsewhere::new();
+    for i in 0..90 {
+        other.copy_text(&format!("stack clip number {i:03}"));
+    }
+    let mut rig = other.open_shelf();
+    rig.rt.set_viewport((STACK_WIDTH, STACK_HEIGHT), 1.0);
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.settle();
+    assert_eq!(rig.rt.state.list.len(), 60, "initial page holds 60 clips");
+
+    // Step through the real virtual list so `on_visible_rows` triggers pagination past 60.
+    for _ in 0..55 {
+        rig.press(Key::Down);
+    }
+    rig.until("next page loads past sixty clips", |r| {
+        r.rt.state.list.len() > 60
+    });
+    assert_eq!(rig.rt.state.list.len(), 90);
+}
+
+#[test]
+fn stack_renders_menu_notice_pairing_preview_and_tab_filters() {
+    use crate::away::Whereabouts;
+    use crate::menu::CardMenu;
+    use crate::model::FilterTab;
+    use crate::notice::Notice;
+    use crate::theme::{STACK_HEIGHT, STACK_WIDTH};
+    use shelf_sync::PairingRequest;
+
+    let mut other = Elsewhere::new();
+    other.copy_text("pub fn stack_check() -> bool { true }");
+    other.copy_text("plain text clip for stack");
+    let desk = FakePlatform::new();
+    let (worker, fake, clock) = (other.worker(), desk.clone(), other.clock.clone());
+    let rt = crate::turns::report_slow_ones(crate::app(crate::spec()))
+        .init(move || {
+            let mut state = ShelfState::headless_base();
+            state.panel = Panel::Closed;
+            state.desktop = Desktop::fake(&fake);
+            state.clock = clock;
+            state.start_capture(Box::new(fake), &worker);
+            state.worker = Some(worker);
+            state.start_search();
+            state
+        })
+        .headless_runtime((STACK_WIDTH, STACK_HEIGHT), Env::default());
+    let mut rig = Rig { rt, desk, other };
+    rig.settle();
+    rig.toggle();
+    rig.settle();
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.turns(3);
+
+    let check = |rig: &mut Rig, label: &str| {
+        rig.turns(2);
+        let issues = rig.rt.a11y_audit();
+        assert!(issues.is_empty(), "{label} a11y: {issues:?}");
+        let overflow = rig.rt.overflow_warnings();
+        assert!(overflow.is_empty(), "{label} overflow: {overflow:?}");
+    };
+
+    // Tab cycles filter tablist cleanly in Stack mode.
+    assert!(rig.rt.find("filters").is_some());
+    let initial_kind = rig.rt.state.filters.kind;
+    rig.press(Key::Tab);
+    rig.settle();
+    assert_ne!(rig.rt.state.filters.kind, initial_kind);
+    check(&mut rig, "stack tab filter");
+    rig.rt.state.filters.kind = FilterTab::All;
+    rig.settle();
+
+    // Drawn CardMenu renders cleanly inside Stack window.
+    rig.rt.update(|s, _tx| {
+        if let Some(card) = s.list.selected_card() {
+            let mut menu = CardMenu::new(card, Whereabouts::Here);
+            menu.drawn_at = Some((120.0, 140.0));
+            menu.lit = Some(0);
+            s.menu = Some(menu);
+        }
+    });
+    check(&mut rig, "stack menu");
+    assert!(rig.rt.find("card-menu").is_some());
+    rig.rt.update(|s, _tx| s.menu = None);
+
+    // Notice banner renders cleanly in Stack mode.
+    rig.rt
+        .update(|s, _tx| s.notice = Some(Notice::MayNotPressKeys));
+    check(&mut rig, "stack notice");
+    assert!(rig.rt.find("notice").is_some());
+    assert_eq!(
+        rig.rt.find("notice-action").is_some(),
+        cfg!(target_os = "macos")
+    );
+    rig.rt.update(|s, _tx| s.notice = None);
+
+    // Pending PairingRequest banner renders cleanly in Stack mode.
+    rig.rt.update(|s, _tx| {
+        s.pairing.push(PairingRequest {
+            endpoint_id: "stack-peer-1".to_owned(),
+            name: "Work Laptop".to_owned(),
+            addrs: Vec::new(),
+            code: "482 910".to_owned(),
+            requested_at_ms: 1_766_586_000_000,
+        });
+    });
+    check(&mut rig, "stack pairing");
+    assert!(rig.rt.find("pairing").is_some());
+    rig.rt.update(|s, _tx| s.pairing.clear());
+
+    // Space opens quick preview cleanly inside Stack mode.
+    rig.press(Key::Text(" ".to_owned()));
+    assert!(rig.rt.state.preview_open);
+    check(&mut rig, "stack preview");
+}
+
+#[test]
+fn stack_preview_paginates_past_sixty_clips() {
+    use crate::theme::{STACK_HEIGHT, STACK_WIDTH};
+
+    let mut other = Elsewhere::new();
+    for i in 0..100 {
+        other.copy_text(&format!("preview clip number {i:03}"));
+    }
+    let mut rig = other.open_shelf();
+    rig.rt.set_viewport((STACK_WIDTH, STACK_HEIGHT), 1.0);
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.settle();
+    assert_eq!(rig.rt.state.list.len(), 60);
+
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    assert!(rig.rt.state.preview_open);
+
+    for _ in 0..68 {
+        rig.press(Key::Down);
+        rig.turns(2);
+    }
+    rig.settle();
     assert!(
-        done.rect[0] >= 0.0 && done.rect[0] + done.rect[2] <= STACK_WIDTH + 0.5,
-        "phone-pairing-done overflows {STACK_WIDTH}px stack width: {:?}",
-        done.rect
+        rig.rt.state.list.len() > 60,
+        "preview stepping should load past 60 clips, got {}",
+        rig.rt.state.list.len()
+    );
+    assert_eq!(rig.rt.state.list.selected_index(), Some(68));
+}
+
+#[test]
+fn closing_preview_or_settings_remounts_and_scrolls_selected_clip() {
+    use crate::theme::{STACK_HEIGHT, STACK_WIDTH};
+
+    let mut other = Elsewhere::new();
+    for i in 0..70 {
+        other.copy_text(&format!("scroll clip number {i:03}"));
+    }
+    let mut rig = other.open_shelf();
+    rig.rt.set_viewport((STACK_WIDTH, STACK_HEIGHT), 1.0);
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.settle();
+
+    for _ in 0..40 {
+        rig.press(Key::Down);
+    }
+    rig.settle();
+    let selected_id = rig.selected().expect("clip at index 40");
+    assert_eq!(rig.rt.state.list.selected_index(), Some(40));
+    let key = selected_id.to_string();
+
+    let assert_in_view = |rig: &mut Rig, stage: &str| {
+        rig.turns(4);
+        let rect_of = |rt: &Runtime<ShelfState>, k: &str| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some(k))
+                .map(|e| e.rect)
+        };
+        let list_rect =
+            rect_of(&rig.rt, "stack-list").unwrap_or_else(|| panic!("{stage}: stack-list missing"));
+        let row_rect = rect_of(&rig.rt, &key)
+            .unwrap_or_else(|| panic!("{stage}: selected clip {key} not mounted"));
+        let list_top = list_rect[1];
+        let list_bottom = list_rect[1] + list_rect[3];
+        assert!(
+            row_rect[1] >= list_top - 1.0 && row_rect[1] + row_rect[3] <= list_bottom + 1.0,
+            "{stage}: row {row_rect:?} outside stack-list {list_rect:?}"
+        );
+    };
+
+    // Open Preview -> Escape -> selected clip remounted & scrolled into view.
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    assert!(rig.rt.state.preview_open);
+    rig.press(Key::Escape);
+    rig.settle();
+    assert!(!rig.rt.state.preview_open);
+    assert_in_view(&mut rig, "after closing preview");
+
+    // Open Settings -> Escape -> selected clip remounted & scrolled into view.
+    rig.command(',');
+    rig.settle();
+    assert!(rig.rt.state.settings_open);
+    rig.press(Key::Escape);
+    rig.settle();
+    assert!(!rig.rt.state.settings_open);
+    assert_in_view(&mut rig, "after closing settings");
+}
+
+#[test]
+fn settings_radiogroups_navigate_with_arrow_keys() {
+    let mut rig = Elsewhere::new().open_shelf();
+    rig.rt.set_viewport((900.0, 520.0), 1.0);
+    rig.command(',');
+    rig.settle();
+    assert!(rig.rt.state.settings_open);
+
+    let focused_key = |rig: &mut Rig| {
+        let mut out = None;
+        rig.rt.update(|_, tx| out = tx.focused().map(str::to_owned));
+        out
+    };
+
+    // Move focus from the General rail item into the Layout radiogroup.
+    rig.press(Key::Right);
+    rig.turns(2);
+    assert_eq!(focused_key(&mut rig).as_deref(), Some("layout-strip"));
+
+    // Right / Left inside the radiogroup move focus via Rune's `.focus_group()`.
+    rig.press(Key::Right);
+    rig.turns(2);
+    assert_eq!(focused_key(&mut rig).as_deref(), Some("layout-stack"));
+
+    rig.press(Key::Left);
+    rig.turns(2);
+    assert_eq!(focused_key(&mut rig).as_deref(), Some("layout-strip"));
+}
+
+#[test]
+fn settings_devices_right_entry_and_rail_tab_resize_keep_focus() {
+    use crate::state::SettingsPage;
+    use crate::theme::SETTINGS_RAIL_FROM;
+
+    let mut rig = Elsewhere::new().open_shelf();
+    rig.rt.set_viewport((900.0, 520.0), 1.0);
+    rig.command(',');
+    rig.settle();
+
+    // Force Devices with no ready phone host and loading complete.
+    rig.rt.update(|s, tx| {
+        s.set_settings_page(SettingsPage::Devices, tx);
+        s.phone_hosts.clear();
+        s.phone_selected_target = None;
+        s.phone_loading = false;
+        s.phone_pairing = None;
+        s.pairing.clear();
+        tx.focus(SettingsPage::Devices.key(), true);
+    });
+    let focused_key = |rig: &mut Rig| {
+        let mut out = None;
+        rig.rt.update(|_, tx| out = tx.focused().map(str::to_owned));
+        out
+    };
+
+    rig.turns(3);
+    rig.press(Key::Right);
+    rig.turns(2);
+    assert_eq!(focused_key(&mut rig).as_deref(), Some("phones-refresh"));
+
+    // Resizing across SETTINGS_RAIL_FROM (900 -> 400 -> 900) keeps non-None focus on all 4 pages.
+    let wide = (SETTINGS_RAIL_FROM + 300.0, 520.0);
+    let narrow = (SETTINGS_RAIL_FROM - 200.0, 520.0);
+    for page in SettingsPage::ALL {
+        rig.rt.set_viewport(wide, 1.0);
+        rig.rt.update(|s, tx| {
+            s.set_settings_page(page, tx);
+            tx.focus(page.key(), true);
+        });
+        rig.turns(3);
+        assert!(
+            focused_key(&mut rig).is_some(),
+            "{page:?} lost focus at wide viewport"
+        );
+
+        rig.rt.set_viewport(narrow, 1.0);
+        rig.turns(4);
+        assert!(
+            focused_key(&mut rig).is_some(),
+            "{page:?} lost focus after resizing wide -> narrow"
+        );
+
+        rig.rt.set_viewport(wide, 1.0);
+        rig.turns(4);
+        assert!(
+            focused_key(&mut rig).is_some(),
+            "{page:?} lost focus after resizing narrow -> wide"
+        );
+    }
+}
+
+#[test]
+fn stack_text_scale_change_reanchors_selected_row_on_screen() {
+    use crate::theme::{STACK_HEIGHT, STACK_WIDTH};
+
+    let mut other = Elsewhere::new();
+    for i in 0..80 {
+        other.copy_text(&format!("scale clip number {i:03}"));
+    }
+    let mut rig = other.open_shelf();
+    rig.rt.set_viewport((STACK_WIDTH, STACK_HEIGHT), 1.0);
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.settle();
+
+    for _ in 0..65 {
+        rig.press(Key::Down);
+        rig.turns(2);
+    }
+    rig.settle();
+    assert_eq!(rig.rt.state.list.selected_index(), Some(65));
+    let selected_id = rig.selected().expect("selected clip at 65");
+    let key = selected_id.to_string();
+
+    rig.rt.set_system_text_scale(2.0);
+    rig.settle();
+
+    let rect_of = |rt: &Runtime<ShelfState>, k: &str| {
+        rt.elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some(k))
+            .map(|e| e.rect)
+    };
+    let list_rect = rect_of(&rig.rt, "stack-list").expect("stack-list present");
+    let row_rect = rect_of(&rig.rt, &key)
+        .expect("selected row at index 65 should stay mounted after text scale 2.0");
+    assert!(
+        row_rect[1] >= list_rect[1] - 1.0 && row_rect[1] + row_rect[3] <= STACK_HEIGHT + 1.0,
+        "selected row {row_rect:?} drifted outside {STACK_HEIGHT}pt viewport (list {list_rect:?})"
+    );
+}
+
+#[test]
+fn space_during_preview_types_space_when_search_is_non_empty() {
+    let mut other = Elsewhere::new();
+    other.copy_text("clip number one");
+    other.copy_text("clip number two");
+    let mut rig = other.open_shelf();
+    rig.press(Key::Text(" ".to_owned()));
+    rig.settle();
+    assert!(rig.rt.state.preview_open);
+
+    rig.type_text("clip number");
+    rig.settle();
+    assert_eq!(rig.rt.state.search_edit.text, "clip number");
+    assert!(
+        rig.rt.state.preview_open,
+        "typing space with non-empty search must not close preview"
+    );
+}
+
+#[test]
+fn confirm_revoke_while_phone_busy_preserves_pending_revoke() {
+    use crate::worker::PhoneHostTarget;
+
+    let mut rig = Elsewhere::new().open_shelf();
+    rig.rt.update(|s, tx| {
+        s.request_revoke_phone_token(
+            PhoneHostTarget::Local,
+            "tok_busy_test".to_owned(),
+            "Pixel 9".to_owned(),
+            tx,
+        );
+        s.phone_busy = true;
+        s.confirm_revoke_phone_token(tx);
+    });
+    assert!(
+        rig.rt.state.pending_phone_revoke.is_some(),
+        "confirm_revoke_phone_token while phone_busy must not consume pending_phone_revoke"
+    );
+    assert_eq!(
+        rig.rt
+            .state
+            .pending_phone_revoke
+            .as_ref()
+            .map(|p| p.token_id.as_str()),
+        Some("tok_busy_test")
+    );
+}
+
+#[test]
+fn narrow_menu_at_320_and_200_percent_text_has_no_overflow() {
+    use crate::away::Whereabouts;
+    use crate::menu::CardMenu;
+
+    let mut other = Elsewhere::new();
+    other.copy_text("https://example.com/a-page-with-a-menu");
+    let mut rig = other.open_shelf();
+    rig.rt.set_viewport((320.0, 480.0), 1.0);
+    rig.rt.set_system_text_scale(2.0);
+    rig.rt
+        .update(|s, tx| s.set_view_mode(crate::state::ViewMode::Stack, tx));
+    rig.settle();
+    rig.rt.update(|s, _tx| {
+        if let Some(card) = s.list.selected_card() {
+            let mut card = card.as_ref().clone();
+            card.plain_differs = true;
+            let mut menu = CardMenu::new(&card, Whereabouts::Here);
+            menu.drawn_at = Some((12.0, 40.0));
+            menu.lit = Some(0);
+            s.menu = Some(menu);
+        }
+    });
+    rig.turns(4);
+    assert!(rig.rt.find("card-menu").is_some());
+    let overflow = rig.rt.overflow_warnings();
+    assert!(
+        overflow.is_empty(),
+        "320x480 @ 2.0 menu overflowed: {overflow:?}"
     );
 }

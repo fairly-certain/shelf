@@ -20,7 +20,7 @@ use crate::notice::Notice;
 use crate::state::{Panel, ShelfState, ViewMode};
 use crate::theme::{
     APART, BADGE_DOT, BAR_HEIGHT, CARD_GAP, CARD_READING_WIDTH, CHIP_HEIGHT, CHIP_PAD_X,
-    CONTROL_RADIUS, DIVIDER_HEIGHT, EDGE, HAIRLINE, Look, MEANING_DIVIDER_WIDTH, NEAR,
+    CONTROL_RADIUS, DIVIDER_HEIGHT, EDGE, HAIRLINE, Look, MEANING_DIVIDER_WIDTH, MICRO_GAP, NEAR,
     PANEL_RADIUS, PREVIEW_ROOM, RING, RING_GAP, SCOPE_BAR_HEIGHT, SEARCH_PAD, SEARCH_SHARE,
     SEARCH_WIDTH, SESSION_DIVIDER_WIDTH, SESSION_GAP_MS, SHELF_HEIGHT, SNUG, STRIP_FADE, TIGHT,
     format_count, format_span, pill,
@@ -35,7 +35,7 @@ fn words(content: impl IntoTextStr, style: TextStyle, color: Color) -> El {
 }
 
 /// A word that can be pressed.
-fn word_button(key: &str, label: &str, color: Color, look: &Look) -> El {
+pub(super) fn word_button(key: &str, label: &str, color: Color, look: &Look) -> El {
     row()
         .key(key)
         .label(label)
@@ -72,7 +72,10 @@ fn scope_button(key: &str, label: &str, active: bool, look: &Look) -> El {
         .press_fill(p.control)
         .child(words(label, style, color).a11y_hidden());
     if active {
-        btn = btn.fill(p.control).border(HAIRLINE, p.accent);
+        btn = btn.fill(p.accent_wash);
+        if look.more_contrast {
+            btn = btn.border(HAIRLINE, p.accent);
+        }
     }
     btn
 }
@@ -90,6 +93,7 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     // Clicking a button leaves the caret in the search box, so typing always searches.
     cx.keyboard_focus_only();
     let look = Look::read(cx);
+    s.set_text_scale(look.with_text(1.0));
     let p = look.p;
     let mut panel = col()
         .key("shelf-root")
@@ -107,44 +111,48 @@ pub(crate) fn view(s: &ShelfState, cx: &mut Cx<ShelfState>) -> El {
     if s.panel == Panel::NoticeBar {
         return panel.justify_center().child(notice_bar(s, &look));
     }
-    if s.view_mode == ViewMode::Stack && !s.settings_open {
-        return panel.justify_start().child(stack::view(s, &look));
-    }
-
-    let previewed = s.preview_open.then(|| s.list.selected_card()).flatten();
-    let room = cx.window_height() - SHELF_HEIGHT;
-    let has_room = room >= PREVIEW_ROOM;
-    let mut shelf = col()
-        .key("shelf")
-        .w_full()
-        .h(SHELF_HEIGHT)
-        .pt(APART)
-        .pb(APART - RING - RING_GAP);
-    if let Some(card) = previewed
-        && has_room
-    {
-        let pane_h = s
-            .desired_preview_pane_height(card, look.with_text(1.0))
-            .min(room);
-        panel = panel.child(preview::pane(s, card, &look).h(pane_h).pt(EDGE));
-    }
-    shelf = if s.settings_open {
-        shelf
-            .child(settings::bar(&look))
-            .child(settings::body(s, &look))
-    } else if let Some(card) = previewed
-        && !has_room
-    {
-        shelf
-            .child(bar(s, &look))
-            .child(preview::pane(s, card, &look).grow(1.0).pt(APART - RING))
+    if s.settings_open {
+        panel = panel
+            .justify_start()
+            .child(settings::view(s, cx.window_width(), &look));
+    } else if s.view_mode == ViewMode::Stack {
+        panel = panel
+            .justify_start()
+            .child(stack::view(s, cx.window_size(), &look));
     } else {
-        shelf
-            .child(bar(s, &look))
-            .child(scope_bar(s, &look))
-            .child(strip(s, look))
-    };
-    panel = panel.child(shelf);
+        let previewed = s.preview_open.then(|| s.list.selected_card()).flatten();
+        let room = cx.window_height() - SHELF_HEIGHT;
+        let has_room = room >= PREVIEW_ROOM;
+        let mut shelf = col()
+            .key("shelf")
+            .w_full()
+            .h(SHELF_HEIGHT)
+            .pt(APART)
+            .pb(APART - RING - RING_GAP);
+        if let Some(card) = previewed
+            && has_room
+        {
+            let pane_h = s
+                .desired_preview_pane_height(card, look.with_text(1.0))
+                .min(room);
+            panel = panel.child(preview::pane(s, card, false, &look).h(pane_h).pt(EDGE));
+        }
+        shelf = if let Some(card) = previewed
+            && !has_room
+        {
+            shelf.child(bar(s, &look)).child(
+                preview::pane(s, card, false, &look)
+                    .grow(1.0)
+                    .pt(APART - RING),
+            )
+        } else {
+            shelf
+                .child(bar(s, &look))
+                .child(scope_bar(s, &look))
+                .child(strip(s, look))
+        };
+        panel = panel.child(shelf);
+    }
     if let Some(menu) = &s.menu {
         panel = panel.children(menu::over(menu, cx.window_size(), &look));
     }
@@ -218,6 +226,7 @@ fn bar(s: &ShelfState, look: &Look) -> El {
     let search = search_well(s, "strip", look);
 
     // A message takes the filters' place for as long as it lasts, so nothing else has to move.
+    let has_banner = s.notice.is_some() || !s.pairing.is_empty();
     let middle = if let Some(notice) = &s.notice {
         notice_line(notice, look)
     } else if let Some(peer) = s.pairing.first() {
@@ -226,29 +235,33 @@ fn bar(s: &ShelfState, look: &Look) -> El {
         filters(s, look)
     };
     let mut right = row().shrink().gap(SNUG).center_y();
-    if let Some(summary) = result_summary(s) {
-        right = right.child(
-            words(summary, look.detail(), p.tertiary)
-                .shrink()
-                .truncate(),
-        );
+    if !has_banner {
+        if let Some(summary) = result_summary(s) {
+            right = right.child(
+                words(summary, look.detail(), p.tertiary)
+                    .mr(APART - SNUG)
+                    .shrink()
+                    .truncate(),
+            );
+        }
+        let next_mode = s.view_mode.next();
+        let mode_label = format!("Switch to {} view", next_mode.label());
+        let mode_btn = row()
+            .key("view-mode")
+            .label(mode_label)
+            .h(look.with_text(BAR_HEIGHT))
+            .px(TIGHT)
+            .radius(CONTROL_RADIUS)
+            .center()
+            .focusable(true)
+            .press_on_return()
+            .hover_fill(p.control_hover)
+            .press_fill(p.control)
+            .on_press(ShelfState::cycle_view_mode)
+            .child(words(next_mode.label(), look.body(), p.secondary).a11y_hidden());
+        right = right.child(mode_btn);
     }
-    let next_mode = s.view_mode.next();
-    let mode_label = format!("Switch to {} view", next_mode.label());
-    let mode_btn = row()
-        .key("view-mode")
-        .label(mode_label)
-        .h(look.with_text(BAR_HEIGHT))
-        .px(TIGHT)
-        .radius(CONTROL_RADIUS)
-        .center()
-        .focusable(true)
-        .press_on_return()
-        .hover_fill(p.control_hover)
-        .press_fill(p.control)
-        .on_press(ShelfState::cycle_view_mode)
-        .child(words(s.view_mode.label(), look.body(), p.secondary).a11y_hidden());
-    let needs_attention = !s.accessibility_granted || !s.pairing.is_empty();
+    let needs_attention = s.settings_attention_page().is_some();
     let mut settings_btn = row()
         .key("settings")
         .label("Settings")
@@ -272,7 +285,7 @@ fn bar(s: &ShelfState, look: &Look) -> El {
                 .a11y_hidden(),
         );
     }
-    right = right.child(mode_btn).child(settings_btn);
+    right = right.child(settings_btn);
     row()
         .key("bar")
         .w_full()
@@ -351,35 +364,33 @@ pub(super) fn search_well(s: &ShelfState, controls: &'static str, look: &Look) -
 }
 
 fn result_summary(s: &ShelfState) -> Option<String> {
-    if s.filters.is_narrowed() {
-        let matched = s.match_count.unwrap_or_else(|| s.list.len()) as u64;
-        let mut out = if s.total_active > 0 {
-            format!(
-                "{} of {}",
-                format_count(matched),
-                format_count(s.total_active)
-            )
-        } else {
-            format_count(matched)
-        };
-        if let (Some(oldest), Some(newest)) = (s.match_oldest_ms, s.match_newest_ms) {
-            out.push_str(" · ");
-            out.push_str(&format_span(oldest, newest));
-        }
-        Some(out)
-    } else if s.total_active > 0 {
-        Some(format_count(s.total_active))
-    } else {
-        None
+    if !s.filters.is_narrowed() {
+        return None;
     }
+    let matched = s.match_count.unwrap_or_else(|| s.list.len()) as u64;
+    let mut out = if s.total_active > 0 {
+        format!(
+            "{} of {}",
+            format_count(matched),
+            format_count(s.total_active)
+        )
+    } else {
+        format_count(matched)
+    };
+    if let (Some(oldest), Some(newest)) = (s.match_oldest_ms, s.match_newest_ms) {
+        out.push_str(" · ");
+        out.push_str(&format_span(oldest, newest));
+    }
+    Some(out)
 }
 
-fn filters(s: &ShelfState, look: &Look) -> El {
+pub(super) fn filters(s: &ShelfState, look: &Look) -> El {
     let p = look.p;
     let mut tabs = row()
         .key("filters")
         .role("tablist")
         .label("Show")
+        .gap(MICRO_GAP)
         .center_y();
     for tab in FilterTab::visible_tabs(s.saved_count, s.filters.kind) {
         let chosen = s.filters.kind == tab;
@@ -601,7 +612,7 @@ fn strip(s: &ShelfState, look: Look) -> El {
                     } else if i > 0
                         && should_show_session_gap(slots[i - 1].recency_ms, slots[i].recency_ms)
                     {
-                        SESSION_DIVIDER_WIDTH + CARD_GAP
+                        look.with_text(SESSION_DIVIDER_WIDTH) + CARD_GAP
                     } else {
                         0.0
                     };

@@ -11,17 +11,18 @@ use shelf_protocol::{
     ItemId, SourceAppMeta,
 };
 
-use shelf_store::WallTime;
-use shelf_sync::PairingRequest;
+use shelf_store::{HistoryRetention, WallTime};
+use shelf_sync::{InboxTokenSummary, PairingRequest};
 
 use crate::away::{Away, Whereabouts};
 use crate::filters::{ActorScope, SourceBit, TimeScope};
 use crate::menu::{Action, CardMenu};
-use crate::model::{CardItem, Row, card_width};
+use crate::model::{CardItem, FilterTab, Row, card_width};
 use crate::notice::Notice;
-use crate::state::{Panel, ShelfState, ViewMode};
+use crate::qr::{QUIET_MODULES, QrCode, QrLevel};
+use crate::state::{Panel, SettingsPage, ShelfState, ViewMode};
 use crate::theme::Faint;
-use crate::worker::{Peer, copied};
+use crate::worker::{ActivePhonePairing, Peer, PhoneHostTarget, PhoneHostView, copied};
 
 const FIXTURE_NOW_MS: u64 = 1_766_586_000_000;
 
@@ -34,6 +35,14 @@ pub(crate) const SCENES: &[Scene] = &[
     ("preview", |s| *s = scene_preview()),
     ("preview-image", |s| *s = scene_preview_image()),
     ("settings", |s| *s = scene_settings()),
+    ("settings-history", |s| *s = scene_settings_history(false)),
+    ("settings-history-confirm", |s| {
+        *s = scene_settings_history(true);
+    }),
+    ("settings-agents", |s| *s = scene_settings_agents()),
+    ("settings-devices", |s| *s = scene_settings_devices()),
+    ("settings-pair", |s| *s = scene_settings_pair()),
+    ("settings-attention", |s| *s = scene_settings_attention()),
     ("empty", |s| *s = scene_empty()),
     ("away", |s| *s = scene_away(None)),
     ("coming", |s| *s = scene_away(Some(coming(18)))),
@@ -69,6 +78,22 @@ pub(crate) const SCENES: &[Scene] = &[
     ("filtered", |s| *s = scene_filtered()),
     ("context-rich", |s| *s = scene_context_rich()),
     ("stack", |s| *s = scene_stack()),
+    ("stack-settings", |s| *s = scene_stack_settings()),
+    ("stack-settings-history", |s| {
+        *s = scene_stack_settings_history()
+    }),
+    ("stack-settings-devices", |s| {
+        *s = scene_stack_settings_devices()
+    }),
+    ("stack-settings-pair", |s| *s = scene_stack_settings_pair()),
+    ("stack-menu", |s| *s = scene_stack_menu()),
+    ("stack-notice", |s| *s = scene_stack_notice()),
+    ("stack-pairing", |s| *s = scene_stack_pairing()),
+    ("stack-filtered", |s| *s = scene_stack_filtered()),
+    ("stack-preview", |s| *s = scene_stack_preview()),
+    ("stack-empty", |s| *s = scene_stack_empty()),
+    ("stack-away", |s| *s = scene_stack_away()),
+    ("stack-hidden-chars", |s| *s = scene_stack_hidden_chars()),
     ("object-shadow", |s| *s = scene_object_shadow()),
     ("active-waiter", |s| *s = scene_active_waiter()),
     ("hidden-chars", |s| *s = scene_hidden_chars()),
@@ -326,7 +351,6 @@ fn scene_object_shadow() -> ShelfState {
         card.plain_differs = true;
         card.offered_formats = vec!["text/plain".to_owned(), "text/html".to_owned()];
         card.reply_to_short = Some("7KQ2".to_owned());
-        card.attestation_label = Some("observed on this machine".to_owned());
     });
     state.preview_open = true;
     state
@@ -362,6 +386,14 @@ fn scene_hidden_chars() -> ShelfState {
     state.preview_open = true;
     state.preview_full_text = Some(payload.into());
     state.total_active = 1;
+    state
+}
+
+/// Preview open on a clip with invisible/bidi Unicode and terminal escape sequences in Stack.
+#[must_use]
+fn scene_stack_hidden_chars() -> ShelfState {
+    let mut state = scene_hidden_chars();
+    state.view_mode = ViewMode::Stack;
     state
 }
 
@@ -401,6 +433,269 @@ pub(crate) fn scene_settings() -> ShelfState {
         trouble: None,
     }];
     state.sync_active = true;
+    state
+}
+
+fn fixture_phone_hosts() -> (Vec<PhoneHostView>, PhoneHostTarget) {
+    let local_target = PhoneHostTarget::Local;
+    let peer_target = PhoneHostTarget::Peer {
+        endpoint_id: "peer-linux-box".to_owned(),
+        name: "Linux box".to_owned(),
+    };
+    let tokens = vec![
+        InboxTokenSummary {
+            id: "tok_fixture_1".to_owned(),
+            name: "Pixel 9".to_owned(),
+            scope: "read-write".to_owned(),
+            created_at_ms: (FIXTURE_NOW_MS - 3_600_000) as i64,
+            revoked_at_ms: None,
+            max_age_secs: Some(86_400),
+        },
+        InboxTokenSummary {
+            id: "tok_fixture_2".to_owned(),
+            name: "OnePlus".to_owned(),
+            scope: "write-only".to_owned(),
+            created_at_ms: (FIXTURE_NOW_MS - 86_400_000) as i64,
+            revoked_at_ms: None,
+            max_age_secs: None,
+        },
+    ];
+    let hosts = vec![
+        PhoneHostView {
+            target: local_target.clone(),
+            host_name: "MacBook".to_owned(),
+            inbox_running: true,
+            public_url: Some("https://macbook.example.invalid:8445".to_owned()),
+            tokens,
+            error: None,
+        },
+        PhoneHostView {
+            target: peer_target,
+            host_name: "Linux box".to_owned(),
+            inbox_running: true,
+            public_url: Some("https://linux-box.example.invalid:8445".to_owned()),
+            tokens: Vec::new(),
+            error: None,
+        },
+    ];
+    (hosts, local_target)
+}
+
+fn fixture_active_pairing(target: PhoneHostTarget) -> ActivePhonePairing {
+    let setup_url = "https://example.invalid/setup#shelf_fixture_token".to_owned();
+    let code = QrCode::encode(&setup_url, QrLevel::Medium).expect("encode fixture pairing QR");
+    let (qr_pixels, qr_side) = code
+        .to_pixels(QUIET_MODULES)
+        .expect("render fixture pairing QR");
+    ActivePhonePairing {
+        target,
+        host_name: "MacBook".to_owned(),
+        device_name: "Pixel 9".to_owned(),
+        token_id: "tok_fixture_1".to_owned(),
+        setup_url,
+        qr_pixels,
+        qr_side,
+        copied: false,
+    }
+}
+
+fn fixture_devices_peers() -> Vec<Peer> {
+    vec![
+        Peer {
+            name: "MacBook".to_owned(),
+            trouble: None,
+        },
+        Peer {
+            name: "Linux box".to_owned(),
+            trouble: None,
+        },
+    ]
+}
+
+fn fixture_pending_pairing() -> PairingRequest {
+    PairingRequest {
+        endpoint_id: "f1x7u2e-work".to_owned(),
+        name: "Work Laptop".to_owned(),
+        addrs: Vec::new(),
+        code: "482 910".to_owned(),
+        requested_at_ms: FIXTURE_NOW_MS,
+    }
+}
+
+#[must_use]
+fn scene_settings_history(confirm: bool) -> ShelfState {
+    let mut state = scene_settings();
+    state.settings_page = SettingsPage::History;
+    state.vectors_indexed = 23_095;
+    state.sense_meaning_search = true;
+    state.sense_ocr_enabled = true;
+    if confirm {
+        state.pending_retention_confirm = Some((HistoryRetention::Week, 412));
+    }
+    state
+}
+
+#[must_use]
+fn scene_settings_agents() -> ShelfState {
+    let mut state = scene_settings();
+    state.settings_page = SettingsPage::Agents;
+    state.agent_reads_1h = 14;
+    state
+}
+
+#[must_use]
+fn scene_settings_devices() -> ShelfState {
+    let mut state = scene_settings();
+    state.settings_page = SettingsPage::Devices;
+    state.peers = fixture_devices_peers();
+    let (hosts, selected) = fixture_phone_hosts();
+    state.phone_hosts = hosts;
+    state.phone_selected_target = Some(selected);
+    state
+}
+
+#[must_use]
+fn scene_settings_pair() -> ShelfState {
+    let mut state = scene_settings_devices();
+    let target = state
+        .phone_selected_target
+        .clone()
+        .unwrap_or(PhoneHostTarget::Local);
+    state.phone_pairing = Some(fixture_active_pairing(target));
+    state
+}
+
+#[must_use]
+fn scene_settings_attention() -> ShelfState {
+    let mut state = scene_settings_devices();
+    state.accessibility_granted = false;
+    state.pairing.push(fixture_pending_pairing());
+    state
+}
+
+#[must_use]
+fn scene_stack_settings() -> ShelfState {
+    let mut state = scene_settings();
+    state.view_mode = ViewMode::Stack;
+    state.settings_page = SettingsPage::General;
+    state.accessibility_granted = false;
+    state
+}
+
+#[must_use]
+fn scene_stack_settings_history() -> ShelfState {
+    let mut state = scene_settings_history(true);
+    state.view_mode = ViewMode::Stack;
+    state
+}
+
+#[must_use]
+fn scene_stack_settings_devices() -> ShelfState {
+    let mut state = scene_settings_devices();
+    state.view_mode = ViewMode::Stack;
+    state
+}
+
+#[must_use]
+fn scene_stack_settings_pair() -> ShelfState {
+    let mut state = scene_settings_pair();
+    state.view_mode = ViewMode::Stack;
+    state
+}
+
+#[must_use]
+fn scene_stack_menu() -> ShelfState {
+    let mut state = scene_stack();
+    if let Some(card) = state.list.selected_card() {
+        let mut card = card.as_ref().clone();
+        card.plain_differs = true;
+        let mut menu = CardMenu::new(&card, Whereabouts::Here);
+        menu.drawn_at = Some((120.0, 140.0));
+        menu.lit = menu.actions.iter().position(|a| *a == Action::Copy);
+        state.menu = Some(menu);
+    }
+    state
+}
+
+#[must_use]
+fn scene_stack_notice() -> ShelfState {
+    let mut state = scene_stack();
+    state.notice = Some(Notice::MayNotPressKeys);
+    state
+}
+
+#[must_use]
+fn scene_stack_pairing() -> ShelfState {
+    let mut state = scene_stack();
+    state.pairing.push(fixture_pending_pairing());
+    state
+}
+
+#[must_use]
+fn scene_stack_filtered() -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    state.view_mode = ViewMode::Stack;
+    let clips = vec![
+        make_fixture_card(
+            1,
+            FIXTURE_NOW_MS - 35_000,
+            "pub fn search_fts5(conn: &Connection, query: &str) -> Result<Vec<ClipItem>> {\n    let mut stmt = conn.prepare_cached(\"SELECT * FROM items_fts WHERE items_fts MATCH ?1\")?;\n    stmt.query_map([query], row_to_item)?.collect()\n}",
+            app("dev.zed.Zed", "Zed"),
+            true,
+        ),
+        make_fixture_card(
+            2,
+            FIXTURE_NOW_MS - 180_000,
+            "SELECT kind, count(*) AS total\nFROM items\nWHERE deleted_at_ms IS NULL\nGROUP BY kind\nORDER BY total DESC;",
+            app("dev.zed.Zed", "Zed"),
+            false,
+        ),
+        make_fixture_card(
+            3,
+            FIXTURE_NOW_MS - 420_000,
+            "pub fn scroll_into_view(id: ItemId, tx: &mut Tx) {\n    if let Some(key) = id.as_key() {\n        tx.scroll_into_view_in(\"stack-list\", key);\n    }\n}",
+            app("dev.zed.Zed", "Zed"),
+            false,
+        ),
+        make_fixture_card(
+            4,
+            FIXTURE_NOW_MS - 900_000,
+            "export const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));",
+            app("dev.zed.Zed", "Zed"),
+            false,
+        ),
+    ];
+    show(&mut state, clips);
+    state.total_active = 23_095;
+    state.saved_count = 1;
+    state.filters.kind = FilterTab::Code;
+    state.filters.time = TimeScope::Today;
+    state.filters.app = Some("Zed".to_owned());
+    state.invoked_app_name = Some("Zed".to_owned());
+    state
+}
+
+#[must_use]
+fn scene_stack_preview() -> ShelfState {
+    let mut state = scene_stack();
+    state.preview_open = true;
+    state
+}
+
+#[must_use]
+fn scene_stack_empty() -> ShelfState {
+    let mut state = ShelfState::headless_base();
+    state.view_mode = ViewMode::Stack;
+    state.total_active = 23_095;
+    state.filters.text = "zzzz".to_owned();
+    state.search_edit = rune::TextEdit::new("zzzz");
+    state
+}
+
+#[must_use]
+fn scene_stack_away() -> ShelfState {
+    let mut state = scene_away(None);
+    state.view_mode = ViewMode::Stack;
     state
 }
 

@@ -111,7 +111,7 @@ impl ShelfState {
                 if !self.chose {
                     self.list.select_first();
                     self.on_screen = 0..self.on_screen.len();
-                    tx.scroll_to_instant("strip", 0.0, 0.0);
+                    tx.scroll_to_instant(self.list_scroll_key(), 0.0, 0.0);
                 }
                 if self.list.selected() != ringed {
                     self.reset_preview_payload();
@@ -229,6 +229,23 @@ impl ShelfState {
     pub(crate) fn on_visible(&mut self, range: Range<usize>) {
         if self.on_screen != range {
             self.on_screen = range;
+            self.settle_window();
+        }
+    }
+
+    /// Advances the logical viewport window and pagination lookahead around `index` when the
+    /// list widget is replaced by a preview pane (such as in Stack mode).
+    pub(super) fn prefetch_around_index(&mut self, index: usize) {
+        let span = self.on_screen.len().max(1);
+        let half = span / 2;
+        let max_start = self.list.len().saturating_sub(span);
+        let start = index.saturating_sub(half).min(max_start);
+        let end = start.saturating_add(span).min(self.list.len());
+        let next_range = start..end;
+        let has_more = self.list.next_page().is_some() || self.mem_next_offset.is_some();
+        let needs_more = has_more && index.saturating_add(PAGE / 2) >= self.list.len();
+        if self.on_screen != next_range || needs_more {
+            self.on_screen = next_range;
             self.settle_window();
         }
     }
@@ -539,7 +556,7 @@ impl ShelfState {
         if edited || self.readings.searched.is_none() && !self.filters.text.is_empty() {
             self.cancel_hold_settle(tx);
             self.reset_preview_payload();
-            tx.scroll_to_instant("strip", 0.0, 0.0);
+            tx.scroll_to_instant(self.list_scroll_key(), 0.0, 0.0);
             self.timings.start(Wait::Search);
             self.start_search();
         }
@@ -567,7 +584,7 @@ impl ShelfState {
         if transition.changed {
             self.cancel_hold_settle(tx);
             self.reset_preview_payload();
-            tx.scroll_to_instant("strip", 0.0, 0.0);
+            tx.scroll_to_instant(self.list_scroll_key(), 0.0, 0.0);
             self.timings.start(Wait::Search);
             self.start_search();
         }

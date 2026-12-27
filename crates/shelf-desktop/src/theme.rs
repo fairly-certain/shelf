@@ -64,9 +64,6 @@ pub(crate) const SESSION_DIVIDER_WIDTH: f32 = 32.0;
 pub(crate) const SESSION_GAP_MS: u64 = 20 * 60 * 1_000;
 /// Quiet divider width introducing similarity-ranked meaning hits after exact matches.
 pub(crate) const MEANING_DIVIDER_WIDTH: f32 = 76.0;
-/// Subtle accent wash strip along the top edge of the selected card ("Clip as light").
-pub(crate) const CARD_GLOW_HEIGHT: f32 = 3.0;
-pub(crate) const CARD_GLOW_ALPHA: f32 = 0.34;
 /// Padding behind inline search match highlights.
 pub(crate) const MATCH_BG_PAD: f32 = 1.5;
 /// Minimum preview pane height above the strip, and per-line sizing metrics.
@@ -81,11 +78,23 @@ pub(crate) const STACK_WIDTH: f32 = 400.0;
 pub(crate) const STACK_HEIGHT: f32 = 520.0;
 pub(crate) const CARET_GAP: f32 = 6.0;
 pub(crate) const STACK_ROW_HEIGHT: f32 = 32.0;
+pub(crate) const STACK_LEAD: f32 = 20.0;
+pub(crate) const STACK_CARD_INSET: f32 = 12.0;
 pub(crate) const STACK_EXPANDED_MAX_HEIGHT: f32 = 172.0;
+pub(crate) const STACK_EXPANDED_SHARE: f32 = 0.45;
 pub(crate) const STACK_CODE_LINES: usize = 7;
-pub(crate) const SETTINGS_WIDTH: f32 = 520.0;
+pub(crate) const SETTINGS_RAIL_WIDTH: f32 = 152.0;
+pub(crate) const SETTINGS_CANVAS_WIDTH: f32 = 640.0;
+pub(crate) const SETTINGS_GAP: f32 = 24.0;
+pub(crate) const SETTINGS_BLOCK_WIDTH: f32 =
+    SETTINGS_RAIL_WIDTH + SETTINGS_GAP + SETTINGS_CANVAS_WIDTH;
+pub(crate) const SETTINGS_BAR_GAP: f32 = 12.0;
+pub(crate) const SETTINGS_RAIL_FROM: f32 = 600.0;
 pub(crate) const SETTING_HEIGHT: f32 = 40.0;
 pub(crate) const MENU_WIDTH: f32 = 230.0;
+pub(crate) const MENU_SHADOW_Y: f32 = 8.0;
+pub(crate) const MENU_SHADOW_BLUR: f32 = 24.0;
+pub(crate) const MENU_SHADOW_ALPHA: f32 = 0.28;
 pub(crate) const APP_ICON: f32 = 14.0;
 pub(crate) const APP_ICON_RADIUS: f32 = 3.0;
 /// Between an icon and the edge of the tile behind it.
@@ -108,7 +117,9 @@ pub(crate) const CARD_MIN_WIDTH: f32 = 200.0;
 pub(crate) const CARD_READING_WIDTH: f32 = 264.0;
 pub(crate) const CARD_MAX_WIDTH: f32 = 360.0;
 /// Height of a card at the shelf's normal height, for giving pictures their shape.
-pub(crate) const PICTURE_HEIGHT: f32 = 222.0;
+pub(crate) const PICTURE_HEIGHT: f32 = 208.0;
+/// Maximum aspect-ratio mismatch allowed for cover-cropping preview images.
+pub(crate) const PICTURE_CROP: f32 = 0.06;
 /// Average width of a character of body text and of code.
 pub(crate) const BODY_CHAR: f32 = 6.7;
 pub(crate) const CODE_CHAR: f32 = 7.2;
@@ -117,6 +128,8 @@ pub(crate) const DETAIL_CHAR: f32 = 5.7;
 /// A clip up to this long is set larger, at this average width.
 pub(crate) const FEW_WORDS: usize = 60;
 pub(crate) const FEW_WORDS_CHAR: f32 = 8.8;
+/// Wrapped code lines indent continuations by this many columns across cards, previews, and Stack.
+pub(crate) const CODE_HANGING_INDENT_COLS: u8 = 2;
 /// Lines of text a card has room for, and what to keep so the last one can fade.
 pub(crate) const CARD_LINES: usize = 10;
 pub(crate) const CARD_TEXT_LINES: usize = CARD_LINES + 3;
@@ -137,6 +150,7 @@ pub(crate) struct CardWidth {
 pub(crate) struct Look {
     pub(crate) p: Palette,
     pub(crate) dark: bool,
+    pub(crate) more_contrast: bool,
     /// Blur what is behind the panel. Off when the person asked for less transparency.
     pub(crate) see_through: bool,
     scale: f32,
@@ -145,10 +159,12 @@ pub(crate) struct Look {
 impl Look {
     pub(crate) fn read<S>(cx: &Cx<S>) -> Self {
         let dark = cx.system_dark();
+        let more_contrast = cx.system_increased_contrast();
         let see_through = !cx.system_reduced_transparency();
         Self {
-            p: Palette::new(dark, cx.system_increased_contrast(), see_through),
+            p: Palette::new(dark, more_contrast, see_through),
             dark,
+            more_contrast,
             see_through,
             scale: cx.system_text_scale(),
         }
@@ -215,6 +231,7 @@ pub(crate) struct Palette {
     pub(crate) panel: Color,
     pub(crate) panel_edge: Color,
     pub(crate) menu: Color,
+    pub(crate) menu_shadow: Color,
     pub(crate) card: Color,
     pub(crate) card_hover: Color,
     pub(crate) card_press: Color,
@@ -227,8 +244,8 @@ pub(crate) struct Palette {
     pub(crate) control_hover: Color,
     /// Around the selected card.
     pub(crate) ring: Color,
-    /// Subtle top accent wash inside the selected card ("Clip as light").
-    pub(crate) selected_wash: Color,
+    /// Quiet fill behind active scope chips.
+    pub(crate) accent_wash: Color,
     /// Search term match highlights inside cards and preview.
     pub(crate) match_bg: Color,
     pub(crate) match_text: Color,
@@ -238,6 +255,7 @@ pub(crate) struct Palette {
     pub(crate) secondary: Color,
     pub(crate) tertiary: Color,
     pub(crate) accent: Color,
+    pub(crate) danger: Color,
     pub(crate) star: Color,
     pub(crate) switch_on: Color,
     pub(crate) switch_off: Color,
@@ -249,54 +267,60 @@ impl Palette {
         let white = |a: f32| Color::srgb(0xFF_FF_FF).alpha(a);
         let black = |a: f32| Color::srgb(0x00_00_00).alpha(a);
         let mut p = if dark {
+            let accent = Color::srgb(0x7F_B4_FF);
             Self {
                 panel: Color::srgb(0x1F_20_22),
                 panel_edge: white(0.12),
                 menu: Color::srgb(0x33_35_39),
+                menu_shadow: black(MENU_SHADOW_ALPHA),
                 card: Color::srgb(0x2B_2D_30),
                 card_hover: Color::srgb(0x32_34_38),
                 card_press: Color::srgb(0x27_29_2C),
-                card_selected: Color::srgb(0x31_34_39),
+                card_selected: Color::srgb(0x33_35_38),
                 card_edge: white(0.07),
                 search_well: Color::srgb(0x16_17_19),
                 control: white(0.10),
                 control_hover: white(0.06),
                 ring: Color::srgb(0xF2_F2_F0),
-                selected_wash: Color::srgb(0x7F_B4_FF).alpha(0.32),
+                accent_wash: accent.alpha(0.12),
                 match_bg: Color::srgb(0x4E_3D_12),
                 match_text: Color::srgb(0xFF_E0_82),
                 session_rule: white(0.14),
                 text: Color::srgb(0xF2_F2_F0),
                 secondary: Color::srgb(0xB9_BA_BB),
                 tertiary: Color::srgb(0xA6_A8_AB),
-                accent: Color::srgb(0x7F_B4_FF),
+                accent,
+                danger: Color::srgb(0xFF_A3_9C),
                 star: Color::srgb(0xFF_C5_3D),
                 switch_on: Color::srgb(0x3D_7D_E0),
                 switch_off: Color::srgb(0x7C_7E_82),
                 knob: Color::srgb(0xFF_FF_FF),
             }
         } else {
+            let accent = Color::srgb(0x15_4B_AC);
             Self {
                 panel: Color::srgb(0xF1_F1_EE),
                 panel_edge: black(0.12),
                 menu: Color::srgb(0xFF_FF_FF),
+                menu_shadow: black(MENU_SHADOW_ALPHA),
                 card: Color::srgb(0xFF_FF_FF),
                 card_hover: Color::srgb(0xFA_FA_F8),
                 card_press: Color::srgb(0xF4_F4_F1),
-                card_selected: Color::srgb(0xF7_F9_FD),
+                card_selected: Color::srgb(0xFF_FF_FF),
                 card_edge: black(0.09),
                 search_well: Color::srgb(0xE8_E8_E4),
                 control: black(0.08),
                 control_hover: black(0.05),
                 ring: Color::srgb(0x1A_1B_1C),
-                selected_wash: Color::srgb(0x15_4B_AC).alpha(0.24),
+                accent_wash: accent.alpha(0.12),
                 match_bg: Color::srgb(0xFF_EC_9E),
                 match_text: Color::srgb(0x1A_1B_1C),
                 session_rule: black(0.14),
                 text: Color::srgb(0x1A_1B_1C),
                 secondary: Color::srgb(0x4C_4E_51),
                 tertiary: Color::srgb(0x5B_5E_62),
-                accent: Color::srgb(0x15_4B_AC),
+                accent,
+                danger: Color::srgb(0xAC_21_17),
                 star: Color::srgb(0x8F_56_00),
                 switch_on: Color::srgb(0x1F_66_D6),
                 switch_off: Color::srgb(0x7C_7E_82),
@@ -329,12 +353,6 @@ pub(crate) fn pill(high: f32) -> f32 {
 #[must_use]
 pub(crate) fn swatch_fill(colour: &ColourMeta) -> Color {
     Color::srgb_u8(colour.r, colour.g, colour.b)
-}
-
-/// Subtle translucent wash derived from a colour clip, for the selected-card highlight strip.
-#[must_use]
-pub(crate) fn swatch_wash(colour: &ColourMeta, alpha: f32) -> Color {
-    swatch_fill(colour).alpha(alpha)
 }
 
 /// Black or white, whichever reads better on `fill`.
@@ -634,6 +652,9 @@ mod tests {
                             check(what, ink, card, 4.5);
                         }
                         check("star", p.star, card, 4.5);
+                        check("danger", p.danger, card, 4.5);
+                        check("secondary control", p.secondary, over(p.control, card), 4.5);
+                        check("danger control", p.danger, over(p.control, card), 4.5);
                         check("ring", p.ring, card, 3.0);
                     }
                     check("match", p.match_text, p.match_bg, 4.5);
@@ -653,6 +674,8 @@ mod tests {
                             check("bar secondary", p.secondary, fill, 4.5);
                             check("bar accent", p.accent, fill, 4.5);
                         }
+                        check("accent wash", p.accent, over(p.accent_wash, panel), 4.5);
+                        check("danger control", p.danger, over(p.control, panel), 4.5);
                         check("bar tertiary", p.tertiary, panel, 4.5);
                         check("switch", p.switch_on, panel, 3.0);
                         check("switch", p.switch_off, panel, 3.0);
