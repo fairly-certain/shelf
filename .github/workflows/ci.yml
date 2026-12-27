@@ -179,11 +179,8 @@ jobs:
       - name: Clippy (workspace, all targets)
         run: mbx clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Build test targets
-        run: mbx test --workspace --no-run --locked
-
       - name: Run tests (nextest)
-        run: cargo nextest run --workspace --locked --no-fail-fast
+        run: mbx nextest run --workspace --locked --no-fail-fast
 
       - name: Run doc tests
         run: mbx test --workspace --doc --locked
