@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import java.security.MessageDigest
@@ -14,6 +15,7 @@ data class LocalBoardSnapshot(
     val isFromShelf: Boolean,
     val currentText: String?,
     val isBoardReadable: Boolean = true,
+    val currentImageUri: Uri? = null,
 )
 
 sealed interface ApplyDecision {
@@ -149,6 +151,13 @@ class ClipboardGuard(
     }
 
     @Synchronized
+    fun clearUndo() {
+        beforeImageText = null
+        lastWrittenDigest = null
+        lastWrittenItemId = null
+    }
+
+    @Synchronized
     fun canOfferUndo(): Boolean = beforeImageText != null && lastWrittenDigest != null
 
     @Synchronized
@@ -190,8 +199,9 @@ class AndroidClipboardBridge(
     context: Context,
     val guard: ClipboardGuard,
 ) {
+    private val appContext: Context = context.applicationContext
     private val clipboard: ClipboardManager =
-        context.applicationContext.getSystemService(ClipboardManager::class.java)
+        appContext.getSystemService(ClipboardManager::class.java)
 
     fun snapshotBoard(readCurrentText: Boolean = true): LocalBoardSnapshot {
         val desc = runCatching { clipboard.primaryClipDescription }.getOrNull()
@@ -200,17 +210,19 @@ class AndroidClipboardBridge(
         val isSensitive = extras?.getBoolean(SENSITIVE_EXTRA_KEY, false) == true
         val isFromShelf = extras?.getBoolean(ClipboardGuard.EXTRA_SHELF_ORIGIN, false) == true
         val timestampMs = desc?.timestamp ?: 0L
-        val currentText = if (isBoardReadable && readCurrentText && !isSensitive) {
-            runCatching {
+        val currentText: String?
+        val currentImageUri: Uri?
+        if (isBoardReadable && readCurrentText && !isSensitive) {
+            val isImageMime = desc?.hasMimeType("image/*") == true
+            val firstItem = runCatching {
                 val clip = clipboard.primaryClip
-                if (clip != null && clip.itemCount > 0) {
-                    clip.getItemAt(0).text?.toString()
-                } else {
-                    null
-                }
+                if (clip != null && clip.itemCount > 0) clip.getItemAt(0) else null
             }.getOrNull()
+            currentText = firstItem?.text?.toString()
+            currentImageUri = firstItem?.uri?.takeIf { isImageMime }
         } else {
-            null
+            currentText = null
+            currentImageUri = null
         }
         return LocalBoardSnapshot(
             isSensitive = isSensitive,
@@ -218,6 +230,7 @@ class AndroidClipboardBridge(
             isFromShelf = isFromShelf,
             currentText = currentText,
             isBoardReadable = isBoardReadable,
+            currentImageUri = currentImageUri,
         )
     }
 
@@ -238,6 +251,21 @@ class AndroidClipboardBridge(
             return ApplyDecision.WriteFailed(e.javaClass.simpleName)
         }
         guard.commitAppliedWrite(itemId, text, board)
+        return ApplyDecision.ApplySilently
+    }
+
+    fun applyImageFromShelf(itemId: String, uri: Uri): ApplyDecision {
+        try {
+            val clip = ClipData.newUri(appContext.contentResolver, "Shelf", uri)
+            clip.description.extras = PersistableBundle().apply {
+                putBoolean(ClipboardGuard.EXTRA_SHELF_ORIGIN, true)
+                putString(ClipboardGuard.EXTRA_SHELF_ITEM_ID, itemId)
+            }
+            clipboard.setPrimaryClip(clip)
+        } catch (e: RuntimeException) {
+            return ApplyDecision.WriteFailed(e.javaClass.simpleName)
+        }
+        guard.clearUndo()
         return ApplyDecision.ApplySilently
     }
 

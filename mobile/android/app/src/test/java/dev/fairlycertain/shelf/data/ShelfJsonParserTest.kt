@@ -223,4 +223,71 @@ class ShelfJsonParserTest {
         assertTrue(!parsedOff.notifyOnSyncedClips)
         assertTrue(parsedOff.notifyOnHandoffs)
     }
+
+    @Test
+    fun parsesHandfulMembersOnInboxItem() {
+        val json = """
+            {
+              "id": "handful-1",
+              "short_id": "hf111111",
+              "kind": "handful",
+              "created_at_ms": 1700000001000,
+              "updated_at_ms": 1700000002000,
+              "title": "Debug bundle",
+              "preview_text": "Handful: Debug bundle (2 items)",
+              "truncated": false,
+              "is_saved": false,
+              "has_thumbnail": false,
+              "presence": "here",
+              "mime": "text/plain",
+              "byte_size": 120,
+              "handful_members": [
+                {
+                  "item_id": "mem-1",
+                  "short_id": "m1111111",
+                  "role": "query",
+                  "status": "ok",
+                  "item": {
+                    "id": "mem-1",
+                    "short_id": "m1111111",
+                    "kind": "text",
+                    "created_at_ms": 1700000000000,
+                    "updated_at_ms": 1700000000000,
+                    "preview_text": "select 1",
+                    "truncated": false,
+                    "is_saved": false,
+                    "has_thumbnail": false,
+                    "presence": "here",
+                    "mime": "text/plain",
+                    "byte_size": 8
+                  }
+                },
+                {
+                  "item_id": "mem-2",
+                  "short_id": "m2222222",
+                  "role": null,
+                  "status": "missing"
+                }
+              ]
+            }
+        """.trimIndent()
+        val item = ShelfJsonParser.parseInboxItem(json)
+        assertEquals(2, item.handfulMembers.size)
+        assertEquals("mem-1", item.handfulMembers[0].itemId)
+        assertEquals("m1111111", item.handfulMembers[0].shortId)
+        assertEquals("query", item.handfulMembers[0].role)
+        assertEquals("ok", item.handfulMembers[0].status)
+        assertEquals("select 1", item.handfulMembers[0].item?.previewText)
+        assertEquals("mem-2", item.handfulMembers[1].itemId)
+        assertNull(item.handfulMembers[1].role)
+        assertEquals("missing", item.handfulMembers[1].status)
+        assertNull(item.handfulMembers[1].item)
+    }
+
+    @Test
+    fun parsesTriggerResponse() {
+        assertTrue(ShelfJsonParser.parseTriggerResponse("""{"listener_notified":true}""").listenerNotified)
+        assertTrue(!ShelfJsonParser.parseTriggerResponse("""{"listener_notified":false}""").listenerNotified)
+        assertTrue(!ShelfJsonParser.parseTriggerResponse("""{"action":"ask_agent"}""").listenerNotified)
+    }
 }

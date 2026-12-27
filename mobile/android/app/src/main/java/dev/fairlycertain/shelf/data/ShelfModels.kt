@@ -28,6 +28,14 @@ data class InboxActor(
     val name: String,
 )
 
+data class HandfulMember(
+    val itemId: String,
+    val shortId: String,
+    val role: String?,
+    val status: String,
+    val item: InboxItem?,
+)
+
 data class InboxItem(
     val id: String,
     val shortId: String,
@@ -50,6 +58,11 @@ data class InboxItem(
     val updatedAtMs: Long,
     val matchSource: String? = null,
     val score: Double? = null,
+    val handfulMembers: List<HandfulMember> = emptyList(),
+)
+
+data class TriggerResponse(
+    val listenerNotified: Boolean,
 )
 
 data class MeResponse(
@@ -236,6 +249,30 @@ object ShelfJsonParser {
                 name = it.optString("name", ""),
             )
         }
+        val membersArr = if (obj.has("handful_members") && !obj.isNull("handful_members")) {
+            obj.optJSONArray("handful_members")
+        } else {
+            null
+        }
+        val handfulMembers = if (membersArr != null) {
+            buildList(membersArr.length()) {
+                for (i in 0 until membersArr.length()) {
+                    val m = membersArr.optJSONObject(i) ?: continue
+                    val memberItemObj = if (m.has("item") && !m.isNull("item")) m.getJSONObject("item") else null
+                    add(
+                        HandfulMember(
+                            itemId = m.getString("item_id"),
+                            shortId = m.optString("short_id", ""),
+                            role = m.optNullableString("role"),
+                            status = m.optString("status", "missing"),
+                            item = memberItemObj?.let(::parseInboxItem),
+                        ),
+                    )
+                }
+            }
+        } else {
+            emptyList()
+        }
         return InboxItem(
             id = obj.getString("id"),
             shortId = obj.optString("short_id", ""),
@@ -258,6 +295,14 @@ object ShelfJsonParser {
             updatedAtMs = obj.optLong("updated_at_ms", 0L),
             matchSource = obj.optNullableString("match_source"),
             score = obj.optNullableDouble("score"),
+            handfulMembers = handfulMembers,
+        )
+    }
+
+    fun parseTriggerResponse(json: String): TriggerResponse {
+        val obj = JSONObject(json)
+        return TriggerResponse(
+            listenerNotified = obj.optBoolean("listener_notified", false),
         )
     }
 

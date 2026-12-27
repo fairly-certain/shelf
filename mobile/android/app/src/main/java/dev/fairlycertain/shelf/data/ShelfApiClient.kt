@@ -249,7 +249,7 @@ class ShelfApiClient(
         action: String,
         itemId: String? = null,
         detail: String? = null,
-    ): Result<Unit> = withContext(Dispatchers.IO) {
+    ): Result<TriggerResponse> = withContext(Dispatchers.IO) {
         runCatching {
             val endpoint = validatedBaseUrl(config.baseUrl).newBuilder()
                 .addPathSegment("trigger")
@@ -260,9 +260,7 @@ class ShelfApiClient(
             val req = authorizedBuilder(endpoint.toString(), config.token)
                 .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()
-            httpClient.newCall(req).awaitResponse().use { resp ->
-                ensureSuccess(resp)
-            }
+            executeJson(req) { ShelfJsonParser.parseTriggerResponse(it) }
         }
     }
 

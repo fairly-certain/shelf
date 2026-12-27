@@ -234,4 +234,24 @@ class ClipboardGuardTest {
         val guard = ClipboardGuard(clockMs = { 10_000L })
         assertTrue(guard.shouldSuppressOutgoingCapture("otp-123456", isSensitive = true, isFromShelf = false))
     }
+
+    @Test
+    fun clearUndoClearsBeforeImageDigestAndItemId() {
+        var now = 300_000L
+        val guard = ClipboardGuard(clockMs = { now })
+        val board = LocalBoardSnapshot(
+            isSensitive = false,
+            timestampMs = now - 90_000L,
+            isFromShelf = false,
+            currentText = "prior-text",
+        )
+        guard.commitAppliedWrite("item-99", "desktop-text", board)
+        assertTrue(guard.canOfferUndo())
+        assertEquals("item-99", guard.lastItemId())
+
+        guard.clearUndo()
+        assertFalse(guard.canOfferUndo())
+        assertNull(guard.lastItemId())
+        assertNull(guard.peekUndoText("desktop-text", currentBoardIsFromShelf = true))
+    }
 }
