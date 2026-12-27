@@ -6,8 +6,8 @@ use super::words;
 use crate::menu::{Action, CardMenu};
 use crate::state::ShelfState;
 use crate::theme::{
-    APART, BAR_HEIGHT, CONTROL_RADIUS, EDGE, HAIRLINE, Look, MENU_SHADOW_BLUR, MENU_SHADOW_Y,
-    MENU_WIDTH, NEAR, SNUG,
+    BAR_HEIGHT, CONTROL_RADIUS, EDGE, HAIRLINE, Look, MENU_SHADOW_BLUR, MENU_SHADOW_Y, MENU_WIDTH,
+    NEAR, SNUG,
 };
 
 /// The menu over everything else. A press anywhere outside it closes it.
@@ -70,7 +70,7 @@ fn entry(action: Action, lit: bool, height: f32, look: &Look) -> El {
         .w_full()
         .h(height)
         .px(NEAR)
-        .gap(APART)
+        .gap(NEAR)
         .radius(CONTROL_RADIUS)
         .center_y()
         .hover_fill(p.control_hover)
@@ -90,9 +90,13 @@ fn entry(action: Action, lit: bool, height: f32, look: &Look) -> El {
         line = line.fill(p.control);
     }
     if let Some(keys) = keys {
-        line = line
-            .description(keys.clone())
-            .child(words(keys, look.body(), p.secondary).a11y_hidden());
+        line = line.description(keys.clone()).child(
+            words(keys, look.body(), p.secondary)
+                .min_w(0.0)
+                .shrink()
+                .truncate()
+                .a11y_hidden(),
+        );
     }
     line
 }
