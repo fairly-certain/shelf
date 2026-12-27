@@ -174,6 +174,9 @@ fn execute(
     if command.name == "agents" {
         return run_agents(&store, raw);
     }
+    if command.name == "listeners" {
+        return shelf_cli::commands::run_listeners_command(&store, raw, agent.as_deref(), json);
+    }
     if command.name == "mirror" {
         return shelf_cli::commands::mirror(&mut store, &data_dir, args)
             .and_then(|reply| show(&reply, json));
@@ -292,7 +295,14 @@ fn execute(
                 reply
             }
         }
-        _ => run(&mut ops, command, args, Surface::Cli)?,
+        _ => {
+            if command.name == "events" && args.switch("forever") && json {
+                return Err(usage(
+                    "--forever streams JSON lines live and cannot be combined with --json",
+                ));
+            }
+            run(&mut ops, command, args, Surface::Cli)?
+        }
     };
     show(&reply, json)
 }
@@ -493,6 +503,9 @@ fn print_json(value: &Value) -> Result<u8, CmdError> {
 }
 
 fn print(bytes: &[u8]) -> Result<u8, CmdError> {
+    if bytes.is_empty() {
+        return Ok(0);
+    }
     let mut out = std::io::stdout().lock();
     match out.write_all(bytes).and_then(|()| out.flush()) {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => {

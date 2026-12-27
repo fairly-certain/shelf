@@ -1,0 +1,17 @@
+{
+  "action": "ask_agent",
+  "active_listener_count": 1,
+  "active_listeners": [
+    {
+      "actions": [],
+      "name": "Contract Agent"
+    }
+  ],
+  "at_ms": 1766700001000,
+  "desktop_notified": false,
+  "event_id": "ev-e8863b863b8720f1",
+  "item_id": "019b5786-a300-70ac-bfdc-9dbf084c5b70",
+  "listener_notified": false,
+  "recorded": true,
+  "seq": 10
+}

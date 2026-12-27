@@ -832,12 +832,39 @@ pub const COMMANDS: &[Command] = &[
                 "stop --follow after this many seconds (default 45, max 55)",
             ),
             param(
+                "kind",
+                Accepts::Text,
+                Surface::Cli,
+                "only events of this kind (e.g. stored, trigger)",
+            ),
+            param(
+                "source",
+                Accepts::Text,
+                Surface::Cli,
+                "only events matching this source/action label",
+            ),
+            param(
+                "forever",
+                Accepts::Switch,
+                Surface::Cli,
+                "with --follow, stream until interrupted or broken pipe",
+            ),
+            param(
                 "clear",
                 Accepts::Switch,
                 Surface::Cli,
                 "erase all local clip events",
             ),
         ],
+    },
+    Command {
+        name: "listeners",
+        words: Words::Raw(
+            "list [--action ACTION] | register --name NAME [--id ID] [--action ACTION] [--ttl-secs SECS] | unregister [--id ID | --name NAME | ID_OR_NAME]",
+        ),
+        about: "List, register, or unregister active trigger listeners",
+        tool: None,
+        params: &[],
     },
     Command {
         name: "undo-copy",

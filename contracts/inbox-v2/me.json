@@ -9,5 +9,11 @@
   ],
   "device": "Contract Phone",
   "max_age_secs": 86400,
-  "scope": "read-write"
+  "scope": "read-write",
+  "trigger_listeners": [
+    {
+      "actions": [],
+      "name": "Contract Agent"
+    }
+  ]
 }

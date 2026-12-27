@@ -932,6 +932,36 @@ const fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
+/// Verifies a presented bearer token against stored active token hashes on an existing
+/// SQLite connection or inside an active transaction.
+pub(crate) fn verify_inbox_token_on_conn(
+    conn: &rusqlite::Connection,
+    candidate: &str,
+) -> Result<Option<InboxTokenRecord>, StoreError> {
+    if candidate.len() > MAX_CANDIDATE_TOKEN_BYTES || !candidate.starts_with(INBOX_TOKEN_PREFIX) {
+        return Ok(None);
+    }
+    let candidate_digest = hash_inbox_token(candidate);
+    let raw: Option<String> = conn
+        .prepare_cached("SELECT value_json FROM settings WHERE key = ?1")?
+        .query_row(params![SETTING_INBOX_TOKENS], |r| r.get(0))
+        .optional()?;
+    let tokens: Vec<InboxTokenRecord> = raw
+        .map(|s| serde_json::from_str(&s).map_err(StoreError::from))
+        .transpose()?
+        .unwrap_or_default();
+    let mut matched: Option<InboxTokenRecord> = None;
+    for record in tokens {
+        let Some(stored_digest) = hex_decode_32(&record.secret_hash_hex) else {
+            continue;
+        };
+        if bool::from(candidate_digest.ct_eq(&stored_digest)) && record.is_active() {
+            matched = Some(record);
+        }
+    }
+    Ok(matched)
+}
+
 fn load_tokens_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<Vec<InboxTokenRecord>, StoreError> {
     let raw: Option<String> = tx
         .query_row(
@@ -1306,24 +1336,7 @@ impl ShelfStore {
         &self,
         candidate: &str,
     ) -> Result<Option<InboxTokenRecord>, StoreError> {
-        if candidate.len() > MAX_CANDIDATE_TOKEN_BYTES || !candidate.starts_with(INBOX_TOKEN_PREFIX)
-        {
-            return Ok(None);
-        }
-        let candidate_digest = hash_inbox_token(candidate);
-        let tokens = self
-            .get_setting::<Vec<InboxTokenRecord>>(SETTING_INBOX_TOKENS)?
-            .unwrap_or_default();
-        let mut matched: Option<InboxTokenRecord> = None;
-        for record in tokens {
-            let Some(stored_digest) = hex_decode_32(&record.secret_hash_hex) else {
-                continue;
-            };
-            if bool::from(candidate_digest.ct_eq(&stored_digest)) && record.is_active() {
-                matched = Some(record);
-            }
-        }
-        Ok(matched)
+        verify_inbox_token_on_conn(&self.conn, candidate)
     }
 
     /// Updates `last_used_at_ms` for `token_id` if absent or older than `min_interval_ms`.

@@ -36,8 +36,8 @@ use serde_json::{Value, json};
 use shelf_core::{Clock, SystemClock, WireErrorCode};
 use shelf_protocol::{DeviceId, ItemId};
 use shelf_store::{
-    InboxAuditEntry, InboxCapability, InboxTokenRecord, InboxTokenScope, RevokeInboxOutcome,
-    ShelfStore, StoreConfig, VectorIndex, validate_token_name,
+    InboxAuditEntry, InboxCapability, InboxTokenRecord, InboxTokenScope, PublicTriggerListener,
+    RevokeInboxOutcome, ShelfStore, StoreConfig, VectorIndex, validate_token_name,
 };
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, watch};
@@ -1016,7 +1016,10 @@ fn spawn_ipc_bridge_thread(
     match std::thread::Builder::new()
         .name("shelf-inbox-ipc".into())
         .spawn(move || {
-            let req = SubscribeRequest::default();
+            let req = SubscribeRequest {
+                internal: true,
+                ..SubscribeRequest::default()
+            };
             loop {
                 let outcome = subscribe_events_cancellable(
                     &bridge_state.data_dir,
@@ -1234,16 +1237,45 @@ async fn handle_request(
     }
 
     let resp = match (method.clone(), path.as_str()) {
-        (Method::GET, "/me") => json_response(
-            StatusCode::OK,
-            &json!({
-                "device": token.name,
-                "scope": token.scope,
-                "capabilities": token.effective_capabilities(),
-                "max_age_secs": token.effective_max_age_secs(),
-            }),
-            &[],
-        ),
+        (Method::GET, "/me") => {
+            let can_trigger = token.has_capability(InboxCapability::Trigger);
+            let listeners_res = if can_trigger {
+                let me_state = Arc::clone(&state);
+                match tokio::task::spawn_blocking(move || {
+                    let store = me_state
+                        .store
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let active =
+                        store.list_active_trigger_listeners(None, me_state.clock.as_ref())?;
+                    Ok::<Vec<PublicTriggerListener>, shelf_store::StoreError>(
+                        active.iter().map(PublicTriggerListener::from).collect(),
+                    )
+                })
+                .await
+                {
+                    Ok(Ok(list)) => Ok(list),
+                    Ok(Err(err)) => Err(internal_error("me_listeners", &err)),
+                    Err(err) => Err(internal_error("me_listeners_join", &err)),
+                }
+            } else {
+                Ok(Vec::new())
+            };
+            match listeners_res {
+                Ok(listeners) => json_response(
+                    StatusCode::OK,
+                    &json!({
+                        "device": token.name,
+                        "scope": token.scope,
+                        "capabilities": token.effective_capabilities(),
+                        "max_age_secs": token.effective_max_age_secs(),
+                        "trigger_listeners": listeners,
+                    }),
+                    &[],
+                ),
+                Err(resp) => resp,
+            }
+        }
         (Method::GET, "/now") => {
             if !token.has_capability(InboxCapability::NowRead) {
                 forbidden(&token, "token lacks now:read capability")

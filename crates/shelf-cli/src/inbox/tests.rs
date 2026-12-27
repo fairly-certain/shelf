@@ -2713,8 +2713,13 @@ fn is_short_id(s: &str) -> bool {
 }
 
 fn is_event_id(s: &str) -> bool {
-    s.strip_prefix("ev-")
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    s.strip_prefix("ev-").is_some_and(|rest| {
+        (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            || (rest.len() == 16
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+    })
 }
 
 fn is_offer_id(s: &str) -> bool {
@@ -2842,10 +2847,23 @@ async fn golden_wire_contracts_match_checked_in_fixtures() {
 
     let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
 
+    // Register an active wildcard trigger listener so GET /me and POST /trigger reflect it.
+    let reg = store
+        .register_trigger_listener(None, "Contract Agent", &[], 300, Some(4242), clock.as_ref())
+        .unwrap();
+    assert!(matches!(
+        reg,
+        shelf_store::RegisterListenerOutcome::Registered(_)
+    ));
+
     // 1. GET /me
     let (st, _, me_bytes) = http_call(addr, "GET", "/me", Some(&tok.token), None, &[], b"").await;
     assert_eq!(st, 200);
     let me_val: Value = serde_json::from_slice(&me_bytes).unwrap();
+    assert_eq!(
+        me_val["trigger_listeners"],
+        json!([{ "name": "Contract Agent", "actions": [] }])
+    );
 
     // 2. POST /clip (single text clip with title + source_url)
     let (st, _, post_clip_bytes) = http_call(
@@ -2967,6 +2985,49 @@ async fn golden_wire_contracts_match_checked_in_fixtures() {
         "handoff item_id must be hyphenated UUID"
     );
 
+    // 7b. POST /trigger (delivered to active listener)
+    let (st, _, trig_delivered_bytes) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[],
+        json!({ "action": "ask_agent", "item_id": text_id, "require_listener": true })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let trig_delivered_val: Value = serde_json::from_slice(&trig_delivered_bytes).unwrap();
+    assert_eq!(trig_delivered_val["recorded"], true);
+    assert_eq!(trig_delivered_val["listener_notified"], false);
+    assert_eq!(trig_delivered_val["desktop_notified"], false);
+    assert_eq!(trig_delivered_val["active_listener_count"], 1);
+
+    // 7c. POST /trigger (no listener active -> 200 OK, recorded: false)
+    assert_eq!(
+        store.unregister_trigger_listener("Contract Agent").unwrap(),
+        1
+    );
+    let (st, _, trig_none_bytes) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[],
+        json!({ "action": "ask_agent", "item_id": text_id, "require_listener": true })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let trig_none_val: Value = serde_json::from_slice(&trig_none_bytes).unwrap();
+    assert_eq!(trig_none_val["recorded"], false);
+    assert_eq!(trig_none_val["listener_notified"], false);
+    assert_eq!(trig_none_val["active_listener_count"], 0);
+
     // Record `used` and erase the second handful member so GET /item/:id yields 1 ok + 1 missing
     // and SSE replay contains stored, used, erased, and handoff_offered.
     store
@@ -3071,7 +3132,7 @@ async fn golden_wire_contracts_match_checked_in_fixtures() {
         reset_frame,
     ]);
 
-    let fixtures: [(&str, &Value); 8] = [
+    let fixtures: [(&str, &Value); 10] = [
         ("me.json", &me_val),
         ("now.json", &now_val),
         ("search.json", &search_val),
@@ -3080,6 +3141,8 @@ async fn golden_wire_contracts_match_checked_in_fixtures() {
         ("post_clip.json", &post_clip_val),
         ("post_batch_handful.json", &post_batch_val),
         ("handoff.json", &handoff_val),
+        ("trigger_delivered.json", &trig_delivered_val),
+        ("trigger_no_listener.json", &trig_none_val),
     ];
 
     for (name, actual) in fixtures {
@@ -3418,6 +3481,202 @@ async fn policy_and_handful_projection_parity_between_store_ops_and_inbox() {
             "HTTP GET /item/:id leaked forbidden member content: {secret}"
         );
     }
+
+    tx.send_replace(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn me_hides_listeners_without_trigger_capability() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+    let mut store = ShelfStore::open(
+        &StoreConfig::new(dir.path().to_path_buf()),
+        DeviceId::new("box"),
+    )
+    .unwrap();
+    let tok_trigger = store
+        .create_inbox_token("With Trigger", InboxTokenScope::ReadWrite, clock.as_ref())
+        .unwrap();
+    let tok_ro = store
+        .create_inbox_token("Read Only", InboxTokenScope::ReadOnly, clock.as_ref())
+        .unwrap();
+    store
+        .register_trigger_listener(
+            None,
+            "Claude Desktop",
+            &["ask_agent".to_owned()],
+            300,
+            Some(9999),
+            clock.as_ref(),
+        )
+        .unwrap();
+
+    let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+    let (st, _, body) =
+        http_call(addr, "GET", "/me", Some(&tok_trigger.token), None, &[], b"").await;
+    assert_eq!(st, 200);
+    let with_trig: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        with_trig["trigger_listeners"],
+        json!([{ "name": "Claude Desktop", "actions": ["ask_agent"] }])
+    );
+    // Privacy check: no pid, host, or listener_id leaked.
+    let entry = with_trig["trigger_listeners"][0].as_object().unwrap();
+    assert!(!entry.contains_key("pid"));
+    assert!(!entry.contains_key("host"));
+    assert!(!entry.contains_key("listener_id"));
+
+    let (st, _, body) = http_call(addr, "GET", "/me", Some(&tok_ro.token), None, &[], b"").await;
+    assert_eq!(st, 200);
+    let without_trig: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(without_trig["trigger_listeners"], json!([]));
+
+    tx.send_replace(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn trigger_require_listener_respects_404_action_filter_and_default_recording() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+    let mut store = ShelfStore::open(
+        &StoreConfig::new(dir.path().to_path_buf()),
+        DeviceId::new("box"),
+    )
+    .unwrap();
+    let tok = store
+        .create_inbox_token("Phone", InboxTokenScope::ReadWrite, clock.as_ref())
+        .unwrap();
+    let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+    // Seed one visible clip.
+    let (st, _, clip_bytes) = http_call(
+        addr,
+        "POST",
+        "/clip",
+        Some(&tok.token),
+        Some("text/plain"),
+        &[],
+        b"trigger target",
+    )
+    .await;
+    assert_eq!(st, 201);
+    let clip_id = serde_json::from_slice::<Value>(&clip_bytes).unwrap()["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let seq_before = store.latest_event_seq().unwrap();
+
+    // Missing item returns 404 even when 0 listeners and require_listener=true.
+    let missing_id = ItemId::from_unix_ms(1_766_700_000_000, [0xab; 10]).to_string();
+    let (st, _, _) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[],
+        json!({ "action": "ask_agent", "item_id": missing_id, "require_listener": true })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 404);
+
+    // 0 listeners + require_listener=true -> 200 OK, recorded: false, NO clip_events insert.
+    let (st, _, bytes) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[],
+        json!({ "action": "ask_agent", "item_id": clip_id, "require_listener": true })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["recorded"], false);
+    assert_eq!(body["listener_notified"], false);
+    assert_eq!(body["active_listener_count"], 0);
+    assert_eq!(store.latest_event_seq().unwrap(), seq_before);
+
+    // Register a listener ONLY for "translate": "ask_agent" must still see 0 matching listeners.
+    store
+        .register_trigger_listener(
+            None,
+            "Translator",
+            &["translate".to_owned()],
+            300,
+            None,
+            clock.as_ref(),
+        )
+        .unwrap();
+    let (st, _, bytes) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[],
+        json!({ "action": "ask_agent", "item_id": clip_id, "require_listener": true })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&bytes).unwrap()["recorded"],
+        false
+    );
+    assert_eq!(store.latest_event_seq().unwrap(), seq_before);
+
+    // Matching action "translate" succeeds with 201 and active_listeners populated.
+    let (st, _, bytes) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[],
+        json!({ "action": "translate", "item_id": clip_id, "require_listener": true })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let ok_body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(ok_body["recorded"], true);
+    assert_eq!(ok_body["listener_notified"], false);
+    assert_eq!(ok_body["desktop_notified"], false);
+    assert_eq!(ok_body["active_listener_count"], 1);
+    assert_eq!(ok_body["active_listeners"][0]["name"], "Translator");
+    let seq_after_match = store.latest_event_seq().unwrap();
+    assert!(seq_after_match > seq_before);
+
+    // Default require_listener=false records even when no matching listener is active.
+    let (st, _, bytes) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[],
+        json!({ "action": "ask_agent", "item_id": clip_id })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let default_body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(default_body["recorded"], true);
+    assert_eq!(default_body["listener_notified"], false);
+    assert_eq!(default_body["active_listener_count"], 0);
+    assert!(store.latest_event_seq().unwrap() > seq_after_match);
 
     tx.send_replace(true);
     handle.await.unwrap();

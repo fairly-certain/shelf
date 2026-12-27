@@ -258,6 +258,49 @@ fn next_event_id(conn: &Connection) -> Result<String, StoreError> {
     Ok(out)
 }
 
+/// Appends one neutral trigger row inside an existing connection or active transaction.
+pub(crate) fn record_trigger_event_in_tx(
+    conn: &Connection,
+    device_id: &str,
+    source: &str,
+    item_id: Option<ItemId>,
+    actor: Option<&str>,
+    detail_note: Option<&str>,
+    at_ms: u64,
+) -> Result<DurableEvent, StoreError> {
+    let event_id = next_event_id(conn)?;
+    let clean_detail = detail_note
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().filter(|c| !c.is_control()).take(160).collect());
+    let detail = serde_json::to_string(&TriggerDetail {
+        event_id: event_id.clone(),
+        source: source.to_owned(),
+        detail: clean_detail.clone(),
+    })?;
+    let id_str = item_id.map(|id| id.to_string());
+    let seq = record_event_in_tx(
+        conn,
+        at_ms,
+        id_str.as_deref(),
+        EVENT_KIND_TRIGGER,
+        actor,
+        Some(source),
+        Some(&detail),
+    )?;
+    Ok(DurableEvent {
+        seq,
+        event_id,
+        at_ms,
+        item_id,
+        kind: EVENT_KIND_TRIGGER.to_owned(),
+        source: Some(source.to_owned()),
+        actor_name: actor.map(ToOwned::to_owned),
+        detail: clean_detail,
+        device_id: device_id.to_owned(),
+    })
+}
+
 /// Appends one row to `clip_events` inside an active transaction or connection and returns its
 /// transaction-assigned monotonic `seq`.
 pub(crate) fn record_event_in_tx(
@@ -448,6 +491,129 @@ impl ShelfStore {
             .map_err(StoreError::from)
     }
 
+    /// Returns up to `limit` newest metadata-only durable events matching optional `kind` and
+    /// `source` filters (case-insensitive), applying both filters before reaching `limit`.
+    /// Excludes internal `before_image` and local-only `search_miss` rows.
+    pub fn recent_durable_events_filtered(
+        &self,
+        kind: Option<&str>,
+        source: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DurableEvent>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let device = self.device_id.as_str();
+        let batch_size = limit.clamp(64, 512);
+        let batch_sql = i64::try_from(batch_size).unwrap_or(512);
+        let mut cursor_seq: Option<i64> = None;
+        let mut out = Vec::with_capacity(limit.min(batch_size));
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             WHERE kind NOT IN (?1, ?2)
+               AND (?3 IS NULL OR lower(kind) = lower(?3))
+               AND (?4 IS NULL OR seq < ?4)
+             ORDER BY seq DESC
+             LIMIT ?5",
+        )?;
+        loop {
+            let rows = stmt.query_map(
+                params![
+                    EVENT_KIND_BEFORE_IMAGE,
+                    EVENT_KIND_SEARCH_MISS,
+                    kind,
+                    cursor_seq,
+                    batch_sql,
+                ],
+                |r| row_to_durable_event(r, device),
+            )?;
+            let mut fetched = 0usize;
+            for row in rows {
+                let ev = row?;
+                fetched += 1;
+                cursor_seq = Some(ev.seq);
+                if source.is_some_and(|want| {
+                    ev.source
+                        .as_deref()
+                        .is_none_or(|ev_src| !ev_src.eq_ignore_ascii_case(want))
+                }) {
+                    continue;
+                }
+                out.push(ev);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+            if fetched < batch_size {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Returns up to `limit` metadata-only durable events with `seq > after_seq` matching
+    /// optional `kind` and `source` filters (case-insensitive), in ascending commit order,
+    /// applying both filters before reaching `limit`.
+    pub fn events_after_filtered(
+        &self,
+        after_seq: i64,
+        kind: Option<&str>,
+        source: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<DurableEvent>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let device = self.device_id.as_str();
+        let batch_size = limit.clamp(64, 512);
+        let batch_sql = i64::try_from(batch_size).unwrap_or(512);
+        let mut cursor_seq = after_seq;
+        let mut out = Vec::with_capacity(limit.min(batch_size));
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT seq, at_ms, item_id, kind, app_bundle_id, app_name, detail
+             FROM clip_events
+             WHERE seq > ?1
+               AND kind NOT IN (?2, ?3)
+               AND (?4 IS NULL OR lower(kind) = lower(?4))
+             ORDER BY seq ASC
+             LIMIT ?5",
+        )?;
+        loop {
+            let rows = stmt.query_map(
+                params![
+                    cursor_seq,
+                    EVENT_KIND_BEFORE_IMAGE,
+                    EVENT_KIND_SEARCH_MISS,
+                    kind,
+                    batch_sql,
+                ],
+                |r| row_to_durable_event(r, device),
+            )?;
+            let mut fetched = 0usize;
+            for row in rows {
+                let ev = row?;
+                fetched += 1;
+                cursor_seq = ev.seq;
+                if source.is_some_and(|want| {
+                    ev.source
+                        .as_deref()
+                        .is_none_or(|ev_src| !ev_src.eq_ignore_ascii_case(want))
+                }) {
+                    continue;
+                }
+                out.push(ev);
+                if out.len() >= limit {
+                    return Ok(out);
+                }
+            }
+            if fetched < batch_size {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Returns up to `limit` metadata-only durable events with `seq > after_seq`, in ascending
     /// transaction commit order. Excludes internal `before_image` and local-only `search_miss`
     /// rows and never returns clip bodies or private `item_context`.
@@ -628,38 +794,15 @@ impl ShelfStore {
         detail_note: Option<&str>,
         clock: &dyn Clock,
     ) -> Result<DurableEvent, StoreError> {
-        let at_ms = clock.now_unix_ms();
-        let event_id = next_event_id(&self.conn)?;
-        let clean_detail = detail_note
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().filter(|c| !c.is_control()).take(160).collect());
-        let detail = serde_json::to_string(&TriggerDetail {
-            event_id: event_id.clone(),
-            source: source.to_owned(),
-            detail: clean_detail.clone(),
-        })?;
-        let id_str = item_id.map(|id| id.to_string());
-        let seq = record_event_in_tx(
+        record_trigger_event_in_tx(
             &self.conn,
-            at_ms,
-            id_str.as_deref(),
-            EVENT_KIND_TRIGGER,
-            actor,
-            Some(source),
-            Some(&detail),
-        )?;
-        Ok(DurableEvent {
-            seq,
-            event_id,
-            at_ms,
+            self.device_id.as_str(),
+            source,
             item_id,
-            kind: EVENT_KIND_TRIGGER.to_owned(),
-            source: Some(source.to_owned()),
-            actor_name: actor.map(ToOwned::to_owned),
-            detail: clean_detail,
-            device_id: self.device_id.as_str().to_owned(),
-        })
+            actor,
+            detail_note,
+            clock.now_unix_ms(),
+        )
     }
 
     /// Stores a local-only before-image record in `clip_events` ahead of a Shelf live clipboard
@@ -1553,5 +1696,56 @@ mod tests {
             .unwrap();
         assert_eq!(bulk_outcome.applied, 33);
         assert!(store.events_after(seq2, 50).unwrap().is_empty());
+    }
+
+    #[test]
+    fn filtered_event_queries_apply_kind_and_source_before_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_800_000_000);
+        let store = open_store(dir.path());
+
+        let first = store
+            .record_trigger_event("ask_agent", None, Some("phone"), &clock)
+            .unwrap();
+        clock.advance(10);
+        store
+            .record_trigger_event("translate", None, Some("phone"), &clock)
+            .unwrap();
+        clock.advance(10);
+        let second = store
+            .record_trigger_event("ask_agent", None, Some("phone"), &clock)
+            .unwrap();
+        // Add >64 unrelated events after `second` to exercise multi-page backward scan.
+        for i in 0..70u64 {
+            clock.advance(1);
+            store
+                .record_kind_event(
+                    clock.now_unix_ms() + i,
+                    None,
+                    EVENT_KIND_PASTED,
+                    Some("notes"),
+                    None,
+                )
+                .unwrap();
+        }
+
+        let latest_ask = store
+            .recent_durable_events_filtered(Some("trigger"), Some("ASK_AGENT"), 1)
+            .unwrap();
+        assert_eq!(latest_ask.len(), 1);
+        assert_eq!(latest_ask[0].seq, second.seq);
+
+        let after_ask = store
+            .events_after_filtered(first.seq, Some("trigger"), Some("ask_agent"), 1)
+            .unwrap();
+        assert_eq!(after_ask.len(), 1);
+        assert_eq!(after_ask[0].seq, second.seq);
+
+        // Source-only filter also scans past non-matching triggers.
+        let latest_translate = store
+            .recent_durable_events_filtered(None, Some("translate"), 1)
+            .unwrap();
+        assert_eq!(latest_translate.len(), 1);
+        assert_eq!(latest_translate[0].source.as_deref(), Some("translate"));
     }
 }

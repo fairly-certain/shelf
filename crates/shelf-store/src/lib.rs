@@ -11,6 +11,7 @@ pub mod events;
 pub mod inbox;
 pub mod ingest;
 mod landing;
+pub mod listeners;
 pub mod mem_index;
 pub mod mirror;
 pub mod ocr;
@@ -55,6 +56,13 @@ pub use ingest::{
     IngestOutcome, IngestSourceApp, RawRepresentation, ingest_batch_with_idempotency,
     ingest_clipboard_items, ingest_clipboard_items_with_idempotency,
     ingest_clipboard_items_with_provenance,
+};
+pub use listeners::{
+    AUTO_WAIT_LISTENER_TTL_SECS, AtomicInboxTriggerOutcome, DEFAULT_LISTENER_TTL_SECS,
+    MAX_ACTIVE_LISTENERS, MAX_LISTENER_ACTION_CHARS, MAX_LISTENER_ACTIONS, MAX_LISTENER_ID_CHARS,
+    MAX_LISTENER_NAME_CHARS, MAX_LISTENER_TTL_SECS, MIN_LISTENER_TTL_SECS, PublicTriggerListener,
+    RegisterListenerOutcome, TriggerListenerRecord, UnregisterListenerOutcome,
+    validate_listener_actions, validate_listener_id, validate_listener_name,
 };
 pub use mem_index::{MemIndex, MemIndexStats, MemSearchResult, SearchOptions, highlight_ranges};
 pub use mirror::{SETTING_MIRROR_LATEST_DIR, validate_mirror_dir};

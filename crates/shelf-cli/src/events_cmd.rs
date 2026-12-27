@@ -222,6 +222,7 @@ fn to_subscribe_request(
         device: opts.device.clone(),
         agent: opts.agent.clone(),
         label: opts.label.clone(),
+        internal: false,
     }
 }
 

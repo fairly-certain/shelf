@@ -16,7 +16,10 @@ use shelf_protocol::{
     CodeLanguage, ContentKind, HandfulManifest, HandfulMember, HandfulPlainSummary, ItemId,
     render_handful_plain_text, validate_handful_role,
 };
-use shelf_store::{RawRepresentation, SearchCursor, ShelfStore, StoreConfig};
+use shelf_store::{
+    AUTO_WAIT_LISTENER_TTL_SECS, EVENT_KIND_TRIGGER, RawRepresentation, RegisterListenerOutcome,
+    SearchCursor, ShelfStore, StoreConfig, UnregisterListenerOutcome,
+};
 
 use crate::args::{Args, Command, MAX_WAIT_SECS, Surface};
 use crate::content::{PLAIN_TEXT, is_plain_text, representations, resolve_type, type_name};
@@ -579,6 +582,42 @@ pub fn run(
                     "--limit cannot be used with --clear",
                 ));
             }
+            if args.switch("forever") {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    "--forever cannot be used with --clear",
+                ));
+            }
+            if args.switch("follow") {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    "--follow cannot be used with --clear",
+                ));
+            }
+            if args.text("kind").is_some() {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    "--kind cannot be used with --clear",
+                ));
+            }
+            if args.text("source").is_some() {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    "--source cannot be used with --clear",
+                ));
+            }
+            if args.count("after-seq").is_some() {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    "--after-seq cannot be used with --clear",
+                ));
+            }
+            if args.count("timeout-sec").is_some() {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    "--timeout-sec cannot be used with --clear",
+                ));
+            }
             ops.clear_events()?;
             Reply::new(
                 &serde_json::json!({ "cleared": true }),
@@ -586,11 +625,21 @@ pub fn run(
             )
         }
         "events" if args.switch("follow") => follow_events_cmd(ops, args),
+        "events" if args.switch("forever") => Err(CmdError::new(
+            WireErrorCode::InvalidArgument,
+            "--forever requires --follow",
+        )),
         "events" if args.count("after-seq").is_some() => {
+            let (kind_filter, source_filter) = parse_event_filters(args)?;
             let after_seq = i64::try_from(args.count("after-seq").unwrap_or(0)).unwrap_or(0);
             let limit = usize::try_from(args.count("limit").unwrap_or(50)).unwrap_or(50);
             let boot_epoch = ops.store.boot_epoch();
-            let entries = ops.store.events_after(after_seq, limit)?;
+            let entries = ops.store.events_after_filtered(
+                after_seq,
+                kind_filter.as_deref(),
+                source_filter.as_deref(),
+                limit,
+            )?;
             let rows: Vec<serde_json::Value> = entries
                 .iter()
                 .map(|ev| local_event_json(ev, boot_epoch))
@@ -616,9 +665,14 @@ pub fn run(
             Reply::about_clips(&rows, body)
         }
         "events" => {
+            let (kind_filter, source_filter) = parse_event_filters(args)?;
             let limit = usize::try_from(args.count("limit").unwrap_or(50)).unwrap_or(usize::MAX);
             let boot_epoch = ops.store.boot_epoch();
-            let entries = ops.store.recent_durable_events(limit)?;
+            let entries = ops.store.recent_durable_events_filtered(
+                kind_filter.as_deref(),
+                source_filter.as_deref(),
+                limit,
+            )?;
             let rows: Vec<serde_json::Value> = entries
                 .iter()
                 .map(|ev| local_event_json(ev, boot_epoch))
@@ -1843,9 +1897,18 @@ impl WaitSpec {
             .min(MAX_WAIT_SECS);
         Self {
             after_seq,
-            kind: args.text("kind").map(|s| s.trim().to_ascii_lowercase()),
-            gesture: args.text("gesture").map(|s| s.trim().to_ascii_lowercase()),
-            device: args.text("device").map(|s| s.trim().to_ascii_lowercase()),
+            kind: args
+                .text("kind")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+            gesture: args
+                .text("gesture")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+            device: args
+                .text("device")
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
             agent: None,
             label: None,
             timeout_sec,
@@ -1869,12 +1932,8 @@ pub fn durable_event_matches(
         let source_ok = event
             .source
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(want_gesture.as_str()));
-        let actor_ok = event
-            .actor_name
-            .as_deref()
-            .is_some_and(|a| a.to_ascii_lowercase().contains(want_gesture.as_str()));
-        if !source_ok && !actor_ok {
+            .is_some_and(|s| s.eq_ignore_ascii_case(want_gesture.as_str()));
+        if !source_ok {
             return false;
         }
     }
@@ -1908,12 +1967,8 @@ fn push_event_matches(store: &ShelfStore, spec: &WaitSpec, ev: &PushEvent) -> bo
         let source_ok = ev
             .source
             .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(want_gesture.as_str()));
-        let actor_ok = ev
-            .actor_name
-            .as_deref()
-            .is_some_and(|a| a.to_ascii_lowercase().contains(want_gesture.as_str()));
-        if !source_ok && !actor_ok {
+            .is_some_and(|s| s.eq_ignore_ascii_case(want_gesture.as_str()));
+        if !source_ok {
             return false;
         }
     }
@@ -1985,6 +2040,398 @@ fn push_event_json(ev: &PushEvent) -> serde_json::Value {
     })
 }
 
+/// RAII lease registering a live trigger listener in `trigger_listeners` under the reserved
+/// `auto_` prefix and verifying `(listener_id, seq)` ownership on renewal and drop.
+struct TriggerListenerLease<'a> {
+    store: &'a ShelfStore,
+    listener_id: String,
+    seq: i64,
+    name: String,
+    actions: Vec<String>,
+    ttl_secs: u64,
+}
+
+impl<'a> TriggerListenerLease<'a> {
+    fn acquire(
+        store: &'a ShelfStore,
+        name: &str,
+        actions: &[String],
+        ttl_secs: u64,
+        clock: &dyn shelf_core::Clock,
+    ) -> Option<Self> {
+        use std::io::Write;
+        match store.register_auto_trigger_listener(
+            name,
+            actions,
+            ttl_secs,
+            Some(std::process::id()),
+            clock,
+        ) {
+            Ok(RegisterListenerOutcome::Registered(rec)) => Some(Self {
+                store,
+                listener_id: rec.listener_id,
+                seq: rec.seq,
+                name: rec.name,
+                actions: rec.actions,
+                ttl_secs,
+            }),
+            Ok(RegisterListenerOutcome::CapacityFull) => {
+                drop(writeln!(
+                    std::io::stderr().lock(),
+                    "shelf: warning: trigger listener registry is full; waiting without registering"
+                ));
+                None
+            }
+            Ok(RegisterListenerOutcome::InvalidInput(msg)) => {
+                drop(writeln!(
+                    std::io::stderr().lock(),
+                    "shelf: warning: could not register trigger listener: {msg}"
+                ));
+                None
+            }
+            Err(err) => {
+                drop(writeln!(
+                    std::io::stderr().lock(),
+                    "shelf: warning: failed to register trigger listener: {err}"
+                ));
+                None
+            }
+        }
+    }
+
+    fn renew(&mut self, clock: &dyn shelf_core::Clock) {
+        use std::io::Write;
+        match self.store.heartbeat_trigger_listener_owned(
+            &self.listener_id,
+            self.seq,
+            self.ttl_secs,
+            clock,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                // Lease expired across sleep/clock-jump or disappeared; re-acquire cleanly.
+                match self.store.register_auto_trigger_listener(
+                    &self.name,
+                    &self.actions,
+                    self.ttl_secs,
+                    Some(std::process::id()),
+                    clock,
+                ) {
+                    Ok(RegisterListenerOutcome::Registered(rec)) => {
+                        self.listener_id = rec.listener_id;
+                        self.seq = rec.seq;
+                    }
+                    Ok(RegisterListenerOutcome::CapacityFull) => {
+                        drop(writeln!(
+                            std::io::stderr().lock(),
+                            "shelf: warning: trigger listener registry is full during renewal"
+                        ));
+                    }
+                    Ok(RegisterListenerOutcome::InvalidInput(msg)) => {
+                        drop(writeln!(
+                            std::io::stderr().lock(),
+                            "shelf: warning: could not re-acquire trigger listener: {msg}"
+                        ));
+                    }
+                    Err(err) => {
+                        drop(writeln!(
+                            std::io::stderr().lock(),
+                            "shelf: warning: failed to re-acquire trigger listener: {err}"
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                drop(writeln!(
+                    std::io::stderr().lock(),
+                    "shelf: warning: failed to renew trigger listener lease: {err}"
+                ));
+            }
+        }
+    }
+}
+
+impl Drop for TriggerListenerLease<'_> {
+    fn drop(&mut self) {
+        drop(
+            self.store
+                .unregister_trigger_listener_owned(&self.listener_id, self.seq),
+        );
+    }
+}
+
+/// Returns `Some(actions)` only when the filter can be represented honestly in the listener
+/// registry (`Some(vec![])` for an omitted filter, `Some(vec![action])` for an exact valid action
+/// token, `None` when an explicit filter is blank/unrepresentable and auto-registration must be
+/// skipped).
+fn representable_listener_actions(raw: Option<&str>) -> Option<Vec<String>> {
+    let Some(s) = raw else {
+        return Some(Vec::new());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    shelf_store::validate_listener_actions(&[trimmed.to_owned()]).ok()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EmitStatus {
+    Sent,
+    PipeClosed,
+    Cancelled,
+}
+
+/// Bounded asynchronous stdout line writer so a stalled/unread pipe can never block SIGINT/SIGTERM
+/// cancellation or prevent `TriggerListenerLease::drop` from cleaning up SQLite on exit.
+struct LiveStdoutWriter {
+    tx: Option<std::sync::mpsc::SyncSender<String>>,
+    pipe_closed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LiveStdoutWriter {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(thread): bounded live-stream stdout writer avoids blocking SIGINT on a full pipe"
+    )]
+    fn spawn() -> Option<Self> {
+        use std::io::Write;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(4);
+        let pipe_closed = Arc::new(AtomicBool::new(false));
+        let closed_worker = Arc::clone(&pipe_closed);
+        let handle = std::thread::Builder::new()
+            .name("shelf-stdout".into())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    let mut out = std::io::stdout().lock();
+                    if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
+                        closed_worker.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            tx: Some(tx),
+            pipe_closed,
+            handle: Some(handle),
+        })
+    }
+
+    fn send_line(
+        &self,
+        mut line: String,
+        cancel_rx: Option<&std::sync::mpsc::Receiver<()>>,
+    ) -> EmitStatus {
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::TrySendError;
+
+        let Some(ref tx) = self.tx else {
+            return EmitStatus::PipeClosed;
+        };
+        loop {
+            if self.pipe_closed.load(Ordering::Acquire) {
+                return EmitStatus::PipeClosed;
+            }
+            if let Some(rx) = cancel_rx {
+                match rx.try_recv() {
+                    Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return EmitStatus::Cancelled;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            match tx.try_send(line) {
+                Ok(()) => return EmitStatus::Sent,
+                Err(TrySendError::Disconnected(_)) => return EmitStatus::PipeClosed,
+                Err(TrySendError::Full(unsent)) => {
+                    line = unsent;
+                    let step = std::time::Duration::from_millis(50);
+                    if let Some(rx) = cancel_rx {
+                        match rx.recv_timeout(step) {
+                            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                return EmitStatus::Cancelled;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        }
+                    } else {
+                        std::thread::park_timeout(step);
+                    }
+                }
+            }
+        }
+    }
+
+    fn finish(mut self, cancelled: bool) {
+        drop(self.tx.take());
+        // On normal exit, wait so every queued line reaches stdout before returning.
+        // On SIGINT/SIGTERM cancellation, do not block on an unread pipe; let the process exit
+        // immediately after `TriggerListenerLease::drop` has removed the SQLite row.
+        if !cancelled && let Some(handle) = self.handle.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+/// Drains all durable events strictly after `*last_seq` in 64-row batches until caught up,
+/// re-checking `PRAGMA data_version` so concurrent commits during draining are never stranded.
+/// Returns `(latest_data_version, stopped_early)`.
+fn drain_durable_events<F>(
+    store: &ShelfStore,
+    last_seq: &mut i64,
+    mut on_event: F,
+) -> Result<(i64, bool), CmdError>
+where
+    F: FnMut(shelf_store::DurableEvent) -> bool,
+{
+    const BATCH: usize = 64;
+    let mut dv = store.data_version().unwrap_or(0);
+    loop {
+        let before_dv = dv;
+        loop {
+            let batch = store.events_after(*last_seq, BATCH)?;
+            let batch_len = batch.len();
+            for ev in batch {
+                if ev.seq > *last_seq {
+                    *last_seq = ev.seq;
+                }
+                if !on_event(ev) {
+                    return Ok((before_dv, true));
+                }
+            }
+            if batch_len < BATCH {
+                break;
+            }
+        }
+        let after_dv = store.data_version().unwrap_or(before_dv);
+        dv = after_dv;
+        if after_dv == before_dv {
+            return Ok((after_dv, false));
+        }
+    }
+}
+
+#[cfg(unix)]
+struct InterruptWatcherGuard {
+    stop_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for InterruptWatcherGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take()
+            && tx.send(()).is_err()
+        {}
+        if let Some(handle) = self.handle.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "home(thread): dedicated SIGINT/SIGTERM watcher joined cleanly on drop"
+)]
+fn spawn_interrupt_watcher() -> Option<(std::sync::mpsc::Receiver<()>, InterruptWatcherGuard)> {
+    let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let handle = std::thread::Builder::new()
+        .name("shelf-signal".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .max_blocking_threads(1)
+                .enable_io()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                use tokio::signal::unix::{SignalKind, signal};
+                let Ok(mut sigint) = signal(SignalKind::interrupt()) else {
+                    return;
+                };
+                let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
+                    return;
+                };
+                tokio::select! {
+                    _ = sigint.recv() => {
+                        if cancel_tx.send(()).is_err() {}
+                    }
+                    _ = sigterm.recv() => {
+                        if cancel_tx.send(()).is_err() {}
+                    }
+                    _ = stop_rx => {}
+                }
+            });
+        })
+        .ok()?;
+    Some((
+        cancel_rx,
+        InterruptWatcherGuard {
+            stop_tx: Some(stop_tx),
+            handle: Some(handle),
+        },
+    ))
+}
+
+#[cfg(not(unix))]
+struct InterruptWatcherGuard;
+
+#[cfg(not(unix))]
+fn spawn_interrupt_watcher() -> Option<(std::sync::mpsc::Receiver<()>, InterruptWatcherGuard)> {
+    None
+}
+
+const LEASE_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
+const POLL_RECONNECT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+fn parse_event_filters(args: &Args) -> Result<(Option<String>, Option<String>), CmdError> {
+    let kind_filter = match args.text("kind").map(|s| s.trim().to_ascii_lowercase()) {
+        Some(k) if !k.is_empty() => {
+            if !is_valid_event_kind(&k) {
+                return Err(CmdError::new(
+                    WireErrorCode::InvalidArgument,
+                    format!(
+                        "invalid --kind {k:?}; expected one of stored, trigger, copied, copied_again, pasted, copied_out, agent_read, erased"
+                    ),
+                ));
+            }
+            Some(k)
+        }
+        _ => None,
+    };
+    let source_filter = args
+        .text("source")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    Ok((kind_filter, source_filter))
+}
+
+fn event_matches_filters(
+    kind: &str,
+    source: Option<&str>,
+    want_kind: Option<&str>,
+    want_source: Option<&str>,
+) -> bool {
+    if let Some(k) = want_kind
+        && !kind.eq_ignore_ascii_case(k)
+    {
+        return false;
+    }
+    if let Some(s) = want_source
+        && source.is_none_or(|ev_s| !ev_s.eq_ignore_ascii_case(s))
+    {
+        return false;
+    }
+    true
+}
+
 /// Waits for the first matching event strictly after `spec.after_seq`.
 ///
 /// Checks durable SQLite history first, then subscribes to warm `shelf.sock` push frames for
@@ -2006,18 +2453,49 @@ pub fn wait_for_event(
     let boot_epoch = store.boot_epoch();
 
     // 1. Check durable events already committed strictly after `after_seq`.
-    for ev in store.events_after(last_seq, 64)? {
-        last_seq = ev.seq;
+    let mut initial_match: Option<serde_json::Value> = None;
+    let _ = drain_durable_events(store, &mut last_seq, |ev| {
         if durable_event_matches(store, spec, &ev) {
-            return Ok(serde_json::json!({
+            initial_match = Some(serde_json::json!({
                 "timed_out": false,
                 "cursor_seq": ev.seq,
                 "boot_epoch": boot_epoch,
                 "transport": "durable",
                 "event": durable_event_json(&ev, boot_epoch),
             }));
+            return false;
         }
+        true
+    })?;
+    if let Some(payload) = initial_match {
+        return Ok(payload);
     }
+
+    // Register a short-lived trigger listener lease only when the registry can accurately
+    // represent every filter on this wait (no device filter, no unrepresentable gesture).
+    let mut lease = if spec
+        .kind
+        .as_deref()
+        .is_none_or(|k| k.eq_ignore_ascii_case(EVENT_KIND_TRIGGER))
+        && spec.device.is_none()
+    {
+        representable_listener_actions(spec.gesture.as_deref()).and_then(|actions| {
+            let name = spec
+                .agent
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("agent");
+            TriggerListenerLease::acquire(
+                store,
+                name,
+                &actions,
+                AUTO_WAIT_LISTENER_TTL_SECS,
+                &shelf_core::SystemClock,
+            )
+        })
+    } else {
+        None
+    };
 
     // 2. Prefer warm `shelf.sock` push subscription when available.
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -2030,6 +2508,7 @@ pub fn wait_for_event(
             device: spec.device.clone(),
             agent: spec.agent.clone(),
             label: spec.label.clone(),
+            internal: false,
         };
         let mut matched: Option<serde_json::Value> = None;
         let outcome = subscribe_events_cancellable(
@@ -2037,7 +2516,12 @@ pub fn wait_for_event(
             &sub_req,
             remaining,
             cancel_rx,
-            &mut on_progress,
+            |elapsed| {
+                if let Some(ref mut l) = lease {
+                    l.renew(&shelf_core::SystemClock);
+                }
+                on_progress(elapsed);
+            },
             |frame| match frame {
                 PushFrame::Ready { .. } => true,
                 PushFrame::Lagged {
@@ -2098,23 +2582,46 @@ pub fn wait_for_event(
     }
 
     // 3. Fallback: SQLite `PRAGMA data_version` polling when `Shelf.app` is closed.
-    let mut last_data_version = store.data_version().unwrap_or(0);
+    // Drain unconditionally first so commits between socket disconnect and polling start are
+    // never missed.
+    let mut poll_match: Option<serde_json::Value> = None;
+    let (mut last_data_version, _) = drain_durable_events(store, &mut last_seq, |ev| {
+        if durable_event_matches(store, spec, &ev) {
+            poll_match = Some(serde_json::json!({
+                "timed_out": false,
+                "cursor_seq": ev.seq,
+                "boot_epoch": boot_epoch,
+                "transport": "poll",
+                "event": durable_event_json(&ev, boot_epoch),
+            }));
+            return false;
+        }
+        true
+    })?;
+    if let Some(payload) = poll_match {
+        return Ok(payload);
+    }
+
     let mut next_progress = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         let current_dv = store.data_version().unwrap_or(last_data_version);
         if current_dv != last_data_version {
-            last_data_version = current_dv;
-            for ev in store.events_after(last_seq, 64)? {
-                last_seq = ev.seq;
+            let (updated_dv, _) = drain_durable_events(store, &mut last_seq, |ev| {
                 if durable_event_matches(store, spec, &ev) {
-                    return Ok(serde_json::json!({
+                    poll_match = Some(serde_json::json!({
                         "timed_out": false,
                         "cursor_seq": ev.seq,
                         "boot_epoch": boot_epoch,
                         "transport": "poll",
                         "event": durable_event_json(&ev, boot_epoch),
                     }));
+                    return false;
                 }
+                true
+            })?;
+            last_data_version = updated_dv;
+            if let Some(payload) = poll_match {
+                return Ok(payload);
             }
         }
         let now = std::time::Instant::now();
@@ -2128,6 +2635,9 @@ pub fn wait_for_event(
             }));
         }
         if now >= next_progress {
+            if let Some(ref mut l) = lease {
+                l.renew(&shelf_core::SystemClock);
+            }
             let elapsed = spec
                 .timeout_sec
                 .saturating_sub(deadline.saturating_duration_since(now).as_secs());
@@ -2179,7 +2689,13 @@ fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Re
             spec.after_seq
         ));
     }
-    let result = wait_for_event(ops.store, &ops.data_dir, &spec, None, |_| {})?;
+    let watcher = if asked_by == Surface::Cli {
+        spawn_interrupt_watcher()
+    } else {
+        None
+    };
+    let cancel_rx = watcher.as_ref().map(|(rx, _)| rx);
+    let result = wait_for_event(ops.store, &ops.data_dir, &spec, cancel_rx, |_| {})?;
     let timed_out = result["timed_out"].as_bool().unwrap_or(true);
     let cursor = result["cursor_seq"].as_i64().unwrap_or(spec.after_seq);
     let text = if timed_out {
@@ -2208,12 +2724,38 @@ fn wait_cmd(ops: &mut ShelfOps<'_>, args: &Args, asked_by: Surface) -> Result<Re
     Ok(reply)
 }
 
+fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
+    let watcher = spawn_interrupt_watcher();
+    let cancel_rx = watcher.as_ref().map(|(rx, _)| rx);
+    follow_events_with_cancel(
+        ops,
+        args,
+        cancel_rx,
+        LEASE_RENEW_INTERVAL,
+        POLL_RECONNECT_INTERVAL,
+    )
+}
+
 #[expect(
     clippy::disallowed_methods,
-    reason = "home(time): bounded follow deadline for shelf events --follow"
+    reason = "home(time): bounded or forever follow loop for shelf events --follow"
 )]
-fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdError> {
-    use std::io::Write;
+fn follow_events_with_cancel(
+    ops: &mut ShelfOps<'_>,
+    args: &Args,
+    cancel_rx: Option<&std::sync::mpsc::Receiver<()>>,
+    renew_interval: std::time::Duration,
+    reconnect_interval: std::time::Duration,
+) -> Result<Reply, CmdError> {
+    use std::io::{ErrorKind, Write};
+    let forever = args.switch("forever");
+    if forever && args.count("timeout-sec").is_some() {
+        return Err(CmdError::new(
+            WireErrorCode::InvalidArgument,
+            "--forever cannot be combined with --timeout-sec",
+        ));
+    }
+    let (kind_filter, source_filter) = parse_event_filters(args)?;
     let start_seq = match args.count("after-seq") {
         Some(n) => i64::try_from(n).map_err(|_| {
             CmdError::new(
@@ -2233,89 +2775,338 @@ fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdEr
         .unwrap_or(DEFAULT_WAIT_SECS)
         .min(MAX_WAIT_SECS);
     let stream_live = !args.switch("json");
-    let boot_epoch = ops.store.boot_epoch();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec);
+    let mut boot_epoch = ops.store.boot_epoch();
+    let deadline =
+        (!forever).then(|| std::time::Instant::now() + std::time::Duration::from_secs(timeout_sec));
     let mut last_seq = start_seq;
     let mut collected = Vec::new();
-    let mut emit_row = |row: serde_json::Value| {
+    let mut emitted_count: usize = 0;
+    let mut pipe_closed = false;
+    let mut cancelled = false;
+    let live_writer = stream_live.then(LiveStdoutWriter::spawn).flatten();
+    let mut emit_row = |row: serde_json::Value| -> EmitStatus {
         if stream_live {
-            let mut out = std::io::stdout().lock();
-            drop(writeln!(out, "{row}"));
-            drop(out.flush());
+            if let Some(ref writer) = live_writer {
+                match writer.send_line(row.to_string(), cancel_rx) {
+                    EmitStatus::Sent => {}
+                    other => return other,
+                }
+            } else {
+                let mut out = std::io::stdout().lock();
+                if let Err(e) = writeln!(out, "{row}").and_then(|()| out.flush())
+                    && e.kind() == ErrorKind::BrokenPipe
+                {
+                    return EmitStatus::PipeClosed;
+                }
+            }
         }
-        collected.push(row);
+        emitted_count += 1;
+        if !forever {
+            collected.push(row);
+        }
+        EmitStatus::Sent
     };
 
-    for ev in ops.store.events_after(last_seq, 64)? {
-        last_seq = ev.seq;
-        emit_row(durable_event_json(&ev, boot_epoch));
-    }
+    let (_, _) = drain_durable_events(ops.store, &mut last_seq, |ev| {
+        if event_matches_filters(
+            &ev.kind,
+            ev.source.as_deref(),
+            kind_filter.as_deref(),
+            source_filter.as_deref(),
+        ) {
+            match emit_row(durable_event_json(&ev, boot_epoch)) {
+                EmitStatus::Sent => {}
+                EmitStatus::PipeClosed => {
+                    pipe_closed = true;
+                    return false;
+                }
+                EmitStatus::Cancelled => {
+                    cancelled = true;
+                    return false;
+                }
+            }
+        }
+        true
+    })?;
 
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-    let sub_req = SubscribeRequest {
-        after_seq: Some(last_seq),
-        boot_epoch: None,
-        kind: None,
-        source: None,
-        device: None,
-        agent: Some(ops.agent_name.clone()),
-        label: Some("follow".to_owned()),
-    };
-    let push_outcome = if remaining.is_zero() {
-        SubscribeOutcome::TimedOut
+    let mut lease = if !pipe_closed
+        && !cancelled
+        && kind_filter
+            .as_deref()
+            .is_none_or(|k| k.eq_ignore_ascii_case(EVENT_KIND_TRIGGER))
+    {
+        representable_listener_actions(source_filter.as_deref()).and_then(|actions| {
+            TriggerListenerLease::acquire(
+                ops.store,
+                &ops.agent_name,
+                &actions,
+                AUTO_WAIT_LISTENER_TTL_SECS,
+                ops.clock,
+            )
+        })
     } else {
-        subscribe_events_cancellable(
+        None
+    };
+
+    // Hoisted outside the outer reconnect loop so repeated 5s reconnects never defer renewal.
+    let mut next_renew = std::time::Instant::now() + renew_interval;
+
+    while !pipe_closed && !cancelled {
+        let now = std::time::Instant::now();
+        if now >= next_renew {
+            if let Some(ref mut l) = lease {
+                l.renew(ops.clock);
+            }
+            next_renew = now + renew_interval;
+        }
+        let remaining = match deadline {
+            Some(dl) => dl.saturating_duration_since(now),
+            None => std::time::Duration::from_secs(3_600),
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let sub_req = SubscribeRequest {
+            after_seq: Some(last_seq),
+            boot_epoch: None,
+            kind: kind_filter.clone(),
+            source: source_filter.clone(),
+            device: None,
+            agent: Some(ops.agent_name.clone()),
+            label: Some("follow".to_owned()),
+            internal: false,
+        };
+        let mut lagged_reset: Option<(i64, u64)> = None;
+        let push_outcome = subscribe_events_cancellable(
             &ops.data_dir,
             &sub_req,
             remaining,
-            None,
-            |_| {},
+            cancel_rx,
+            |_| {
+                let tick_now = std::time::Instant::now();
+                if tick_now >= next_renew {
+                    if let Some(ref mut l) = lease {
+                        l.renew(ops.clock);
+                    }
+                    next_renew = tick_now + renew_interval;
+                }
+            },
             |frame| match frame {
                 PushFrame::Ready { .. } => true,
                 PushFrame::Lagged {
                     earliest_seq,
                     boot_epoch: srv_epoch,
                 } => {
-                    emit_row(serde_json::json!({
+                    lagged_reset = Some((earliest_seq, srv_epoch));
+                    match emit_row(serde_json::json!({
                         "event": "lagged",
                         "earliest_seq": earliest_seq,
                         "boot_epoch": srv_epoch,
-                    }));
+                    })) {
+                        EmitStatus::Sent => {}
+                        EmitStatus::PipeClosed => pipe_closed = true,
+                        EmitStatus::Cancelled => cancelled = true,
+                    }
                     false
                 }
                 PushFrame::Item(ev) => {
                     if ev.seq > last_seq {
                         last_seq = ev.seq;
-                        emit_row(push_event_json(&ev));
+                        if event_matches_filters(
+                            &ev.kind,
+                            ev.source.as_deref(),
+                            kind_filter.as_deref(),
+                            source_filter.as_deref(),
+                        ) {
+                            match emit_row(push_event_json(&ev)) {
+                                EmitStatus::Sent => {}
+                                EmitStatus::PipeClosed => {
+                                    pipe_closed = true;
+                                    return false;
+                                }
+                                EmitStatus::Cancelled => {
+                                    cancelled = true;
+                                    return false;
+                                }
+                            }
+                        }
                     }
                     true
                 }
             },
-        )
-    };
-
-    if matches!(
-        push_outcome,
-        SubscribeOutcome::Unavailable | SubscribeOutcome::Disconnected
-    ) {
-        loop {
-            for ev in ops.store.events_after(last_seq, 64)? {
-                last_seq = ev.seq;
-                emit_row(durable_event_json(&ev, boot_epoch));
-            }
-            let now = std::time::Instant::now();
-            if now >= deadline {
+        );
+        if pipe_closed || cancelled {
+            break;
+        }
+        // Handle `PushFrame::Lagged` BEFORE `SubscribeOutcome::Stopped`, because returning `false`
+        // from the frame callback causes `subscribe_events_cancellable` to report `Stopped`.
+        if let Some((earliest_seq, srv_epoch)) = lagged_reset {
+            if !forever {
                 break;
             }
-            std::thread::park_timeout(
-                WAIT_POLL_INTERVAL.min(deadline.saturating_duration_since(now)),
-            );
+            if srv_epoch != boot_epoch {
+                boot_epoch = srv_epoch;
+                last_seq = ops
+                    .store
+                    .earliest_event_seq()?
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+            } else if earliest_seq > 0 {
+                last_seq = earliest_seq.saturating_sub(1);
+            } else {
+                last_seq = ops
+                    .store
+                    .earliest_event_seq()?
+                    .unwrap_or(0)
+                    .saturating_sub(1);
+            }
+            let (_, _) = drain_durable_events(ops.store, &mut last_seq, |ev| {
+                if event_matches_filters(
+                    &ev.kind,
+                    ev.source.as_deref(),
+                    kind_filter.as_deref(),
+                    source_filter.as_deref(),
+                ) {
+                    match emit_row(durable_event_json(&ev, boot_epoch)) {
+                        EmitStatus::Sent => {}
+                        EmitStatus::PipeClosed => {
+                            pipe_closed = true;
+                            return false;
+                        }
+                        EmitStatus::Cancelled => {
+                            cancelled = true;
+                            return false;
+                        }
+                    }
+                }
+                true
+            })?;
+            continue;
+        }
+        if matches!(push_outcome, SubscribeOutcome::Stopped) {
+            cancelled = true;
+            break;
+        }
+        if matches!(push_outcome, SubscribeOutcome::TimedOut) {
+            if forever {
+                let tick_now = std::time::Instant::now();
+                if tick_now >= next_renew {
+                    if let Some(ref mut l) = lease {
+                        l.renew(ops.clock);
+                    }
+                    next_renew = tick_now + renew_interval;
+                }
+                continue;
+            }
+            break;
+        }
+        if matches!(
+            push_outcome,
+            SubscribeOutcome::Unavailable | SubscribeOutcome::Disconnected
+        ) {
+            // Drain unconditionally right on entry so commits between disconnect and polling
+            // start are never missed.
+            let (mut last_data_version, _) =
+                drain_durable_events(ops.store, &mut last_seq, |ev| {
+                    if event_matches_filters(
+                        &ev.kind,
+                        ev.source.as_deref(),
+                        kind_filter.as_deref(),
+                        source_filter.as_deref(),
+                    ) {
+                        match emit_row(durable_event_json(&ev, boot_epoch)) {
+                            EmitStatus::Sent => {}
+                            EmitStatus::PipeClosed => {
+                                pipe_closed = true;
+                                return false;
+                            }
+                            EmitStatus::Cancelled => {
+                                cancelled = true;
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                })?;
+            if pipe_closed || cancelled {
+                break;
+            }
+            let next_reconnect = std::time::Instant::now() + reconnect_interval;
+            loop {
+                let current_dv = ops.store.data_version().unwrap_or(last_data_version);
+                if current_dv != last_data_version {
+                    let (updated_dv, _) = drain_durable_events(ops.store, &mut last_seq, |ev| {
+                        if event_matches_filters(
+                            &ev.kind,
+                            ev.source.as_deref(),
+                            kind_filter.as_deref(),
+                            source_filter.as_deref(),
+                        ) {
+                            match emit_row(durable_event_json(&ev, boot_epoch)) {
+                                EmitStatus::Sent => {}
+                                EmitStatus::PipeClosed => {
+                                    pipe_closed = true;
+                                    return false;
+                                }
+                                EmitStatus::Cancelled => {
+                                    cancelled = true;
+                                    return false;
+                                }
+                            }
+                        }
+                        true
+                    })?;
+                    last_data_version = updated_dv;
+                }
+                if pipe_closed || cancelled {
+                    break;
+                }
+                let now = std::time::Instant::now();
+                if let Some(dl) = deadline
+                    && now >= dl
+                {
+                    break;
+                }
+                if now >= next_renew {
+                    if let Some(ref mut l) = lease {
+                        l.renew(ops.clock);
+                    }
+                    next_renew = now + renew_interval;
+                }
+                if forever && now >= next_reconnect {
+                    break;
+                }
+                let step = match deadline {
+                    Some(dl) => WAIT_POLL_INTERVAL.min(dl.saturating_duration_since(now)),
+                    None => WAIT_POLL_INTERVAL,
+                };
+                if let Some(rx) = cancel_rx {
+                    match rx.recv_timeout(step) {
+                        Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            cancelled = true;
+                            break;
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                } else {
+                    std::thread::park_timeout(step);
+                }
+            }
+            if !forever {
+                break;
+            }
         }
     }
+
+    drop(lease);
+    if let Some(writer) = live_writer {
+        writer.finish(cancelled);
+    }
+
     let payload = serde_json::json!({
         "cursor_seq": last_seq,
         "boot_epoch": boot_epoch,
-        "timed_out": collected.is_empty(),
+        "timed_out": emitted_count == 0,
         "events": collected,
     });
     Ok(Reply {
@@ -2325,6 +3116,268 @@ fn follow_events_cmd(ops: &mut ShelfOps<'_>, args: &Args) -> Result<Reply, CmdEr
         notes: vec![format!("cursor_seq={last_seq}")],
         exit_code: 0,
     })
+}
+
+/// Manages the persistent `trigger_listeners` registry (`shelf listeners list|register|unregister`).
+pub fn run_listeners_command(
+    store: &ShelfStore,
+    raw: &[String],
+    explicit_agent: Option<&str>,
+    json: bool,
+) -> Result<u8, CmdError> {
+    use std::io::{ErrorKind, Write};
+    let bad = |msg: String| CmdError::new(WireErrorCode::InvalidArgument, msg);
+    let write_out = |text: &str| -> Result<u8, CmdError> {
+        let mut out = std::io::stdout().lock();
+        match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            Err(e) if e.kind() != ErrorKind::BrokenPipe => {
+                Err(CmdError::new(WireErrorCode::Internal, e.to_string()))
+            }
+            _ => Ok(0),
+        }
+    };
+    let subcmd = raw.first().map(String::as_str).unwrap_or("list");
+    let rest = if raw.is_empty() { &[][..] } else { &raw[1..] };
+    let json = json || rest.iter().any(|a| a == "--json");
+    let clock = &shelf_core::SystemClock;
+
+    match subcmd {
+        "list" => {
+            let mut action: Option<String> = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => {}
+                    "--action" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| bad("--action requires a value".to_owned()))?;
+                        action = Some(val.trim().to_ascii_lowercase());
+                    }
+                    other => {
+                        return Err(bad(format!(
+                            "unknown flag for `shelf listeners list`: {other}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let listeners = store.list_active_trigger_listeners(action.as_deref(), clock)?;
+            if json {
+                let val = serde_json::json!({
+                    "count": listeners.len(),
+                    "listeners": listeners,
+                });
+                write_out(&format!("{val:#}\n"))
+            } else if listeners.is_empty() {
+                write_out("no active trigger listeners\n")
+            } else {
+                let mut buf = String::new();
+                for l in &listeners {
+                    let acts = if l.actions.is_empty() {
+                        "*".to_owned()
+                    } else {
+                        l.actions.join(",")
+                    };
+                    buf.push_str(&format!(
+                        "{}\t{}\t{}\t{}\n",
+                        l.listener_id,
+                        one_line(&l.name),
+                        acts,
+                        l.expires_at_ms
+                    ));
+                }
+                write_out(&buf)
+            }
+        }
+        "register" => {
+            let mut name: Option<String> = None;
+            let mut listener_id: Option<String> = None;
+            let mut actions: Vec<String> = Vec::new();
+            let mut ttl_secs: u64 = 0;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => {}
+                    "--name" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| bad("--name requires a value".to_owned()))?;
+                        name = Some(val.clone());
+                    }
+                    "--id" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| bad("--id requires a value".to_owned()))?;
+                        listener_id = Some(val.clone());
+                    }
+                    "--action" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| bad("--action requires a value".to_owned()))?;
+                        for part in val.split(',') {
+                            let trimmed = part.trim();
+                            if trimmed.is_empty() {
+                                return Err(bad(
+                                    "--action must not be empty or contain empty items".to_owned(),
+                                ));
+                            }
+                            actions.push(trimmed.to_owned());
+                        }
+                    }
+                    "--ttl-secs" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| bad("--ttl-secs requires an integer".to_owned()))?;
+                        ttl_secs = val
+                            .parse::<u64>()
+                            .map_err(|_| bad(format!("invalid --ttl-secs: {val}")))?;
+                    }
+                    other => {
+                        return Err(bad(format!(
+                            "unknown flag for `shelf listeners register`: {other}"
+                        )));
+                    }
+                }
+                i += 1;
+            }
+            let effective_name = name
+                .or_else(|| explicit_agent.map(ToOwned::to_owned))
+                .ok_or_else(|| {
+                    bad("usage: shelf listeners register --name NAME [--id ID] [--action ACTION] [--ttl-secs SECS]".to_owned())
+                })?;
+            match store.register_trigger_listener(
+                listener_id.as_deref(),
+                &effective_name,
+                &actions,
+                ttl_secs,
+                Some(std::process::id()),
+                clock,
+            )? {
+                RegisterListenerOutcome::Registered(rec) => {
+                    if json {
+                        let val = serde_json::to_value(&rec)
+                            .map_err(|e| CmdError::new(WireErrorCode::Internal, e.to_string()))?;
+                        write_out(&format!("{val:#}\n"))
+                    } else {
+                        let acts = if rec.actions.is_empty() {
+                            "*".to_owned()
+                        } else {
+                            rec.actions.join(",")
+                        };
+                        write_out(&format!(
+                            "{}\t{}\t{}\n",
+                            rec.listener_id,
+                            one_line(&rec.name),
+                            acts
+                        ))
+                    }
+                }
+                RegisterListenerOutcome::CapacityFull => Err(CmdError::new(
+                    WireErrorCode::Internal,
+                    "trigger listener registry is full",
+                )),
+                RegisterListenerOutcome::InvalidInput(msg) => Err(bad(msg)),
+            }
+        }
+        "unregister" => {
+            let mut explicit_id: Option<String> = None;
+            let mut explicit_name: Option<String> = None;
+            let mut targets = Vec::new();
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--json" => {}
+                    "--id" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| bad("--id requires a value".to_owned()))?;
+                        explicit_id = Some(val.clone());
+                    }
+                    "--name" => {
+                        i += 1;
+                        let val = rest
+                            .get(i)
+                            .ok_or_else(|| bad("--name requires a value".to_owned()))?;
+                        explicit_name = Some(val.clone());
+                    }
+                    other if other.starts_with("--") => {
+                        return Err(bad(format!(
+                            "unknown flag for `shelf listeners unregister`: {other}"
+                        )));
+                    }
+                    other => targets.push(other),
+                }
+                i += 1;
+            }
+            let selector_count = usize::from(explicit_id.is_some())
+                + usize::from(explicit_name.is_some())
+                + usize::from(!targets.is_empty());
+            if selector_count == 0 {
+                return Err(bad(
+                    "usage: shelf listeners unregister [--id ID | --name NAME | ID_OR_NAME]"
+                        .to_owned(),
+                ));
+            }
+            if selector_count > 1 || targets.len() > 1 {
+                return Err(bad(
+                    "pass exactly one of --id ID, --name NAME, or positional ID_OR_NAME".to_owned(),
+                ));
+            }
+            let removed = if let Some(ref id) = explicit_id {
+                let n = usize::from(store.unregister_trigger_listener_by_id(id)?);
+                if n == 0 {
+                    return Err(CmdError::new(
+                        WireErrorCode::NotFound,
+                        format!("no active trigger listener has id {id:?}"),
+                    ));
+                }
+                n
+            } else if let Some(ref name) = explicit_name {
+                let n = store.unregister_trigger_listener_by_name(name)?;
+                if n == 0 {
+                    return Err(CmdError::new(
+                        WireErrorCode::NotFound,
+                        format!("no active trigger listener has name {name:?}"),
+                    ));
+                }
+                n
+            } else {
+                let target = targets[0];
+                match store.unregister_trigger_listener_unambiguous(target)? {
+                    UnregisterListenerOutcome::Removed(n) => n,
+                    UnregisterListenerOutcome::NotFound => {
+                        return Err(CmdError::new(
+                            WireErrorCode::NotFound,
+                            format!("no active trigger listener matches {target:?}"),
+                        ));
+                    }
+                    UnregisterListenerOutcome::Ambiguous(rows) => {
+                        let ids: Vec<String> = rows.into_iter().map(|r| r.listener_id).collect();
+                        return Err(bad(format!(
+                            "multiple trigger listeners share that name; pass --id <ID> or --name <NAME>: {}",
+                            ids.join(", ")
+                        )));
+                    }
+                }
+            };
+            if json {
+                let val = serde_json::json!({ "removed": removed });
+                write_out(&format!("{val:#}\n"))
+            } else {
+                write_out(&format!("removed {removed}\n"))
+            }
+        }
+        other => Err(bad(format!(
+            "unknown listeners subcommand {other:?}; use list, register, or unregister"
+        ))),
+    }
 }
 
 /// Opens a fresh read-only-intent `ShelfStore` handle for a background `shelf_wait` thread.
@@ -2824,5 +3877,829 @@ mod tests {
             try_socket_query(dir.path(), command, &args, Some("codex"), 1_766_586_000_000)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn wait_for_event_registers_and_unregisters_listener_lease_automatically() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let wait_store = open_wait_store(&data_dir, shelf_protocol::DeviceId::new("box")).unwrap();
+        let observer = open_wait_store(&data_dir, shelf_protocol::DeviceId::new("obs")).unwrap();
+        let clock = shelf_core::SystemClock;
+        let start_seq = wait_store.latest_event_seq().unwrap();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        let wait_dir = data_dir;
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): test joins wait_for_event thread"
+        )]
+        let handle = std::thread::spawn(move || {
+            let spec = WaitSpec {
+                after_seq: start_seq,
+                kind: Some("trigger".to_owned()),
+                gesture: Some("ask_agent".to_owned()),
+                device: None,
+                agent: Some("Codex Waiter".to_owned()),
+                label: Some("claimed".to_owned()),
+                timeout_sec: 10,
+            };
+            wait_for_event(&wait_store, &wait_dir, &spec, Some(&cancel_rx), |_| {})
+        });
+
+        let mut seen = Vec::new();
+        for _ in 0..80 {
+            seen = observer
+                .list_active_trigger_listeners(Some("ask_agent"), &clock)
+                .unwrap();
+            if !seen.is_empty() {
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert_eq!(
+            seen.len(),
+            1,
+            "wait_for_event must register its listener lease"
+        );
+        assert_eq!(seen[0].name, "Codex Waiter");
+        assert_eq!(seen[0].actions, vec!["ask_agent"]);
+        assert!(
+            observer
+                .list_active_trigger_listeners(Some("translate"), &clock)
+                .unwrap()
+                .is_empty()
+        );
+
+        cancel_tx.send(()).unwrap();
+        let res = handle.join().unwrap().unwrap();
+        assert_eq!(res["timed_out"], true);
+        assert_eq!(res["cancelled"], true);
+        assert!(
+            observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty(),
+            "wait_for_event must unregister its listener lease on return"
+        );
+    }
+
+    #[test]
+    fn events_flags_validate_forever_and_kind() {
+        let mut bench = crate::ops::tests::Bench::new();
+        let mut ops = bench.ops("codex");
+
+        let no_follow = run_cli_args(&mut ops, &["events", "--forever"]).unwrap_err();
+        assert_eq!(no_follow.code, WireErrorCode::InvalidArgument);
+
+        let with_clear = run_cli_args(&mut ops, &["events", "--clear", "--forever"]).unwrap_err();
+        assert_eq!(with_clear.code, WireErrorCode::InvalidArgument);
+
+        let with_timeout = run_cli_args(
+            &mut ops,
+            &["events", "--follow", "--forever", "--timeout-sec", "10"],
+        )
+        .unwrap_err();
+        assert_eq!(with_timeout.code, WireErrorCode::InvalidArgument);
+
+        let bad_kind = run_cli_args(&mut ops, &["events", "--kind", "search_miss"]).unwrap_err();
+        assert_eq!(bad_kind.code, WireErrorCode::InvalidArgument);
+
+        // Non-follow filtering by --kind and --source works.
+        ops.trigger("ask_agent", None, None).unwrap();
+        ops.trigger("summarise", None, None).unwrap();
+        let filtered = run_cli_args(
+            &mut ops,
+            &["events", "--kind", "trigger", "--source", "ask_agent"],
+        )
+        .unwrap();
+        let rows = filtered.json.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["source"], "ask_agent");
+    }
+
+    #[test]
+    fn events_clear_rejects_filter_and_stream_flags_without_deleting_events() {
+        let mut bench = crate::ops::tests::Bench::new();
+        let mut ops = bench.ops("codex");
+        ops.trigger("ask_agent", None, None).unwrap();
+        ops.trigger("translate", None, None).unwrap();
+        let before = ops.store.latest_event_seq().unwrap();
+        assert!(before >= 2);
+
+        let bad_combos: &[&[&str]] = &[
+            &["events", "--clear", "--source", "ask_agent"],
+            &["events", "--clear", "--kind", "trigger"],
+            &["events", "--clear", "--limit", "5"],
+            &["events", "--clear", "--follow"],
+            &["events", "--clear", "--forever"],
+            &["events", "--clear", "--after-seq", "0"],
+            &["events", "--clear", "--timeout-sec", "5"],
+        ];
+        for words in bad_combos {
+            let err = run_cli_args(&mut ops, words).unwrap_err();
+            assert_eq!(
+                err.code,
+                WireErrorCode::InvalidArgument,
+                "expected InvalidArgument for {words:?}"
+            );
+        }
+        assert_eq!(
+            ops.store.recent_durable_events(10).unwrap().len(),
+            2,
+            "events must remain intact after rejected --clear"
+        );
+    }
+
+    #[test]
+    fn events_filter_applies_before_limit() {
+        let mut bench = crate::ops::tests::Bench::new();
+        let mut ops = bench.ops("codex");
+        let first = ops.trigger("ask_agent", None, None).unwrap();
+        ops.trigger("translate", None, None).unwrap();
+
+        let latest = run_cli_args(
+            &mut ops,
+            &["events", "--source", "ask_agent", "--limit", "1"],
+        )
+        .unwrap();
+        let rows = latest.json.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["source"], "ask_agent");
+        assert_eq!(rows[0]["seq"], first.seq);
+
+        let after = run_cli_args(
+            &mut ops,
+            &[
+                "events",
+                "--after-seq",
+                "0",
+                "--source",
+                "ask_agent",
+                "--limit",
+                "1",
+            ],
+        )
+        .unwrap();
+        let after_rows = after.json.as_array().unwrap();
+        assert_eq!(after_rows.len(), 1);
+        assert_eq!(after_rows[0]["source"], "ask_agent");
+        assert_eq!(after_rows[0]["seq"], first.seq);
+    }
+
+    #[test]
+    fn lease_renew_recovers_after_expiry_and_updates_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_wait_store(dir.path(), shelf_protocol::DeviceId::new("box")).unwrap();
+        let clock = shelf_core::FakeClock::new(1_766_800_000_000);
+
+        let mut lease = TriggerListenerLease::acquire(
+            &store,
+            "Recovery Agent",
+            &["ask_agent".to_owned()],
+            20,
+            &clock,
+        )
+        .unwrap();
+        let old_id = lease.listener_id.clone();
+        let old_seq = lease.seq;
+
+        // Advance past expiry so heartbeat returns false and renew must re-acquire.
+        clock.advance(25_000);
+        assert!(
+            store
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty()
+        );
+        lease.renew(&clock);
+
+        let active = store.list_active_trigger_listeners(None, &clock).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_ne!(active[0].listener_id, old_id);
+        assert_ne!(active[0].seq, old_seq);
+        assert_eq!(lease.listener_id, active[0].listener_id);
+        assert_eq!(lease.seq, active[0].seq);
+        assert_eq!(active[0].name, "Recovery Agent");
+        assert_eq!(active[0].actions, vec!["ask_agent"]);
+
+        drop(lease);
+        assert!(
+            store
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn follow_events_renews_lease_across_short_reconnect_cycles() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let observer = open_wait_store(&data_dir, shelf_protocol::DeviceId::new("obs")).unwrap();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        let thread_dir = data_dir;
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): test joins follow_events_with_cancel thread"
+        )]
+        let handle = std::thread::spawn(move || {
+            let mut store =
+                open_wait_store(&thread_dir, shelf_protocol::DeviceId::new("follow")).unwrap();
+            let fake = shelf_platform::FakePlatform::new();
+            let mut ops = ShelfOps {
+                store: &mut store,
+                clipboard: &fake,
+                injector: &fake,
+                clock: &shelf_core::SystemClock,
+                data_dir: thread_dir,
+                device_id: shelf_protocol::DeviceId::new("follow"),
+                agent_name: "Forever Renewer".to_owned(),
+                explicit_agent: true,
+            };
+            let words: Vec<String> = ["events", "--follow", "--kind", "trigger", "--forever"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let crate::args::Invocation::Run { args, .. } = crate::args::parse_cli(&words).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            follow_events_with_cancel(
+                &mut ops,
+                &args,
+                Some(&cancel_rx),
+                std::time::Duration::from_millis(45),
+                std::time::Duration::from_millis(20),
+            )
+        });
+
+        let clock = shelf_core::SystemClock;
+        let mut initial_hb = None;
+        for _ in 0..80 {
+            let list = observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap();
+            if let Some(first) = list.first() {
+                initial_hb = Some(first.heartbeat_at_ms);
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(15));
+        }
+        let first_hb = initial_hb.expect("follow lease should register");
+
+        // Wait across multiple 20ms reconnect cycles; renewal at 45ms must still fire and advance heartbeat_at_ms.
+        let mut renewed_hb = first_hb;
+        for _ in 0..80 {
+            std::thread::park_timeout(std::time::Duration::from_millis(20));
+            let list = observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap();
+            if let Some(first) = list.first()
+                && first.heartbeat_at_ms > first_hb
+            {
+                renewed_hb = first.heartbeat_at_ms;
+                break;
+            }
+        }
+        cancel_tx.send(()).unwrap();
+        let reply = handle.join().unwrap().unwrap();
+        assert_eq!(reply.exit_code, 0);
+        assert!(
+            renewed_hb > first_hb,
+            "expected heartbeat_at_ms to advance across reconnect cycles ({first_hb} -> {renewed_hb})"
+        );
+        assert!(
+            observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty(),
+            "follow lease must be removed on clean cancellation"
+        );
+    }
+
+    #[test]
+    fn drain_durable_events_handles_burst_over_64_without_stranding() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_wait_store(dir.path(), shelf_protocol::DeviceId::new("box")).unwrap();
+        let clock = shelf_core::FakeClock::new(1_766_800_000_000);
+        let start_seq = store.latest_event_seq().unwrap();
+
+        for i in 0..70u64 {
+            store
+                .record_kind_event(
+                    shelf_core::Clock::now_unix_ms(&clock) + i,
+                    None,
+                    shelf_store::EVENT_KIND_PASTED,
+                    Some("notes"),
+                    None,
+                )
+                .unwrap();
+        }
+        let trigger = store
+            .record_trigger_event("ask_agent", None, Some("phone"), &clock)
+            .unwrap();
+
+        let spec = WaitSpec {
+            after_seq: start_seq,
+            kind: Some("trigger".to_owned()),
+            gesture: Some("ask_agent".to_owned()),
+            device: None,
+            agent: Some("Burst Tester".to_owned()),
+            label: None,
+            timeout_sec: 1,
+        };
+        let res = wait_for_event(&store, dir.path(), &spec, None, |_| {}).unwrap();
+        assert_eq!(res["timed_out"], false);
+        assert_eq!(res["cursor_seq"], trigger.seq);
+        assert_eq!(res["event"]["source"], "ask_agent");
+    }
+
+    #[test]
+    fn wait_for_event_drains_commit_made_before_poll_starts_after_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let store = open_wait_store(&data_dir, shelf_protocol::DeviceId::new("box")).unwrap();
+        let start_seq = store.latest_event_seq().unwrap();
+
+        // Bind a raw Unix socket that accepts one subscription, writes a trigger straight to
+        // SQLite, and immediately closes the socket WITHOUT sending a push frame.
+        let sock_path = data_dir.join("shelf.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        let writer_dir = data_dir.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): mock IPC thread for disconnect-race test"
+        )]
+        let mock_ipc = std::thread::spawn(move || {
+            use std::io::BufRead;
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream);
+            let mut line = String::new();
+            drop(reader.read_line(&mut line));
+            let writer_store =
+                open_wait_store(&writer_dir, shelf_protocol::DeviceId::new("writer")).unwrap();
+            writer_store
+                .record_trigger_event("ask_agent", None, Some("phone"), &shelf_core::SystemClock)
+                .unwrap()
+                .seq
+        });
+
+        let spec = WaitSpec {
+            after_seq: start_seq,
+            kind: Some("trigger".to_owned()),
+            gesture: Some("ask_agent".to_owned()),
+            device: None,
+            agent: Some("Race Tester".to_owned()),
+            label: None,
+            timeout_sec: 1,
+        };
+        let res = wait_for_event(&store, &data_dir, &spec, None, |_| {}).unwrap();
+        let expected_seq = mock_ipc.join().unwrap();
+        assert_eq!(res["timed_out"], false);
+        assert_eq!(res["transport"], "poll");
+        assert_eq!(res["cursor_seq"], expected_seq);
+    }
+
+    #[test]
+    fn unrepresentable_filters_skip_auto_registration_and_empty_action_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().to_path_buf();
+        let observer = open_wait_store(&data_dir, shelf_protocol::DeviceId::new("obs")).unwrap();
+        let clock = shelf_core::SystemClock;
+
+        // 1. wait with --device must NOT register a listener lease.
+        let wait_store = open_wait_store(&data_dir, shelf_protocol::DeviceId::new("w1")).unwrap();
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let d1 = data_dir.clone();
+        #[expect(clippy::disallowed_methods, reason = "home(process): test thread")]
+        let h1 = std::thread::spawn(move || {
+            let spec = WaitSpec {
+                after_seq: wait_store.latest_event_seq().unwrap(),
+                kind: Some("trigger".to_owned()),
+                gesture: None,
+                device: Some("impossible_device".to_owned()),
+                agent: Some("Device Waiter".to_owned()),
+                label: None,
+                timeout_sec: 5,
+            };
+            wait_for_event(&wait_store, &d1, &spec, Some(&rx1), |_| {})
+        });
+        std::thread::park_timeout(std::time::Duration::from_millis(80));
+        assert!(
+            observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty(),
+            "wait --device must not advertise a listener lease"
+        );
+        tx1.send(()).unwrap();
+        assert_eq!(h1.join().unwrap().unwrap()["cancelled"], true);
+
+        // 2. events --follow --kind trigger --source foo.bar must NOT register a wildcard lease.
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let d2 = data_dir;
+        #[expect(clippy::disallowed_methods, reason = "home(process): test thread")]
+        let h2 = std::thread::spawn(move || {
+            let mut store = open_wait_store(&d2, shelf_protocol::DeviceId::new("f1")).unwrap();
+            let fake = shelf_platform::FakePlatform::new();
+            let mut ops = ShelfOps {
+                store: &mut store,
+                clipboard: &fake,
+                injector: &fake,
+                clock: &shelf_core::SystemClock,
+                data_dir: d2,
+                device_id: shelf_protocol::DeviceId::new("f1"),
+                agent_name: "Dot Filter Follow".to_owned(),
+                explicit_agent: true,
+            };
+            let words: Vec<String> = [
+                "events", "--follow", "--kind", "trigger", "--source", "foo.bar",
+            ]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+            let crate::args::Invocation::Run { args, .. } = crate::args::parse_cli(&words).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            follow_events_with_cancel(
+                &mut ops,
+                &args,
+                Some(&rx2),
+                LEASE_RENEW_INTERVAL,
+                POLL_RECONNECT_INTERVAL,
+            )
+        });
+        std::thread::park_timeout(std::time::Duration::from_millis(80));
+        assert!(
+            observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty(),
+            "unrepresentable --source foo.bar must not register a wildcard listener"
+        );
+        tx2.send(()).unwrap();
+        assert_eq!(h2.join().unwrap().unwrap().exit_code, 0);
+
+        // 3. listeners register --name B --action ',' must return InvalidArgument.
+        let err = run_listeners_command(
+            &observer,
+            &[
+                "register".to_owned(),
+                "--name".to_owned(),
+                "B".to_owned(),
+                "--action".to_owned(),
+                ",".to_owned(),
+            ],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, WireErrorCode::InvalidArgument);
+        let err_empty = run_listeners_command(
+            &observer,
+            &[
+                "register".to_owned(),
+                "--name".to_owned(),
+                "B".to_owned(),
+                "--action".to_owned(),
+                "".to_owned(),
+            ],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err_empty.code, WireErrorCode::InvalidArgument);
+    }
+
+    #[test]
+    fn listeners_json_flag_after_subcommand_and_unregister_selectors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_wait_store(dir.path(), shelf_protocol::DeviceId::new("box")).unwrap();
+        let clock = shelf_core::SystemClock;
+
+        // `register ... --json` and `list --json` succeed cleanly.
+        assert_eq!(
+            run_listeners_command(
+                &store,
+                &[
+                    "register".to_owned(),
+                    "--name".to_owned(),
+                    "Dup".to_owned(),
+                    "--json".to_owned(),
+                ],
+                None,
+                false,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_listeners_command(
+                &store,
+                &[
+                    "register".to_owned(),
+                    "--name".to_owned(),
+                    "dup".to_owned(),
+                    "--json".to_owned(),
+                ],
+                None,
+                true,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            run_listeners_command(
+                &store,
+                &["list".to_owned(), "--json".to_owned()],
+                None,
+                false
+            )
+            .unwrap(),
+            0
+        );
+
+        let both = store.list_active_trigger_listeners(None, &clock).unwrap();
+        assert_eq!(both.len(), 2);
+
+        // Positional unregister rejects ambiguity.
+        let ambig = run_listeners_command(
+            &store,
+            &["unregister".to_owned(), "Dup".to_owned()],
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(ambig.code, WireErrorCode::InvalidArgument);
+        assert_eq!(
+            store
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // --id deletes strictly one matching row.
+        assert_eq!(
+            run_listeners_command(
+                &store,
+                &[
+                    "unregister".to_owned(),
+                    "--id".to_owned(),
+                    both[0].listener_id.clone(),
+                ],
+                None,
+                false,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // --name deletes remaining row(s) by name.
+        assert_eq!(
+            run_listeners_command(
+                &store,
+                &[
+                    "unregister".to_owned(),
+                    "--name".to_owned(),
+                    "dup".to_owned(),
+                ],
+                None,
+                false,
+            )
+            .unwrap(),
+            0
+        );
+        assert!(
+            store
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sigint_cleans_up_follow_lease_in_child_process() {
+        const HELPER_ENV: &str = "SHELF_TEST_SIGINT_FOLLOW_DIR";
+        if let Ok(raw_dir) = std::env::var(HELPER_ENV) {
+            let data_dir = std::path::PathBuf::from(raw_dir);
+            let mut store =
+                open_wait_store(&data_dir, shelf_protocol::DeviceId::new("sig-child")).unwrap();
+            let fake = shelf_platform::FakePlatform::new();
+            let mut ops = ShelfOps {
+                store: &mut store,
+                clipboard: &fake,
+                injector: &fake,
+                clock: &shelf_core::SystemClock,
+                data_dir,
+                device_id: shelf_protocol::DeviceId::new("sig-child"),
+                agent_name: "SigChild".to_owned(),
+                explicit_agent: true,
+            };
+            let words: Vec<String> = ["events", "--follow", "--kind", "trigger", "--forever"]
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            let crate::args::Invocation::Run { args, .. } = crate::args::parse_cli(&words).unwrap()
+            else {
+                panic!("expected Run");
+            };
+            let reply = follow_events_cmd(&mut ops, &args).unwrap();
+            assert_eq!(reply.exit_code, 0);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let observer = open_wait_store(dir.path(), shelf_protocol::DeviceId::new("obs")).unwrap();
+        let clock = shelf_core::SystemClock;
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): spawns self test binary to verify real SIGINT lease cleanup"
+        )]
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "commands::tests::sigint_cleans_up_follow_lease_in_child_process",
+            ])
+            .env(HELPER_ENV, dir.path())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let mut registered = false;
+        for _ in 0..100 {
+            if !observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty()
+            {
+                registered = true;
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert!(registered, "child follow process must register its lease");
+
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).unwrap();
+        let status = child.wait().unwrap();
+        assert!(
+            status.success(),
+            "child must exit cleanly on SIGINT, got {status}"
+        );
+        assert!(
+            observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty(),
+            "child must remove its trigger listener lease on SIGINT"
+        );
+    }
+
+    #[test]
+    fn wait_filters_match_exact_action_and_reject_whitespace_wildcard() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_wait_store(dir.path(), shelf_protocol::DeviceId::new("box")).unwrap();
+        let clock = shelf_core::FakeClock::new(1_766_900_000_000);
+
+        // Explicit whitespace-only filter must NOT advertise a wildcard listener.
+        assert_eq!(representable_listener_actions(Some("   ")), None);
+        assert_eq!(representable_listener_actions(Some("")), None);
+        assert_eq!(representable_listener_actions(None), Some(Vec::new()));
+
+        // WaitSpec::from_args normalises whitespace-only gesture to None.
+        let words: Vec<String> = ["wait", "--kind", "trigger", "--gesture", "   "]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let crate::args::Invocation::Run { args, .. } = crate::args::parse_cli(&words).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let parsed_spec = WaitSpec::from_args(&args, 0);
+        assert!(parsed_spec.gesture.is_none());
+
+        // Exact action matching: `ask_agent` must NOT match `ask_agent_test`.
+        let ev_prefix = store
+            .record_trigger_event("ask_agent_test", None, Some("phone"), &clock)
+            .unwrap();
+        let ev_exact = store
+            .record_trigger_event("ask_agent", None, Some("phone"), &clock)
+            .unwrap();
+        let spec = WaitSpec {
+            after_seq: 0,
+            kind: Some("trigger".to_owned()),
+            gesture: Some("ask_agent".to_owned()),
+            device: None,
+            agent: Some("Codex".to_owned()),
+            label: None,
+            timeout_sec: 1,
+        };
+        assert!(!durable_event_matches(&store, &spec, &ev_prefix));
+        assert!(durable_event_matches(&store, &spec, &ev_exact));
+    }
+
+    #[test]
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(thread): test spawns fake IPC server and cancel trigger, both joined cleanly"
+    )]
+    fn forever_recovers_from_ipc_lagged_frame_without_exiting() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = crate::ipc::socket_path(dir.path());
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let clock = shelf_core::SystemClock;
+
+        let mut store = open_wait_store(dir.path(), shelf_protocol::DeviceId::new("box")).unwrap();
+        let ev1 = store
+            .record_trigger_event("ask_agent", None, Some("phone"), &clock)
+            .unwrap();
+
+        let (seen_second_tx, seen_second_rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            // Connection 1: send Lagged frame and close.
+            let (mut s1, _) = listener.accept().unwrap();
+            let mut r1 = BufReader::new(s1.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r1.read_line(&mut line).unwrap();
+            let frame = serde_json::json!({
+                "event": "lagged",
+                "earliest_seq": ev1.seq,
+                "boot_epoch": 999_999u64,
+            });
+            writeln!(s1, ">{frame}").unwrap();
+            s1.flush().unwrap();
+            drop(s1);
+
+            // Connection 2: proves `--forever` stayed alive and reconnected after Lagged!
+            let (mut s2, _) = listener.accept().unwrap();
+            let mut r2 = BufReader::new(s2.try_clone().unwrap());
+            line.clear();
+            let _ = r2.read_line(&mut line).unwrap();
+            let ready = serde_json::json!({
+                "event": "ready",
+                "current_seq": ev1.seq,
+                "boot_epoch": 999_999u64,
+            });
+            writeln!(s2, ">{ready}").unwrap();
+            s2.flush().unwrap();
+            seen_second_tx.send(()).unwrap();
+            std::thread::park_timeout(std::time::Duration::from_secs(2));
+        });
+
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        let cancel_handle = std::thread::spawn(move || {
+            seen_second_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("--forever must reconnect after Lagged instead of exiting");
+            cancel_tx.send(()).unwrap();
+        });
+
+        let fake = shelf_platform::FakePlatform::new();
+        let mut ops = ShelfOps {
+            store: &mut store,
+            clipboard: &fake,
+            injector: &fake,
+            clock: &clock,
+            data_dir: dir.path().to_path_buf(),
+            device_id: shelf_protocol::DeviceId::new("box"),
+            agent_name: "LagTester".to_owned(),
+            explicit_agent: true,
+        };
+        let words: Vec<String> = ["events", "--follow", "--kind", "trigger", "--forever"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        let crate::args::Invocation::Run { args, .. } = crate::args::parse_cli(&words).unwrap()
+        else {
+            panic!("expected Run");
+        };
+        let reply = follow_events_with_cancel(
+            &mut ops,
+            &args,
+            Some(&cancel_rx),
+            LEASE_RENEW_INTERVAL,
+            POLL_RECONNECT_INTERVAL,
+        )
+        .unwrap();
+        assert_eq!(reply.exit_code, 0);
+        cancel_handle.join().unwrap();
+        server.join().unwrap();
     }
 }

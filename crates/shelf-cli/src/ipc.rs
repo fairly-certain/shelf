@@ -227,6 +227,10 @@ pub struct SubscribeRequest {
     pub agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Marks internal infrastructure bridges (e.g. `shelf-inbox-ipc`) so they receive push
+    /// wakeups without appearing as an "Agent waiting" indicator on desktop.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub internal: bool,
 }
 
 impl SubscribeRequest {
@@ -512,15 +516,20 @@ impl EventBroadcaster {
             .current_seq
     }
 
-    /// Returns snapshots of all currently connected push subscribers.
+    /// Returns snapshots of all currently connected external push subscribers (excluding internal
+    /// infrastructure bridges marked with `internal: true`).
     #[must_use]
     pub fn active_waiters(&self) -> Vec<ActiveWaiter> {
         let g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut waiters: Vec<ActiveWaiter> =
-            g.subscribers.values().map(|e| e.waiter.clone()).collect();
+        let mut waiters: Vec<ActiveWaiter> = g
+            .subscribers
+            .values()
+            .filter(|e| !e.filter.internal)
+            .map(|e| e.waiter.clone())
+            .collect();
         waiters.sort_by_key(|w| w.id);
         waiters
     }
@@ -550,14 +559,18 @@ impl EventBroadcaster {
                 g.replay.pop_front();
             }
             g.replay.push_back(event.clone());
-            let before = g.subscribers.len();
+            let mut dropped_external = false;
             g.subscribers.retain(|_, entry| {
                 if !entry.filter.matches(&event) {
                     return true;
                 }
-                entry.tx.try_send(PushFrame::Item(event.clone())).is_ok()
+                let ok = entry.tx.try_send(PushFrame::Item(event.clone())).is_ok();
+                if !ok && !entry.filter.internal {
+                    dropped_external = true;
+                }
+                ok
             });
-            if g.subscribers.len() != before {
+            if dropped_external {
                 g.on_waiter_change.clone()
             } else {
                 None
@@ -574,10 +587,9 @@ impl EventBroadcaster {
                 .inner
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if g.subscribers.remove(&sub_id).is_some() {
-                g.on_waiter_change.clone()
-            } else {
-                None
+            match g.subscribers.remove(&sub_id) {
+                Some(entry) if !entry.filter.internal => g.on_waiter_change.clone(),
+                _ => None,
             }
         };
         if let Some(cb) = notify {
@@ -729,7 +741,12 @@ fn insert_subscriber(
             waiter,
         },
     );
-    (sub_id, rx, g.on_waiter_change.clone())
+    let on_change = if req.internal {
+        None
+    } else {
+        g.on_waiter_change.clone()
+    };
+    (sub_id, rx, on_change)
 }
 
 enum RegisterPlan {
@@ -2537,6 +2554,74 @@ mod tests {
                 boot_epoch: 9,
             })
         );
+        drop(thread);
+    }
+
+    #[test]
+    fn active_waiters_and_callbacks_exclude_internal_subscribers() {
+        let dir = tempfile::tempdir().unwrap();
+        let bc = EventBroadcaster::new(11, 0);
+        let changes = Arc::new(AtomicUsize::new(0));
+        let changes_cb = Arc::clone(&changes);
+        bc.set_on_waiter_change(move || {
+            changes_cb.fetch_add(1, Ordering::Relaxed);
+        });
+        let thread = IpcListener::bind(dir.path())
+            .unwrap()
+            .spawn_with_broadcaster(
+                |_| {},
+                |_| SocketReply::Err {
+                    message: "unused".into(),
+                    code: 1,
+                },
+                bc.clone(),
+            )
+            .unwrap();
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+        let dir_path = dir.path().to_path_buf();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): test joins internal subscriber thread"
+        )]
+        let sub_thread = std::thread::spawn(move || {
+            subscribe_events_cancellable(
+                &dir_path,
+                &SubscribeRequest {
+                    agent: Some("inbox-bridge".to_owned()),
+                    internal: true,
+                    ..Default::default()
+                },
+                Duration::from_secs(2),
+                Some(&stop_rx),
+                |_| {},
+                |frame| {
+                    if matches!(frame, PushFrame::Ready { .. }) {
+                        ready_tx.send(()).unwrap();
+                    }
+                    true
+                },
+            )
+        });
+        ready_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(bc.subscriber_count(), 1);
+        assert!(bc.active_waiters().is_empty());
+        assert_eq!(changes.load(Ordering::Relaxed), 0);
+
+        stop_tx.send(()).unwrap();
+        assert_eq!(sub_thread.join().unwrap(), SubscribeOutcome::Stopped);
+        let mut drained = false;
+        for _ in 0..50 {
+            if bc.subscriber_count() == 0 {
+                drained = true;
+                break;
+            }
+            let (_tx, rx) = std::sync::mpsc::channel::<()>();
+            if rx.recv_timeout(Duration::from_millis(10)).is_ok() {}
+        }
+        assert!(drained);
+        assert_eq!(changes.load(Ordering::Relaxed), 0);
         drop(thread);
     }
 }

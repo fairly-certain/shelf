@@ -27,7 +27,7 @@ shelf-protocol.workspace = true
 shelf-store.workspace = true
 shelf-sync.workspace = true
 tempfile.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 url.workspace = true
 
 [dev-dependencies]

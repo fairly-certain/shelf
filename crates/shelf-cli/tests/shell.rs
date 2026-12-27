@@ -613,3 +613,101 @@ fn wave2_cli_ergonomics_also_trigger_wait_and_raw_guards() {
     ]);
     assert_eq!(p2["count"], 2);
 }
+
+#[cfg(unix)]
+#[test]
+fn events_follow_forever_exits_and_cleans_lease_on_sigint_and_sigterm_with_blocked_pipe() {
+    let clock = shelf_core::SystemClock;
+    for sig in [rustix::process::Signal::INT, rustix::process::Signal::TERM] {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let observer =
+            ShelfStore::open(&StoreConfig::new(store_dir.clone()), DeviceId::new("obs")).unwrap();
+
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "home(process): spawns the real shelf binary with a full unread pipe to verify signal cleanup"
+        )]
+        let mut child = Command::new(env!("CARGO_BIN_EXE_shelf"))
+            .args([
+                "--data-dir",
+                arg(&store_dir),
+                "--fake-platform",
+                "--agent",
+                "PipeAgent",
+                "events",
+                "--follow",
+                "--after-seq",
+                "0",
+                "--kind",
+                "trigger",
+                "--forever",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        // Hold the read end open and unread so the OS stdout pipe buffer saturates completely.
+        let _unread_stdout = child.stdout.take().unwrap();
+
+        let mut registered = false;
+        for _ in 0..120 {
+            if !observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty()
+            {
+                registered = true;
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            registered,
+            "shelf binary must register its listener lease for {sig:?}"
+        );
+
+        let detail = "x".repeat(160);
+        for _ in 0..600 {
+            observer
+                .record_trigger_event_with_detail(
+                    "ask_agent",
+                    None,
+                    Some("phone"),
+                    Some(&detail),
+                    &clock,
+                )
+                .unwrap();
+        }
+        std::thread::park_timeout(std::time::Duration::from_millis(250));
+
+        let pid = rustix::process::Pid::from_raw(child.id() as i32).unwrap();
+        rustix::process::kill_process(pid, sig).unwrap();
+
+        let mut exited = None;
+        for _ in 0..160 {
+            if let Some(status) = child.try_wait().unwrap() {
+                exited = Some(status);
+                break;
+            }
+            std::thread::park_timeout(std::time::Duration::from_millis(25));
+        }
+        let status = exited.unwrap_or_else(|| {
+            drop(child.kill());
+            drop(child.wait());
+            panic!("shelf binary hung on blocked stdout pipe after {sig:?}");
+        });
+        assert!(
+            status.success(),
+            "shelf binary must exit cleanly on {sig:?}, got {status}"
+        );
+        assert!(
+            observer
+                .list_active_trigger_listeners(None, &clock)
+                .unwrap()
+                .is_empty(),
+            "shelf binary must remove its trigger listener lease on {sig:?}"
+        );
+    }
+}

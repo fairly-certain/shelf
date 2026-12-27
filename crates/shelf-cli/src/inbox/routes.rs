@@ -20,8 +20,8 @@ use shelf_protocol::{
     HandfulManifest, ItemId,
 };
 use shelf_store::{
-    AtomicInboxIngestOutcome, BatchEntryOutcome, BatchHandfulSpec, BatchIngestEntry,
-    BatchIngestOutcome, DEFAULT_MEANING_MIN_SCORE, DurableEvent, InboxCapability,
+    AtomicInboxIngestOutcome, AtomicInboxTriggerOutcome, BatchEntryOutcome, BatchHandfulSpec,
+    BatchIngestEntry, BatchIngestOutcome, DEFAULT_MEANING_MIN_SCORE, InboxCapability,
     InboxIdempotencyLookup, InboxIdempotencyRecord, InboxIdempotencySpec, InboxTokenRecord,
     IngestMeta, IngestOptions, IngestSourceApp, RawRepresentation, SearchCursor, ShelfStore,
     VectorIndex, ingest_batch_with_idempotency, ingest_clipboard_items_with_idempotency,
@@ -1570,12 +1570,14 @@ struct TriggerInput {
     item_id: Option<String>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    require_listener: bool,
 }
 
 pub(super) async fn handle_trigger(
     req: Request<Incoming>,
     state: Arc<InboxState>,
-    token: InboxTokenRecord,
+    _token: InboxTokenRecord,
     raw_bearer: String,
 ) -> (Response<InboxBody>, Option<ItemId>) {
     let body_bytes = match read_bounded_json_body(req).await {
@@ -1631,37 +1633,44 @@ pub(super) async fn handle_trigger(
 
     let work_state = Arc::clone(&state);
     let action_for_store = action.clone();
+    let require_listener = input.require_listener;
     let res = tokio::task::spawn_blocking(move || {
         let store = work_state
             .store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Some(fresh_tok) = store.verify_inbox_token(&raw_bearer)? else {
-            return Ok::<TriggerOutcome, shelf_store::StoreError>(TriggerOutcome::TokenRevoked);
-        };
-        if !fresh_tok.has_capability(InboxCapability::Trigger) {
-            return Ok(TriggerOutcome::TokenRevoked);
-        }
-        if let Some(id) = item_id {
-            let cutoff = recent_or_saved_cutoff(&fresh_tok, work_state.clock.now_unix_ms());
-            if load_phone_visible_item(&store, id, cutoff)?.is_none() {
-                return Ok(TriggerOutcome::ItemNotFound);
-            }
-        }
-        let ev = store.record_trigger_event_with_detail(
+        store.record_inbox_trigger(
+            &raw_bearer,
             &action_for_store,
             item_id,
-            Some(&token.name),
             detail.as_deref(),
+            require_listener,
             work_state.clock.as_ref(),
-        )?;
-        Ok(TriggerOutcome::Recorded(ev))
+        )
     })
     .await;
 
     match res {
-        Ok(Ok(TriggerOutcome::Recorded(ev))) => {
-            let listener_notified = notify_listener_async(
+        Ok(Ok(AtomicInboxTriggerOutcome::NoListener)) => (
+            json_response(
+                StatusCode::OK,
+                &json!({
+                    "recorded": false,
+                    "action": action,
+                    "item_id": item_id.map(|id| id.to_string()),
+                    "listener_notified": false,
+                    "active_listeners": [],
+                    "active_listener_count": 0,
+                }),
+                &[],
+            ),
+            item_id,
+        ),
+        Ok(Ok(AtomicInboxTriggerOutcome::Recorded {
+            event: ev,
+            active_listeners,
+        })) => {
+            let desktop_notified = notify_listener_async(
                 state.data_dir.clone(),
                 ShelfNotifyEvent::Trigger {
                     source: ev.source.clone().unwrap_or_else(|| action.clone()),
@@ -1672,35 +1681,36 @@ pub(super) async fn handle_trigger(
             )
             .await;
             state.wake_events();
+            let active_listener_count = active_listeners.len();
             (
                 json_response(
                     StatusCode::CREATED,
                     &json!({
+                        "recorded": true,
                         "seq": ev.seq,
                         "event_id": ev.event_id,
                         "action": action,
                         "item_id": ev.item_id.map(|id| id.to_string()),
                         "at_ms": ev.at_ms,
-                        "listener_notified": listener_notified,
+                        "listener_notified": desktop_notified,
+                        "desktop_notified": desktop_notified,
+                        "active_listeners": active_listeners,
+                        "active_listener_count": active_listener_count,
                     }),
                     &[],
                 ),
                 ev.item_id,
             )
         }
-        Ok(Ok(TriggerOutcome::ItemNotFound)) => (not_found_json("clip not found"), item_id),
-        Ok(Ok(TriggerOutcome::TokenRevoked)) => {
+        Ok(Ok(AtomicInboxTriggerOutcome::ItemNotFound)) => {
+            (not_found_json("clip not found"), item_id)
+        }
+        Ok(Ok(AtomicInboxTriggerOutcome::TokenRevoked)) => {
             (unauthorized("invalid or revoked device token"), None)
         }
         Ok(Err(err)) => (internal_error("trigger", &err), None),
         Err(err) => (internal_error("trigger_join", &err), None),
     }
-}
-
-enum TriggerOutcome {
-    Recorded(DurableEvent),
-    ItemNotFound,
-    TokenRevoked,
 }
 
 #[derive(Debug, Deserialize)]
