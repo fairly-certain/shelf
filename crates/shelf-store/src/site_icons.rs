@@ -75,7 +75,7 @@ impl ShelfStore {
             Err(wait) => (Vec::new(), Some(wait)),
         };
         let hash = files.first().map(|file| file.hash());
-        let tx = schema::begin_capture(&self.conn)?;
+        let tx = schema::begin_capture(&self.conn, self.busy_wait)?;
         let mut landing = Landing::plan(&tx, &files)?;
         if !has_clips(&tx, site)? {
             return Ok(None);

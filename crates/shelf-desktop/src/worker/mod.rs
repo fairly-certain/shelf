@@ -724,15 +724,36 @@ impl std::fmt::Debug for ShelfWorker {
 
 impl ShelfWorker {
     /// Spawns the named background worker owning `ShelfStore` and `shelf.sock`.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "home(spawn): ShelfWorker owns and cleanly joins its single background thread on Drop"
-    )]
     pub(crate) fn spawn(
         data_dir: PathBuf,
         device_id: DeviceId,
         clock: Arc<dyn Clock>,
         net: Net,
+    ) -> std::io::Result<Self> {
+        Self::spawn_inner(data_dir, device_id, clock, net, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_with_busy_wait(
+        data_dir: PathBuf,
+        device_id: DeviceId,
+        clock: Arc<dyn Clock>,
+        net: Net,
+        busy_wait: Option<Duration>,
+    ) -> std::io::Result<Self> {
+        Self::spawn_inner(data_dir, device_id, clock, net, busy_wait)
+    }
+
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "home(spawn): ShelfWorker owns and cleanly joins its single background thread on Drop"
+    )]
+    fn spawn_inner(
+        data_dir: PathBuf,
+        device_id: DeviceId,
+        clock: Arc<dyn Clock>,
+        net: Net,
+        busy_wait: Option<Duration>,
     ) -> std::io::Result<Self> {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let (ev_tx, ev_rx) = mpsc::channel::<WorkerEvent>();
@@ -747,9 +768,9 @@ impl ShelfWorker {
                     tx: ev_tx,
                     waker: waker_bg,
                 };
-                if let Some(mut worker) =
-                    Worker::open(data_dir, device_id, clock, outbox, inbox, net)
-                {
+                if let Some(mut worker) = Worker::open_with_busy_wait(
+                    data_dir, device_id, clock, outbox, inbox, net, busy_wait,
+                ) {
                     worker.run(&cmd_rx);
                 }
             })?;
@@ -927,6 +948,7 @@ struct Worker {
 }
 
 impl Worker {
+    #[cfg(test)]
     fn open(
         data_dir: PathBuf,
         device_id: DeviceId,
@@ -934,6 +956,18 @@ impl Worker {
         out: Outbox,
         inbox: Sender<WorkerCommand>,
         net: Net,
+    ) -> Option<Self> {
+        Self::open_with_busy_wait(data_dir, device_id, clock, out, inbox, net, None)
+    }
+
+    fn open_with_busy_wait(
+        data_dir: PathBuf,
+        device_id: DeviceId,
+        clock: Arc<dyn Clock>,
+        out: Outbox,
+        inbox: Sender<WorkerCommand>,
+        net: Net,
+        busy_wait: Option<Duration>,
     ) -> Option<Self> {
         let mut config = StoreConfig::new(data_dir.clone());
         config.sqlite_cache_kib = DESKTOP_SQLITE_CACHE_KIB;
@@ -947,6 +981,14 @@ impl Worker {
                 return None;
             }
         };
+        if let Some(wait) = busy_wait
+            && let Err(err) = store.set_busy_wait_for_test(wait)
+        {
+            out.send(WorkerEvent::FatalError(format!(
+                "Shelf could not set test busy timeout: {err}"
+            )));
+            return None;
+        }
         store.set_emit_stored_events(true);
         let now_ms = clock.now_unix_ms();
         let local_utc_offset_secs = store

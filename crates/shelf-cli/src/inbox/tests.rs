@@ -30,7 +30,7 @@ use crate::content::PLAIN_TEXT;
 use super::auth::parse_query_params;
 use super::multipart::{extract_multipart_boundary, parse_disposition_name, parse_multipart_clip};
 use super::projection::short_id;
-use super::sse::{SSE_SEND_TIMEOUT, sse_send_bounded};
+use super::sse::{SSE_SEND_TIMEOUT, sse_send_bounded_with_timeout};
 use super::{
     InboxState, MAX_MULTIPART_HEADER_BYTES, MAX_MULTIPART_PARTS, run_inbox_command, run_serve,
     serve_inbox,
@@ -1723,15 +1723,23 @@ async fn me_handoff_scoping_events_privacy_and_purge_reset() {
 
 #[tokio::test]
 async fn sse_slow_consumer_send_times_out() {
+    assert_eq!(SSE_SEND_TIMEOUT, Duration::from_secs(5));
     let (tx, _rx) = mpsc::channel::<Bytes>(1);
     // Fill the channel and never drain it.
     tx.send(Bytes::from_static(b"fill")).await.unwrap();
     let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
+    let test_timeout = Duration::from_millis(150);
     let start = tokio::time::Instant::now();
-    let sent = sse_send_bounded(&tx, &mut shutdown_rx, Bytes::from_static(b"data: slow\n\n")).await;
+    let sent = sse_send_bounded_with_timeout(
+        &tx,
+        &mut shutdown_rx,
+        Bytes::from_static(b"data: slow\n\n"),
+        test_timeout,
+    )
+    .await;
     assert!(!sent, "full slow SSE channel must time out");
-    assert!(start.elapsed() >= SSE_SEND_TIMEOUT - Duration::from_millis(200));
+    assert!(start.elapsed() >= test_timeout.saturating_sub(Duration::from_millis(25)));
 }
 
 #[tokio::test]

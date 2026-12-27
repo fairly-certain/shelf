@@ -48,13 +48,16 @@ const FILTER_INDEXES: &[&str] = &[
 
 /// Starts a write that must not be lost. While the file is about to be rewritten or is being rewritten
 /// it waits for that, and otherwise no longer than any write.
-pub(crate) fn begin_capture(conn: &Connection) -> Result<Transaction<'_>, StoreError> {
+pub(crate) fn begin_capture(
+    conn: &Connection,
+    busy_wait: Duration,
+) -> Result<Transaction<'_>, StoreError> {
     let begin = || Transaction::new_unchecked(conn, TransactionBehavior::Immediate);
     match begin().map_err(StoreError::from) {
         Err(StoreError::Busy) if is_rewrite_ahead(conn)? => {
             conn.busy_timeout(UPGRADE_WAIT)?;
             let tx = begin();
-            conn.busy_timeout(BUSY_WAIT)?;
+            conn.busy_timeout(busy_wait)?;
             Ok(tx?)
         }
         begun => begun,

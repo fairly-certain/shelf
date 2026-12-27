@@ -680,6 +680,7 @@ fn finishing_one_erase_does_not_forget_another() {
     reason = "the test outlasts the ordinary busy timeout"
 )]
 fn nothing_fails_while_the_file_is_rewritten() {
+    const TEST_BUSY_WAIT: Duration = Duration::from_millis(200);
     let dir = tempfile::tempdir().unwrap();
     let clock = FakeClock::new(1_766_586_000_000);
     let rewriting = open(dir.path(), "mac");
@@ -690,13 +691,19 @@ fn nothing_fails_while_the_file_is_rewritten() {
     std::thread::scope(|scope| {
         let capture = scope.spawn(|| {
             let mut store = open(dir.path(), "mac");
+            store.set_busy_wait_for_test(TEST_BUSY_WAIT).unwrap();
             capture(&mut store, &[vec![text("copied meanwhile")]], None, &clock);
+            let restored: u64 = store
+                .conn
+                .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(u128::from(restored), TEST_BUSY_WAIT.as_millis());
         });
-        std::thread::sleep(BUSY_WAIT + Duration::from_secs(1));
+        std::thread::sleep(TEST_BUSY_WAIT + Duration::from_millis(250));
         assert!(!capture.is_finished());
         rewriting.conn.execute_batch("COMMIT").unwrap();
     });
-    // That patience was for the rewrite. A connection opened meanwhile must not keep it.
+    // That patience was for the rewrite. A connection opened meanwhile must keep the default wait.
     let store = open(dir.path(), "mac");
     let wait: u64 = store
         .conn

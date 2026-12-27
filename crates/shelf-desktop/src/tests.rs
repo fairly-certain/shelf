@@ -42,6 +42,7 @@ struct Elsewhere {
     store: ShelfStore,
     clock: Arc<FakeClock>,
     net: Net,
+    busy_wait: Option<Duration>,
 }
 
 impl Elsewhere {
@@ -57,7 +58,14 @@ impl Elsewhere {
                 lookup: Lookup::Fixed(Arc::new(|_| None)),
                 ..Net::real()
             },
+            busy_wait: None,
         }
+    }
+
+    fn with_busy_wait(mut self, wait: Duration) -> Self {
+        self.store.set_busy_wait_for_test(wait).unwrap();
+        self.busy_wait = Some(wait);
+        self
     }
 
     fn copy(&mut self, items: &[&[(&str, &[u8])]]) -> ItemId {
@@ -115,7 +123,14 @@ impl Elsewhere {
 
     fn worker(&self) -> ShelfWorker {
         let dir = self.dir.path().into();
-        ShelfWorker::spawn(dir, device(), self.clock.clone(), self.net.clone()).unwrap()
+        ShelfWorker::spawn_with_busy_wait(
+            dir,
+            device(),
+            self.clock.clone(),
+            self.net.clone(),
+            self.busy_wait,
+        )
+        .unwrap()
     }
 
     /// Starts the app on this store with the shelf open and settled.
@@ -169,11 +184,16 @@ impl Rig {
         self.rt.frame(1.0 / 60.0);
     }
 
+    /// Runs a single UI frame without sleeping.
+    fn step(&mut self) {
+        self.rt.frame(1.0 / 60.0);
+    }
+
     /// Runs until the worker has gone quiet, however slow the machine is.
     fn settle(&mut self) {
-        for _ in 0..5 {
+        for _ in 0..4 {
             self.await_worker();
-            self.turns(5);
+            self.step();
         }
     }
 
@@ -978,7 +998,8 @@ impl OnLinux {
     fn pass(&mut self, ms: u64) {
         self.now_ms += ms;
         self.rig.pass(ms);
-        self.rig.settle();
+        self.rig.await_worker();
+        self.rig.step();
     }
 
     fn key(&self, down: bool, is_modifier: bool) {

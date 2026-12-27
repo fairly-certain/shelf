@@ -247,6 +247,7 @@ pub struct ShelfStore {
     pub(crate) blobs: BlobStore,
     pub(crate) db_path: PathBuf,
     pub(crate) device_id: DeviceId,
+    pub(crate) busy_wait: Duration,
     pub(crate) boot_epoch: AtomicU64,
     pub(crate) last_capture_seq: Option<i64>,
     pub(crate) emit_stored_events: bool,
@@ -317,12 +318,23 @@ impl ShelfStore {
             blobs,
             db_path,
             device_id,
+            busy_wait: schema::BUSY_WAIT,
             boot_epoch,
             last_capture_seq: None,
             emit_stored_events: false,
             mirror_latest_dir,
             mirror_data_version,
         })
+    }
+
+    /// Overrides the SQLite busy-timeout on this handle for lock-contention tests so they can
+    /// outlast SQLite's lock wait in milliseconds instead of sleeping past the 5-second production
+    /// timeout.
+    #[doc(hidden)]
+    pub fn set_busy_wait_for_test(&mut self, wait: Duration) -> Result<(), StoreError> {
+        self.conn.busy_timeout(wait)?;
+        self.busy_wait = wait;
+        Ok(())
     }
 
     /// Returns a reference to the underlying content-addressed blob & thumbnail store.
@@ -386,7 +398,7 @@ impl ShelfStore {
         meta: &CaptureMeta<'_>,
         idempotency: Option<crate::ingest::InboxIdempotencySpec<'_>>,
     ) -> Result<CaptureInsertOutcome, StoreError> {
-        let tx = schema::begin_capture(&self.conn)?;
+        let tx = schema::begin_capture(&self.conn, self.busy_wait)?;
         if let Some(spec) = idempotency {
             match crate::inbox::lookup_inbox_idempotency_in_tx(
                 &tx,
@@ -1349,7 +1361,7 @@ impl ShelfStore {
     ) -> Result<Option<ContentHash>, StoreError> {
         let (thumb, orig_w, orig_h) = self.blobs.stage_image_thumb(raw_image)?;
         let thumb_hash = thumb.hash;
-        let tx = schema::begin_capture(&self.conn)?;
+        let tx = schema::begin_capture(&self.conn, self.busy_wait)?;
         let row: Option<(i64, String, Option<String>, String, bool, bool)> = tx
             .prepare_cached(
                 "SELECT seq, details_json, title, preview_text, is_local_only, received

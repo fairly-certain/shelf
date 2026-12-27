@@ -714,7 +714,7 @@ pub fn ingest_batch_with_idempotency(
     }
 
     store.conn.set_prepared_statement_cache_capacity(32);
-    let tx = schema::begin_capture(&store.conn)?;
+    let tx = schema::begin_capture(&store.conn, store.busy_wait)?;
     let mut member_landing = Landing::plan(&tx, &all_member_files)?;
     let mut handful_guard = HandfulFileGuard::default();
 

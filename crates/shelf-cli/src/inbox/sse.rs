@@ -290,11 +290,20 @@ pub(super) async fn sse_send_bounded(
     shutdown_rx: &mut watch::Receiver<bool>,
     frame: Bytes,
 ) -> bool {
+    sse_send_bounded_with_timeout(tx, shutdown_rx, frame, SSE_SEND_TIMEOUT).await
+}
+
+pub(super) async fn sse_send_bounded_with_timeout(
+    tx: &mpsc::Sender<Bytes>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    frame: Bytes,
+    send_timeout: Duration,
+) -> bool {
     tokio::select! {
         _changed = shutdown_rx.changed() => {
             false
         }
-        res = timeout(SSE_SEND_TIMEOUT, tx.send(frame)) => {
+        res = timeout(send_timeout, tx.send(frame)) => {
             matches!(res, Ok(Ok(())))
         }
     }

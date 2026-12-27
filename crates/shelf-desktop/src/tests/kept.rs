@@ -13,15 +13,17 @@ fn lock(rig: &Rig) -> rusqlite::Connection {
     program
 }
 
-/// Longer than SQLite itself waits for a lock.
+const BUSY_TEST_WAIT: Duration = Duration::from_millis(200);
+
+/// Longer than SQLite itself waits for a lock under [`BUSY_TEST_WAIT`].
 fn outlast_sqlite() {
-    std::thread::park_timeout(Duration::from_millis(5_600));
+    std::thread::park_timeout(Duration::from_millis(280));
 }
 
 #[test]
 fn copies_stars_and_undos_wait_for_a_busy_history_and_keep_their_order() {
     let (other, [alpha, bravo, _]) = abc();
-    let mut rig = other.open_shelf();
+    let mut rig = other.with_busy_wait(BUSY_TEST_WAIT).open_shelf();
     rig.press(Key::Right);
     rig.key(Key::Backspace, command());
     rig.until("it is hidden", |r| !r.other.is_listed(bravo));
@@ -211,7 +213,7 @@ fn a_star_the_history_does_not_take_is_said_and_not_shown() {
 #[test]
 fn only_so_many_copies_wait_for_a_busy_history_and_the_rest_are_said() {
     let (other, _) = abc();
-    let mut rig = other.open_shelf();
+    let mut rig = other.with_busy_wait(BUSY_TEST_WAIT).open_shelf();
     let program = lock(&rig);
     for n in 0..34 {
         let copy = shelf_platform::ClipboardSnapshot {
@@ -440,6 +442,7 @@ fn a_reading_that_fails_is_tried_again() {
 #[test]
 fn quitting_waits_a_while_for_a_busy_history() {
     let (other, _) = abc();
+    let other = other.with_busy_wait(BUSY_TEST_WAIT);
     let mut worker = other.worker();
     let mut rig = other.start();
     let program = lock(&rig);

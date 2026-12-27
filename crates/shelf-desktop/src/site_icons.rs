@@ -601,7 +601,7 @@ pub(crate) mod tests {
 
     use super::*;
 
-    const PATIENCE_HERE: Duration = Duration::from_secs(3);
+    const PATIENCE_HERE: Duration = Duration::from_millis(300);
 
     /// How a pretend site answers `GET path`: a status, further headers and a body.
     type Reply = (u16, &'static str, Vec<u8>);

@@ -408,12 +408,15 @@ mod tests {
         assert_eq!(desk.stored(), ["first", "second"]);
     }
 
-    /// Longer than SQLite itself waits for a lock, which is 5 seconds.
+    /// Longer than SQLite itself waits for a lock.
     #[test]
     fn copies_made_while_the_store_is_locked_are_all_kept() {
         let mut desk = Desk::new();
+        desk.store
+            .set_busy_wait_for_test(Duration::from_millis(200))
+            .unwrap();
         let locked = Mutex::new(Some(desk.another_program()));
-        let stats = desk.watch(65, 100, |look, fake| match look {
+        let stats = desk.watch(16, 25, |look, fake| match look {
             1 => {
                 let program = locked.lock().unwrap();
                 program
@@ -424,7 +427,7 @@ mod tests {
                 copy(fake, "one");
             }
             2 => copy(fake, "two"),
-            60 => drop(locked.lock().unwrap().take()),
+            12 => drop(locked.lock().unwrap().take()),
             _ => {}
         });
         assert_eq!((stats.captures, stats.failed), (2, 0));
