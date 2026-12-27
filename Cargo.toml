@@ -20,7 +20,7 @@ members = [
 ]
 # Future mobile UniFFI workspace (Phase 7) stays excluded from the desktop graph, matching
 # `somewhere-desktop` (`mobile/ffi` owns its own lockfile and Tokio/Iroh sync stack).
-exclude = []
+exclude = ["mobile/ffi"]
 
 [workspace.package]
 version = "0.1.0"

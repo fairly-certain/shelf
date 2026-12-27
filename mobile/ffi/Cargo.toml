@@ -1,0 +1,79 @@
+# shelf-mobile-ffi: the single native library linked by Shelf's iOS and Android shells.
+#
+# Not part of the desktop workspace: root `Cargo.toml` excludes `mobile/ffi`, and this directory
+# owns its own `Cargo.lock`. Build via `mobile/scripts/build-mobile-deps.sh`.
+[package]
+name = "shelf-mobile-ffi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+description = "Shared Shelf inbox-v2 mobile core exported via UniFFI."
+
+[workspace]
+resolver = "3"
+# Host-only uniffi-bindgen CLI shares this lockfile and never links the mobile library.
+members = ["bindgen"]
+
+[lib]
+name = "shelf_mobile_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+
+[dependencies]
+base64 = "0.23"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "stream", "multipart"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-pki-types = { version = "1.10", features = ["std"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "net", "time", "io-util", "sync"] }
+uniffi = { version = "=0.32.2", default-features = false }
+url = "2"
+webpki-roots = "1"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws-lc-rs", "tls12"] }
+
+[profile.release]
+# Keep UniFFI exports; strip only debug info.
+opt-level = "s"
+lto = "thin"
+strip = "debuginfo"
+codegen-units = 16
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+missing_debug_implementations = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+unwrap_used = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+print_stdout = "deny"
+undocumented_unsafe_blocks = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+large_stack_arrays = "deny"
+needless_collect = "deny"
+manual_memcpy = "deny"
+inefficient_to_string = "deny"
+unnecessary_mut_passed = "deny"
+trivially_copy_pass_by_ref = "deny"
+mutex_atomic = "deny"
+rc_mutex = "deny"
+redundant_clone = "deny"
+cloned_instead_of_copied = "deny"
+flat_map_option = "deny"
+unnecessary_join = "deny"
+collection_is_never_read = "deny"
+zero_sized_map_values = "deny"
+or_fun_call = "deny"

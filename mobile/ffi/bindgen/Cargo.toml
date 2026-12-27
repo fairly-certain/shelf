@@ -1,0 +1,15 @@
+# Host-only `uniffi-bindgen`, pinned to shelf-mobile-ffi's exact UniFFI version.
+[package]
+name = "shelf-mobile-ffi-bindgen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+publish = false
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/main.rs"
+
+[dependencies]
+uniffi = { version = "=0.32.2", default-features = false, features = ["cli"] }

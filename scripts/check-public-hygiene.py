@@ -38,6 +38,15 @@ SKIP_DIRS = frozenset(
     }
 )
 
+SKIP_REL_DIRS = frozenset(
+    {
+        "mobile/ios/vendor",
+        "mobile/ios/Shelf.xcodeproj",
+        "mobile/android/app/vendor",
+        "mobile/android/app/src/main/jniLibs",
+    }
+)
+
 SKIP_FILES = frozenset(
     {
         "Cargo.lock",
@@ -59,6 +68,7 @@ BINARY_SUFFIXES = frozenset(
         ".apk",
         ".aab",
         ".so",
+        ".a",
         ".dylib",
         ".dll",
         ".exe",
@@ -194,8 +204,17 @@ def check_text(
 def _iter_repo_files(root: pathlib.Path) -> list[pathlib.Path]:
     files: list[pathlib.Path] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         base = pathlib.Path(dirpath)
+        rel_dir = base.relative_to(root).as_posix()
+        kept_dirs: list[str] = []
+        for d in sorted(dirnames):
+            if d in SKIP_DIRS:
+                continue
+            child_rel = d if rel_dir == "." else f"{rel_dir}/{d}"
+            if child_rel in SKIP_REL_DIRS:
+                continue
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
         for name in sorted(filenames):
             if name in SKIP_FILES:
                 continue
@@ -261,6 +280,26 @@ def self_test() -> None:
         )
         (tmp_root / "Cargo.toml").write_text('[workspace]\n', encoding="utf-8")
         (tmp_root / "crates/demo/shot.png").write_bytes(b"\x89PNG\r\n\x1a\n.tail12ab3.ts.net\x00")
+        # Generated gitignored mobile vendor directories and .a archives are skipped,
+        # while committed files under mobile/ remain scanned.
+        (tmp_root / "mobile/ios/vendor/ShelfMobileFFI").mkdir(parents=True)
+        (tmp_root / "mobile/ios/vendor/ShelfMobileFFI/gen.swift").write_text(
+            'let host = "https://ignored.tail12ab3.ts.net"\n', encoding="utf-8"
+        )
+        (tmp_root / "mobile/ios/Shelf.xcodeproj").mkdir(parents=True)
+        (tmp_root / "mobile/ios/Shelf.xcodeproj/project.pbxproj").write_text(
+            'host = "https://ignored.tail12ab3.ts.net"\n', encoding="utf-8"
+        )
+        (tmp_root / "mobile/android/app/vendor/uniffi").mkdir(parents=True)
+        (tmp_root / "mobile/android/app/vendor/uniffi/gen.kt").write_text(
+            'val host = "https://ignored.tail12ab3.ts.net"\n', encoding="utf-8"
+        )
+        (tmp_root / "mobile/android/app/src/main/jniLibs/arm64-v8a").mkdir(parents=True)
+        (tmp_root / "mobile/android/app/src/main/jniLibs/arm64-v8a/lib.so").write_bytes(
+            b"\x7fELF.tail12ab3.ts.net"
+        )
+        (tmp_root / "crates/demo/libdemo.a").write_bytes(b"!<arch>\n.tail12ab3.ts.net")
+
         errs, scanned = run_all(tmp_root, private_terms=[])
         assert errs == [], f"unexpected errors: {errs}"
         assert scanned == 3, f"expected 3 scanned files, got {scanned}"
