@@ -204,19 +204,26 @@ class WireContractGoldenTest {
         val largeQuery = "shelf://inbox?url=https%3A%2F%2Fx.test$repeatedParams#token=shf_abc123"
         val largeFragment = "https://x.test/#token=shf_abc123&x=1$repeatedParams"
         val largeDeepLinkFragment = "shelf://inbox?url=https%3A%2F%2Fx.test#token=shf_abc123&x=1$repeatedParams"
+        val boundedParams = "&a=b".repeat(1_500)
+        val validLargeFragment = "https://x.test/#token=shf_abc123&x=1$boundedParams"
+        val validLargeDeepLinkFragment = "shelf://inbox?url=https%3A%2F%2Fx.test#token=shf_abc123&x=1$boundedParams"
 
         val startNanos = System.nanoTime()
         val r1 = PairingDeepLink.resolvePairingInput(largeQuery, allowLoopbackHttp = false)
         val r2 = PairingUriParser.parsePairingInput(largeQuery, allowLoopbackHttp = false)
         val r3 = PairingUriParser.parsePairingInput(largeFragment, allowLoopbackHttp = false)
         val r4 = PairingDeepLink.resolvePairingInput(largeDeepLinkFragment, allowLoopbackHttp = false)
+        val r5 = PairingUriParser.parsePairingInput(validLargeFragment, allowLoopbackHttp = false)
+        val r6 = PairingDeepLink.resolvePairingInput(validLargeDeepLinkFragment, allowLoopbackHttp = false)
         val elapsedMs = (System.nanoTime() - startNanos) / 1_000_000L
 
         assertTrue("query bloat must be rejected", r1.isFailure)
         assertTrue("shelf:// must be rejected by PairingUriParser", r2.isFailure)
-        assertTrue("valid large fragment should parse", r3.isSuccess)
-        assertTrue("valid large deep-link fragment should parse", r4.isSuccess)
-        assertTrue("100 KB pairing parser stress must finish in < 500 ms (took ${elapsedMs} ms)", elapsedMs < 500L)
+        assertTrue("over-8KiB fragment must be rejected by shelf-mobile-ffi cap", r3.isFailure)
+        assertTrue("over-8KiB deep-link fragment must be rejected by shelf-mobile-ffi cap", r4.isFailure)
+        assertTrue("valid near-cap fragment should parse", r5.isSuccess)
+        assertTrue("valid near-cap deep-link fragment should parse", r6.isSuccess)
+        assertTrue("pairing parser stress must finish in < 500 ms (took ${elapsedMs} ms)", elapsedMs < 500L)
     }
 
     @Test

@@ -90,8 +90,8 @@ REQUIRED_IOS_SOURCES = (
 )
 
 
-def _strip_swift_comments(source: str) -> str:
-    """Character-level Swift comment stripper supporting nested block comments and string literals."""
+def _strip_c_style_comments(source: str) -> str:
+    """Character-level Swift/Kotlin comment stripper supporting nested block comments and string literals."""
     out: list[str] = []
     i = 0
     n = len(source)
@@ -450,7 +450,7 @@ def check_ios(root: pathlib.Path, version: str) -> list[str]:
 
     keychain_path = ios_dir / "ShelfShared/KeychainStore.swift"
     if keychain_path.is_file():
-        code_only = _strip_swift_comments(keychain_path.read_text(encoding="utf-8"))
+        code_only = _strip_c_style_comments(keychain_path.read_text(encoding="utf-8"))
         if "kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly" not in code_only:
             errors.append(
                 "mobile/ios/ShelfShared/KeychainStore.swift: must use kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly"
@@ -462,7 +462,7 @@ def check_ios(root: pathlib.Path, version: str) -> list[str]:
 
     ext_client_path = ios_dir / "ShelfShared/ExtensionInboxClient.swift"
     if ext_client_path.is_file():
-        code_only = _strip_swift_comments(ext_client_path.read_text(encoding="utf-8"))
+        code_only = _strip_c_style_comments(ext_client_path.read_text(encoding="utf-8"))
         if "willPerformHTTPRedirection" not in code_only or "completionHandler(nil)" not in code_only:
             errors.append(
                 "mobile/ios/ShelfShared/ExtensionInboxClient.swift: must refuse redirects via willPerformHTTPRedirection calling completionHandler(nil)"
@@ -563,10 +563,88 @@ def check_all(root: pathlib.Path) -> list[str]:
                 errors.append(f"mobile/scripts/build-mobile-deps.sh: {why}")
 
     errors.extend(check_ios(root, version))
+    errors.extend(check_android(root, version))
     return errors
 
 
-def _write_clean_fixture(root: pathlib.Path, *, include_ios: bool = False) -> None:
+def _strip_hash_comments(text: str) -> str:
+    return "\n".join(re.sub(r"#.*$", "", line) for line in text.splitlines())
+
+
+def check_android(root: pathlib.Path, version: str) -> list[str]:
+    errors: list[str] = []
+    android_dir = root / "mobile/android"
+    if not android_dir.is_dir():
+        return errors
+
+    gradle_path = android_dir / "app/build.gradle.kts"
+    if not gradle_path.is_file():
+        errors.append("mobile/android/app/build.gradle.kts: missing")
+    else:
+        gradle = _strip_c_style_comments(gradle_path.read_text(encoding="utf-8"))
+        if version:
+            m = re.search(r'^\s*versionName\s*=\s*"([^"]+)"\s*$', gradle, re.MULTILINE)
+            if not m or m.group(1) != version:
+                errors.append(
+                    f"mobile/android/app/build.gradle.kts: versionName must match {version!r}, "
+                    f"got {m.group(1) if m else None!r}"
+                )
+        if not re.search(r'\buseLegacyPackaging\s*=\s*false\b', gradle):
+            errors.append(
+                "mobile/android/app/build.gradle.kts: jniLibs must set useLegacyPackaging = false for 16 KB alignment"
+            )
+        if "vendor/uniffi" not in gradle:
+            errors.append(
+                "mobile/android/app/build.gradle.kts: must include vendor/uniffi in sourceSets"
+            )
+        if "net.java.dev.jna:jna:" not in gradle:
+            errors.append(
+                "mobile/android/app/build.gradle.kts: must depend on net.java.dev.jna:jna:"
+            )
+        if re.search(r'\bokhttp\b', gradle, re.IGNORECASE):
+            errors.append(
+                "mobile/android/app/build.gradle.kts: must not depend on okhttp (use shelf-mobile-ffi)"
+            )
+
+    catalog_path = android_dir / "gradle/libs.versions.toml"
+    if catalog_path.is_file():
+        catalog_text = _strip_hash_comments(catalog_path.read_text(encoding="utf-8"))
+        if re.search(r'\bokhttp\b', catalog_text, re.IGNORECASE):
+            errors.append(
+                "mobile/android/gradle/libs.versions.toml: must not declare okhttp (use shelf-mobile-ffi)"
+            )
+
+    proguard_path = android_dir / "app/proguard-rules.pro"
+    if not proguard_path.is_file():
+        errors.append("mobile/android/app/proguard-rules.pro: missing")
+    else:
+        proguard = _strip_hash_comments(proguard_path.read_text(encoding="utf-8"))
+        if not re.search(
+            r'^\s*-keep\s+class\s+com\.sun\.jna\.\*\*\s*\{\s*\*\s*;\s*\}',
+            proguard,
+            re.MULTILINE,
+        ):
+            errors.append(
+                "mobile/android/app/proguard-rules.pro: must keep com.sun.jna.** { *; }"
+            )
+        if not re.search(
+            r'^\s*-keep\s+class\s+uniffi\.shelf_mobile_ffi\.\*\*\s*\{\s*\*\s*;\s*\}',
+            proguard,
+            re.MULTILINE,
+        ):
+            errors.append(
+                "mobile/android/app/proguard-rules.pro: must keep uniffi.shelf_mobile_ffi.** { *; }"
+            )
+
+    return errors
+
+
+def _write_clean_fixture(
+    root: pathlib.Path,
+    *,
+    include_ios: bool = False,
+    include_android: bool = False,
+) -> None:
     (root / "mobile/ffi/bindgen").mkdir(parents=True)
     (root / "mobile/scripts").mkdir(parents=True)
     (root / "Cargo.toml").write_text(
@@ -669,12 +747,37 @@ def _write_clean_fixture(root: pathlib.Path, *, include_ios: bool = False) -> No
                     "}\n"
                 )
             (root / rel).write_text(content, encoding="utf-8")
+    if include_android:
+        (root / "mobile/android/app").mkdir(parents=True)
+        (root / "mobile/android/gradle").mkdir(parents=True)
+        (root / "mobile/android/app/build.gradle.kts").write_text(
+            'android {\n'
+            '    defaultConfig {\n'
+            '        versionName = "0.1.0"\n'
+            '    }\n'
+            '    sourceSets { getByName("main") { kotlin.srcDir("vendor/uniffi") } }\n'
+            '    packaging { jniLibs { useLegacyPackaging = false } }\n'
+            '}\n'
+            'dependencies {\n'
+            '    implementation("net.java.dev.jna:jna:5.17.0@aar")\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (root / "mobile/android/gradle/libs.versions.toml").write_text(
+            '[versions]\njna = "5.17.0"\n',
+            encoding="utf-8",
+        )
+        (root / "mobile/android/app/proguard-rules.pro").write_text(
+            '-keep class com.sun.jna.** { *; }\n'
+            '-keep class uniffi.shelf_mobile_ffi.** { *; }\n',
+            encoding="utf-8",
+        )
 
 
 def self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         base = pathlib.Path(tmp) / "clean"
-        _write_clean_fixture(base, include_ios=True)
+        _write_clean_fixture(base, include_ios=True, include_android=True)
         assert check_all(base) == [], f"clean fixture failed: {check_all(base)}"
 
         # Missing exclude in root Cargo.toml.
@@ -855,6 +958,64 @@ def self_test() -> None:
         assert any("ExtensionInboxClient.swift: must never store tokens in UserDefaults" in e for e in ext_errs), ext_errs
         assert any("ExtensionInboxClient.swift: must never import ShelfMobileFFI" in e for e in ext_errs), ext_errs
 
+        # Planted Android failures: wrong versionName, legacy packaging, missing vendor/uniffi,
+        # missing JNA, okhttp reintroduced, missing R8 keep rules.
+        bad_android = pathlib.Path(tmp) / "bad_android"
+        _write_clean_fixture(bad_android, include_android=True)
+        (bad_android / "mobile/android/app/build.gradle.kts").write_text(
+            'android {\n'
+            '    defaultConfig { versionName = "9.9.9" }\n'
+            '    packaging { jniLibs { useLegacyPackaging = true } }\n'
+            '}\n'
+            'dependencies {\n'
+            '    implementation(libs.okhttp)\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (bad_android / "mobile/android/gradle/libs.versions.toml").write_text(
+            '[versions]\nokhttp = "4.12.0"\n',
+            encoding="utf-8",
+        )
+        (bad_android / "mobile/android/app/proguard-rules.pro").write_text(
+            '# -keep class com.sun.jna.** { *; }\n',
+            encoding="utf-8",
+        )
+        android_errs = check_all(bad_android)
+        assert any("versionName must match" in e for e in android_errs), android_errs
+        assert any("useLegacyPackaging = false" in e for e in android_errs), android_errs
+        assert any("vendor/uniffi" in e for e in android_errs), android_errs
+        assert any("net.java.dev.jna:jna:" in e for e in android_errs), android_errs
+        assert any("build.gradle.kts: must not depend on okhttp" in e for e in android_errs), android_errs
+        assert any("libs.versions.toml: must not declare okhttp" in e for e in android_errs), android_errs
+        assert any("com.sun.jna.**" in e for e in android_errs), android_errs
+        assert any("uniffi.shelf_mobile_ffi.**" in e for e in android_errs), android_errs
+
+        # Commented-out Android Gradle requirements and bare ProGuard -keep rules must fail.
+        commented_android = pathlib.Path(tmp) / "commented_android"
+        _write_clean_fixture(commented_android, include_android=True)
+        (commented_android / "mobile/android/app/build.gradle.kts").write_text(
+            'android {\n'
+            '    defaultConfig { versionName = "0.1.0" }\n'
+            '    // sourceSets { getByName("main") { kotlin.srcDir("vendor/uniffi") } }\n'
+            '    /* outer /* nested */ packaging { jniLibs { useLegacyPackaging = false } } */\n'
+            '}\n'
+            'dependencies {\n'
+            '    // implementation("net.java.dev.jna:jna:5.17.0@aar")\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        (commented_android / "mobile/android/app/proguard-rules.pro").write_text(
+            '-keep class com.sun.jna.**\n'
+            '-keep class uniffi.shelf_mobile_ffi.** { *; }\n',
+            encoding="utf-8",
+        )
+        commented_errs = check_all(commented_android)
+        assert any("useLegacyPackaging = false" in e for e in commented_errs), commented_errs
+        assert any("vendor/uniffi" in e for e in commented_errs), commented_errs
+        assert any("net.java.dev.jna:jna:" in e for e in commented_errs), commented_errs
+        assert any("com.sun.jna.** { *; }" in e for e in commented_errs), commented_errs
+        assert not any("uniffi.shelf_mobile_ffi.**" in e for e in commented_errs), commented_errs
+
     print("check-mobile-shells: self-test ok")
 
 
@@ -867,7 +1028,7 @@ def main() -> int:
         for err in errors:
             print(f"check-mobile-shells: {err}", file=sys.stderr)
         return 1
-    print("check-mobile-shells: ok (shelf-mobile-ffi + iOS shell + extensions + workspace + build script)")
+    print("check-mobile-shells: ok (shelf-mobile-ffi + iOS shell + extensions + Android shell + workspace + build script)")
     return 0
 
 

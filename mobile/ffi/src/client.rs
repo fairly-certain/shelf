@@ -66,6 +66,31 @@ pub trait SseEventCallback: Send + Sync {
     fn on_failure(&self, error: MobileError);
 }
 
+/// Cancellation token passed to blocking RPC methods so Swift/Kotlin callers can abort an
+/// in-flight request immediately when a task or coroutine is cancelled.
+#[derive(Debug, Default, uniffi::Object)]
+pub struct RequestCancelToken {
+    cancelled: AtomicBool,
+    notify: Notify,
+}
+
+#[uniffi::export]
+impl RequestCancelToken {
+    #[uniffi::constructor]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+}
+
 /// Handle controlling a running SSE stream. Dropping or calling `cancel()` shuts down the stream
 /// immediately and suppresses `on_failure`.
 #[derive(Debug, uniffi::Object)]
@@ -179,11 +204,16 @@ impl ShelfInboxClient {
         })
     }
 
-    pub fn get_me(&self, base_url: &str, token: &str) -> Result<MeResponse, MobileError> {
+    pub fn get_me(
+        &self,
+        base_url: &str,
+        token: &str,
+        cancel_token: Option<Arc<RequestCancelToken>>,
+    ) -> Result<MeResponse, MobileError> {
         let url = self.endpoint_url(base_url, &["me"])?;
         let auth = bearer_header(token)?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .get(url)
                 .header(AUTHORIZATION, auth)
@@ -195,11 +225,16 @@ impl ShelfInboxClient {
         })
     }
 
-    pub fn get_now(&self, base_url: &str, token: &str) -> Result<NowResponse, MobileError> {
+    pub fn get_now(
+        &self,
+        base_url: &str,
+        token: &str,
+        cancel_token: Option<Arc<RequestCancelToken>>,
+    ) -> Result<NowResponse, MobileError> {
         let url = self.endpoint_url(base_url, &["now"])?;
         let auth = bearer_header(token)?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .get(url)
                 .header(AUTHORIZATION, auth)
@@ -221,6 +256,7 @@ impl ShelfInboxClient {
         mode: &str,
         limit: i32,
         cursor: Option<String>,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<SearchResponse, MobileError> {
         let mut url = self.endpoint_url(base_url, &["search"])?;
         {
@@ -237,7 +273,7 @@ impl ShelfInboxClient {
         }
         let auth = bearer_header(token)?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .get(url)
                 .header(AUTHORIZATION, auth)
@@ -254,11 +290,12 @@ impl ShelfInboxClient {
         base_url: &str,
         token: &str,
         item_id: &str,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<InboxItem, MobileError> {
         let url = self.endpoint_url(base_url, &["item", item_id])?;
         let auth = bearer_header(token)?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .get(url)
                 .header(AUTHORIZATION, auth)
@@ -275,11 +312,12 @@ impl ShelfInboxClient {
         base_url: &str,
         token: &str,
         item_id: &str,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<Vec<u8>, MobileError> {
         let url = self.endpoint_url(base_url, &["item", item_id, "thumb"])?;
         let auth = bearer_header(token)?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .get(url)
                 .header(AUTHORIZATION, auth)
@@ -296,11 +334,12 @@ impl ShelfInboxClient {
         base_url: &str,
         token: &str,
         item_id: &str,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<RawClipData, MobileError> {
         let url = self.endpoint_url(base_url, &["item", item_id, "raw"])?;
         let auth = bearer_header(token)?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .get(url)
                 .header(AUTHORIZATION, auth)
@@ -332,6 +371,7 @@ impl ShelfInboxClient {
         url_field: Option<String>,
         save: bool,
         idempotency_key: &str,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<PostClipResponse, MobileError> {
         let endpoint = self.endpoint_url(base_url, &["clip"])?;
         let auth = bearer_header(token)?;
@@ -358,7 +398,7 @@ impl ShelfInboxClient {
         let body = serde_json::to_vec(&Value::Object(payload))
             .map_err(|err| MobileError::parse(err.to_string()))?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .post(endpoint)
                 .header(AUTHORIZATION, auth)
@@ -384,6 +424,7 @@ impl ShelfInboxClient {
         title: Option<String>,
         url_field: Option<String>,
         idempotency_key: &str,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<PostClipResponse, MobileError> {
         let endpoint = self.endpoint_url(base_url, &["clip"])?;
         let auth = bearer_header(token)?;
@@ -409,7 +450,7 @@ impl ShelfInboxClient {
             form = form.text("url", trimmed_url.to_string());
         }
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .post(endpoint)
                 .header(AUTHORIZATION, auth)
@@ -429,6 +470,7 @@ impl ShelfInboxClient {
         token: &str,
         items: Vec<BatchClipEntry>,
         idempotency_key: &str,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<Vec<String>, MobileError> {
         let endpoint = self.endpoint_url(base_url, &["clip"])?;
         let auth = bearer_header(token)?;
@@ -479,7 +521,7 @@ impl ShelfInboxClient {
         let body = serde_json::to_vec(&json!({ "items": json_items }))
             .map_err(|err| MobileError::parse(err.to_string()))?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .post(endpoint)
                 .header(AUTHORIZATION, auth)
@@ -494,6 +536,7 @@ impl ShelfInboxClient {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn post_trigger(
         &self,
         base_url: &str,
@@ -502,6 +545,7 @@ impl ShelfInboxClient {
         item_id: Option<String>,
         detail: Option<String>,
         require_listener: bool,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<TriggerResponse, MobileError> {
         let endpoint = self.endpoint_url(base_url, &["trigger"])?;
         let auth = bearer_header(token)?;
@@ -519,7 +563,7 @@ impl ShelfInboxClient {
         let body = serde_json::to_vec(&Value::Object(payload))
             .map_err(|err| MobileError::parse(err.to_string()))?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .post(endpoint)
                 .header(AUTHORIZATION, auth)
@@ -540,6 +584,7 @@ impl ShelfInboxClient {
         item_id: &str,
         to_device: &str,
         ttl_secs: i32,
+        cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<HandoffOffer, MobileError> {
         let endpoint = self.endpoint_url(base_url, &["handoff"])?;
         let auth = bearer_header(token)?;
@@ -550,7 +595,7 @@ impl ShelfInboxClient {
         }))
         .map_err(|err| MobileError::parse(err.to_string()))?;
         let client = self.rpc_client.clone();
-        self.runtime.block_on(async move {
+        self.run_cancellable(cancel_token, async move {
             let resp = client
                 .post(endpoint)
                 .header(AUTHORIZATION, auth)
@@ -582,6 +627,31 @@ impl ShelfInboxClient {
 }
 
 impl ShelfInboxClient {
+    fn run_cancellable<T, F>(
+        &self,
+        cancel: Option<Arc<RequestCancelToken>>,
+        fut: F,
+    ) -> Result<T, MobileError>
+    where
+        F: std::future::Future<Output = Result<T, MobileError>>,
+    {
+        match cancel {
+            Some(tok) => {
+                if tok.is_cancelled() {
+                    return Err(MobileError::Cancelled);
+                }
+                self.runtime.block_on(async move {
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled(&tok.cancelled, &tok.notify) => Err(MobileError::Cancelled),
+                        res = fut => res,
+                    }
+                })
+            }
+            None => self.runtime.block_on(fut),
+        }
+    }
+
     fn open_events_stream_with_timeout(
         &self,
         base_url: &str,
@@ -1483,7 +1553,7 @@ mod tests {
             )
         });
         let err = client
-            .get_me(&url_302, "shf_tok123")
+            .get_me(&url_302, "shf_tok123", None)
             .expect_err("302 must fail");
         assert!(matches!(err, MobileError::HttpError { status: 302, .. }));
         let raw_req = rt.block_on(req_302).expect("join");
@@ -1511,7 +1581,7 @@ mod tests {
             let (url, _h) = rt.block_on(async {
                 spawn_single_response(status, "application/json", body.to_string())
             });
-            let err = client.get_me(&url, "shf_tok").expect_err(check);
+            let err = client.get_me(&url, "shf_tok", None).expect_err(check);
             match check {
                 "401" => {
                     assert!(matches!(err, MobileError::Unauthorized { .. }));
@@ -1541,7 +1611,7 @@ mod tests {
             }
         });
         let err = client
-            .get_me(&format!("http://{addr}"), "shf_tok")
+            .get_me(&format!("http://{addr}"), "shf_tok", None)
             .expect_err("oversized must fail");
         assert!(matches!(err, MobileError::ResponseTooLarge { .. }));
     }
@@ -1569,6 +1639,7 @@ mod tests {
                 Some("Shot\nTitle".to_string()),
                 Some("https://example.com".to_string()),
                 "idem-1",
+                None,
             )
             .expect("post image clip");
         assert_eq!(posted.id, "019b5786-a300-70ac-bfdc-9dbf084c5b70");
@@ -1604,6 +1675,7 @@ mod tests {
                     },
                 ],
                 "idem-batch",
+                None,
             )
             .expect("post batch");
         assert_eq!(ids.len(), 2);
@@ -1620,7 +1692,7 @@ mod tests {
         let (item_url, item_req) = rt
             .block_on(async { spawn_single_response("200 OK", "application/json", item_fixture) });
         let _ = client
-            .get_item(&item_url, "shf_tok", "../me?x=1")
+            .get_item(&item_url, "shf_tok", "../me?x=1", None)
             .expect("get item");
         let raw_item = rt.block_on(item_req).expect("item req");
         let request_line = raw_item.lines().next().unwrap_or("");
@@ -1756,7 +1828,7 @@ mod tests {
         // Without the custom root, TLS verification must reject the self-signed cert.
         let strict_client = ShelfInboxClient::new(false).expect("strict client");
         let err = strict_client
-            .get_me(&url, "shf_tls_test")
+            .get_me(&url, "shf_tls_test", None)
             .expect_err("untrusted cert must fail");
         assert!(
             matches!(
@@ -1773,7 +1845,7 @@ mod tests {
         let pinned_client =
             ShelfInboxClient::new_with_extra_roots_pem(false, cert_pem).expect("pinned client");
         let me = pinned_client
-            .get_me(&url, "shf_tls_test")
+            .get_me(&url, "shf_tls_test", None)
             .expect("pinned TLS call must succeed");
         assert_eq!(me.device, "Contract Phone");
         server_handle.abort();
@@ -1847,6 +1919,7 @@ mod tests {
                 None,
                 None,
                 "idem-fn",
+                None,
             )
             .expect("post sanitized filename");
         let raw_req = rt.block_on(req_h).expect("raw req");
@@ -1896,7 +1969,7 @@ mod tests {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone()
                     .expect("client present");
-                let res = client.get_now(&self.now_url, "shf_tok");
+                let res = client.get_now(&self.now_url, "shf_tok", None);
                 *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(res);
                 self.done.send(()).expect("notify test done");
             }
@@ -2424,6 +2497,60 @@ mod tests {
         );
         assert!(!cb.events_seen.load(Ordering::SeqCst));
         assert!(!cb.failed.load(Ordering::SeqCst));
+        srv.abort();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn request_cancel_token_aborts_in_flight_rpc_promptly() {
+        let rt = test_runtime();
+        let listener_std = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener_std.set_nonblocking(true).expect("nb");
+        let addr = listener_std.local_addr().expect("addr");
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+
+        let srv = rt.spawn(async move {
+            let listener = TcpListener::from_std(listener_std).expect("tokio");
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let _ = read_http_request(&mut socket).await;
+            accepted_tx.send(()).expect("notify accepted");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = Arc::new(ShelfInboxClient::new(true).expect("client"));
+        let token = Arc::new(RequestCancelToken::new());
+        let client_bg = Arc::clone(&client);
+        let token_bg = Arc::clone(&token);
+        let base_url = format!("http://{addr}");
+
+        let started = std::time::Instant::now();
+        let worker = std::thread::spawn(move || {
+            client_bg.post_text_clip(
+                &base_url,
+                "shf_tok",
+                "delayed",
+                None,
+                None,
+                false,
+                "idem-cancel-1",
+                Some(token_bg),
+            )
+        });
+
+        accepted_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server accepted request");
+        let cancel_started = std::time::Instant::now();
+        token.cancel();
+
+        let res = worker.join().expect("worker join");
+        let cancel_elapsed = cancel_started.elapsed();
+        assert_eq!(res, Err(MobileError::Cancelled));
+        assert!(
+            cancel_elapsed < Duration::from_millis(200),
+            "expected cancellation in < 200ms, took {cancel_elapsed:?} (total {:?})",
+            started.elapsed()
+        );
         srv.abort();
     }
 }

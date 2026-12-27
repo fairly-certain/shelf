@@ -99,6 +99,7 @@ enum ResolvedText: Equatable {
     case ok(String)
     case tooLarge
     case unavailable
+    case cancelled
     case failed(String)
 }
 
@@ -313,7 +314,7 @@ final class ShelfViewModel {
                     guard let self else { return }
                     let pGen = self.pairingGeneration
                     await self.refreshAll(showSpinner: true)
-                    guard self.pairingGeneration == pGen else { return }
+                    guard !Task.isCancelled, self.pairingGeneration == pGen, self.isForeground, self.isPaired else { return }
                     self.startSseStream()
                 }
             }
@@ -477,8 +478,8 @@ final class ShelfViewModel {
         defer { pairingBusy = false }
 
         do {
-            let me = try await runBlockingIO {
-                try client.getMe(baseUrl: credentials.baseUrl, token: credentials.token)
+            let me = try await runCancellableIO { cancelToken in
+                try client.getMe(baseUrl: credentials.baseUrl, token: credentials.token, cancelToken: cancelToken)
             }
             guard pairingGeneration == prePairGen else { return }
 
@@ -516,9 +517,12 @@ final class ShelfViewModel {
             updateListeners(from: me)
             startNetworkMonitor()
             await refreshAll(showSpinner: true)
-            guard pairingGeneration == postPairGen else { return }
+            guard !Task.isCancelled, pairingGeneration == postPairGen, isForeground, isPaired else { return }
             startSseStream()
+        } catch is CancellationError {
+            return
         } catch let error as MobileError {
+            if case .Cancelled = error { return }
             guard pairingGeneration == prePairGen else { return }
             let msg = friendlyErrorMessage(error: error, hostLabel: hostDisplay)
             pairingError = msg
@@ -570,7 +574,7 @@ final class ShelfViewModel {
                 guard let self else { return }
                 let pGen = self.pairingGeneration
                 await self.refreshAll(showSpinner: false)
-                guard self.pairingGeneration == pGen else { return }
+                guard !Task.isCancelled, self.pairingGeneration == pGen, self.isForeground, self.isPaired else { return }
                 self.startSseStream()
             }
         case .background:
@@ -602,9 +606,13 @@ final class ShelfViewModel {
                     self.stopSseStream()
                 } else if regained, self.isForeground, self.isPaired {
                     self.reconnectAttempt = 0
-                    await self.refreshAll(showSpinner: false)
-                    guard self.pairingGeneration == pGen else { return }
-                    self.startSseStream()
+                    self.refreshTask?.cancel()
+                    self.refreshTask = Task { [weak self] in
+                        guard let self else { return }
+                        await self.refreshAll(showSpinner: false)
+                        guard !Task.isCancelled, self.pairingGeneration == pGen, self.isForeground, self.isPaired else { return }
+                        self.startSseStream()
+                    }
                 }
             }
         }
@@ -755,8 +763,8 @@ final class ShelfViewModel {
         if surfaceError { listenersError = nil }
 
         do {
-            let me = try await runBlockingIO {
-                try client.getMe(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot)
+            let me = try await runCancellableIO { cancelToken in
+                try client.getMe(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, cancelToken: cancelToken)
             }
             guard pGen == pairingGeneration, gen == listenerGeneration else { return }
             listenersRefreshing = false
@@ -773,9 +781,15 @@ final class ShelfViewModel {
             config = updated
             configStore.save(updated)
             updateListeners(from: me)
+        } catch is CancellationError {
+            if pGen == pairingGeneration, gen == listenerGeneration {
+                listenersRefreshing = false
+            }
+            return
         } catch let error as MobileError {
             guard pGen == pairingGeneration, gen == listenerGeneration else { return }
             listenersRefreshing = false
+            if case .Cancelled = error { return }
             if case .Unauthorized = error {
                 handleSseRevoked(streamGen: streamGeneration, pairingGen: pGen)
                 return
@@ -817,8 +831,8 @@ final class ShelfViewModel {
             }
         }
         do {
-            let resp = try await runBlockingIO {
-                try client.getNow(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot)
+            let resp = try await runCancellableIO { cancelToken in
+                try client.getNow(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, cancelToken: cancelToken)
             }
             guard pGen == pairingGeneration else { return }
             if let item = resp.item, !erasedIds.contains(item.id) {
@@ -827,15 +841,18 @@ final class ShelfViewModel {
                 nowItem = nil
             }
             offlineBannerMessage = nil
+        } catch is CancellationError {
+            return
         } catch let error as MobileError {
             guard pGen == pairingGeneration else { return }
+            if case .Cancelled = error { return }
             if case .Unauthorized = error {
                 handleSseRevoked(streamGen: streamGeneration, pairingGen: pGen)
             } else if offlineBannerMessage == nil {
                 offlineBannerMessage = friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence)
             }
         } catch {
-            guard pGen == pairingGeneration else { return }
+            guard !Task.isCancelled, pGen == pairingGeneration else { return }
             if offlineBannerMessage == nil {
                 offlineBannerMessage = "Can't reach \(hostLabelInSentence). Showing cached clips."
             }
@@ -965,7 +982,7 @@ final class ShelfViewModel {
 
         searchLoading = true
         do {
-            let resp = try await runBlockingIO {
+            let resp = try await runCancellableIO { cancelToken in
                 try client.search(
                     baseUrl: configSnapshot.baseUrl,
                     token: tokenSnapshot,
@@ -973,7 +990,8 @@ final class ShelfViewModel {
                     kind: kindSnapshot,
                     mode: modeSnapshot,
                     limit: limitSnapshot,
-                    cursor: cursorSnapshot
+                    cursor: cursorSnapshot,
+                    cancelToken: cancelToken
                 )
             }
             guard pGen == pairingGeneration,
@@ -1024,6 +1042,11 @@ final class ShelfViewModel {
                 searchHasMore = resp.hasMore
                 searchCursor = resp.nextCursor
             }
+        } catch is CancellationError {
+            if pGen == pairingGeneration, gen == searchGeneration {
+                searchLoading = false
+            }
+            return
         } catch let error as MobileError {
             guard pGen == pairingGeneration,
                   gen == searchGeneration,
@@ -1032,6 +1055,7 @@ final class ShelfViewModel {
                   exactSnapshot == exactWordsOnly
             else { return }
             searchLoading = false
+            if case .Cancelled = error { return }
             if case .Unauthorized = error {
                 handleSseRevoked(streamGen: streamGeneration, pairingGen: pGen)
                 return
@@ -1047,12 +1071,18 @@ final class ShelfViewModel {
             }
             offlineBannerMessage = friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence)
         } catch {
-            guard pGen == pairingGeneration,
+            guard !Task.isCancelled,
+                  pGen == pairingGeneration,
                   gen == searchGeneration,
                   filterSnapshot == selectedFilter,
                   querySnapshotRaw == searchQuery,
                   exactSnapshot == exactWordsOnly
-            else { return }
+            else {
+                if pGen == pairingGeneration, gen == searchGeneration {
+                    searchLoading = false
+                }
+                return
+            }
             searchLoading = false
             if append {
                 paginationError = "Couldn't load more clips"
@@ -1077,8 +1107,8 @@ final class ShelfViewModel {
         guard let configSnapshot = config, let tokenSnapshot = token, let client else { return nil }
         let pGen = pairingGeneration
         do {
-            let item = try await runBlockingIO {
-                try client.getItem(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: id)
+            let item = try await runCancellableIO { cancelToken in
+                try client.getItem(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: id, cancelToken: cancelToken)
             }
             guard pGen == pairingGeneration, !erasedIds.contains(id) else { return nil }
             return item
@@ -1109,8 +1139,8 @@ final class ShelfViewModel {
         guard let configSnapshot = config, let tokenSnapshot = token, let client else { return nil }
         let pGen = pairingGeneration
         do {
-            let data = try await runBlockingIO {
-                try client.getThumbBytes(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: itemId)
+            let data = try await runCancellableIO { cancelToken in
+                try client.getThumbBytes(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: itemId, cancelToken: cancelToken)
             }
             guard pGen == pairingGeneration, !erasedIds.contains(itemId) else { return nil }
             imageCache.setObject(data as NSData, forKey: key, cost: data.count)
@@ -1132,8 +1162,8 @@ final class ShelfViewModel {
         guard let configSnapshot = config, let tokenSnapshot = token, let client else { return nil }
         let pGen = pairingGeneration
         do {
-            let raw = try await runBlockingIO {
-                try client.getRawBytes(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: itemId)
+            let raw = try await runCancellableIO { cancelToken in
+                try client.getRawBytes(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: itemId, cancelToken: cancelToken)
             }
             guard pGen == pairingGeneration, !erasedIds.contains(itemId) else { return nil }
             imageCache.setObject(raw.bytes as NSData, forKey: key, cost: raw.bytes.count)
@@ -1171,8 +1201,8 @@ final class ShelfViewModel {
             return .failed("Not connected to Shelf.")
         }
         do {
-            let fetched = try await runBlockingIO {
-                try client.getItem(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: item.id)
+            let fetched = try await runCancellableIO { cancelToken in
+                try client.getItem(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: item.id, cancelToken: cancelToken)
             }
             guard pGen == pairingGeneration, !erasedIds.contains(item.id) else {
                 return .unavailable
@@ -1187,7 +1217,10 @@ final class ShelfViewModel {
                 return .tooLarge
             }
             return .unavailable
+        } catch is CancellationError {
+            return .cancelled
         } catch let error as MobileError {
+            if case .Cancelled = error { return .cancelled }
             guard pGen == pairingGeneration else { return .unavailable }
             if isGoneError(error) {
                 markItemErased(item.id)
@@ -1199,14 +1232,14 @@ final class ShelfViewModel {
             // Never copy stale cached preview text on fetch error.
             return .failed(friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence))
         } catch {
-            guard pGen == pairingGeneration else { return .unavailable }
+            guard !Task.isCancelled, pGen == pairingGeneration else { return .cancelled }
             return .failed("Couldn't load the whole clip. Try again.")
         }
     }
 
     func resolvedTextErrorMessage(_ result: ResolvedText) -> String {
         switch result {
-        case .ok: return ""
+        case .ok, .cancelled: return ""
         case .tooLarge: return "Clip is too large to copy directly."
         case .unavailable: return "This clip is no longer available."
         case let .failed(message): return message
@@ -1228,6 +1261,8 @@ final class ShelfViewModel {
                 return
             }
             copyText(text, itemId: item.id)
+        case .cancelled:
+            return
         case .tooLarge, .unavailable, .failed:
             showToast(resolvedTextErrorMessage(resolved), canUndo: false)
         }
@@ -1263,12 +1298,15 @@ final class ShelfViewModel {
             return
         }
         do {
-            let fetched = try await runBlockingIO {
-                try client.getItem(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: itemId)
+            let fetched = try await runCancellableIO { cancelToken in
+                try client.getItem(baseUrl: configSnapshot.baseUrl, token: tokenSnapshot, itemId: itemId, cancelToken: cancelToken)
             }
             guard pGen == pairingGeneration, !erasedIds.contains(itemId) else { return }
             await copyItem(fetched)
+        } catch is CancellationError {
+            return
         } catch let error as MobileError {
+            if case .Cancelled = error { return }
             guard pGen == pairingGeneration else { return }
             if isGoneError(error) {
                 markItemErased(itemId)
@@ -1277,7 +1315,7 @@ final class ShelfViewModel {
                 showToast(friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence), canUndo: false)
             }
         } catch {
-            guard pGen == pairingGeneration else { return }
+            guard !Task.isCancelled, pGen == pairingGeneration else { return }
             showToast("Couldn't load the whole clip. Try again.", canUndo: false)
         }
     }
@@ -1289,6 +1327,8 @@ final class ShelfViewModel {
         switch resolved {
         case let .ok(text):
             return text
+        case .cancelled:
+            return nil
         case .tooLarge, .unavailable, .failed:
             showToast(resolvedTextErrorMessage(resolved), canUndo: false)
             return nil
@@ -1434,7 +1474,7 @@ final class ShelfViewModel {
         let urlField = (trimmed.hasPrefix("https://") || trimmed.hasPrefix("http://")) ? trimmed : nil
         let key = UUID().uuidString
         do {
-            let resp = try await runBlockingIO {
+            let resp = try await runCancellableIO { cancelToken in
                 try client.postTextClip(
                     baseUrl: configSnapshot.baseUrl,
                     token: tokenSnapshot,
@@ -1442,7 +1482,8 @@ final class ShelfViewModel {
                     title: nil,
                     urlField: urlField,
                     save: false,
-                    idempotencyKey: key
+                    idempotencyKey: key,
+                    cancelToken: cancelToken
                 )
             }
             guard pGen == pairingGeneration else { return }
@@ -1457,11 +1498,14 @@ final class ShelfViewModel {
                 persistRecentCache()
             }
             showToast(resp.deduplicated ? "Already on \(hostLabelInSentence)" : "Sent to \(hostLabelInSentence)", canUndo: false)
+        } catch is CancellationError {
+            return
         } catch let error as MobileError {
+            if case .Cancelled = error { return }
             guard pGen == pairingGeneration else { return }
             showToast(friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence), canUndo: false)
         } catch {
-            guard pGen == pairingGeneration else { return }
+            guard !Task.isCancelled, pGen == pairingGeneration else { return }
             showToast("Couldn't send clip to \(hostLabelInSentence).", canUndo: false)
         }
     }
@@ -1508,7 +1552,7 @@ final class ShelfViewModel {
         guard let configSnapshot = config, let tokenSnapshot = token, let client else { return }
         let key = UUID().uuidString
         do {
-            let resp = try await runBlockingIO {
+            let resp = try await runCancellableIO { cancelToken in
                 try client.postImageClip(
                     baseUrl: configSnapshot.baseUrl,
                     token: tokenSnapshot,
@@ -1517,7 +1561,8 @@ final class ShelfViewModel {
                     filename: transcoded.filename,
                     title: nil,
                     urlField: nil,
-                    idempotencyKey: key
+                    idempotencyKey: key,
+                    cancelToken: cancelToken
                 )
             }
             guard pGen == pairingGeneration else { return }
@@ -1532,11 +1577,14 @@ final class ShelfViewModel {
                 persistRecentCache()
             }
             showToast("Sent image to \(hostLabelInSentence)", canUndo: false)
+        } catch is CancellationError {
+            return
         } catch let error as MobileError {
+            if case .Cancelled = error { return }
             guard pGen == pairingGeneration else { return }
             showToast(friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence), canUndo: false)
         } catch {
-            guard pGen == pairingGeneration else { return }
+            guard !Task.isCancelled, pGen == pairingGeneration else { return }
             showToast("Couldn't upload image to \(hostLabelInSentence).", canUndo: false)
         }
     }
@@ -1555,22 +1603,26 @@ final class ShelfViewModel {
         }
         #endif
         do {
-            _ = try await runBlockingIO {
+            _ = try await runCancellableIO { cancelToken in
                 try client.postHandoff(
                     baseUrl: configSnapshot.baseUrl,
                     token: tokenSnapshot,
                     itemId: item.id,
                     toDevice: destination,
-                    ttlSecs: 300
+                    ttlSecs: 300,
+                    cancelToken: cancelToken
                 )
             }
             guard pGen == pairingGeneration else { return }
             showToast("Handed to \(destination)", canUndo: false)
+        } catch is CancellationError {
+            return
         } catch let error as MobileError {
+            if case .Cancelled = error { return }
             guard pGen == pairingGeneration else { return }
             showToast(friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence), canUndo: false)
         } catch {
-            guard pGen == pairingGeneration else { return }
+            guard !Task.isCancelled, pGen == pairingGeneration else { return }
             showToast("Couldn't hand off to \(destination).", canUndo: false)
         }
     }
@@ -1590,14 +1642,15 @@ final class ShelfViewModel {
         guard let configSnapshot = config, let tokenSnapshot = token, let client else { return .failed }
         let pGen = pairingGeneration
         do {
-            let resp = try await runBlockingIO {
+            let resp = try await runCancellableIO { cancelToken in
                 try client.postTrigger(
                     baseUrl: configSnapshot.baseUrl,
                     token: tokenSnapshot,
                     action: "ask_agent",
                     itemId: itemId,
                     detail: nil,
-                    requireListener: true
+                    requireListener: true,
+                    cancelToken: cancelToken
                 )
             }
             guard pGen == pairingGeneration else { return .failed }
@@ -1617,12 +1670,15 @@ final class ShelfViewModel {
                 }
                 return .noListener(itemId: itemId, listeners: resp.activeListeners)
             }
+        } catch is CancellationError {
+            return .failed
         } catch let error as MobileError {
+            if case .Cancelled = error { return .failed }
             guard pGen == pairingGeneration else { return .failed }
             showToast(friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence), canUndo: false)
             return .failed
         } catch {
-            guard pGen == pairingGeneration else { return .failed }
+            guard !Task.isCancelled, pGen == pairingGeneration else { return .failed }
             showToast("Couldn't reach \(hostLabelInSentence) to ask an agent.", canUndo: false)
             return .failed
         }
@@ -1643,23 +1699,27 @@ final class ShelfViewModel {
         guard let configSnapshot = config, let tokenSnapshot = token, let client else { return }
         let pGen = pairingGeneration
         do {
-            _ = try await runBlockingIO {
+            _ = try await runCancellableIO { cancelToken in
                 try client.postTrigger(
                     baseUrl: configSnapshot.baseUrl,
                     token: tokenSnapshot,
                     action: "ask_agent",
                     itemId: itemId,
                     detail: nil,
-                    requireListener: false
+                    requireListener: false,
+                    cancelToken: cancelToken
                 )
             }
             guard pGen == pairingGeneration else { return }
             showToast("Trigger saved.", canUndo: false)
+        } catch is CancellationError {
+            return
         } catch let error as MobileError {
+            if case .Cancelled = error { return }
             guard pGen == pairingGeneration else { return }
             showToast(friendlyErrorMessage(error: error, hostLabel: hostLabelInSentence), canUndo: false)
         } catch {
-            guard pGen == pairingGeneration else { return }
+            guard !Task.isCancelled, pGen == pairingGeneration else { return }
             showToast("Couldn't save trigger.", canUndo: false)
         }
     }
@@ -1800,16 +1860,32 @@ final class ShelfViewModel {
         recentClipsCache.save(summaries, forBaseUrl: config.baseUrl)
     }
 
-    private func runBlockingIO<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
-        try await withCheckedThrowingContinuation { continuation in
-            DispatchQueue.global(qos: .userInitiated).async {
-                do {
-                    continuation.resume(returning: try work())
-                } catch {
-                    continuation.resume(throwing: error)
+    private func runCancellableIO<T: Sendable>(
+        _ work: @escaping @Sendable (RequestCancelToken) throws -> T
+    ) async throws -> T {
+        try Task.checkCancellation()
+        let cancelToken = RequestCancelToken()
+        let result: T = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    do {
+                        continuation.resume(returning: try work(cancelToken))
+                    } catch let error as MobileError {
+                        if case .Cancelled = error {
+                            continuation.resume(throwing: CancellationError())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
+                    } catch {
+                        continuation.resume(throwing: error)
+                    }
                 }
             }
+        } onCancel: {
+            cancelToken.cancel()
         }
+        try Task.checkCancellation()
+        return result
     }
 }
 

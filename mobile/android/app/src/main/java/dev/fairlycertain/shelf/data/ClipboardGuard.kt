@@ -7,7 +7,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
-import java.security.MessageDigest
+import uniffi.shelf_mobile_ffi.ClipboardGuardHandle
+import uniffi.shelf_mobile_ffi.ApplyDecision as FfiApplyDecision
+import uniffi.shelf_mobile_ffi.LocalBoardSnapshot as FfiLocalBoardSnapshot
 
 data class LocalBoardSnapshot(
     val isSensitive: Boolean,
@@ -25,13 +27,25 @@ sealed interface ApplyDecision {
     data class WriteFailed(val reason: String) : ApplyDecision
 }
 
+private fun LocalBoardSnapshot.toFfi(): FfiLocalBoardSnapshot = FfiLocalBoardSnapshot(
+    isSensitive = isSensitive,
+    timestampMs = timestampMs,
+    isFromShelf = isFromShelf,
+    currentText = currentText?.takeUnless(::hasUnpairedSurrogate),
+    isBoardReadable = isBoardReadable,
+)
+
+private fun FfiApplyDecision.toApp(): ApplyDecision = when (this) {
+    FfiApplyDecision.ApplySilently -> ApplyDecision.ApplySilently
+    is FfiApplyDecision.ConfirmNotification -> ApplyDecision.ConfirmNotification(reason)
+    FfiApplyDecision.SkipEcho -> ApplyDecision.SkipEcho
+    is FfiApplyDecision.WriteFailed -> ApplyDecision.WriteFailed(reason)
+}
+
 class ClipboardGuard(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
-    private val echoRing = ArrayDeque<EchoEntry>()
-    private var beforeImageText: String? = null
-    private var lastWrittenDigest: String? = null
-    private var lastWrittenItemId: String? = null
+    private val handle = ClipboardGuardHandle()
 
     @Synchronized
     fun decideDesktopApply(
@@ -39,52 +53,34 @@ class ClipboardGuard(
         text: String,
         board: LocalBoardSnapshot,
     ): ApplyDecision {
-        if (text.toByteArray(Charsets.UTF_8).size > MAX_CLIPBOARD_BYTES) {
-            return ApplyDecision.WriteFailed("oversized")
+        if (hasUnpairedSurrogate(itemId) || hasUnpairedSurrogate(text)) {
+            return ApplyDecision.WriteFailed("invalid_unicode")
         }
-        val now = clockMs()
-        pruneEchoRing(now)
-        val digest = sha256Hex(text)
-        if (echoRing.any { it.digest == digest }) {
-            return ApplyDecision.SkipEcho
-        }
-        if (!board.isBoardReadable) {
-            return ApplyDecision.ConfirmNotification("background_unreadable")
-        }
-        if (board.isSensitive) {
-            return ApplyDecision.ConfirmNotification("sensitive_clipboard")
-        }
-        if (!board.isFromShelf && board.timestampMs > 0L && (now - board.timestampMs) < LOCAL_RECENCY_GUARD_MS) {
-            return ApplyDecision.ConfirmNotification("recent_local_copy")
-        }
-        return ApplyDecision.ApplySilently
+        return handle.decideDesktopApply(itemId, text, board.toFfi(), clockMs()).toApp()
     }
 
     @Synchronized
     fun commitAppliedWrite(itemId: String, text: String, board: LocalBoardSnapshot) {
-        val now = clockMs()
-        pruneEchoRing(now)
-        val digest = sha256Hex(text)
-        beforeImageText = if (board.isBoardReadable && !board.isSensitive && !board.isFromShelf) {
-            board.currentText
-        } else {
-            null
+        if (hasUnpairedSurrogate(itemId) || hasUnpairedSurrogate(text)) {
+            return
         }
-        lastWrittenDigest = digest
-        lastWrittenItemId = itemId
-        echoRing.addLast(EchoEntry(digest = digest, recordedAtMs = now))
+        handle.commitAppliedWrite(itemId, text, board.toFfi(), clockMs())
     }
 
     @Synchronized
     fun recordConfirmedWrite(itemId: String, text: String, board: LocalBoardSnapshot) {
-        commitAppliedWrite(itemId, text, board)
+        if (hasUnpairedSurrogate(itemId) || hasUnpairedSurrogate(text)) {
+            return
+        }
+        handle.recordConfirmedWrite(itemId, text, board.toFfi(), clockMs())
     }
 
     @Synchronized
     fun recordOutgoingCopy(text: String) {
-        val now = clockMs()
-        pruneEchoRing(now)
-        echoRing.addLast(EchoEntry(digest = sha256Hex(text), recordedAtMs = now))
+        if (hasUnpairedSurrogate(text)) {
+            return
+        }
+        handle.recordOutgoingCopy(text, clockMs())
     }
 
     @Synchronized
@@ -93,11 +89,10 @@ class ClipboardGuard(
         isSensitive: Boolean,
         isFromShelf: Boolean,
     ): Boolean {
-        if (isSensitive || isFromShelf) return true
-        val now = clockMs()
-        pruneEchoRing(now)
-        val digest = sha256Hex(text)
-        return echoRing.any { it.digest == digest }
+        if (hasUnpairedSurrogate(text)) {
+            return true
+        }
+        return handle.shouldSuppressOutgoingCapture(text, isSensitive, isFromShelf, clockMs())
     }
 
     @Synchronized
@@ -105,21 +100,18 @@ class ClipboardGuard(
         currentBoardText: String?,
         currentBoardIsFromShelf: Boolean,
     ): String? {
-        val expectedDigest = lastWrittenDigest ?: return null
-        val restore = beforeImageText ?: return null
-        val matchesOurWrite = (currentBoardText != null && sha256Hex(currentBoardText) == expectedDigest) ||
-            (currentBoardText == null && currentBoardIsFromShelf)
-        return if (matchesOurWrite) restore else null
+        if (currentBoardText != null && hasUnpairedSurrogate(currentBoardText)) {
+            return null
+        }
+        return handle.peekUndoText(currentBoardText, currentBoardIsFromShelf)
     }
 
     @Synchronized
     fun commitUndoRestore(restoredText: String) {
-        beforeImageText = null
-        lastWrittenDigest = null
-        lastWrittenItemId = null
-        val now = clockMs()
-        pruneEchoRing(now)
-        echoRing.addLast(EchoEntry(digest = sha256Hex(restoredText), recordedAtMs = now))
+        if (hasUnpairedSurrogate(restoredText)) {
+            return
+        }
+        handle.commitUndoRestore(restoredText, clockMs())
     }
 
     @Synchronized
@@ -127,52 +119,30 @@ class ClipboardGuard(
         currentBoardText: String?,
         currentBoardIsFromShelf: Boolean,
     ): String? {
-        val expectedDigest = lastWrittenDigest ?: return null
-        val restore = beforeImageText
-        val matchesOurWrite = (currentBoardText != null && sha256Hex(currentBoardText) == expectedDigest) ||
-            (currentBoardText == null && currentBoardIsFromShelf)
-        beforeImageText = null
-        lastWrittenDigest = null
-        lastWrittenItemId = null
-        if (!matchesOurWrite || restore == null) {
+        if (currentBoardText != null && hasUnpairedSurrogate(currentBoardText)) {
             return null
         }
-        val now = clockMs()
-        pruneEchoRing(now)
-        echoRing.addLast(EchoEntry(digest = sha256Hex(restore), recordedAtMs = now))
-        return restore
+        return handle.consumeUndoText(currentBoardText, currentBoardIsFromShelf, clockMs())
     }
 
     @Synchronized
     fun isRecentEcho(text: String): Boolean {
-        pruneEchoRing(clockMs())
-        val digest = sha256Hex(text)
-        return echoRing.any { it.digest == digest }
+        if (hasUnpairedSurrogate(text)) {
+            return false
+        }
+        return handle.isRecentEcho(text, clockMs())
     }
 
     @Synchronized
     fun clearUndo() {
-        beforeImageText = null
-        lastWrittenDigest = null
-        lastWrittenItemId = null
+        handle.clearUndo()
     }
 
     @Synchronized
-    fun canOfferUndo(): Boolean = beforeImageText != null && lastWrittenDigest != null
+    fun canOfferUndo(): Boolean = handle.canOfferUndo()
 
     @Synchronized
-    fun lastItemId(): String? = lastWrittenItemId
-
-    private fun pruneEchoRing(nowMs: Long) {
-        while (echoRing.isNotEmpty() && (nowMs - echoRing.first().recordedAtMs) >= ECHO_SUPPRESSION_MS) {
-            echoRing.removeFirst()
-        }
-    }
-
-    private data class EchoEntry(
-        val digest: String,
-        val recordedAtMs: Long,
-    )
+    fun lastItemId(): String? = handle.lastItemId()
 
     companion object {
         const val EXTRA_SHELF_ORIGIN = "dev.fairlycertain.shelf.origin"
@@ -180,18 +150,6 @@ class ClipboardGuard(
         const val LOCAL_RECENCY_GUARD_MS = 60_000L
         const val ECHO_SUPPRESSION_MS = 10_000L
         const val MAX_CLIPBOARD_BYTES = 262_144
-
-        internal fun sha256Hex(text: String): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
-            val chars = CharArray(digest.size * 2)
-            val hex = "0123456789abcdef"
-            for (i in digest.indices) {
-                val v = digest[i].toInt() and 0xFF
-                chars[i * 2] = hex[v ushr 4]
-                chars[i * 2 + 1] = hex[v and 0x0F]
-            }
-            return String(chars)
-        }
     }
 }
 

@@ -983,6 +983,7 @@ pub fn friendly_error_message(error: &MobileError, host_label: &str) -> String {
                 trimmed.to_string()
             }
         }
+        MobileError::Cancelled => "Request cancelled.".to_string(),
     }
 }
 

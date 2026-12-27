@@ -92,4 +92,19 @@ class PairingUriParserTest {
             ).isFailure,
         )
     }
+
+    @Test
+    fun rejectsUnpairedSurrogatesWithoutThrowing() {
+        for (bad in listOf("\uD800", "\uDC00")) {
+            val res = PairingUriParser.parsePairingInput(
+                "https://shelf.example.ts.net:8445/#token=shf_$bad",
+                allowLoopbackHttp = true,
+            )
+            assertTrue(res.isFailure)
+            assertTrue(res.exceptionOrNull() is IllegalArgumentException)
+            assertEquals(false, PairingUriParser.isLoopbackHost("127.0.0.1$bad"))
+            assertEquals(false, PairingUriParser.isLoopbackUrl("http://127.0.0.1/$bad"))
+        }
+        assertEquals(true, PairingUriParser.isLoopbackHost("127.0.0.1"))
+    }
 }

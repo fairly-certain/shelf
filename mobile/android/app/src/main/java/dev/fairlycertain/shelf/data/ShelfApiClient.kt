@@ -1,35 +1,20 @@
 package dev.fairlycertain.shelf.data
 
 import dev.fairlycertain.shelf.BuildConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.withContext
-import okhttp3.Call
-import okhttp3.Callback
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
-import okhttp3.Response
-import okhttp3.ResponseBody
-import okhttp3.sse.EventSource
-import okhttp3.sse.EventSourceListener
-import okhttp3.sse.EventSources
-import okio.Buffer
-import okio.ForwardingSource
-import okio.buffer
-import org.json.JSONArray
-import org.json.JSONObject
+import kotlin.coroutines.resume
+import uniffi.shelf_mobile_ffi.MobileException
+import uniffi.shelf_mobile_ffi.RequestCancelToken
+import uniffi.shelf_mobile_ffi.ShelfInboxClient
+import uniffi.shelf_mobile_ffi.SseEventCallback
+import uniffi.shelf_mobile_ffi.BatchClipEntry as FfiBatchClipEntry
+import uniffi.shelf_mobile_ffi.SseEvent as FfiSseEvent
+import uniffi.shelf_mobile_ffi.sanitizeTitle as ffiSanitizeTitle
 import java.io.IOException
-import java.util.Base64
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
-import kotlin.coroutines.resumeWithException
 
 class ShelfApiException(
     val statusCode: Int,
@@ -41,41 +26,46 @@ class ShelfApiException(
     val isRetryable: Boolean get() = statusCode == 408 || statusCode == 429 || statusCode >= 500
 }
 
+interface ShelfEventStream {
+    fun cancel()
+}
+
+private object SharedFfiClients {
+    @Volatile
+    private var strictClient: ShelfInboxClient? = null
+
+    @Volatile
+    private var loopbackClient: ShelfInboxClient? = null
+
+    @Synchronized
+    fun get(allowLoopbackHttp: Boolean): ShelfInboxClient {
+        val existing = if (allowLoopbackHttp) loopbackClient else strictClient
+        if (existing != null) return existing
+        val created = ShelfInboxClient(allowLoopbackHttp)
+        if (allowLoopbackHttp) {
+            loopbackClient = created
+        } else {
+            strictClient = created
+        }
+        return created
+    }
+}
+
 class ShelfApiClient(
     private val allowLoopbackHttp: Boolean = BuildConfig.ALLOW_LOOPBACK_HTTP,
 ) {
-    private val httpClient: OkHttpClient = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(20, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
-        .followRedirects(false)
-        .followSslRedirects(false)
-        .build()
-
-    private val watchdogExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
-        Thread(runnable, "shelf-sse-watchdog").apply { isDaemon = true }
-    }
+    private val ffiClient: ShelfInboxClient by lazy { SharedFfiClients.get(allowLoopbackHttp) }
 
     suspend fun getMe(baseUrl: String, token: String): Result<MeResponse> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val url = validatedBaseUrl(baseUrl).newBuilder().addPathSegment("me").build()
-                val req = Request.Builder()
-                    .url(url)
-                    .header("Authorization", "Bearer $token")
-                    .get()
-                    .build()
-                executeJson(req) { ShelfJsonParser.parseMeResponse(it) }
-            }
+        executeCancellable { cancelToken ->
+            validateUnicode(baseUrl, token)
+            ffiClient.getMe(baseUrl, token, cancelToken).toApp()
         }
 
     suspend fun getNow(config: ShelfConfig): Result<NowResponse> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val url = validatedBaseUrl(config.baseUrl).newBuilder().addPathSegment("now").build()
-                val req = authorizedBuilder(url.toString(), config.token).get().build()
-                executeJson(req) { ShelfJsonParser.parseNowResponse(it) }
-            }
+        executeCancellable { cancelToken ->
+            validateUnicode(config.baseUrl, config.token)
+            ffiClient.getNow(config.baseUrl, config.token, cancelToken).toApp()
         }
 
     suspend fun search(
@@ -85,70 +75,37 @@ class ShelfApiClient(
         mode: String = "hybrid",
         limit: Int = 25,
         cursor: String? = null,
-    ): Result<SearchResponse> = withContext(Dispatchers.IO) {
-        runCatching {
-            val urlBuilder = validatedBaseUrl(config.baseUrl).newBuilder()
-                .addPathSegment("search")
-                .addQueryParameter("q", query)
-                .addQueryParameter("mode", mode)
-                .addQueryParameter("limit", limit.toString())
-            if (!kind.isNullOrBlank()) urlBuilder.addQueryParameter("kind", kind)
-            if (!cursor.isNullOrBlank()) urlBuilder.addQueryParameter("cursor", cursor)
-            val req = authorizedBuilder(urlBuilder.build().toString(), config.token).get().build()
-            executeJson(req) { ShelfJsonParser.parseSearchResponse(it) }
-        }
+    ): Result<SearchResponse> = executeCancellable { cancelToken ->
+        validateUnicode(config.baseUrl, config.token, query, kind, mode, cursor)
+        ffiClient.search(
+            baseUrl = config.baseUrl,
+            token = config.token,
+            query = query,
+            kind = kind,
+            mode = mode,
+            limit = limit,
+            cursor = cursor,
+            cancelToken = cancelToken,
+        ).toApp()
     }
 
     suspend fun getItem(config: ShelfConfig, itemId: String): Result<InboxItem> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val url = validatedBaseUrl(config.baseUrl).newBuilder()
-                    .addPathSegment("item")
-                    .addPathSegment(itemId)
-                    .build()
-                val req = authorizedBuilder(url.toString(), config.token).get().build()
-                executeJson(req) { ShelfJsonParser.parseInboxItem(it) }
-            }
+        executeCancellable { cancelToken ->
+            validateUnicode(config.baseUrl, config.token, itemId)
+            ffiClient.getItem(config.baseUrl, config.token, itemId, cancelToken).toApp()
         }
 
     suspend fun getThumbBytes(config: ShelfConfig, itemId: String): Result<ByteArray> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val url = validatedBaseUrl(config.baseUrl).newBuilder()
-                    .addPathSegment("item")
-                    .addPathSegment(itemId)
-                    .addPathSegment("thumb")
-                    .build()
-                val req = authorizedBuilder(url.toString(), config.token).get().build()
-                httpClient.newCall(req).awaitResponse().use { resp ->
-                    ensureSuccess(resp)
-                    val body = resp.body ?: throw IOException("Empty thumbnail response")
-                    readBoundedBytes(body, MAX_THUMB_BYTES)
-                }
-            }
+        executeCancellable { cancelToken ->
+            validateUnicode(config.baseUrl, config.token, itemId)
+            ffiClient.getThumbBytes(config.baseUrl, config.token, itemId, cancelToken)
         }
 
     suspend fun getRawBytes(config: ShelfConfig, itemId: String): Result<Pair<String, ByteArray>> =
-        withContext(Dispatchers.IO) {
-            runCatching {
-                val url = validatedBaseUrl(config.baseUrl).newBuilder()
-                    .addPathSegment("item")
-                    .addPathSegment(itemId)
-                    .addPathSegment("raw")
-                    .build()
-                val req = authorizedBuilder(url.toString(), config.token).get().build()
-                httpClient.newCall(req).awaitResponse().use { resp ->
-                    ensureSuccess(resp)
-                    val mime = resp.header("Content-Type")
-                        ?.substringBefore(';')
-                        ?.trim()
-                        ?.ifEmpty { null }
-                        ?: "application/octet-stream"
-                    val body = resp.body ?: throw IOException("Empty raw clip response")
-                    val bytes = readBoundedBytes(body, MAX_RAW_BYTES)
-                    mime to bytes
-                }
-            }
+        executeCancellable { cancelToken ->
+            validateUnicode(config.baseUrl, config.token, itemId)
+            val raw = ffiClient.getRawBytes(config.baseUrl, config.token, itemId, cancelToken)
+            raw.mime to raw.bytes
         }
 
     suspend fun postTextClip(
@@ -158,23 +115,18 @@ class ShelfApiClient(
         url: String? = null,
         save: Boolean = false,
         idempotencyKey: String,
-    ): Result<PostClipResponse> = withContext(Dispatchers.IO) {
-        runCatching {
-            val endpoint = validatedBaseUrl(config.baseUrl).newBuilder()
-                .addPathSegment("clip")
-                .build()
-            val payload = JSONObject()
-                .put("text", text)
-                .put("idempotency_key", idempotencyKey)
-            sanitizeTitle(title)?.let { payload.put("title", it) }
-            url?.trim()?.takeIf { it.isNotEmpty() }?.let { payload.put("url", it) }
-            if (save) payload.put("save", true)
-            val req = authorizedBuilder(endpoint.toString(), config.token)
-                .header("X-Shelf-Idempotency-Key", idempotencyKey)
-                .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeJson(req) { ShelfJsonParser.parsePostClipResponse(it) }
-        }
+    ): Result<PostClipResponse> = executeCancellable { cancelToken ->
+        validateUnicode(config.baseUrl, config.token, text, title, url, idempotencyKey)
+        ffiClient.postTextClip(
+            baseUrl = config.baseUrl,
+            token = config.token,
+            text = text,
+            title = title,
+            urlField = url,
+            save = save,
+            idempotencyKey = idempotencyKey,
+            cancelToken = cancelToken,
+        ).toApp()
     }
 
     suspend fun postImageClip(
@@ -185,63 +137,57 @@ class ShelfApiClient(
         title: String? = null,
         url: String? = null,
         idempotencyKey: String,
-    ): Result<PostClipResponse> = withContext(Dispatchers.IO) {
-        runCatching {
-            val endpoint = validatedBaseUrl(config.baseUrl).newBuilder()
-                .addPathSegment("clip")
-                .build()
-            val cleanTitle = sanitizeTitle(title)
-            // Server multipart parser reads the binary part under field name "media".
-            val multipart = MultipartBody.Builder()
-                .setType(MultipartBody.FORM)
-                .addFormDataPart("media", filename, bytes.toRequestBody(mime.toMediaType()))
-                .addFormDataPart("idempotency_key", idempotencyKey)
-                .apply {
-                    if (cleanTitle != null) addFormDataPart("title", cleanTitle)
-                    if (!url.isNullOrBlank()) addFormDataPart("url", url.trim())
-                }
-                .build()
-            val req = authorizedBuilder(endpoint.toString(), config.token)
-                .header("X-Shelf-Idempotency-Key", idempotencyKey)
-                .post(multipart)
-                .build()
-            executeJson(req) { ShelfJsonParser.parsePostClipResponse(it) }
-        }
+    ): Result<PostClipResponse> = executeCancellable { cancelToken ->
+        validateUnicode(config.baseUrl, config.token, mime, filename, title, url, idempotencyKey)
+        ffiClient.postImageClip(
+            baseUrl = config.baseUrl,
+            token = config.token,
+            bytes = bytes,
+            mime = mime,
+            filename = filename,
+            title = title,
+            urlField = url,
+            idempotencyKey = idempotencyKey,
+            cancelToken = cancelToken,
+        ).toApp()
     }
 
     suspend fun postBatchClips(
         config: ShelfConfig,
         items: List<BatchClipEntry>,
         idempotencyKey: String,
-    ): Result<List<String>> = withContext(Dispatchers.IO) {
-        runCatching {
-            val endpoint = validatedBaseUrl(config.baseUrl).newBuilder()
-                .addPathSegment("clip")
-                .build()
-            val jsonItems = JSONArray()
-            for (entry in items) {
-                val obj = JSONObject()
-                when (entry) {
-                    is BatchClipEntry.Text -> {
-                        obj.put("text", entry.text)
-                    }
-                    is BatchClipEntry.Image -> {
-                        obj.put("base64", Base64.getEncoder().encodeToString(entry.bytes))
-                        obj.put("mime", entry.mime)
-                    }
+    ): Result<List<String>> = executeCancellable { cancelToken ->
+        validateUnicode(config.baseUrl, config.token, idempotencyKey)
+        val ffiItems = items.map { entry ->
+            when (entry) {
+                is BatchClipEntry.Text -> {
+                    validateUnicode(entry.text, entry.title, entry.url)
+                    FfiBatchClipEntry.Text(
+                        text = entry.text,
+                        title = entry.title,
+                        url = entry.url,
+                        save = entry.save,
+                    )
                 }
-                sanitizeTitle(entry.title)?.let { obj.put("title", it) }
-                entry.url?.trim()?.takeIf { it.isNotEmpty() }?.let { obj.put("url", it) }
-                if (entry.save) obj.put("save", true)
-                jsonItems.put(obj)
+                is BatchClipEntry.Image -> {
+                    validateUnicode(entry.mime, entry.title, entry.url)
+                    FfiBatchClipEntry.Image(
+                        bytes = entry.bytes,
+                        mime = entry.mime,
+                        title = entry.title,
+                        url = entry.url,
+                        save = entry.save,
+                    )
+                }
             }
-            val payload = JSONObject().put("items", jsonItems).toString()
-            val req = authorizedBuilder(endpoint.toString(), config.token)
-                .header("X-Shelf-Idempotency-Key", idempotencyKey)
-                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeJson(req) { ShelfJsonParser.parseBatchClipResponse(it) }
         }
+        ffiClient.postBatchClips(
+            baseUrl = config.baseUrl,
+            token = config.token,
+            items = ffiItems,
+            idempotencyKey = idempotencyKey,
+            cancelToken = cancelToken,
+        )
     }
 
     suspend fun postTrigger(
@@ -250,20 +196,17 @@ class ShelfApiClient(
         itemId: String? = null,
         detail: String? = null,
         requireListener: Boolean = false,
-    ): Result<TriggerResponse> = withContext(Dispatchers.IO) {
-        runCatching {
-            val endpoint = validatedBaseUrl(config.baseUrl).newBuilder()
-                .addPathSegment("trigger")
-                .build()
-            val body = JSONObject().put("action", action)
-            if (!itemId.isNullOrBlank()) body.put("item_id", itemId)
-            if (!detail.isNullOrBlank()) body.put("detail", detail)
-            if (requireListener) body.put("require_listener", true)
-            val req = authorizedBuilder(endpoint.toString(), config.token)
-                .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeJson(req) { ShelfJsonParser.parseTriggerResponse(it) }
-        }
+    ): Result<TriggerResponse> = executeCancellable { cancelToken ->
+        validateUnicode(config.baseUrl, config.token, action, itemId, detail)
+        ffiClient.postTrigger(
+            baseUrl = config.baseUrl,
+            token = config.token,
+            action = action,
+            itemId = itemId,
+            detail = detail,
+            requireListener = requireListener,
+            cancelToken = cancelToken,
+        ).toApp()
     }
 
     suspend fun postHandoff(
@@ -271,20 +214,16 @@ class ShelfApiClient(
         itemId: String,
         toDevice: String,
         ttlSecs: Int = 300,
-    ): Result<HandoffOffer> = withContext(Dispatchers.IO) {
-        runCatching {
-            val endpoint = validatedBaseUrl(config.baseUrl).newBuilder()
-                .addPathSegment("handoff")
-                .build()
-            val body = JSONObject()
-                .put("item_id", itemId)
-                .put("to_device", toDevice)
-                .put("ttl_secs", ttlSecs)
-            val req = authorizedBuilder(endpoint.toString(), config.token)
-                .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
-                .build()
-            executeJson(req) { ShelfJsonParser.parseHandoffOffer(it) }
-        }
+    ): Result<HandoffOffer> = executeCancellable { cancelToken ->
+        validateUnicode(config.baseUrl, config.token, itemId, toDevice)
+        ffiClient.postHandoff(
+            baseUrl = config.baseUrl,
+            token = config.token,
+            itemId = itemId,
+            toDevice = toDevice,
+            ttlSecs = ttlSecs,
+            cancelToken = cancelToken,
+        ).toApp()
     }
 
     fun openEventsStream(
@@ -294,225 +233,140 @@ class ShelfApiClient(
         onRevoked: () -> Unit,
         onFailure: (Throwable?) -> Unit,
         onForbidden: (() -> Unit)? = null,
-    ): EventSource {
-        val url = validatedBaseUrl(config.baseUrl).newBuilder()
-            .addPathSegment("events")
-            .build()
-        val lastActivityMs = AtomicLong(System.currentTimeMillis())
+    ): ShelfEventStream {
+        validateUnicode(config.baseUrl, config.token)
         val closed = AtomicBoolean(false)
+        val callback = object : SseEventCallback {
+            override fun onOpen() = Unit
 
-        val streamClient = httpClient.newBuilder()
-            .readTimeout(0, TimeUnit.MILLISECONDS)
-            .pingInterval(SSE_HEARTBEAT_SECS, TimeUnit.SECONDS)
-            .addNetworkInterceptor { chain ->
-                val response = chain.proceed(chain.request())
-                val body = response.body ?: return@addNetworkInterceptor response
-                val touchedSource = object : ForwardingSource(body.source()) {
-                    override fun read(sink: Buffer, byteCount: Long): Long {
-                        val read = super.read(sink, byteCount)
-                        if (read > 0L) {
-                            lastActivityMs.set(System.currentTimeMillis())
-                        }
-                        return read
-                    }
-                }
-                val wrapped = object : ResponseBody() {
-                    override fun contentType() = body.contentType()
-                    override fun contentLength() = body.contentLength()
-                    override fun source() = touchedSource.buffer()
-                }
-                response.newBuilder().body(wrapped).build()
+            override fun onEvent(event: FfiSseEvent) {
+                if (closed.get()) return
+                onEvent(event.toApp())
             }
-            .build()
 
-        val reqBuilder = Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer ${config.token}")
-            .header("Accept", "text/event-stream")
-            .get()
-        if (lastEventId != null && lastEventId > 0L) {
-            reqBuilder.header("Last-Event-ID", lastEventId.toString())
+            override fun onRevoked() {
+                if (closed.compareAndSet(false, true)) {
+                    onRevoked()
+                }
+            }
+
+            override fun onForbidden() {
+                if (closed.compareAndSet(false, true)) {
+                    onForbidden?.invoke() ?: onFailure(
+                        ShelfApiException(403, "forbidden", "Missing events:subscribe capability"),
+                    )
+                }
+            }
+
+            override fun onFailure(error: MobileException) {
+                if (closed.compareAndSet(false, true)) {
+                    onFailure(mapMobileException(error))
+                }
+            }
         }
-
-        val delegateRef = AtomicReference<EventSource?>(null)
-        val watchdogFuture = watchdogExecutor.scheduleWithFixedDelay(
-            {
-                if (closed.get()) return@scheduleWithFixedDelay
-                val idleMs = System.currentTimeMillis() - lastActivityMs.get()
-                if (idleMs > SSE_WATCHDOG_TIMEOUT_MS) {
-                    if (closed.compareAndSet(false, true)) {
-                        runCatching { delegateRef.get()?.cancel() }
-                        onFailure(IOException("SSE stream stalled for ${idleMs}ms"))
-                    }
-                }
-            },
-            SSE_WATCHDOG_CHECK_SECS,
-            SSE_WATCHDOG_CHECK_SECS,
-            TimeUnit.SECONDS,
-        )
-
-        val delegate = EventSources.createFactory(streamClient).newEventSource(
-            reqBuilder.build(),
-            object : EventSourceListener() {
-                override fun onOpen(eventSource: EventSource, response: Response) {
-                    lastActivityMs.set(System.currentTimeMillis())
-                }
-
-                override fun onEvent(
-                    eventSource: EventSource,
-                    id: String?,
-                    type: String?,
-                    data: String,
-                ) {
-                    lastActivityMs.set(System.currentTimeMillis())
-                    val parsed = runCatching { ShelfJsonParser.parseSseEvent(type, id, data) }.getOrNull()
-                    if (parsed != null) {
-                        onEvent(parsed)
-                    }
-                }
-
-                override fun onClosed(eventSource: EventSource) {
-                    watchdogFuture.cancel(false)
-                    if (closed.compareAndSet(false, true)) {
-                        onFailure(IOException("SSE stream closed by server"))
-                    }
-                }
-
-                override fun onFailure(eventSource: EventSource, t: Throwable?, response: Response?) {
-                    watchdogFuture.cancel(false)
-                    if (!closed.compareAndSet(false, true)) {
-                        return
-                    }
-                    val status = response?.code
-                    when (status) {
-                        401 -> onRevoked()
-                        403 -> onForbidden?.invoke() ?: onFailure(
-                            ShelfApiException(403, "forbidden", "Missing events:subscribe capability"),
-                        )
-                        else -> onFailure(t ?: status?.let { ShelfApiException(it, null, "SSE HTTP $it") })
-                    }
-                }
-            },
-        )
-        delegateRef.set(delegate)
-        return object : EventSource {
-            override fun request(): Request = delegate.request()
+        val handle = try {
+            ffiClient.openEventsStream(
+                baseUrl = config.baseUrl,
+                token = config.token,
+                lastEventId = lastEventId,
+                callback = callback,
+            )
+        } catch (e: MobileException) {
+            throw mapMobileException(e)
+        }
+        return object : ShelfEventStream {
             override fun cancel() {
                 closed.set(true)
-                watchdogFuture.cancel(false)
-                delegate.cancel()
+                runCatching { handle.cancel() }
+                runCatching { handle.close() }
             }
         }
     }
 
-    private fun validatedBaseUrl(raw: String) = run {
-        val trimmed = raw.trim().trimEnd('/')
-        val httpUrl = trimmed.toHttpUrlOrNull()
-            ?: throw IllegalArgumentException("Invalid Shelf base URL: $raw")
-        val scheme = httpUrl.scheme.lowercase()
-        val allowed = scheme == "https" ||
-            (scheme == "http" && allowLoopbackHttp && PairingUriParser.isLoopbackHost(httpUrl.host))
-        if (!allowed) {
-            throw SecurityException("Refusing non-HTTPS Shelf endpoint: $scheme://${httpUrl.host}")
-        }
-        httpUrl
-    }
-
-    private fun authorizedBuilder(url: String, token: String): Request.Builder =
-        Request.Builder()
-            .url(url)
-            .header("Authorization", "Bearer $token")
-
-    private suspend fun <T> executeJson(request: Request, parser: (String) -> T): T =
-        httpClient.newCall(request).awaitResponse().use { resp ->
-            ensureSuccess(resp)
-            val body = resp.body ?: throw IOException("Empty response body")
-            val bytes = readBoundedBytes(body, MAX_JSON_BYTES)
-            parser(bytes.toString(Charsets.UTF_8))
-        }
-
-    private suspend fun Call.awaitResponse(): Response =
+    private suspend fun <T> executeCancellable(block: (RequestCancelToken) -> T): Result<T> =
         suspendCancellableCoroutine { cont ->
-            cont.invokeOnCancellation { cancel() }
-            enqueue(object : Callback {
-                override fun onFailure(call: Call, e: IOException) {
-                    if (cont.isCancelled) return
-                    cont.resumeWithException(e)
-                }
-
-                override fun onResponse(call: Call, response: Response) {
-                    if (cont.isCancelled) {
-                        response.close()
-                        return
-                    }
-                    cont.resume(response) { _, res, _ ->
-                        res.close()
+            val cancelToken = RequestCancelToken()
+            val tokenLock = Any()
+            var closed = false
+            val closeTokenOnce = {
+                synchronized(tokenLock) {
+                    if (!closed) {
+                        closed = true
+                        runCatching { cancelToken.close() }
                     }
                 }
-            })
+            }
+            cont.invokeOnCancellation {
+                synchronized(tokenLock) {
+                    if (!closed) {
+                        cancelToken.cancel()
+                    }
+                }
+            }
+            Dispatchers.IO.dispatch(
+                cont.context,
+                Runnable {
+                    try {
+                        if (!cont.isActive) {
+                            synchronized(tokenLock) {
+                                if (!closed) {
+                                    cancelToken.cancel()
+                                }
+                            }
+                            return@Runnable
+                        }
+                        val value = block(cancelToken)
+                        if (cont.isActive) {
+                            cont.resume(Result.success(value))
+                        }
+                    } catch (e: MobileException.Cancelled) {
+                        if (cont.isActive) {
+                            cont.cancel(CancellationException(e.message ?: "Request cancelled", e))
+                        }
+                    } catch (e: CancellationException) {
+                        if (cont.isActive) {
+                            cont.cancel(e)
+                        }
+                    } catch (e: MobileException) {
+                        if (cont.isActive) {
+                            cont.resume(Result.failure(mapMobileException(e)))
+                        }
+                    } catch (t: Throwable) {
+                        if (cont.isActive) {
+                            cont.resume(Result.failure(t))
+                        }
+                    } finally {
+                        closeTokenOnce()
+                    }
+                },
+            )
         }
 
-    private fun readBoundedBytes(body: ResponseBody, maxBytes: Long): ByteArray {
-        val declared = body.contentLength()
-        if (declared > maxBytes) {
-            throw IOException("Response exceeded $maxBytes bytes")
-        }
-        val source = body.source()
-        val buffer = Buffer()
-        var total = 0L
-        while (true) {
-            val toRead = (maxBytes + 1L) - total
-            val read = source.read(buffer, toRead)
-            if (read == -1L) break
-            total += read
-            if (total > maxBytes) {
-                throw IOException("Response exceeded $maxBytes bytes")
+    private fun validateUnicode(vararg values: String?) {
+        for (value in values) {
+            if (value != null && hasUnpairedSurrogate(value)) {
+                throw IllegalArgumentException("Input contains invalid Unicode characters")
             }
         }
-        return buffer.readByteArray()
-    }
-
-    private fun ensureSuccess(resp: Response) {
-        if (resp.isSuccessful) return
-        val raw = runCatching {
-            val body = resp.body ?: return@runCatching ""
-            readBoundedBytes(body, MAX_ERROR_BYTES).toString(Charsets.UTF_8)
-        }.getOrNull().orEmpty()
-        val (errCode, errMsg) = runCatching {
-            val obj = JSONObject(raw)
-            val code = if (obj.has("error") && !obj.isNull("error")) obj.getString("error") else null
-            val msg = if (obj.has("message") && !obj.isNull("message")) obj.getString("message") else null
-            code to msg
-        }.getOrDefault(null to null)
-        throw ShelfApiException(
-            statusCode = resp.code,
-            errorCode = errCode,
-            message = errMsg ?: errCode ?: "HTTP ${resp.code}",
-        )
     }
 
     companion object {
-        private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
-        private const val SSE_HEARTBEAT_SECS = 25L
-        private const val SSE_WATCHDOG_CHECK_SECS = 15L
-        private const val SSE_WATCHDOG_TIMEOUT_MS = 60_000L
-        private const val MAX_JSON_BYTES = 4L * 1024L * 1024L
-        private const val MAX_THUMB_BYTES = 2L * 1024L * 1024L
-        private const val MAX_RAW_BYTES = 16L * 1024L * 1024L
-        private const val MAX_ERROR_BYTES = 64L * 1024L
-        private const val MAX_TITLE_CHARS = 200
+        internal fun sanitizeTitle(raw: String?): String? =
+            raw?.takeUnless(::hasUnpairedSurrogate)?.let { ffiSanitizeTitle(it) }
 
-        internal fun sanitizeTitle(raw: String?): String? {
-            if (raw == null) return null
-            val cleaned = buildString(raw.length) {
-                for (ch in raw) {
-                    if (ch.code >= 0x20 && ch.code != 0x7F) {
-                        append(ch)
-                    }
-                }
-            }.trim()
-            if (cleaned.isEmpty()) return null
-            return cleaned.take(MAX_TITLE_CHARS)
+        internal fun mapMobileException(error: MobileException): Throwable = when (error) {
+            is MobileException.InvalidInput -> IllegalArgumentException(error.detail)
+            is MobileException.InsecureEndpoint -> SecurityException(error.detail)
+            is MobileException.Unauthorized -> ShelfApiException(401, error.errorCode, error.detail)
+            is MobileException.Forbidden -> ShelfApiException(403, error.errorCode, error.detail)
+            is MobileException.NotFound -> ShelfApiException(404, error.errorCode, error.detail)
+            is MobileException.RateLimited -> ShelfApiException(429, error.errorCode, error.detail)
+            is MobileException.ServerException -> ShelfApiException(error.status.toInt(), error.errorCode, error.detail)
+            is MobileException.HttpException -> ShelfApiException(error.status.toInt(), error.errorCode, error.detail)
+            is MobileException.Network -> IOException(error.detail, error)
+            is MobileException.ResponseTooLarge -> IOException(error.detail, error)
+            is MobileException.Parse -> IOException(error.detail, error)
+            is MobileException.Cancelled -> CancellationException(error.message ?: "Request cancelled")
         }
     }
 }

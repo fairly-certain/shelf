@@ -1,6 +1,8 @@
 package dev.fairlycertain.shelf.data
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -352,6 +354,89 @@ class ShelfApiClientTest {
             assertFalse("require_listener must be omitted when false", fallbackReq.has("require_listener"))
             assertEquals("ask_agent", fallbackReq.getString("action"))
             assertEquals("item-1", fallbackReq.getString("item_id"))
+        }
+    }
+
+    @Test
+    fun timedOutPostTextAndImageClipsAbortPromptly() = runBlocking {
+        ServerSocket(0, 2, InetAddress.getByName("127.0.0.1")).use { server ->
+            val stopServer = AtomicBoolean(false)
+            val serverThread = thread(isDaemon = true) {
+                repeat(2) {
+                    if (stopServer.get()) return@thread
+                    runCatching {
+                        server.accept().use { socket ->
+                            val input = socket.getInputStream()
+                            val headerText = readHttpHeaderBytes(input).toString(Charsets.ISO_8859_1)
+                            var contentLength = 0
+                            for (line in headerText.split("\r\n").drop(1)) {
+                                val colon = line.indexOf(':')
+                                if (colon > 0 && line.substring(0, colon).trim().equals("content-length", true)) {
+                                    contentLength = line.substring(colon + 1).trim().toIntOrNull() ?: 0
+                                }
+                            }
+                            var remaining = contentLength
+                            val scratch = ByteArray(1024)
+                            while (remaining > 0) {
+                                val read = input.read(scratch, 0, minOf(scratch.size, remaining))
+                                if (read == -1) break
+                                remaining -= read
+                            }
+                            val deadline = System.currentTimeMillis() + 4_000L
+                            while (!stopServer.get() && System.currentTimeMillis() < deadline) {
+                                Thread.sleep(50)
+                            }
+                        }
+                    }
+                }
+            }
+
+            try {
+                val client = ShelfApiClient(allowLoopbackHttp = true)
+                val cfg = testConfig(server.localPort)
+
+                val textStartNs = System.nanoTime()
+                val textResult = withTimeoutOrNull(600L) {
+                    client.postTextClip(
+                        config = cfg,
+                        text = "slow clip",
+                        idempotencyKey = "idem-timeout-text",
+                    )
+                }
+                val textElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - textStartNs)
+                assertNull("Expected postTextClip timeout to return null", textResult)
+                assertTrue("Expected postTextClip to abort in < 1500ms, took ${textElapsedMs}ms", textElapsedMs < 1_500L)
+
+                val imageStartNs = System.nanoTime()
+                val imageResult = withTimeoutOrNull(600L) {
+                    client.postImageClip(
+                        config = cfg,
+                        bytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47),
+                        mime = "image/png",
+                        filename = "slow.png",
+                        idempotencyKey = "idem-timeout-image",
+                    )
+                }
+                val imageElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - imageStartNs)
+                assertNull("Expected postImageClip timeout to return null", imageResult)
+                assertTrue("Expected postImageClip to abort in < 1500ms, took ${imageElapsedMs}ms", imageElapsedMs < 1_500L)
+            } finally {
+                stopServer.set(true)
+                runCatching { server.close() }
+                serverThread.join(2_000)
+            }
+        }
+    }
+
+    @Test
+    fun rejectsUnpairedSurrogatesWithoutMalformedInputException() = runBlocking {
+        val client = ShelfApiClient(allowLoopbackHttp = true)
+        val cfg = testConfig(1)
+        for (bad in listOf("\uD800", "\uDC00")) {
+            val res = client.postTextClip(cfg, text = "ok$bad", idempotencyKey = "idem-bad-utf16")
+            assertTrue(res.isFailure)
+            assertTrue(res.exceptionOrNull() is IllegalArgumentException)
+            assertNull(ShelfApiClient.sanitizeTitle("hi$bad"))
         }
     }
 

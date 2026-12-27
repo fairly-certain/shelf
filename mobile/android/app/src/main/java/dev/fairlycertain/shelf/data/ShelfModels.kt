@@ -2,7 +2,28 @@ package dev.fairlycertain.shelf.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import uniffi.shelf_mobile_ffi.parseBatchClipResponseJson
+import uniffi.shelf_mobile_ffi.parseHandoffOfferJson
+import uniffi.shelf_mobile_ffi.parseInboxItemJson
+import uniffi.shelf_mobile_ffi.parseMeResponseJson
+import uniffi.shelf_mobile_ffi.parseNowResponseJson
+import uniffi.shelf_mobile_ffi.parsePostClipResponseJson
+import uniffi.shelf_mobile_ffi.parseSearchResponseJson
+import uniffi.shelf_mobile_ffi.parseSseEventJson
+import uniffi.shelf_mobile_ffi.parseTriggerResponseJson
 import java.util.UUID
+import uniffi.shelf_mobile_ffi.HandfulMember as FfiHandfulMember
+import uniffi.shelf_mobile_ffi.HandfulMemberItem as FfiHandfulMemberItem
+import uniffi.shelf_mobile_ffi.HandoffOffer as FfiHandoffOffer
+import uniffi.shelf_mobile_ffi.InboxActor as FfiInboxActor
+import uniffi.shelf_mobile_ffi.InboxItem as FfiInboxItem
+import uniffi.shelf_mobile_ffi.MeResponse as FfiMeResponse
+import uniffi.shelf_mobile_ffi.NowResponse as FfiNowResponse
+import uniffi.shelf_mobile_ffi.PostClipResponse as FfiPostClipResponse
+import uniffi.shelf_mobile_ffi.SearchResponse as FfiSearchResponse
+import uniffi.shelf_mobile_ffi.SseEvent as FfiSseEvent
+import uniffi.shelf_mobile_ffi.TriggerListenerInfo as FfiTriggerListenerInfo
+import uniffi.shelf_mobile_ffi.TriggerResponse as FfiTriggerResponse
 
 data class ShelfConfig(
     val baseUrl: String,
@@ -151,6 +172,205 @@ sealed interface BatchClipEntry {
     ) : BatchClipEntry
 }
 
+internal fun FfiInboxActor.toApp(): InboxActor = InboxActor(
+    kind = kind,
+    name = name,
+)
+
+internal fun FfiHandfulMemberItem.toApp(): InboxItem = InboxItem(
+    id = id,
+    shortId = shortId,
+    kind = kind,
+    title = title,
+    previewText = previewText,
+    text = text,
+    truncated = truncated,
+    mime = mime,
+    byteSize = byteSize,
+    sourceApp = sourceApp,
+    site = site,
+    sourceUrl = sourceUrl,
+    fromDevice = fromDevice,
+    actor = actor?.toApp(),
+    isSaved = isSaved,
+    hasThumbnail = hasThumbnail,
+    presence = presence,
+    createdAtMs = createdAtMs,
+    updatedAtMs = updatedAtMs,
+    matchSource = matchSource,
+    score = score,
+    handfulMembers = emptyList(),
+)
+
+internal fun FfiHandfulMember.toApp(): HandfulMember = HandfulMember(
+    itemId = itemId,
+    shortId = shortId,
+    role = role,
+    status = status,
+    item = item?.toApp(),
+)
+
+internal fun FfiInboxItem.toApp(): InboxItem = InboxItem(
+    id = id,
+    shortId = shortId,
+    kind = kind,
+    title = title,
+    previewText = previewText,
+    text = text,
+    truncated = truncated,
+    mime = mime,
+    byteSize = byteSize,
+    sourceApp = sourceApp,
+    site = site,
+    sourceUrl = sourceUrl,
+    fromDevice = fromDevice,
+    actor = actor?.toApp(),
+    isSaved = isSaved,
+    hasThumbnail = hasThumbnail,
+    presence = presence,
+    createdAtMs = createdAtMs,
+    updatedAtMs = updatedAtMs,
+    matchSource = matchSource,
+    score = score,
+    handfulMembers = handfulMembers.map { it.toApp() },
+)
+
+internal fun FfiTriggerListenerInfo.toApp(): TriggerListenerInfo = TriggerListenerInfo(
+    name = name,
+    actions = actions,
+)
+
+internal fun FfiTriggerResponse.toApp(): TriggerResponse = TriggerResponse(
+    recorded = recorded,
+    listenerNotified = listenerNotified,
+    activeListeners = activeListeners.map { it.toApp() },
+    activeListenerCount = activeListenerCount,
+)
+
+internal fun FfiMeResponse.toApp(): MeResponse = MeResponse(
+    device = device,
+    scope = scope,
+    capabilities = capabilities.toCollection(LinkedHashSet()),
+    maxAgeSecs = maxAgeSecs,
+    triggerListeners = triggerListeners?.map { it.toApp() },
+)
+
+internal fun FfiNowResponse.toApp(): NowResponse = NowResponse(
+    device = device,
+    scope = scope,
+    capabilities = capabilities.toCollection(LinkedHashSet()),
+    item = item?.toApp(),
+)
+
+internal fun FfiSearchResponse.toApp(): SearchResponse = SearchResponse(
+    count = count,
+    items = items.map { it.toApp() },
+    hasMore = hasMore,
+    nextCursor = nextCursor,
+    meaningStatus = meaningStatus,
+    meaningNote = meaningNote,
+)
+
+internal fun FfiPostClipResponse.toApp(): PostClipResponse = PostClipResponse(
+    item = item?.toApp(),
+    id = id,
+    shortId = shortId,
+    kind = kind,
+    byteSize = byteSize,
+    deduplicated = deduplicated,
+    listenerNotified = listenerNotified,
+)
+
+internal fun FfiHandoffOffer.toApp(): HandoffOffer = HandoffOffer(
+    offerId = offerId,
+    itemId = itemId,
+    fromDevice = fromDevice,
+    toDevice = toDevice,
+    status = status,
+    createdAtMs = createdAtMs,
+    updatedAtMs = updatedAtMs,
+    expiresAtMs = expiresAtMs,
+)
+
+internal fun FfiSseEvent.toApp(): SseEvent = SseEvent(
+    seq = seq,
+    eventType = eventType,
+    eventId = eventId,
+    itemId = itemId,
+    source = source,
+    actorName = actorName,
+    deviceId = deviceId,
+    atMs = atMs,
+    currentSeq = currentSeq,
+)
+
+internal fun InboxActor.toFfi(): FfiInboxActor = FfiInboxActor(
+    kind = kind,
+    name = name,
+)
+
+internal fun InboxItem.toFfiMemberItem(): FfiHandfulMemberItem = FfiHandfulMemberItem(
+    id = id,
+    shortId = shortId,
+    kind = kind,
+    title = title,
+    previewText = previewText,
+    text = text,
+    truncated = truncated,
+    mime = mime,
+    byteSize = byteSize,
+    sourceApp = sourceApp,
+    site = site,
+    sourceUrl = sourceUrl,
+    fromDevice = fromDevice,
+    actor = actor?.toFfi(),
+    isSaved = isSaved,
+    hasThumbnail = hasThumbnail,
+    presence = presence,
+    createdAtMs = createdAtMs,
+    updatedAtMs = updatedAtMs,
+    matchSource = matchSource,
+    score = score,
+)
+
+internal fun HandfulMember.toFfi(): FfiHandfulMember = FfiHandfulMember(
+    itemId = itemId,
+    shortId = shortId,
+    role = role,
+    status = status,
+    item = item?.toFfiMemberItem(),
+)
+
+internal fun InboxItem.toFfi(): FfiInboxItem = FfiInboxItem(
+    id = id,
+    shortId = shortId,
+    kind = kind,
+    title = title,
+    previewText = previewText,
+    text = text,
+    truncated = truncated,
+    mime = mime,
+    byteSize = byteSize,
+    sourceApp = sourceApp,
+    site = site,
+    sourceUrl = sourceUrl,
+    fromDevice = fromDevice,
+    actor = actor?.toFfi(),
+    isSaved = isSaved,
+    hasThumbnail = hasThumbnail,
+    presence = presence,
+    createdAtMs = createdAtMs,
+    updatedAtMs = updatedAtMs,
+    matchSource = matchSource,
+    score = score,
+    handfulMembers = handfulMembers.map { it.toFfi() },
+)
+
+internal fun TriggerListenerInfo.toFfi(): FfiTriggerListenerInfo = FfiTriggerListenerInfo(
+    name = name,
+    actions = actions,
+)
+
 object ShelfJsonParser {
     fun encodeConfig(config: ShelfConfig): String {
         val obj = JSONObject()
@@ -210,229 +430,32 @@ object ShelfJsonParser {
         )
     }
 
-    fun parseMeResponse(json: String): MeResponse {
-        val obj = JSONObject(json)
-        val triggerListeners = if (obj.has("trigger_listeners") && !obj.isNull("trigger_listeners")) {
-            obj.optTriggerListeners("trigger_listeners")
-        } else {
-            null
-        }
-        return MeResponse(
-            device = obj.getString("device"),
-            scope = obj.optString("scope", ""),
-            capabilities = obj.optStringSet("capabilities"),
-            maxAgeSecs = obj.optNullableLong("max_age_secs"),
-            triggerListeners = triggerListeners,
-        )
-    }
+    fun parseMeResponse(json: String): MeResponse = parseMeResponseJson(json).toApp()
 
-    fun parseNowResponse(json: String): NowResponse {
-        val obj = JSONObject(json)
-        val itemObj = if (obj.has("item") && !obj.isNull("item")) obj.getJSONObject("item") else null
-        return NowResponse(
-            device = obj.optString("device", ""),
-            scope = obj.optString("scope", ""),
-            capabilities = obj.optStringSet("capabilities"),
-            item = itemObj?.let(::parseInboxItem),
-        )
-    }
+    fun parseNowResponse(json: String): NowResponse = parseNowResponseJson(json).toApp()
 
-    fun parseSearchResponse(json: String): SearchResponse {
-        val obj = JSONObject(json)
-        val itemsArr = obj.optJSONArray("items") ?: JSONArray()
-        val items = ArrayList<InboxItem>(itemsArr.length())
-        for (i in 0 until itemsArr.length()) {
-            items.add(parseInboxItem(itemsArr.getJSONObject(i)))
-        }
-        return SearchResponse(
-            count = obj.optInt("count", items.size),
-            items = items,
-            hasMore = obj.optBoolean("has_more", false),
-            nextCursor = obj.optNullableString("next_cursor"),
-            meaningStatus = obj.optNullableString("meaning_status"),
-            meaningNote = obj.optNullableString("meaning_note"),
-        )
-    }
+    fun parseSearchResponse(json: String): SearchResponse = parseSearchResponseJson(json).toApp()
 
-    fun parseInboxItem(json: String): InboxItem = parseInboxItem(JSONObject(json))
+    fun parseInboxItem(json: String): InboxItem = parseInboxItemJson(json).toApp()
 
-    fun parseInboxItem(obj: JSONObject): InboxItem {
-        val actorObj = if (obj.has("actor") && !obj.isNull("actor")) obj.getJSONObject("actor") else null
-        val actor = actorObj?.let {
-            InboxActor(
-                kind = it.optString("kind", ""),
-                name = it.optString("name", ""),
-            )
-        }
-        val membersArr = if (obj.has("handful_members") && !obj.isNull("handful_members")) {
-            obj.optJSONArray("handful_members")
-        } else {
-            null
-        }
-        val handfulMembers = if (membersArr != null) {
-            buildList(membersArr.length()) {
-                for (i in 0 until membersArr.length()) {
-                    val m = membersArr.optJSONObject(i) ?: continue
-                    val memberItemObj = if (m.has("item") && !m.isNull("item")) m.getJSONObject("item") else null
-                    add(
-                        HandfulMember(
-                            itemId = m.getString("item_id"),
-                            shortId = m.optString("short_id", ""),
-                            role = m.optNullableString("role"),
-                            status = m.optString("status", "missing"),
-                            item = memberItemObj?.let(::parseInboxItem),
-                        ),
-                    )
-                }
-            }
-        } else {
-            emptyList()
-        }
-        return InboxItem(
-            id = obj.getString("id"),
-            shortId = obj.optString("short_id", ""),
-            kind = obj.optString("kind", "text"),
-            title = obj.optNullableString("title"),
-            previewText = obj.optString("preview_text", ""),
-            text = obj.optNullableString("text"),
-            truncated = obj.optBoolean("truncated", false),
-            mime = obj.optNullableString("mime") ?: "application/octet-stream",
-            byteSize = obj.optLong("byte_size", 0L),
-            sourceApp = obj.optNullableString("source_app"),
-            site = obj.optNullableString("site"),
-            sourceUrl = obj.optNullableString("source_url"),
-            fromDevice = obj.optNullableString("from_device"),
-            actor = actor,
-            isSaved = obj.optBoolean("is_saved", false),
-            hasThumbnail = obj.optBoolean("has_thumbnail", false),
-            presence = obj.optString("presence", "here"),
-            createdAtMs = obj.optLong("created_at_ms", 0L),
-            updatedAtMs = obj.optLong("updated_at_ms", 0L),
-            matchSource = obj.optNullableString("match_source"),
-            score = obj.optNullableDouble("score"),
-            handfulMembers = handfulMembers,
-        )
-    }
+    fun parseInboxItem(obj: JSONObject): InboxItem = parseInboxItem(obj.toString())
 
-    fun parseTriggerResponse(json: String): TriggerResponse {
-        val obj = JSONObject(json)
-        return TriggerResponse(
-            recorded = if (obj.has("recorded") && !obj.isNull("recorded")) {
-                obj.optBoolean("recorded", true)
-            } else {
-                true
-            },
-            listenerNotified = obj.optBoolean("listener_notified", false),
-            activeListeners = obj.optTriggerListeners("active_listeners"),
-            activeListenerCount = obj.optNullableInt("active_listener_count"),
-        )
-    }
+    fun parseTriggerResponse(json: String): TriggerResponse = parseTriggerResponseJson(json).toApp()
 
-    fun parsePostClipResponse(json: String): PostClipResponse {
-        val obj = JSONObject(json)
-        val itemObj = obj.getJSONObject("item")
-        val fullItem = if (itemObj.has("preview_text") || itemObj.has("created_at_ms")) {
-            parseInboxItem(itemObj)
-        } else {
-            null
-        }
-        return PostClipResponse(
-            item = fullItem,
-            id = itemObj.getString("id"),
-            shortId = itemObj.optString("short_id", ""),
-            kind = itemObj.optString("kind", "text"),
-            byteSize = itemObj.optLong("byte_size", 0L),
-            deduplicated = obj.optBoolean("deduplicated", false),
-            listenerNotified = obj.optBoolean("listener_notified", false),
-        )
-    }
+    fun parsePostClipResponse(json: String): PostClipResponse = parsePostClipResponseJson(json).toApp()
 
-    fun parseBatchClipResponse(json: String): List<String> {
-        val obj = JSONObject(json)
-        val arr = obj.optJSONArray("items") ?: JSONArray()
-        val ids = ArrayList<String>(arr.length())
-        for (i in 0 until arr.length()) {
-            val entry = arr.getJSONObject(i)
-            if (entry.has("item") && !entry.isNull("item")) {
-                ids.add(entry.getJSONObject("item").getString("id"))
-            }
-        }
-        return ids
-    }
+    fun parseBatchClipResponse(json: String): List<String> = parseBatchClipResponseJson(json)
 
-    fun parseHandoffOffer(json: String): HandoffOffer {
-        val obj = JSONObject(json)
-        return HandoffOffer(
-            offerId = obj.getString("offer_id"),
-            itemId = obj.getString("item_id"),
-            fromDevice = obj.optString("from_device", ""),
-            toDevice = obj.optString("to_device", ""),
-            status = obj.optString("status", "pending"),
-            createdAtMs = obj.optLong("created_at_ms", 0L),
-            updatedAtMs = obj.optLong("updated_at_ms", 0L),
-            expiresAtMs = obj.optLong("expires_at_ms", 0L),
-        )
-    }
+    fun parseHandoffOffer(json: String): HandoffOffer = parseHandoffOfferJson(json).toApp()
 
-    fun parseSseEvent(eventType: String?, sseId: String?, data: String): SseEvent? {
-        val trimmed = data.trim()
-        if (trimmed.isEmpty()) return null
-        val obj = JSONObject(trimmed)
-        val seq = obj.optNullableLong("seq") ?: sseId?.trim()?.toLongOrNull()
-        val resolvedType = eventType?.trim()?.takeIf { it.isNotEmpty() }
-            ?: obj.optNullableString("kind")
-            ?: "event"
-        return SseEvent(
-            seq = seq,
-            eventType = resolvedType,
-            eventId = obj.optNullableString("event_id"),
-            itemId = obj.optNullableString("item_id"),
-            source = obj.optNullableString("source"),
-            actorName = obj.optNullableString("actor_name"),
-            deviceId = obj.optNullableString("device_id"),
-            atMs = obj.optNullableLong("at_ms"),
-            currentSeq = obj.optNullableLong("current_seq"),
-        )
-    }
+    fun parseSseEvent(eventType: String?, sseId: String?, data: String): SseEvent? =
+        parseSseEventJson(eventType, sseId, data)?.toApp()
 
     private fun JSONObject.optNullableString(key: String): String? =
         if (!has(key) || isNull(key)) null else getString(key)
 
     private fun JSONObject.optNullableLong(key: String): Long? =
         if (!has(key) || isNull(key)) null else getLong(key)
-
-    private fun JSONObject.optNullableInt(key: String): Int? =
-        if (!has(key) || isNull(key)) null else getInt(key)
-
-    private fun JSONObject.optNullableDouble(key: String): Double? =
-        if (!has(key) || isNull(key)) null else getDouble(key)
-
-    private fun JSONObject.optTriggerListeners(key: String): List<TriggerListenerInfo> {
-        if (!has(key) || isNull(key)) return emptyList()
-        val arr = optJSONArray(key) ?: return emptyList()
-        val out = ArrayList<TriggerListenerInfo>(arr.length())
-        for (i in 0 until arr.length()) {
-            val entry = arr.optJSONObject(i) ?: continue
-            val name = entry.optNullableString("name")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
-            val actionsArr = if (entry.has("actions") && !entry.isNull("actions")) {
-                entry.optJSONArray("actions")
-            } else {
-                null
-            }
-            val actions = if (actionsArr != null) {
-                buildList(actionsArr.length()) {
-                    for (j in 0 until actionsArr.length()) {
-                        val action = actionsArr.optString(j, "").trim()
-                        if (action.isNotEmpty()) add(action)
-                    }
-                }
-            } else {
-                emptyList()
-            }
-            out.add(TriggerListenerInfo(name = name, actions = actions))
-        }
-        return out
-    }
 
     private fun JSONObject.optStringSet(key: String): Set<String> {
         if (!has(key) || isNull(key)) return emptySet()

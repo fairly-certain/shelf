@@ -22,6 +22,7 @@ import dev.fairlycertain.shelf.data.ApplyDecision
 import dev.fairlycertain.shelf.data.InboxItem
 import dev.fairlycertain.shelf.data.ShelfApiException
 import dev.fairlycertain.shelf.data.ShelfConfig
+import dev.fairlycertain.shelf.data.ShelfEventStream
 import dev.fairlycertain.shelf.data.SseEvent
 import dev.fairlycertain.shelf.ui.ClipboardNotificationReceiver
 import dev.fairlycertain.shelf.ui.ShelfPalette
@@ -39,7 +40,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import okhttp3.sse.EventSource
 import java.io.IOException
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
@@ -56,7 +56,7 @@ class ShelfSyncService : Service() {
     private var parkedForForbiddenKey: StreamKey? = null
 
     @Volatile
-    private var activeEventSource: EventSource? = null
+    private var activeEventSource: ShelfEventStream? = null
 
     @Volatile
     private var isForeground = false
@@ -285,7 +285,7 @@ class ShelfSyncService : Service() {
                     eventChannel.close()
                     consumerJob.cancel()
                     throw e
-                } catch (e: RuntimeException) {
+                } catch (e: Throwable) {
                     Log.w(TAG, "Failed to open SSE stream: ${e.message}")
                     if (finished.compareAndSet(false, true)) {
                         outcomeDeferred.complete(StreamOutcome.Failed(e))

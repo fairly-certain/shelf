@@ -73,4 +73,16 @@ class PairingDeepLinkTest {
         // Multi-byte UTF-8 characters exceed byte limit even when char count is below it.
         assertTrue(!ClipMediaHelper.isTextWithinLimit("€".repeat((ClipMediaHelper.MAX_TEXT_URI_BYTES / 3) + 1)))
     }
+
+    @Test
+    fun rejectsUnpairedSurrogatesWithoutThrowing() {
+        for (bad in listOf("\uD800", "\uDC00")) {
+            val res = PairingDeepLink.resolvePairingInput(
+                "https://mac.tailnet.ts.net:8443/#token=shf_$bad",
+                allowLoopbackHttp = true,
+            )
+            assertTrue(res.isFailure)
+            assertTrue(res.exceptionOrNull() is IllegalArgumentException)
+        }
+    }
 }

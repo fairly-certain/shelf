@@ -80,27 +80,27 @@ private final class FakeShelfClient: ShelfInboxClientProtocol, @unchecked Sendab
     var lastCallback: SseEventCallback?
     var openStreamCount = 0
 
-    func getMe(baseUrl: String, token: String) throws -> MeResponse {
+    func getMe(baseUrl: String, token: String, cancelToken: RequestCancelToken?) throws -> MeResponse {
         try meHandler(baseUrl, token)
     }
 
-    func getNow(baseUrl: String, token: String) throws -> NowResponse {
+    func getNow(baseUrl: String, token: String, cancelToken: RequestCancelToken?) throws -> NowResponse {
         try nowHandler(baseUrl, token)
     }
 
-    func search(baseUrl: String, token: String, query: String, kind: String?, mode: String, limit: Int32, cursor: String?) throws -> SearchResponse {
+    func search(baseUrl: String, token: String, query: String, kind: String?, mode: String, limit: Int32, cursor: String?, cancelToken: RequestCancelToken?) throws -> SearchResponse {
         try searchHandler(baseUrl, token, query, kind, mode, limit, cursor)
     }
 
-    func getItem(baseUrl: String, token: String, itemId: String) throws -> InboxItem {
+    func getItem(baseUrl: String, token: String, itemId: String, cancelToken: RequestCancelToken?) throws -> InboxItem {
         try getItemHandler(baseUrl, token, itemId)
     }
 
-    func getRawBytes(baseUrl: String, token: String, itemId: String) throws -> RawClipData {
+    func getRawBytes(baseUrl: String, token: String, itemId: String, cancelToken: RequestCancelToken?) throws -> RawClipData {
         throw MobileError.NotFound(errorCode: "not_found", detail: "missing")
     }
 
-    func getThumbBytes(baseUrl: String, token: String, itemId: String) throws -> Data {
+    func getThumbBytes(baseUrl: String, token: String, itemId: String, cancelToken: RequestCancelToken?) throws -> Data {
         throw MobileError.NotFound(errorCode: "not_found", detail: "missing")
     }
 
@@ -114,23 +114,23 @@ private final class FakeShelfClient: ShelfInboxClientProtocol, @unchecked Sendab
         return handle
     }
 
-    func postBatchClips(baseUrl: String, token: String, items: [BatchClipEntry], idempotencyKey: String) throws -> [String] {
+    func postBatchClips(baseUrl: String, token: String, items: [BatchClipEntry], idempotencyKey: String, cancelToken: RequestCancelToken?) throws -> [String] {
         []
     }
 
-    func postHandoff(baseUrl: String, token: String, itemId: String, toDevice: String, ttlSecs: Int32) throws -> HandoffOffer {
+    func postHandoff(baseUrl: String, token: String, itemId: String, toDevice: String, ttlSecs: Int32, cancelToken: RequestCancelToken?) throws -> HandoffOffer {
         throw MobileError.ServerError(status: 500, errorCode: nil, detail: "unused")
     }
 
-    func postImageClip(baseUrl: String, token: String, bytes: Data, mime: String, filename: String, title: String?, urlField: String?, idempotencyKey: String) throws -> PostClipResponse {
+    func postImageClip(baseUrl: String, token: String, bytes: Data, mime: String, filename: String, title: String?, urlField: String?, idempotencyKey: String, cancelToken: RequestCancelToken?) throws -> PostClipResponse {
         throw MobileError.ServerError(status: 500, errorCode: nil, detail: "unused")
     }
 
-    func postTextClip(baseUrl: String, token: String, text: String, title: String?, urlField: String?, save: Bool, idempotencyKey: String) throws -> PostClipResponse {
+    func postTextClip(baseUrl: String, token: String, text: String, title: String?, urlField: String?, save: Bool, idempotencyKey: String, cancelToken: RequestCancelToken?) throws -> PostClipResponse {
         try postTextHandler(baseUrl, token, text, title, urlField, save, idempotencyKey)
     }
 
-    func postTrigger(baseUrl: String, token: String, action: String, itemId: String?, detail: String?, requireListener: Bool) throws -> TriggerResponse {
+    func postTrigger(baseUrl: String, token: String, action: String, itemId: String?, detail: String?, requireListener: Bool, cancelToken: RequestCancelToken?) throws -> TriggerResponse {
         try triggerHandler(baseUrl, token, action, itemId, detail, requireListener)
     }
 }
@@ -533,5 +533,35 @@ final class ShelfViewModelTests: XCTestCase {
         await Task.yield()
         try? await Task.sleep(for: .milliseconds(50))
         XCTAssertTrue(vm.tokenRevoked)
+    }
+
+    func testCancelledRefreshDoesNotSurfaceErrorOrClearPagination() async {
+        let client = FakeShelfClient()
+        client.meHandler = { _, _ in throw MobileError.Cancelled }
+        client.nowHandler = { _, _ in throw MobileError.Cancelled }
+        client.searchHandler = { _, _, _, _, _, _, _ in throw MobileError.Cancelled }
+
+        let (vm, _, _) = makeViewModel(
+            client: client,
+            tokenStore: InMemoryTokenStore(initialToken: "shf_tok"),
+            seedConfig: ShelfConfig(
+                baseUrl: "https://host-a.example.ts.net:8445",
+                deviceName: "Phone",
+                capabilities: ["now:read", "search:read", "events:subscribe"]
+            )
+        )
+        vm.searchCursor = "cursor-page-2"
+        vm.searchHasMore = true
+        let existingListeners = [TriggerListenerInfo(name: "claude", actions: [])]
+        vm.listenerPresence = .loaded(listeners: existingListeners, stale: false)
+
+        await vm.refreshAll(showSpinner: true)
+
+        XCTAssertNil(vm.offlineBannerMessage)
+        XCTAssertNil(vm.paginationError)
+        XCTAssertNil(vm.toast)
+        XCTAssertEqual(vm.searchCursor, "cursor-page-2")
+        XCTAssertTrue(vm.searchHasMore)
+        XCTAssertEqual(vm.listenerPresence, .loaded(listeners: existingListeners, stale: false))
     }
 }

@@ -19,6 +19,7 @@
 #     Sources/ShelfMobileFFI/    Generated Swift bindings
 #   mobile/android/app/src/main/jniLibs/arm64-v8a/libshelf_mobile_ffi.so
 #   mobile/android/app/vendor/uniffi/
+#   mobile/android/app/vendor/host-jni/
 
 set -euo pipefail
 
@@ -154,7 +155,7 @@ if [[ "$DO_ANDROID" -eq 1 ]]; then
   TARGET=aarch64-linux-android
   API_LEVEL="${ANDROID_API_LEVEL:-30}"
   ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-$HOME/Library/Android/sdk}}"
-  ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-}}"
+  ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
   if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
     for candidate in 27.1.12297006 29.0.14206865 27.0.12077973; do
       if [[ -d "$ANDROID_SDK_ROOT/ndk/$candidate" ]]; then
@@ -162,6 +163,12 @@ if [[ "$DO_ANDROID" -eq 1 ]]; then
         break
       fi
     done
+  fi
+  if [[ -z "${ANDROID_NDK_HOME:-}" && -d "$ANDROID_SDK_ROOT/ndk" ]]; then
+    newest_ndk="$(find "$ANDROID_SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+    if [[ -n "$newest_ndk" ]]; then
+      ANDROID_NDK_HOME="$newest_ndk"
+    fi
   fi
   [[ -d "${ANDROID_NDK_HOME:-}" ]] || { echo "Android NDK not found (set ANDROID_NDK_HOME)" >&2; exit 1; }
   case "$(uname -s)" in
@@ -205,10 +212,33 @@ if [[ "$DO_ANDROID" -eq 1 ]]; then
 
   APP="$MOBILE_DIR/android/app"
   JNI_DIR="$APP/src/main/jniLibs/arm64-v8a"
-  rm -rf "$APP/src/main/jniLibs" "$APP/vendor/uniffi"
-  mkdir -p "$JNI_DIR" "$APP/vendor/uniffi"
+  HOST_JNI_DIR="$APP/vendor/host-jni"
+  rm -rf "$APP/src/main/jniLibs" "$APP/vendor/uniffi" "$HOST_JNI_DIR"
+  mkdir -p "$JNI_DIR" "$APP/vendor/uniffi" "$HOST_JNI_DIR"
   cp "$SO" "$JNI_DIR/libshelf_mobile_ffi.so"
-  (cd "$FFI_DIR" && "$BINDGEN" generate --library "$JNI_DIR/libshelf_mobile_ffi.so" --language kotlin --no-format --out-dir "$APP/vendor/uniffi")
-  echo "Vendored $JNI_DIR/libshelf_mobile_ffi.so and Kotlin bindings"
-  ls -lh "$JNI_DIR/libshelf_mobile_ffi.so"
+  (cd "$FFI_DIR" && "$BINDGEN" generate --config "$FFI_DIR/uniffi.toml" --library "$JNI_DIR/libshelf_mobile_ffi.so" --language kotlin --no-format --out-dir "$APP/vendor/uniffi")
+  if [[ "$PROFILE_DIR" == "release" ]]; then
+    echo "==> Stripping non-dynamic symbols from vendored libshelf_mobile_ffi.so"
+    "$BIN/llvm-strip" --strip-unneeded "$JNI_DIR/libshelf_mobile_ffi.so"
+    if ! "$BIN/llvm-objdump" -p "$JNI_DIR/libshelf_mobile_ffi.so" | awk '/LOAD/ { if ($NF != "2**14" && $NF != "2**16") bad = 1 } END { exit bad }'; then
+      echo "error: stripped $JNI_DIR/libshelf_mobile_ffi.so has LOAD segments below 16 KB alignment" >&2
+      exit 1
+    fi
+    STRIPPED_UNIFFI_COUNT="$(grep -c ' T uniffi_shelf_mobile_ffi_' <<<"$("$BIN/llvm-nm" -D --defined-only "$JNI_DIR/libshelf_mobile_ffi.so")" || true)"
+    [[ "$STRIPPED_UNIFFI_COUNT" -eq "$UNIFFI_COUNT" ]] \
+      || { echo "error: stripping changed UniFFI export count ($UNIFFI_COUNT -> $STRIPPED_UNIFFI_COUNT)" >&2; exit 1; }
+  fi
+
+  echo "==> Building host libshelf_mobile_ffi cdylib for JVM unit tests"
+  cargo_ffi rustc ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} --locked -p shelf-mobile-ffi --crate-type cdylib
+  case "$(uname -s)" in
+    Darwin) HOST_LIB="$CARGO_TARGET_DIR/$PROFILE_DIR/libshelf_mobile_ffi.dylib" ;;
+    Linux) HOST_LIB="$CARGO_TARGET_DIR/$PROFILE_DIR/libshelf_mobile_ffi.so" ;;
+    *) echo "unsupported host $(uname -s)" >&2; exit 1 ;;
+  esac
+  [[ -f "$HOST_LIB" ]] || { echo "error: host library not found at $HOST_LIB" >&2; exit 1; }
+  cp "$HOST_LIB" "$HOST_JNI_DIR/"
+
+  echo "Vendored $JNI_DIR/libshelf_mobile_ffi.so, Kotlin bindings, and $HOST_JNI_DIR/$(basename "$HOST_LIB")"
+  ls -lh "$JNI_DIR/libshelf_mobile_ffi.so" "$HOST_JNI_DIR/$(basename "$HOST_LIB")"
 fi

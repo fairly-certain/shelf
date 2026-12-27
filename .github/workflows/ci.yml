@@ -137,6 +137,8 @@ jobs:
     name: check (android)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/mobile-ffi
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -146,8 +148,20 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run Android static security guards
-        run: python3 scripts/check-android-guards.py --self-test && python3 scripts/check-android-guards.py
+      - name: Run Android static security & mobile shell guards
+        run: |
+          python3 scripts/check-android-guards.py --self-test && python3 scripts/check-android-guards.py
+          python3 mobile/scripts/check-mobile-shells.py --self-test && python3 mobile/scripts/check-mobile-shells.py
+
+      - name: Ensure rust-toolchain.toml toolchain and Android target
+        run: |
+          rustc -vV
+          rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "mobile/ffi -> target/mobile-ffi"
+          key: mobile-ffi-android
 
       - uses: actions/setup-java@v4
         with:
@@ -156,7 +170,7 @@ jobs:
 
       - uses: gradle/actions/setup-gradle@v4
 
-      - name: Ensure Android SDK platform 37 and build-tools 37.0.0
+      - name: Ensure Android SDK platform 37, build-tools 37.0.0, and NDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
           if [ -z "$SDK_ROOT" ] || [ ! -d "$SDK_ROOT" ]; then
@@ -218,12 +232,32 @@ jobs:
 
           run_sdkmanager_yes --quiet --licenses
 
+          NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            if [ -d "$SDK_ROOT/ndk" ]; then
+              NDK_DIR="$(find "$SDK_ROOT/ndk" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1 || true)"
+            fi
+          fi
+
           PACKAGES=()
           [ -d "$SDK_ROOT/platforms/android-37.0" ] || PACKAGES+=("platforms;android-37.0")
           [ -d "$SDK_ROOT/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
+          if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
+            PACKAGES+=("ndk;27.1.12297006")
+            NDK_DIR="$SDK_ROOT/ndk/27.1.12297006"
+          fi
           if [ "${#PACKAGES[@]}" -gt 0 ]; then
             run_sdkmanager_yes "${PACKAGES[@]}"
           fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Install Linux linker dependency (mold)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mold
+
+      - name: Build shelf-mobile-ffi (Android arm64 + host JNI) and Kotlin bindings
+        run: ./mobile/scripts/build-mobile-deps.sh --android
 
       - name: Run Android JVM unit tests, lint, and R8 release build
         working-directory: mobile/android

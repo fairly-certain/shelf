@@ -30,11 +30,18 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.fairlycertain.shelf.data.TriggerListenerInfo
+import dev.fairlycertain.shelf.data.toFfi
+import uniffi.shelf_mobile_ffi.listenCommandText
+import uniffi.shelf_mobile_ffi.listenerAcceptsAction
+import uniffi.shelf_mobile_ffi.ListenerPresenceState as FfiListenerPresenceState
+import uniffi.shelf_mobile_ffi.formatAgentListenersSummary as ffiFormatAgentListenersSummary
+import uniffi.shelf_mobile_ffi.formatTriggerSentMessage as ffiFormatTriggerSentMessage
 
-internal const val LISTEN_COMMAND = "shelf --agent claude events --follow --kind trigger --forever"
+internal val LISTEN_COMMAND: String
+    get() = listenCommandText()
 
 internal fun TriggerListenerInfo.acceptsAction(action: String): Boolean =
-    actions.isEmpty() || actions.any { it.equals(action, ignoreCase = true) }
+    listenerAcceptsAction(toFfi(), action)
 
 internal sealed interface ListenerPresenceState {
     data object Unknown : ListenerPresenceState
@@ -48,37 +55,18 @@ internal sealed interface ListenerPresenceState {
 internal fun formatTriggerSentMessage(
     listeners: List<TriggerListenerInfo>,
     count: Int?,
-): String {
-    val distinct = listeners.map { it.name.trim() }.filter { it.isNotEmpty() }.distinct()
-    return when {
-        distinct.size == 1 -> "Trigger saved. ${distinct[0]} is listening"
-        distinct.size == 2 -> "Trigger saved. ${distinct[0]} and ${distinct[1]} are listening"
-        distinct.size >= 3 -> "Trigger saved. ${distinct[0]} and ${distinct.size - 1} others are listening"
-        count != null && count > 0 -> {
-            if (count == 1) "Trigger saved. 1 agent is listening"
-            else "Trigger saved. $count agents are listening"
-        }
-        else -> "Trigger saved. Listener status unavailable."
-    }
-}
+): String = ffiFormatTriggerSentMessage(listeners.map { it.toFfi() }, count)
 
-internal fun formatAgentListenersSummary(state: ListenerPresenceState): String = when (state) {
-    ListenerPresenceState.Unknown -> "Not checked"
-    is ListenerPresenceState.Unavailable -> "Unavailable"
-    is ListenerPresenceState.Loaded -> {
-        val named = state.listeners.filter { it.name.isNotBlank() }
-        val distinctAsk = named
-            .filter { it.acceptsAction("ask_agent") }
-            .map { it.name.trim() }
-            .distinct()
-        val base = when {
-            named.isEmpty() -> "None"
-            distinctAsk.isEmpty() -> "Other actions only"
-            distinctAsk.size == 1 -> distinctAsk[0]
-            else -> "${distinctAsk[0]} +${distinctAsk.size - 1}"
-        }
-        if (state.stale) "$base (offline)" else base
+internal fun formatAgentListenersSummary(state: ListenerPresenceState): String {
+    val ffiState = when (state) {
+        ListenerPresenceState.Unknown -> FfiListenerPresenceState.Unknown
+        is ListenerPresenceState.Unavailable -> FfiListenerPresenceState.Unavailable(state.message)
+        is ListenerPresenceState.Loaded -> FfiListenerPresenceState.Loaded(
+            listeners = state.listeners.map { it.toFfi() },
+            stale = state.stale,
+        )
     }
+    return ffiFormatAgentListenersSummary(ffiState)
 }
 
 @Composable

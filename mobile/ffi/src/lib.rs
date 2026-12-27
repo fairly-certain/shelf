@@ -12,7 +12,7 @@ pub mod pairing;
 
 pub use client::{
     MAX_ERROR_BYTES, MAX_JSON_BYTES, MAX_RAW_BYTES, MAX_SSE_EVENT_BYTES, MAX_THUMB_BYTES,
-    RawClipData, ShelfInboxClient, SseEventCallback, SseStreamHandle,
+    RawClipData, RequestCancelToken, ShelfInboxClient, SseEventCallback, SseStreamHandle,
 };
 pub use error::{MobileError, NetworkErrorKind, redact_tokens};
 pub use formatters::{

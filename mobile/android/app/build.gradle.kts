@@ -18,6 +18,10 @@ android {
 
         buildConfigField("boolean", "ALLOW_LOOPBACK_HTTP", "false")
         buildConfigField("boolean", "IS_PERSONAL_FLAVOUR", "false")
+
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     flavorDimensions += "distribution"
@@ -49,6 +53,18 @@ android {
         }
     }
 
+    sourceSets {
+        getByName("main") {
+            kotlin.directories.add("vendor/uniffi")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -65,6 +81,10 @@ android {
             it.systemProperty(
                 "shelf.contractsDir",
                 rootProject.file("../../contracts/inbox-v2").absolutePath,
+            )
+            it.systemProperty(
+                "jna.library.path",
+                rootProject.file("app/vendor/host-jni").absolutePath,
             )
         }
     }
@@ -87,8 +107,7 @@ dependencies {
 
     implementation(libs.kotlinx.coroutines.android)
 
-    implementation(libs.okhttp)
-    implementation(libs.okhttp.sse)
+    implementation("net.java.dev.jna:jna:5.17.0@aar")
 
     implementation(libs.tink.android)
     implementation(libs.androidx.datastore)
@@ -105,9 +124,42 @@ dependencies {
     testImplementation(libs.junit)
     testImplementation(libs.org.json)
     testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(libs.jna.jvm)
+}
+
+val verifyMobileFfiArtifacts = tasks.register("verifyMobileFfiArtifacts") {
+    val jniLib = layout.projectDirectory.file("src/main/jniLibs/arm64-v8a/libshelf_mobile_ffi.so").asFile
+    val bindingsDir = layout.projectDirectory.dir("vendor/uniffi").asFile
+    doLast {
+        if (!jniLib.isFile || !bindingsDir.isDirectory) {
+            throw GradleException(
+                "Missing vendored shelf-mobile-ffi artifacts (${jniLib.path}, ${bindingsDir.path}). " +
+                    "Run `./mobile/scripts/build-mobile-deps.sh --android` from the repo root first.",
+            )
+        }
+    }
+}
+
+val verifyHostJniArtifacts = tasks.register("verifyHostJniArtifacts") {
+    val hostJniDir = layout.projectDirectory.dir("vendor/host-jni").asFile
+    doLast {
+        val hasHostLib = hostJniDir.isDirectory &&
+            (hostJniDir.listFiles()?.any { it.extension == "dylib" || it.extension == "so" } == true)
+        if (!hasHostLib) {
+            throw GradleException(
+                "Missing host JNI library in ${hostJniDir.path} for Android JVM unit tests. " +
+                    "Run `./mobile/scripts/build-mobile-deps.sh --android` from the repo root first.",
+            )
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(verifyMobileFfiArtifacts)
 }
 
 tasks.withType<Test>().configureEach {
+    dependsOn(verifyHostJniArtifacts)
     inputs.dir(rootProject.file("../../contracts/inbox-v2"))
         .withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
 }

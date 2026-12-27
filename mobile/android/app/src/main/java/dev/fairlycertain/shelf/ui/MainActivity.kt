@@ -70,6 +70,7 @@ import dev.fairlycertain.shelf.data.ClipUploadWorker
 import dev.fairlycertain.shelf.data.InboxItem
 import dev.fairlycertain.shelf.data.ShelfApiException
 import dev.fairlycertain.shelf.data.ShelfConfig
+import dev.fairlycertain.shelf.data.ShelfEventStream
 import dev.fairlycertain.shelf.data.SseEvent
 import dev.fairlycertain.shelf.personal.PersonalFlavourEntry
 import kotlinx.coroutines.CancellationException
@@ -80,7 +81,6 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import okhttp3.sse.EventSource
 import java.net.URI
 import java.util.Locale
 import java.util.UUID
@@ -1366,7 +1366,7 @@ private fun ConnectedShelfScreen(
         lifecycleOwner,
     ) {
         val canSubscribe = config.hasCapability("events:subscribe")
-        var activeSource: EventSource? = null
+        var activeSource: ShelfEventStream? = null
         var connectJob: Job? = null
         var retryJob: Job? = null
         var eventRefreshJob: Job? = null
@@ -1410,46 +1410,60 @@ private fun ConnectedShelfScreen(
             connectJob = scope.launch {
                 val freshLastSeq = app.credentialsStore.current()?.lastEventSeq ?: 0L
                 if (!started || !isActive) return@launch
-                val source = app.apiClient.openEventsStream(
-                    config = config,
-                    lastEventId = freshLastSeq.takeIf { it > 0L },
-                    onEvent = { event ->
-                        backoffMs = 2_000L
-                        scope.launch {
-                            liveEventsForbidden = false
-                            syncStatus = "Live"
-                            handleLiveEvent(
-                                event = event,
-                                sourceIsService = false,
-                                scheduleRefresh = ::scheduleForegroundRefresh,
-                            )
-                        }
-                    },
-                    onRevoked = {
-                        scope.launch {
-                            tokenRevoked = true
-                            syncStatus = "Pairing revoked"
-                        }
-                    },
-                    onFailure = {
-                        scope.launch {
-                            if (!started) return@launch
-                            syncStatus = "Reconnecting…"
-                            val waitMs = backoffMs
-                            backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)
-                            retryJob = scope.launch {
-                                delay(waitMs)
-                                if (started) startStream()
+                val source = try {
+                    app.apiClient.openEventsStream(
+                        config = config,
+                        lastEventId = freshLastSeq.takeIf { it > 0L },
+                        onEvent = { event ->
+                            backoffMs = 2_000L
+                            scope.launch {
+                                liveEventsForbidden = false
+                                syncStatus = "Live"
+                                handleLiveEvent(
+                                    event = event,
+                                    sourceIsService = false,
+                                    scheduleRefresh = ::scheduleForegroundRefresh,
+                                )
                             }
-                        }
-                    },
-                    onForbidden = {
-                        scope.launch {
-                            liveEventsForbidden = true
-                            syncStatus = "Live updates disabled for this pairing"
-                        }
-                    },
-                )
+                        },
+                        onRevoked = {
+                            scope.launch {
+                                tokenRevoked = true
+                                syncStatus = "Pairing revoked"
+                            }
+                        },
+                        onFailure = {
+                            scope.launch {
+                                if (!started) return@launch
+                                syncStatus = "Reconnecting…"
+                                val waitMs = backoffMs
+                                backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)
+                                retryJob = scope.launch {
+                                    delay(waitMs)
+                                    if (started) startStream()
+                                }
+                            }
+                        },
+                        onForbidden = {
+                            scope.launch {
+                                liveEventsForbidden = true
+                                syncStatus = "Live updates disabled for this pairing"
+                            }
+                        },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                    if (!started || !isActive) return@launch
+                    syncStatus = "Reconnecting…"
+                    val waitMs = backoffMs
+                    backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)
+                    retryJob = scope.launch {
+                        delay(waitMs)
+                        if (started) startStream()
+                    }
+                    return@launch
+                }
                 if (!started || !isActive) {
                     source.cancel()
                 } else {

@@ -71,6 +71,9 @@ pub enum MobileError {
 
     #[error("Parse error: {detail}")]
     Parse { detail: String },
+
+    #[error("Request cancelled")]
+    Cancelled,
 }
 
 impl MobileError {

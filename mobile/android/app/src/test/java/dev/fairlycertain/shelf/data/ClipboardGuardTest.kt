@@ -254,4 +254,35 @@ class ClipboardGuardTest {
         assertNull(guard.lastItemId())
         assertNull(guard.peekUndoText("desktop-text", currentBoardIsFromShelf = true))
     }
+
+    @Test
+    fun handlesUnpairedSurrogatesConservativelyWithoutThrowing() {
+        for (bad in listOf("\uD800", "\uDC00")) {
+            val guard = ClipboardGuard(clockMs = { 500_000L })
+            val badBoard = LocalBoardSnapshot(
+                isSensitive = false,
+                timestampMs = 400_000L,
+                isFromShelf = false,
+                currentText = "prior$bad",
+            )
+            // Valid incoming clip with corrupt local board text succeeds without crashing and does not save corrupt undo text.
+            assertEquals(ApplyDecision.ApplySilently, guard.decideDesktopApply("item-ok", "valid-clip", badBoard))
+            guard.commitAppliedWrite("item-ok", "valid-clip", badBoard)
+            assertFalse(guard.canOfferUndo())
+
+            // Corrupt incoming clip fails conservatively and never crashes.
+            assertEquals(
+                ApplyDecision.WriteFailed("invalid_unicode"),
+                guard.decideDesktopApply("item-bad", "bad$bad", badBoard),
+            )
+            guard.commitAppliedWrite("item-bad", "bad$bad", badBoard)
+            guard.recordConfirmedWrite("item-bad", "bad$bad", badBoard)
+            guard.recordOutgoingCopy("bad$bad")
+            assertTrue(guard.shouldSuppressOutgoingCapture("bad$bad", isSensitive = false, isFromShelf = false))
+            assertFalse(guard.isRecentEcho("bad$bad"))
+            assertNull(guard.peekUndoText("bad$bad", currentBoardIsFromShelf = true))
+            assertNull(guard.consumeUndoText("bad$bad", currentBoardIsFromShelf = true))
+            guard.commitUndoRestore("bad$bad")
+        }
+    }
 }
