@@ -19,6 +19,7 @@ settings:
     # Overridden by scripts/build-ios.sh with BUILD_NUMBER or `git rev-list --count HEAD`.
     CURRENT_PROJECT_VERSION: "1"
     SHELF_BUILD_SHA: dev
+    SHELF_APP_GROUP: group.dev.fairlycertain.shelf
     SWIFT_VERSION: "5.9"
 targets:
   Shelf:
@@ -30,9 +31,16 @@ targets:
         excludes:
           - "Info.plist"
           - "Shelf.entitlements"
+      - path: ShelfControls/ShelfIntents.swift
     dependencies:
       - package: ShelfMobileFFI
         product: ShelfMobileFFI
+      - target: ShelfShareExtension
+        embed: true
+      - target: ShelfKeyboardExtension
+        embed: true
+      - target: ShelfControls
+        embed: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.fairlycertain.shelf
@@ -47,6 +55,81 @@ targets:
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
         # Overridden by scripts/build-ios.sh (DEVELOPMENT_TEAM or the wildcard profile's team).
+        DEVELOPMENT_TEAM: ""
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "DEBUG ALLOW_LOOPBACK_HTTP"
+  ShelfShareExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShelfShared
+      - path: ShelfShareExtension
+        excludes:
+          - "Info.plist"
+          - "ShelfShareExtension.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.fairlycertain.shelf.share
+        PRODUCT_NAME: ShelfShareExtension
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ShelfShareExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ShelfShareExtension/ShelfShareExtension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_BITCODE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "DEBUG ALLOW_LOOPBACK_HTTP"
+  ShelfKeyboardExtension:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShelfShared
+      - path: ShelfKeyboardExtension
+        excludes:
+          - "Info.plist"
+          - "ShelfKeyboardExtension.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.fairlycertain.shelf.keyboard
+        PRODUCT_NAME: ShelfKeyboardExtension
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ShelfKeyboardExtension/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ShelfKeyboardExtension/ShelfKeyboardExtension.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_BITCODE: NO
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+      configs:
+        Debug:
+          SWIFT_ACTIVE_COMPILATION_CONDITIONS: "DEBUG ALLOW_LOOPBACK_HTTP"
+  ShelfControls:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: ShelfShared
+      - path: ShelfControls
+        excludes:
+          - "Info.plist"
+          - "ShelfControls.entitlements"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.fairlycertain.shelf.controls
+        PRODUCT_NAME: ShelfControls
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: ShelfControls/Info.plist
+        CODE_SIGN_ENTITLEMENTS: ShelfControls/ShelfControls.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_BITCODE: NO
+        CODE_SIGN_STYLE: Automatic
         DEVELOPMENT_TEAM: ""
       configs:
         Debug:
@@ -77,6 +160,9 @@ schemes:
     build:
       targets:
         Shelf: all
+        ShelfShareExtension: all
+        ShelfKeyboardExtension: all
+        ShelfControls: all
         ShelfTests: [test]
     test:
       config: Debug

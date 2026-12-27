@@ -1,10 +1,54 @@
 import Foundation
 
 public enum ShelfAppGroup {
-    public static let appGroupIdentifier = "group.dev.fairlycertain.shelf"
+    public static let defaultAppGroupIdentifier = "group.dev.fairlycertain.shelf"
     public static let keychainAccessGroupSuffix = "dev.fairlycertain.shelf"
     public static let configDefaultsKey = "shelf.config.v1"
+    public static let pendingActionDefaultsKey = "shelf.pending-action.v1"
     public static let recentClipsFilename = "recent_clips_v1.json"
+
+    /// Resolves the App Group identifier from `ShelfAppGroup` in `Info.plist`,
+    /// falling back to `defaultAppGroupIdentifier` when missing, empty, or unexpanded.
+    public static func resolvedAppGroupIdentifier(bundle: Bundle = .main) -> String {
+        guard let raw = bundle.object(forInfoDictionaryKey: "ShelfAppGroup") as? String else {
+            return defaultAppGroupIdentifier
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("$(") else {
+            return defaultAppGroupIdentifier
+        }
+        return trimmed
+    }
+
+    public static var appGroupIdentifier: String {
+        resolvedAppGroupIdentifier(bundle: .main)
+    }
+
+    /// Returns `true` when the process has access to the configured App Group container.
+    public static func hasSharedContainerAccess() -> Bool {
+        FileManager.default.containerURL(
+            forSecurityApplicationGroupIdentifier: appGroupIdentifier
+        ) != nil
+    }
+
+    /// Resolves `$(AppIdentifierPrefix)dev.fairlycertain.shelf` when `ShelfAppIdentifierPrefix`
+    /// is expanded in `Info.plist` AND the binary has the shared group entitlement.
+    ///
+    /// Returns `nil` for unentitled single-app dev builds (`--no-app-groups`) and ad-hoc test
+    /// hosts so they cleanly use the app-default Keychain without failing on missing entitlements.
+    public static func resolvedKeychainAccessGroup(
+        bundle: Bundle = .main,
+        hasSharedContainer: Bool = ShelfAppGroup.hasSharedContainerAccess()
+    ) -> String? {
+        guard hasSharedContainer else { return nil }
+        guard let rawPrefix = bundle.object(forInfoDictionaryKey: "ShelfAppIdentifierPrefix") as? String else {
+            return nil
+        }
+        let prefix = rawPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !prefix.isEmpty, !prefix.contains("$(") else { return nil }
+        let normalized = prefix.hasSuffix(".") ? prefix : "\(prefix)."
+        return "\(normalized)\(keychainAccessGroupSuffix)"
+    }
 
     /// Returns the App Group container URL when entitled, otherwise falls back to Application Support.
     public static func sharedContainerURL() -> URL? {
@@ -18,9 +62,7 @@ public enum ShelfAppGroup {
 
     /// Returns App Group `UserDefaults` when available, falling back to `.standard`.
     public static func sharedDefaults() -> UserDefaults {
-        if FileManager.default.containerURL(
-            forSecurityApplicationGroupIdentifier: appGroupIdentifier
-        ) != nil,
+        if hasSharedContainerAccess(),
            let groupDefaults = UserDefaults(suiteName: appGroupIdentifier)
         {
             return groupDefaults

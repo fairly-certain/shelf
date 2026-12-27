@@ -22,6 +22,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ShelfBuildSHA</key>
 	<string>$(SHELF_BUILD_SHA)</string>
+	<key>ShelfAppIdentifierPrefix</key>
+	<string>$(AppIdentifierPrefix)</string>
+	<key>ShelfAppGroup</key>
+	<string>$(SHELF_APP_GROUP)</string>
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>

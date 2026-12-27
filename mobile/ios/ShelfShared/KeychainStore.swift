@@ -24,13 +24,29 @@ public final class KeychainStore: TokenStoring, @unchecked Sendable {
 
     private let service: String
     private let account: String
+    private let accessGroup: String?
 
     public init(
         service: String = defaultService,
-        account: String = defaultAccount
+        account: String = defaultAccount,
+        accessGroup: String? = ShelfAppGroup.resolvedKeychainAccessGroup()
     ) {
         self.service = service
         self.account = account
+        let trimmed = accessGroup?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.accessGroup = (trimmed?.isEmpty == false) ? trimmed : nil
+    }
+
+    private func baseQuery() -> [String: Any] {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+        ]
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        return query
     }
 
     public func saveToken(_ token: String) throws {
@@ -38,25 +54,20 @@ public final class KeychainStore: TokenStoring, @unchecked Sendable {
             throw KeychainStoreError.encodingFailed
         }
 
-        let baseQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-
+        let query = baseQuery()
         let attributes: [String: Any] = [
             kSecValueData as String: data,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
             kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
         ]
 
-        let status = SecItemUpdate(baseQuery as CFDictionary, attributes as CFDictionary)
+        let status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
         if status == errSecSuccess {
             return
         }
 
         if status == errSecItemNotFound {
-            var insertQuery = baseQuery
+            var insertQuery = query
             for (key, value) in attributes {
                 insertQuery[key] = value
             }
@@ -71,13 +82,9 @@ public final class KeychainStore: TokenStoring, @unchecked Sendable {
     }
 
     public func loadToken() throws -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: kCFBooleanTrue as Any,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
+        var query = baseQuery()
+        query[kSecReturnData as String] = kCFBooleanTrue as Any
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
 
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
@@ -98,11 +105,7 @@ public final class KeychainStore: TokenStoring, @unchecked Sendable {
     }
 
     public func deleteToken() throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
+        let query = baseQuery()
         let status = SecItemDelete(query as CFDictionary)
         if status == errSecSuccess || status == errSecItemNotFound {
             return

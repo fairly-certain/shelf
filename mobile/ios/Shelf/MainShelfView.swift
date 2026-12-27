@@ -5,7 +5,9 @@ struct MainShelfView: View {
     @Bindable var viewModel: ShelfViewModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var searchFieldFocused: Bool
+    @State private var pasteHighlighted = false
 
     private var isRegularWidth: Bool {
         horizontalSizeClass == .regular
@@ -131,10 +133,12 @@ struct MainShelfView: View {
     }
 
     private func feedColumn(selectInPlace: Bool) -> some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 12) {
-                headerActionsRow
-                    .padding(.top, 4)
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 12) {
+                    headerActionsRow
+                        .id("feed-top")
+                        .padding(.top, 4)
 
                 searchBar
 
@@ -213,12 +217,32 @@ struct MainShelfView: View {
                     }
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 24)
-        }
-        .background(ShelfPalette.background)
-        .refreshable {
-            await viewModel.refreshAll(showSpinner: false)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 24)
+            }
+            .background(ShelfPalette.background)
+            .refreshable {
+                await viewModel.refreshAll(showSpinner: false)
+            }
+            .onChange(of: viewModel.scrollToTopTrigger) { _, _ in
+                if reduceMotion {
+                    scrollProxy.scrollTo("feed-top", anchor: .top)
+                } else {
+                    withAnimation(.easeInOut(duration: 0.25)) {
+                        scrollProxy.scrollTo("feed-top", anchor: .top)
+                    }
+                }
+            }
+            .onChange(of: viewModel.pasteHighlightTrigger) { _, trigger in
+                guard trigger != nil else { return }
+                pasteHighlighted = true
+                Task {
+                    try? await Task.sleep(for: .seconds(2.5))
+                    if viewModel.pasteHighlightTrigger == trigger {
+                        pasteHighlighted = false
+                    }
+                }
+            }
         }
     }
 
@@ -256,6 +280,13 @@ struct MainShelfView: View {
             )
             .id(colorScheme)
             .frame(maxWidth: .infinity, minHeight: 44)
+            .overlay {
+                if pasteHighlighted {
+                    Capsule()
+                        .strokeBorder(ShelfPalette.primary, lineWidth: 2)
+                        .allowsHitTesting(false)
+                }
+            }
 
             if viewModel.canUndoLastCopy {
                 Button {

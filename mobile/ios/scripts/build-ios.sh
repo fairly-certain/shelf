@@ -4,16 +4,17 @@
 #   CFBundleVersion            = BUILD_NUMBER or `git rev-list --count HEAD` (numeric)
 #   ShelfBuildSHA              = short git SHA
 #
-# Usage: scripts/build-ios.sh [--simulator | --test | --device | --unsigned] [--install] [--team ID] [--udid UDID] [--app-group ID | --no-app-groups]
-#   --simulator      unsigned iOS Simulator Release build
+# Usage: scripts/build-ios.sh [--simulator | --build-tests | --test | --device | --unsigned] [--install] [--team ID] [--udid UDID] [--app-group ID | --no-app-groups]
+#   --simulator      unsigned iOS Simulator Release build (all 4 targets)
+#   --build-tests    compile Shelf + extensions + ShelfTests for Simulator (never boots a simulator)
 #   --test           build and run ShelfTests on an available iOS Simulator
 #   --device         signed iphoneos Release build (Apple Development, automatic signing)
 #   --install        verify signature and install on --udid (or first paired device) with `xcrun devicectl`
-#   --unsigned       unsigned iphoneos Release compile check (default)
+#   --unsigned       unsigned iphoneos Release compile check (default, all 4 targets)
 #   --team ID        DEVELOPMENT_TEAM (default: auto-detected from local provisioning profiles)
 #   --udid UDID      target device UDID for profile selection and --install
 #   --app-group ID   override SHELF_APP_GROUP build setting
-#   --no-app-groups  dev-only: build without CODE_SIGN_ENTITLEMENTS for local device installs
+#   --no-app-groups  dev-only: build single-app Shelf without entitlements or extensions
 
 set -euo pipefail
 
@@ -30,10 +31,19 @@ TEAM="${DEVELOPMENT_TEAM:-}"
 UDID="${IOS_DEVICE_UDID:-}"
 APP_GROUP=""
 NO_APP_GROUPS=0
+TEMP_SPEC=""
+
+cleanup() {
+  if [[ -n "$TEMP_SPEC" && -f "$TEMP_SPEC" ]]; then
+    rm -f "$TEMP_SPEC"
+  fi
+}
+trap cleanup EXIT
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --simulator) MODE=simulator; shift ;;
+    --build-tests) MODE=build-tests; shift ;;
     --test) MODE=test; shift ;;
     --device|--sign) MODE=device; shift ;;
     --unsigned) MODE=unsigned; shift ;;
@@ -42,7 +52,7 @@ while [[ $# -gt 0 ]]; do
     --udid) UDID="$2"; shift 2 ;;
     --app-group) APP_GROUP="$2"; shift 2 ;;
     --no-app-groups) NO_APP_GROUPS=1; shift ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -160,9 +170,84 @@ else:
 PY
 }
 
+generate_no_app_groups_spec() {
+  local src="$1"
+  local dst="$2"
+  mkdir -p "$(dirname "$dst")"
+  python3 - "$src" "$dst" <<'PY'
+import sys
+
+src, dst = sys.argv[1], sys.argv[2]
+ext_targets = ("ShelfShareExtension", "ShelfKeyboardExtension", "ShelfControls")
+lines = open(src, encoding="utf-8").read().splitlines(keepends=True)
+out = []
+removed_deps = set()
+skip_indent = None
+i = 0
+while i < len(lines):
+    line = lines[i]
+    stripped = line.strip()
+    indent = len(line) - len(line.lstrip(" "))
+
+    # Skip the 3 extension target blocks under `targets:`.
+    if skip_indent is not None:
+        if stripped and indent <= skip_indent:
+            skip_indent = None
+        else:
+            i += 1
+            continue
+
+    matched_ext_target = False
+    for name in ext_targets:
+        if indent == 2 and stripped == f"{name}:":
+            skip_indent = indent
+            matched_ext_target = True
+            break
+    if matched_ext_target:
+        i += 1
+        continue
+
+    # Strip embedded extension dependencies from Shelf target.
+    matched_dep = False
+    for name in ext_targets:
+        if stripped == f"- target: {name}":
+            removed_deps.add(name)
+            matched_dep = True
+            if i + 1 < len(lines) and lines[i + 1].strip() == "embed: true":
+                i += 1
+            break
+    if matched_dep:
+        i += 1
+        continue
+
+    # Strip extension build entries from schemes.
+    if any(stripped == f"{name}: all" for name in ext_targets):
+        i += 1
+        continue
+
+    out.append(line)
+    i += 1
+
+missing = set(ext_targets) - removed_deps
+if missing:
+    raise SystemExit(f"Failed to strip extension dependencies from spec: {sorted(missing)}")
+
+open(dst, "w", encoding="utf-8").writelines(out)
+PY
+}
+
 DERIVED="$IOS_DIR/build/DerivedData"
 cd "$IOS_DIR"
-xcodegen generate --spec project.yml
+
+SPEC_TO_USE="project.yml"
+if [[ "$NO_APP_GROUPS" -eq 1 ]]; then
+  echo "Warning: building single-app Shelf without entitlements or extensions (--no-app-groups); dev-only local install mode." >&2
+  TEMP_SPEC="$IOS_DIR/build/no-app-groups-spec.yml"
+  generate_no_app_groups_spec "$IOS_DIR/project.yml" "$TEMP_SPEC"
+  SPEC_TO_USE="$TEMP_SPEC"
+fi
+
+xcodegen generate --spec "$SPEC_TO_USE" --project "$IOS_DIR" --project-root "$IOS_DIR"
 
 COMMON_ARGS=(
   -project Shelf.xcodeproj
@@ -175,7 +260,6 @@ if [[ -n "$APP_GROUP" ]]; then
   COMMON_ARGS+=(SHELF_APP_GROUP="$APP_GROUP")
 fi
 if [[ "$NO_APP_GROUPS" -eq 1 ]]; then
-  echo "Warning: building without entitlements (--no-app-groups); dev-only local install mode." >&2
   COMMON_ARGS+=(CODE_SIGN_ENTITLEMENTS="")
 fi
 
@@ -191,6 +275,18 @@ case "$MODE" in
       build
     APP="$DERIVED/Build/Products/Release-iphonesimulator/Shelf.app"
     echo "Built $APP: Shelf 0.1.0 build $BUILD_NUMBER ($SHELF_BUILD_SHA)"
+    ;;
+  build-tests)
+    xcodebuild "${COMMON_ARGS[@]}" \
+      -configuration Debug \
+      -destination "generic/platform=iOS Simulator" \
+      ARCHS=arm64 \
+      CODE_SIGNING_ALLOWED=YES \
+      CODE_SIGN_IDENTITY="-" \
+      CODE_SIGNING_REQUIRED=NO \
+      build-for-testing
+    APP="$DERIVED/Build/Products/Debug-iphonesimulator/Shelf.app"
+    echo "Built tests for $APP: Shelf 0.1.0 build $BUILD_NUMBER ($SHELF_BUILD_SHA)"
     ;;
   test)
     SIM_ID="$(find_simulator_id || true)"

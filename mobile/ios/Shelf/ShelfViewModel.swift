@@ -178,6 +178,7 @@ final class ShelfViewModel {
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var toastDismissTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingActionObserver: NotificationObserverToken?
     @ObservationIgnored private var lastShelfWriteChangeCount: Int?
     @ObservationIgnored private var allLoadedItems: [InboxItem] = []
     @ObservationIgnored private(set) var erasedIds: Set<String> = []
@@ -211,6 +212,8 @@ final class ShelfViewModel {
 
     var selectedItem: InboxItem?
     var activeRootSheet: RootSheet?
+    var scrollToTopTrigger: UUID?
+    var pasteHighlightTrigger: UUID?
 
     var pairingInput = ""
     var pairingError: String?
@@ -315,6 +318,14 @@ final class ShelfViewModel {
                 }
             }
         }
+        if autoStart {
+            pendingActionObserver = NotificationObserverToken(name: .shelfPendingActionDidEnqueue) { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.consumePendingActionIfAny()
+                }
+            }
+            consumePendingActionIfAny()
+        }
     }
 
     #if DEBUG
@@ -383,6 +394,10 @@ final class ShelfViewModel {
 
     func handleIncomingURL(_ url: URL) async {
         guard url.scheme?.lowercased() == "shelf" else { return }
+        if let action = ShelfActionRoute.parse(url) {
+            handleActionRoute(action)
+            return
+        }
         guard !pairingBusy else { return }
         pairingError = nil
         let credentials: PairingCredentials
@@ -408,6 +423,22 @@ final class ShelfViewModel {
             targetHost: targetHost,
             existingHost: existingHost
         )
+    }
+
+    func handleActionRoute(_ action: ShelfActionRoute) {
+        guard isPaired else {
+            showToast("Pair Shelf first to use quick actions.", canUndo: false)
+            return
+        }
+        switch action {
+        case .snap:
+            activeRootSheet = .snap
+        case .paste:
+            activeRootSheet = nil
+            scrollToTopTrigger = UUID()
+            pasteHighlightTrigger = UUID()
+            showToast("Tap Paste to send your clipboard.", canUndo: false)
+        }
     }
 
     func confirmPendingPairing(_ request: PendingPairingRequest? = nil) async {
@@ -531,6 +562,7 @@ final class ShelfViewModel {
         case .active:
             isForeground = true
             reconcileUndoStateWithPasteboard()
+            consumePendingActionIfAny()
             guard isPaired else { return }
             startNetworkMonitor()
             refreshTask?.cancel()
@@ -1712,6 +1744,12 @@ final class ShelfViewModel {
         searchItems = items
     }
 
+    private func consumePendingActionIfAny() {
+        if let queued = ShelfActionQueue.consume() {
+            handleActionRoute(queued)
+        }
+    }
+
     private func persistRecentCache() {
         guard let config else { return }
         let summaries = allLoadedItems
@@ -1728,6 +1766,23 @@ final class ShelfViewModel {
                     multiDevice: multiDevice,
                     thisPhoneName: config.deviceName
                 )
+                let previewTruncated = item.truncated
+                    || item.previewText.count > RecentClipsCache.maxPreviewChars
+                    || (item.byteSize > 0 && item.byteSize > Int64(item.previewText.utf8.count))
+                let lowerKind = item.kind.lowercased()
+                let verifiedExactText: String? = {
+                    guard !item.truncated,
+                          item.presence.caseInsensitiveCompare("here") == .orderedSame,
+                          lowerKind != "image",
+                          lowerKind != "file",
+                          let text = item.text,
+                          !text.isEmpty,
+                          text.utf8.count <= RecentClipsCache.maxExactTextBytes
+                    else {
+                        return nil
+                    }
+                    return text
+                }()
                 return CachedClipSummary(
                     id: item.id,
                     shortId: item.shortId,
@@ -1737,7 +1792,9 @@ final class ShelfViewModel {
                     sourceLabel: prov.primary.isEmpty ? nil : prov.primary,
                     isAgent: prov.isAgent,
                     isSaved: item.isSaved,
-                    updatedAtMs: item.updatedAtMs
+                    updatedAtMs: item.updatedAtMs,
+                    isTruncated: previewTruncated,
+                    exactText: verifiedExactText
                 )
             }
         recentClipsCache.save(summaries, forBaseUrl: config.baseUrl)
@@ -1753,6 +1810,27 @@ final class ShelfViewModel {
                 }
             }
         }
+    }
+}
+
+private final class NotificationObserverToken: @unchecked Sendable {
+    private let center: NotificationCenter
+    private let token: any NSObjectProtocol
+
+    init(
+        center: NotificationCenter = .default,
+        name: Notification.Name,
+        queue: OperationQueue = .main,
+        using block: @escaping @Sendable () -> Void
+    ) {
+        self.center = center
+        self.token = center.addObserver(forName: name, object: nil, queue: queue) { _ in
+            block()
+        }
+    }
+
+    deinit {
+        center.removeObserver(token)
     }
 }
 

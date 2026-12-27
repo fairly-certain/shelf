@@ -12,6 +12,8 @@ public struct CachedClipSummary: Codable, Equatable, Identifiable, Sendable {
     public let isAgent: Bool
     public let isSaved: Bool
     public let updatedAtMs: Int64
+    public let isTruncated: Bool?
+    public let exactText: String?
 
     public init(
         id: String,
@@ -22,7 +24,9 @@ public struct CachedClipSummary: Codable, Equatable, Identifiable, Sendable {
         sourceLabel: String?,
         isAgent: Bool,
         isSaved: Bool,
-        updatedAtMs: Int64
+        updatedAtMs: Int64,
+        isTruncated: Bool? = nil,
+        exactText: String? = nil
     ) {
         self.id = id
         self.shortId = shortId
@@ -33,6 +37,19 @@ public struct CachedClipSummary: Codable, Equatable, Identifiable, Sendable {
         self.isAgent = isAgent
         self.isSaved = isSaved
         self.updatedAtMs = updatedAtMs
+        self.isTruncated = isTruncated
+        self.exactText = exactText
+    }
+
+    public var hasVerifiedExactText: Bool {
+        exactText != nil
+    }
+
+    public var likelyTruncated: Bool {
+        if let isTruncated {
+            return isTruncated
+        }
+        return previewText.count >= RecentClipsCache.maxPreviewChars
     }
 }
 
@@ -44,6 +61,7 @@ private struct CachedClipsEnvelope: Codable, Sendable {
 public final class RecentClipsCache: @unchecked Sendable {
     public static let maxEntries = 25
     public static let maxPreviewChars = 160
+    public static let maxExactTextBytes = 4096
 
     private let fileURL: URL?
     private let lock = NSLock()
@@ -76,9 +94,23 @@ public final class RecentClipsCache: @unchecked Sendable {
                 .filter { Self.isEligibleSummary($0) }
                 .prefix(Self.maxEntries)
                 .map { entry -> CachedClipSummary in
-                    let preview = entry.previewText.count > Self.maxPreviewChars
+                    let wasClipped = entry.previewText.count > Self.maxPreviewChars
+                    let preview = wasClipped
                         ? String(entry.previewText.prefix(Self.maxPreviewChars))
                         : entry.previewText
+                    let truncatedFlag: Bool? = wasClipped ? true : entry.isTruncated
+                    let lowerKind = entry.kind.lowercased()
+                    let verifiedExact: String? = {
+                        guard lowerKind != "image",
+                              lowerKind != "file",
+                              let candidate = entry.exactText,
+                              !candidate.isEmpty,
+                              candidate.utf8.count <= Self.maxExactTextBytes
+                        else {
+                            return nil
+                        }
+                        return candidate
+                    }()
                     return CachedClipSummary(
                         id: entry.id,
                         shortId: entry.shortId,
@@ -88,7 +120,9 @@ public final class RecentClipsCache: @unchecked Sendable {
                         sourceLabel: entry.sourceLabel,
                         isAgent: entry.isAgent,
                         isSaved: entry.isSaved,
-                        updatedAtMs: entry.updatedAtMs
+                        updatedAtMs: entry.updatedAtMs,
+                        isTruncated: truncatedFlag,
+                        exactText: verifiedExact
                     )
                 }
 
