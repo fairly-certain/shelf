@@ -196,6 +196,8 @@ jobs:
     if: needs.guards.outputs.macos == 'true'
     runs-on: groundbox-macos-6vcpu
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -204,32 +206,16 @@ jobs:
       - name: Ensure rust-toolchain.toml toolchain is installed
         run: rustc -vV
 
-      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
-        with:
-          cache-generation: v1-macos
-          save-on-workflow-dispatch: true
+      - uses: Swatinem/rust-cache@v2
 
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (workspace, all targets)
-        run: mbx clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Run tests (nextest)
-        run: mbx nextest run --workspace --locked --no-fail-fast
-
-      - name: Run doc tests
-        run: mbx test --workspace --doc --locked
+      - name: Run fmt, clippy, and tests
+        run: make fmt clippy test
 
       - name: Check optional shelf-sense (embed-onnx + Apple Vision helper)
         env:
           ORT_SKIP_DOWNLOAD: "1"
         run: |
-          mbx clippy -p shelf-sense --features embed-onnx --all-targets --locked -- -D warnings
+          cargo clippy -p shelf-sense --features embed-onnx --all-targets -- -D warnings
           swiftc -O -target "$(uname -m)-apple-macos26.0" crates/shelf-sense/macos/shelf-vision-ocr.swift -o /tmp/shelf-vision-ocr-ci
           rm -f /tmp/shelf-vision-ocr-ci
 
