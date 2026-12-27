@@ -663,7 +663,7 @@ private fun FullScreenZoomImageDialog(
             decorFitsSystemWindows = false,
         ),
     ) {
-        BoxWithConstraints(
+        Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black)
