@@ -35,6 +35,14 @@ pub(crate) struct HandfulMemberView {
     pub(crate) item: Option<InboxItemView>,
 }
 
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires a &bool predicate"
+)]
+const fn is_true(v: &bool) -> bool {
+    *v
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct InboxItemView {
     pub(crate) id: String,
@@ -64,6 +72,10 @@ pub(crate) struct InboxItemView {
     pub(crate) actor: Option<ActorView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) from_device: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) in_reply_to: Option<String>,
+    #[serde(skip_serializing_if = "is_true")]
+    pub(crate) auto_copy_eligible: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) match_source: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -299,6 +311,7 @@ pub(crate) fn build_item_views(
     }
     let ids: Vec<ItemId> = items.iter().map(|i| i.id).collect();
     let provs = store.get_item_provenances(&ids)?;
+    let latest_occs = store.get_latest_item_occurrences(&ids)?;
     let peer_names: HashMap<String, String> = store
         .list_sync_peers(true)?
         .into_iter()
@@ -317,7 +330,7 @@ pub(crate) fn build_item_views(
         };
         let has_thumbnail = item_thumb_hash(item).is_some_and(|h| store.blobs().has_thumb(h));
         let primary = primary_representation(item);
-        let (actor_opt, _, received) = provs
+        let (actor_opt, prov_opt, received) = provs
             .get(&item.id)
             .map(|(a, p, r)| (a.as_ref(), p.as_ref(), *r))
             .unwrap_or((None, None, false));
@@ -325,6 +338,31 @@ pub(crate) fn build_item_views(
             kind: a.kind,
             name: a.name.clone(),
         });
+        // Derive auto_copy_eligible and in_reply_to from the latest occurrence when present so
+        // content deduplication (human -> agent or agent -> human) reflects the most recent copy.
+        let (eff_actor, eff_prov, eff_bundle) = match latest_occs.get(&item.id) {
+            Some((occ_actor, occ_prov)) => (
+                Some(occ_actor),
+                occ_prov.as_ref(),
+                occ_actor.bundle_id.as_deref(),
+            ),
+            None => (
+                actor_opt,
+                prov_opt,
+                item.source_app.as_ref().map(|a| a.bundle_id.as_str()),
+            ),
+        };
+        let in_reply_to = eff_prov
+            .and_then(|p| p.in_reply_to)
+            .map(|id| id.to_string());
+        let has_agent_bundle = eff_bundle.is_some_and(|bundle| {
+            bundle
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent."))
+        });
+        let is_agent_actor =
+            eff_actor.is_some_and(|a| a.kind == ActorKind::Agent) || has_agent_bundle;
+        let auto_copy_eligible = in_reply_to.is_none() && !is_agent_actor;
         let from_device = if received || item.origin_device != *local_device_id {
             let dev_key = item.origin_device.as_str();
             Some(
@@ -362,6 +400,8 @@ pub(crate) fn build_item_views(
             byte_size: primary.map_or(0, |r| r.byte_size),
             actor,
             from_device,
+            in_reply_to,
+            auto_copy_eligible,
             match_source: None,
             score: None,
             handful_members: None,

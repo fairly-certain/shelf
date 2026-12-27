@@ -25,6 +25,7 @@ use shelf_store::{
     InboxIdempotencyLookup, InboxIdempotencyRecord, InboxIdempotencySpec, InboxTokenRecord,
     IngestMeta, IngestOptions, IngestSourceApp, RawRepresentation, SearchCursor, ShelfStore,
     VectorIndex, ingest_batch_with_idempotency, ingest_clipboard_items_with_idempotency,
+    validate_trigger_request_id,
 };
 use tokio::time::timeout;
 
@@ -1572,6 +1573,8 @@ struct TriggerInput {
     detail: Option<String>,
     #[serde(default)]
     require_listener: bool,
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 pub(super) async fn handle_trigger(
@@ -1580,6 +1583,21 @@ pub(super) async fn handle_trigger(
     _token: InboxTokenRecord,
     raw_bearer: String,
 ) -> (Response<InboxBody>, Option<ItemId>) {
+    let header_request_id = match req.headers().get("idempotency-key") {
+        None => None,
+        Some(raw) => match raw.to_str() {
+            Ok(s) => match validate_trigger_request_id(s.trim()) {
+                Ok(id) => Some(id),
+                Err(msg) => return (bad_request(&msg), None),
+            },
+            Err(_) => {
+                return (
+                    bad_request("Idempotency-Key header must be valid ASCII"),
+                    None,
+                );
+            }
+        },
+    };
     let body_bytes = match read_bounded_json_body(req).await {
         Ok(b) => b,
         Err(resp) => return (resp, None),
@@ -1587,6 +1605,24 @@ pub(super) async fn handle_trigger(
     let input: TriggerInput = match serde_json::from_slice(&body_bytes) {
         Ok(v) => v,
         Err(e) => return (bad_request(&format!("invalid JSON body: {e}")), None),
+    };
+    let body_request_id = match input.request_id {
+        None => None,
+        Some(raw) => match validate_trigger_request_id(&raw) {
+            Ok(id) => Some(id),
+            Err(msg) => return (bad_request(&msg), None),
+        },
+    };
+    let request_id = match (header_request_id, body_request_id) {
+        (Some(h), Some(b)) if h != b => {
+            return (
+                bad_request("request_id in body conflicts with Idempotency-Key header"),
+                None,
+            );
+        }
+        (Some(h), _) => Some(h),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
     };
     let action = input.action.trim().to_ascii_lowercase();
     if !ALLOWED_TRIGGER_ACTIONS.contains(&action.as_str()) {
@@ -1634,17 +1670,19 @@ pub(super) async fn handle_trigger(
     let work_state = Arc::clone(&state);
     let action_for_store = action.clone();
     let require_listener = input.require_listener;
+    let request_id_for_store = request_id.clone();
     let res = tokio::task::spawn_blocking(move || {
         let store = work_state
             .store
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        store.record_inbox_trigger(
+        store.record_inbox_trigger_with_request_id(
             &raw_bearer,
             &action_for_store,
             item_id,
             detail.as_deref(),
             require_listener,
+            request_id_for_store.as_deref(),
             work_state.clock.as_ref(),
         )
     })
@@ -1666,6 +1704,40 @@ pub(super) async fn handle_trigger(
             ),
             item_id,
         ),
+        Ok(Ok(AtomicInboxTriggerOutcome::Deduplicated {
+            event: ev,
+            active_listeners,
+        })) => {
+            let active_listener_count = active_listeners.len();
+            let mut body = json!({
+                "recorded": true,
+                "deduplicated": true,
+                "seq": ev.seq,
+                "event_id": ev.event_id,
+                "action": action,
+                "item_id": ev.item_id.map(|id| id.to_string()),
+                "at_ms": ev.at_ms,
+                "listener_notified": false,
+                "desktop_notified": false,
+                "active_listeners": active_listeners,
+                "active_listener_count": active_listener_count,
+            });
+            if let Some(req_id) = request_id {
+                body["request_id"] = json!(req_id);
+            }
+            (json_response(StatusCode::OK, &body, &[]), ev.item_id)
+        }
+        Ok(Ok(AtomicInboxTriggerOutcome::RequestIdConflict)) => (
+            json_response(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": "request_id_conflict",
+                    "message": "request_id was already used with a different trigger payload"
+                }),
+                &[],
+            ),
+            None,
+        ),
         Ok(Ok(AtomicInboxTriggerOutcome::Recorded {
             event: ev,
             active_listeners,
@@ -1682,25 +1754,23 @@ pub(super) async fn handle_trigger(
             .await;
             state.wake_events();
             let active_listener_count = active_listeners.len();
-            (
-                json_response(
-                    StatusCode::CREATED,
-                    &json!({
-                        "recorded": true,
-                        "seq": ev.seq,
-                        "event_id": ev.event_id,
-                        "action": action,
-                        "item_id": ev.item_id.map(|id| id.to_string()),
-                        "at_ms": ev.at_ms,
-                        "listener_notified": desktop_notified,
-                        "desktop_notified": desktop_notified,
-                        "active_listeners": active_listeners,
-                        "active_listener_count": active_listener_count,
-                    }),
-                    &[],
-                ),
-                ev.item_id,
-            )
+            let mut body = json!({
+                "recorded": true,
+                "seq": ev.seq,
+                "event_id": ev.event_id,
+                "action": action,
+                "item_id": ev.item_id.map(|id| id.to_string()),
+                "at_ms": ev.at_ms,
+                "listener_notified": desktop_notified,
+                "desktop_notified": desktop_notified,
+                "active_listeners": active_listeners,
+                "active_listener_count": active_listener_count,
+            });
+            if let Some(req_id) = request_id {
+                body["request_id"] = json!(req_id);
+                body["deduplicated"] = json!(false);
+            }
+            (json_response(StatusCode::CREATED, &body, &[]), ev.item_id)
         }
         Ok(Ok(AtomicInboxTriggerOutcome::ItemNotFound)) => {
             (not_found_json("clip not found"), item_id)

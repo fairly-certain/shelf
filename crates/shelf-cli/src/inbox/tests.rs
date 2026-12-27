@@ -3681,3 +3681,623 @@ async fn trigger_require_listener_respects_404_action_filter_and_default_recordi
     tx.send_replace(true);
     handle.await.unwrap();
 }
+
+#[tokio::test]
+async fn post_trigger_request_id_deduplicates_conflicts_and_validates_strictly() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+    let mut store = ShelfStore::open(
+        &StoreConfig::new(dir.path().to_path_buf()),
+        DeviceId::new("box"),
+    )
+    .unwrap();
+    let tok = store
+        .create_inbox_token("Idem Phone", InboxTokenScope::ReadWrite, clock.as_ref())
+        .unwrap();
+    let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+    // Seed a clip via POST /clip.
+    let (st, _, clip_bytes) = http_call(
+        addr,
+        "POST",
+        "/clip",
+        Some(&tok.token),
+        Some("text/plain"),
+        &[],
+        b"trigger idempotency clip",
+    )
+    .await;
+    assert_eq!(st, 201);
+    let clip_id = serde_json::from_slice::<Value>(&clip_bytes).unwrap()["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Open an SSE stream BEFORE triggering to prove retries emit zero duplicate wake frames.
+    let baseline_seq = store.latest_event_seq().unwrap();
+    let (st, _, mut sse_stream, mut sse_buf) =
+        open_sse(addr, "/events", &tok.token, Some(&baseline_seq.to_string())).await;
+    assert_eq!(st, 200);
+
+    // Invalid request_id values return 400 (empty, whitespace, control, oversized, bad chars).
+    // Advance the fake clock between calls to stay inside the per-token /trigger rate limit.
+    let oversized = "a".repeat(129);
+    for bad in ["", "   ", "req 1", "req/1", oversized.as_str()] {
+        clock.advance(10_000);
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/trigger",
+            Some(&tok.token),
+            Some("application/json"),
+            &[],
+            json!({ "action": "ask_agent", "item_id": clip_id, "request_id": bad })
+                .to_string()
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 400, "expected 400 for body request_id={bad:?}");
+    }
+    for bad_hdr in ["", "   ", "req 1", "req/1", oversized.as_str()] {
+        clock.advance(10_000);
+        let (st, _, _) = http_call(
+            addr,
+            "POST",
+            "/trigger",
+            Some(&tok.token),
+            Some("application/json"),
+            &[("Idempotency-Key", bad_hdr)],
+            json!({ "action": "ask_agent", "item_id": clip_id })
+                .to_string()
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 400, "expected 400 for Idempotency-Key={bad_hdr:?}");
+    }
+
+    // Mismatched body request_id vs Idempotency-Key header -> 400.
+    clock.advance(10_000);
+    let (st, _, _) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[("Idempotency-Key", "hdr-key")],
+        json!({ "action": "ask_agent", "item_id": clip_id, "request_id": "body-key" })
+            .to_string()
+            .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 400);
+
+    // First call with request_id succeeds with 201 Created.
+    clock.advance(10_000);
+    let (st, _, bytes1) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[("Idempotency-Key", "req-abc-123")],
+        json!({
+            "action": "ask_agent",
+            "item_id": clip_id,
+            "detail": "summarise carefully",
+            "request_id": "req-abc-123"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let body1: Value = serde_json::from_slice(&bytes1).unwrap();
+    let orig_seq = body1["seq"].as_i64().unwrap();
+    let orig_event_id = body1["event_id"].as_str().unwrap().to_owned();
+    assert_eq!(body1["recorded"], true);
+    assert_eq!(body1["deduplicated"], false);
+    assert_eq!(body1["request_id"], "req-abc-123");
+
+    // Retry #1 (body only) and Retry #2 (header only) both return 200 deduplicated with same IDs.
+    clock.advance(1_000);
+    let (st, _, bytes2) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[],
+        json!({
+            "action": "ask_agent",
+            "item_id": clip_id,
+            "detail": "summarise carefully",
+            "request_id": "req-abc-123"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let body2: Value = serde_json::from_slice(&bytes2).unwrap();
+    assert_eq!(body2["recorded"], true);
+    assert_eq!(body2["deduplicated"], true);
+    assert_eq!(body2["seq"], orig_seq);
+    assert_eq!(body2["event_id"], orig_event_id);
+    assert_eq!(body2["request_id"], "req-abc-123");
+    assert_eq!(body2["listener_notified"], false);
+    assert_eq!(body2["desktop_notified"], false);
+
+    clock.advance(1_000);
+    let (st, _, bytes3) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[("Idempotency-Key", "req-abc-123")],
+        json!({
+            "action": "ask_agent",
+            "item_id": clip_id,
+            "detail": "summarise carefully"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 200);
+    let body3: Value = serde_json::from_slice(&bytes3).unwrap();
+    assert_eq!(body3["deduplicated"], true);
+    assert_eq!(body3["seq"], orig_seq);
+    assert_eq!(body3["event_id"], orig_event_id);
+
+    // Same request_id with a different action/item/detail -> 409 Conflict.
+    clock.advance(10_000);
+    let (st, _, conflict_bytes) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[("Idempotency-Key", "req-abc-123")],
+        json!({
+            "action": "translate",
+            "item_id": clip_id,
+            "detail": "summarise carefully"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 409);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&conflict_bytes).unwrap()["error"],
+        "request_id_conflict"
+    );
+
+    // Only one trigger row exists for req-abc-123.
+    let triggers_after_retries = store
+        .events_after(baseline_seq, 20)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.kind == "trigger")
+        .count();
+    assert_eq!(triggers_after_retries, 1);
+
+    // Two distinct request_ids on identical clip/action record TWO distinct events.
+    let (st, _, bytes4) = http_call(
+        addr,
+        "POST",
+        "/trigger",
+        Some(&tok.token),
+        Some("application/json"),
+        &[("Idempotency-Key", "req-abc-456")],
+        json!({
+            "action": "ask_agent",
+            "item_id": clip_id,
+            "detail": "summarise carefully"
+        })
+        .to_string()
+        .as_bytes(),
+    )
+    .await;
+    assert_eq!(st, 201);
+    let body4: Value = serde_json::from_slice(&bytes4).unwrap();
+    let seq4 = body4["seq"].as_i64().unwrap();
+    assert_ne!(seq4, orig_seq);
+    assert_ne!(body4["event_id"].as_str().unwrap(), orig_event_id);
+
+    // Verify SSE received exactly 2 trigger frames (one for req-abc-123, one for req-abc-456).
+    let sse_raw = read_sse_until(
+        &mut sse_stream,
+        &mut sse_buf,
+        &format!("id: {seq4}"),
+        Duration::from_secs(3),
+    )
+    .await;
+    drop(sse_stream);
+    let sse_trigger_ids: Vec<i64> = parse_sse_frames(&sse_raw)
+        .into_iter()
+        .filter(|f| f["event"] == "trigger")
+        .map(|f| f["id"].as_str().unwrap().parse::<i64>().unwrap())
+        .collect();
+    assert_eq!(sse_trigger_ids, vec![orig_seq, seq4]);
+
+    tx.send_replace(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn staged_agent_offers_project_in_reply_to_and_auto_copy_eligible_false() {
+    use shelf_protocol::{ActorAttestation, ActorKind, ActorMeta, ClipProvenance};
+    use shelf_store::{IngestMeta, IngestOptions, IngestSourceApp, RawRepresentation};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+    let mut store = ShelfStore::open(
+        &StoreConfig::new(dir.path().to_path_buf()),
+        DeviceId::new("box"),
+    )
+    .unwrap();
+    let tok = store
+        .create_inbox_token("Offer Phone", InboxTokenScope::ReadWrite, clock.as_ref())
+        .unwrap();
+
+    let human_source = IngestSourceApp {
+        bundle_id: "com.apple.Notes".to_owned(),
+        name: "Notes".to_owned(),
+        accent_argb: None,
+        icon_png: None,
+    };
+    let human_opts = IngestOptions::default();
+    let human_meta = IngestMeta {
+        options: &human_opts,
+        actor: Some(&ActorMeta {
+            kind: ActorKind::Human,
+            attestation: ActorAttestation::Observed,
+            name: Some("Notes".to_owned()),
+            bundle_id: Some("com.apple.Notes".to_owned()),
+        }),
+        provenance: None,
+    };
+    let human_id = match shelf_store::ingest_clipboard_items_with_provenance(
+        &mut store,
+        &[vec![RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"human copied prompt".to_vec(),
+        }]],
+        Some(&human_source),
+        &shelf_core::PrivacyPolicy::default(),
+        &DeviceId::new("box"),
+        clock.as_ref(),
+        &human_meta,
+    )
+    .unwrap()
+    {
+        shelf_store::IngestOutcome::Stored { item, .. } => item.id,
+        other => panic!("expected Stored human item, got {other:?}"),
+    };
+
+    clock.advance(1_000);
+    let agent_source = IngestSourceApp {
+        bundle_id: "agent.codex".to_owned(),
+        name: "Agent · codex".to_owned(),
+        accent_argb: None,
+        icon_png: None,
+    };
+    let agent_prov = ClipProvenance {
+        in_reply_to: Some(human_id),
+        ..ClipProvenance::default()
+    };
+    let agent_opts = IngestOptions::default();
+    let agent_meta = IngestMeta {
+        options: &agent_opts,
+        actor: Some(&ActorMeta {
+            kind: ActorKind::Agent,
+            attestation: ActorAttestation::SelfDeclared,
+            name: Some("codex".to_owned()),
+            bundle_id: Some("agent.codex".to_owned()),
+        }),
+        provenance: Some(&agent_prov),
+    };
+    let offer_id = match shelf_store::ingest_clipboard_items_with_provenance(
+        &mut store,
+        &[vec![RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"staged agent reply text".to_vec(),
+        }]],
+        Some(&agent_source),
+        &shelf_core::PrivacyPolicy::default(),
+        &DeviceId::new("box"),
+        clock.as_ref(),
+        &agent_meta,
+    )
+    .unwrap()
+    {
+        shelf_store::IngestOutcome::Stored { item, .. } => item.id,
+        other => panic!("expected Stored agent offer, got {other:?}"),
+    };
+
+    let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+    // GET /now returns the newest clip (the staged agent offer).
+    let (st, _, now_bytes) = http_call(addr, "GET", "/now", Some(&tok.token), None, &[], b"").await;
+    assert_eq!(st, 200);
+    let now_val: Value = serde_json::from_slice(&now_bytes).unwrap();
+    assert_eq!(now_val["item"]["id"], offer_id.to_string());
+    assert_eq!(now_val["item"]["auto_copy_eligible"], false);
+    assert_eq!(now_val["item"]["in_reply_to"], human_id.to_string());
+
+    // GET /item/:offer_id exposes the same fields.
+    let (st, _, offer_bytes) = http_call(
+        addr,
+        "GET",
+        &format!("/item/{offer_id}"),
+        Some(&tok.token),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let offer_val: Value = serde_json::from_slice(&offer_bytes).unwrap();
+    assert_eq!(offer_val["auto_copy_eligible"], false);
+    assert_eq!(offer_val["in_reply_to"], human_id.to_string());
+
+    // Normal human copy keeps auto_copy_eligible omitted (backwards-compatible default true).
+    let (st, _, human_bytes) = http_call(
+        addr,
+        "GET",
+        &format!("/item/{human_id}"),
+        Some(&tok.token),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let human_val: Value = serde_json::from_slice(&human_bytes).unwrap();
+    assert!(human_val.get("auto_copy_eligible").is_none());
+    assert!(human_val.get("in_reply_to").is_none());
+
+    tx.send_replace(true);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn deduplicated_identical_text_reflects_latest_occurrence_for_auto_copy_eligibility() {
+    use shelf_protocol::{ActorAttestation, ActorKind, ActorMeta, ClipProvenance};
+    use shelf_store::{IngestMeta, IngestOptions, IngestSourceApp, RawRepresentation};
+
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(FakeClock::new(1_766_700_000_000));
+    let mut store = ShelfStore::open(
+        &StoreConfig::new(dir.path().to_path_buf()),
+        DeviceId::new("box"),
+    )
+    .unwrap();
+    let tok = store
+        .create_inbox_token("Dedup Phone", InboxTokenScope::ReadWrite, clock.as_ref())
+        .unwrap();
+
+    let (addr, tx, handle) = spawn_test_server(dir.path(), Arc::clone(&clock)).await;
+
+    let human_source = IngestSourceApp {
+        bundle_id: "com.apple.Notes".to_owned(),
+        name: "Notes".to_owned(),
+        accent_argb: None,
+        icon_png: None,
+    };
+    let agent_source = IngestSourceApp {
+        bundle_id: "agent.codex".to_owned(),
+        name: "Agent · codex".to_owned(),
+        accent_argb: None,
+        icon_png: None,
+    };
+    let opts = IngestOptions::default();
+
+    // Seed a parent clip to use as in_reply_to.
+    let parent_id = match shelf_store::ingest_clipboard_items_with_provenance(
+        &mut store,
+        &[vec![RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"parent prompt".to_vec(),
+        }]],
+        Some(&human_source),
+        &shelf_core::PrivacyPolicy::default(),
+        &DeviceId::new("box"),
+        clock.as_ref(),
+        &IngestMeta {
+            options: &opts,
+            actor: Some(&ActorMeta {
+                kind: ActorKind::Human,
+                attestation: ActorAttestation::Observed,
+                name: Some("Notes".to_owned()),
+                bundle_id: Some("com.apple.Notes".to_owned()),
+            }),
+            provenance: None,
+        },
+    )
+    .unwrap()
+    {
+        shelf_store::IngestOutcome::Stored { item, .. } => item.id,
+        other => panic!("expected Stored parent, got {other:?}"),
+    };
+
+    // Case 1: human -> agent identical-text deduplication.
+    clock.advance(1_000);
+    let h_id = match shelf_store::ingest_clipboard_items_with_provenance(
+        &mut store,
+        &[vec![RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"shared identical reply".to_vec(),
+        }]],
+        Some(&human_source),
+        &shelf_core::PrivacyPolicy::default(),
+        &DeviceId::new("box"),
+        clock.as_ref(),
+        &IngestMeta {
+            options: &opts,
+            actor: Some(&ActorMeta {
+                kind: ActorKind::Human,
+                attestation: ActorAttestation::Observed,
+                name: Some("Notes".to_owned()),
+                bundle_id: Some("com.apple.Notes".to_owned()),
+            }),
+            provenance: None,
+        },
+    )
+    .unwrap()
+    {
+        shelf_store::IngestOutcome::Stored {
+            item,
+            deduplicated: false,
+            ..
+        } => item.id,
+        other => panic!("expected new human clip, got {other:?}"),
+    };
+
+    clock.advance(1_000);
+    let reply_prov = ClipProvenance {
+        in_reply_to: Some(parent_id),
+        ..ClipProvenance::default()
+    };
+    let a_id = match shelf_store::ingest_clipboard_items_with_provenance(
+        &mut store,
+        &[vec![RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"shared identical reply".to_vec(),
+        }]],
+        Some(&agent_source),
+        &shelf_core::PrivacyPolicy::default(),
+        &DeviceId::new("box"),
+        clock.as_ref(),
+        &IngestMeta {
+            options: &opts,
+            actor: Some(&ActorMeta {
+                kind: ActorKind::Agent,
+                attestation: ActorAttestation::SelfDeclared,
+                name: Some("codex".to_owned()),
+                bundle_id: Some("agent.codex".to_owned()),
+            }),
+            provenance: Some(&reply_prov),
+        },
+    )
+    .unwrap()
+    {
+        shelf_store::IngestOutcome::Stored {
+            item,
+            deduplicated: true,
+            ..
+        } => item.id,
+        other => panic!("expected deduplicated agent reply, got {other:?}"),
+    };
+    assert_eq!(h_id, a_id);
+
+    let (st, _, bytes) = http_call(
+        addr,
+        "GET",
+        &format!("/item/{a_id}"),
+        Some(&tok.token),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let view: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        view["auto_copy_eligible"], false,
+        "human -> agent dedup must project auto_copy_eligible=false"
+    );
+    assert_eq!(
+        view["in_reply_to"],
+        parent_id.to_string(),
+        "human -> agent dedup must expose latest occurrence's in_reply_to"
+    );
+
+    // Case 2: agent -> human identical-text deduplication (both explicit and actor=None OS copy).
+    clock.advance(1_000);
+    let agent_first_id = match shelf_store::ingest_clipboard_items_with_provenance(
+        &mut store,
+        &[vec![RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"agent first then human".to_vec(),
+        }]],
+        Some(&agent_source),
+        &shelf_core::PrivacyPolicy::default(),
+        &DeviceId::new("box"),
+        clock.as_ref(),
+        &IngestMeta {
+            options: &opts,
+            actor: Some(&ActorMeta {
+                kind: ActorKind::Agent,
+                attestation: ActorAttestation::SelfDeclared,
+                name: Some("codex".to_owned()),
+                bundle_id: Some("agent.codex".to_owned()),
+            }),
+            provenance: Some(&reply_prov),
+        },
+    )
+    .unwrap()
+    {
+        shelf_store::IngestOutcome::Stored {
+            item,
+            deduplicated: false,
+            ..
+        } => item.id,
+        other => panic!("expected new agent offer, got {other:?}"),
+    };
+
+    // Desktop human copy passes actor=None and source_app=Notes.
+    clock.advance(1_000);
+    let human_after_id = match shelf_store::ingest_clipboard_items_with_provenance(
+        &mut store,
+        &[vec![RawRepresentation {
+            uti: "public.utf8-plain-text".to_owned(),
+            bytes: b"agent first then human".to_vec(),
+        }]],
+        Some(&human_source),
+        &shelf_core::PrivacyPolicy::default(),
+        &DeviceId::new("box"),
+        clock.as_ref(),
+        &IngestMeta {
+            options: &opts,
+            actor: None,
+            provenance: None,
+        },
+    )
+    .unwrap()
+    {
+        shelf_store::IngestOutcome::Stored {
+            item,
+            deduplicated: true,
+            ..
+        } => item.id,
+        other => panic!("expected deduplicated human copy, got {other:?}"),
+    };
+    assert_eq!(agent_first_id, human_after_id);
+
+    let (st, _, bytes) = http_call(
+        addr,
+        "GET",
+        &format!("/item/{human_after_id}"),
+        Some(&tok.token),
+        None,
+        &[],
+        b"",
+    )
+    .await;
+    assert_eq!(st, 200);
+    let view: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(
+        view.get("auto_copy_eligible").is_none(),
+        "agent -> human dedup should revert to auto_copy_eligible=true (omitted), got {view}"
+    );
+    assert!(
+        view.get("in_reply_to").is_none(),
+        "agent -> human dedup should clear in_reply_to, got {view}"
+    );
+
+    tx.send_replace(true);
+    handle.await.unwrap();
+}

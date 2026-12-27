@@ -25,6 +25,7 @@ pub enum ApplyDecision {
     ApplySilently,
     ConfirmNotification { reason: String },
     SkipEcho,
+    SkipAgentOffer,
     WriteFailed { reason: String },
 }
 
@@ -93,6 +94,21 @@ impl ClipboardGuardHandle {
         Self {
             state: Mutex::new(GuardState::default()),
         }
+    }
+
+    pub fn decide_item_apply(
+        &self,
+        item_id: &str,
+        text: &str,
+        auto_copy_eligible: bool,
+        in_reply_to: Option<String>,
+        board: LocalBoardSnapshot,
+        now_ms: i64,
+    ) -> ApplyDecision {
+        if !auto_copy_eligible || in_reply_to.is_some_and(|s| !s.trim().is_empty()) {
+            return ApplyDecision::SkipAgentOffer;
+        }
+        self.decide_desktop_apply(item_id, text, board, now_ms)
     }
 
     pub fn decide_desktop_apply(
@@ -398,6 +414,40 @@ mod tests {
         let future_board = readable_board("local", 100_000);
         assert_eq!(
             guard.decide_desktop_apply("clip-future", "incoming", future_board, 21_000),
+            ApplyDecision::ApplySilently
+        );
+    }
+
+    #[test]
+    fn staged_agent_offers_and_replies_never_auto_copy() {
+        let guard = ClipboardGuardHandle::new();
+        let now = 5_000_000;
+        let stale_board = readable_board("human copy", now - LOCAL_RECENCY_GUARD_MS - 1);
+
+        assert_eq!(
+            guard.decide_item_apply(
+                "offer-1",
+                "agent reply",
+                false,
+                None,
+                stale_board.clone(),
+                now
+            ),
+            ApplyDecision::SkipAgentOffer
+        );
+        assert_eq!(
+            guard.decide_item_apply(
+                "reply-1",
+                "agent reply",
+                true,
+                Some("019b5786-a300-70ac-bfdc-9dbf084c5b70".to_string()),
+                stale_board.clone(),
+                now
+            ),
+            ApplyDecision::SkipAgentOffer
+        );
+        assert_eq!(
+            guard.decide_item_apply("human-1", "normal clip", true, None, stale_board, now),
             ApplyDecision::ApplySilently
         );
     }

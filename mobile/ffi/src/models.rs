@@ -31,6 +31,8 @@ pub struct HandfulMemberItem {
     pub source_url: Option<String>,
     pub from_device: Option<String>,
     pub actor: Option<InboxActor>,
+    pub in_reply_to: Option<String>,
+    pub auto_copy_eligible: bool,
     pub is_saved: bool,
     pub has_thumbnail: bool,
     pub presence: String,
@@ -65,6 +67,8 @@ pub struct InboxItem {
     pub source_url: Option<String>,
     pub from_device: Option<String>,
     pub actor: Option<InboxActor>,
+    pub in_reply_to: Option<String>,
+    pub auto_copy_eligible: bool,
     pub is_saved: bool,
     pub has_thumbnail: bool,
     pub presence: String,
@@ -84,6 +88,10 @@ pub struct TriggerListenerInfo {
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct TriggerResponse {
     pub recorded: bool,
+    pub seq: Option<i64>,
+    pub event_id: Option<String>,
+    pub request_id: Option<String>,
+    pub deduplicated: bool,
     pub listener_notified: bool,
     pub active_listeners: Vec<TriggerListenerInfo>,
     pub active_listener_count: Option<i32>,
@@ -250,6 +258,10 @@ pub fn parse_trigger_response_json(json: &str) -> Result<TriggerResponse, Mobile
     };
     Ok(TriggerResponse {
         recorded,
+        seq: opt_i64(&obj, "seq"),
+        event_id: opt_string(&obj, "event_id"),
+        request_id: opt_string(&obj, "request_id"),
+        deduplicated: opt_bool(&obj, "deduplicated", false),
         listener_notified: opt_bool(&obj, "listener_notified", false),
         active_listeners,
         active_listener_count: opt_i32(&obj, "active_listener_count"),
@@ -384,6 +396,17 @@ fn parse_inbox_item_obj(obj: &Map<String, Value>) -> Result<InboxItem, MobileErr
         }
     }
 
+    let source_app = opt_string(obj, "source_app");
+    let in_reply_to = opt_string(obj, "in_reply_to")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let auto_copy_eligible = resolve_auto_copy_eligible(
+        obj,
+        actor.as_ref(),
+        source_app.as_deref(),
+        in_reply_to.as_deref(),
+    );
+
     Ok(InboxItem {
         id: req_string(obj, "id")?,
         short_id: opt_string_or_default(obj, "short_id", ""),
@@ -394,11 +417,13 @@ fn parse_inbox_item_obj(obj: &Map<String, Value>) -> Result<InboxItem, MobileErr
         truncated: opt_bool(obj, "truncated", false),
         mime: opt_string(obj, "mime").unwrap_or_else(|| "application/octet-stream".to_string()),
         byte_size: opt_i64(obj, "byte_size").unwrap_or(0),
-        source_app: opt_string(obj, "source_app"),
+        source_app,
         site: opt_string(obj, "site"),
         source_url: opt_string(obj, "source_url"),
         from_device: opt_string(obj, "from_device"),
         actor,
+        in_reply_to,
+        auto_copy_eligible,
         is_saved: opt_bool(obj, "is_saved", false),
         has_thumbnail: opt_bool(obj, "has_thumbnail", false),
         presence: opt_string_or_default(obj, "presence", "here"),
@@ -413,6 +438,18 @@ fn parse_inbox_item_obj(obj: &Map<String, Value>) -> Result<InboxItem, MobileErr
 fn parse_handful_member_item_obj(
     obj: &Map<String, Value>,
 ) -> Result<HandfulMemberItem, MobileError> {
+    let actor = parse_actor(obj);
+    let source_app = opt_string(obj, "source_app");
+    let in_reply_to = opt_string(obj, "in_reply_to")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let auto_copy_eligible = resolve_auto_copy_eligible(
+        obj,
+        actor.as_ref(),
+        source_app.as_deref(),
+        in_reply_to.as_deref(),
+    );
+
     Ok(HandfulMemberItem {
         id: req_string(obj, "id")?,
         short_id: opt_string_or_default(obj, "short_id", ""),
@@ -423,11 +460,13 @@ fn parse_handful_member_item_obj(
         truncated: opt_bool(obj, "truncated", false),
         mime: opt_string(obj, "mime").unwrap_or_else(|| "application/octet-stream".to_string()),
         byte_size: opt_i64(obj, "byte_size").unwrap_or(0),
-        source_app: opt_string(obj, "source_app"),
+        source_app,
         site: opt_string(obj, "site"),
         source_url: opt_string(obj, "source_url"),
         from_device: opt_string(obj, "from_device"),
-        actor: parse_actor(obj),
+        actor,
+        in_reply_to,
+        auto_copy_eligible,
         is_saved: opt_bool(obj, "is_saved", false),
         has_thumbnail: opt_bool(obj, "has_thumbnail", false),
         presence: opt_string_or_default(obj, "presence", "here"),
@@ -444,6 +483,37 @@ fn parse_actor(obj: &Map<String, Value>) -> Option<InboxActor> {
         kind: opt_string_or_default(actor_obj, "kind", ""),
         name: opt_string_or_default(actor_obj, "name", ""),
     })
+}
+
+/// Derives `auto_copy_eligible` when reading wire JSON. If the server explicitly supplied the
+/// field, honour it; for legacy payloads omitting it, fail safe (`false`) whenever `in_reply_to`
+/// is non-empty, `actor.kind` is `"agent"`, or `source_app` identifies an agent (`agent.*` or
+/// `Agent · ...`).
+fn resolve_auto_copy_eligible(
+    obj: &Map<String, Value>,
+    actor: Option<&InboxActor>,
+    source_app: Option<&str>,
+    in_reply_to: Option<&str>,
+) -> bool {
+    if let Some(explicit) = obj.get("auto_copy_eligible").and_then(Value::as_bool) {
+        return explicit;
+    }
+    if in_reply_to.is_some_and(|s| !s.trim().is_empty()) {
+        return false;
+    }
+    if actor.is_some_and(|a| a.kind.eq_ignore_ascii_case("agent")) {
+        return false;
+    }
+    if source_app.is_some_and(|s| {
+        let trimmed = s.trim();
+        trimmed
+            .get(..6)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent."))
+            || trimmed.starts_with("Agent · ")
+    }) {
+        return false;
+    }
+    true
 }
 
 fn parse_trigger_listeners_value(value: &Value) -> Vec<TriggerListenerInfo> {
@@ -693,5 +763,99 @@ mod tests {
         assert_eq!(reset.event_type, "reset");
         assert_eq!(reset.seq, None);
         assert_eq!(reset.current_seq, Some(50));
+    }
+
+    #[test]
+    fn trigger_response_preserves_idempotency_fields_and_legacy_defaults() {
+        let legacy = parse_trigger_response_json(r#"{"recorded":true,"listener_notified":false}"#)
+            .expect("legacy trigger");
+        assert!(legacy.recorded);
+        assert_eq!(legacy.seq, None);
+        assert_eq!(legacy.event_id, None);
+        assert_eq!(legacy.request_id, None);
+        assert!(!legacy.deduplicated);
+
+        let deduped = parse_trigger_response_json(
+            r#"{"recorded":true,"deduplicated":true,"seq":42,"event_id":"ev-abc","request_id":"req-1","listener_notified":false,"active_listeners":[],"active_listener_count":0}"#,
+        )
+        .expect("deduplicated trigger");
+        assert!(deduped.recorded);
+        assert!(deduped.deduplicated);
+        assert_eq!(deduped.seq, Some(42));
+        assert_eq!(deduped.event_id.as_deref(), Some("ev-abc"));
+        assert_eq!(deduped.request_id.as_deref(), Some("req-1"));
+    }
+
+    #[test]
+    fn inbox_item_parses_agent_offer_and_defaults_human_copies_eligible() {
+        let legacy = parse_inbox_item_json(&fixture("item_text.json")).expect("legacy item");
+        assert!(legacy.auto_copy_eligible);
+        assert_eq!(legacy.in_reply_to, None);
+
+        let offer = parse_inbox_item_json(
+            r#"{
+                "id":"019b5786-a300-70ac-bfdc-9dbf084c5b70",
+                "short_id":"019b5786-a30",
+                "kind":"text",
+                "preview_text":"reply",
+                "in_reply_to":"019b5786-0000-70ac-bfdc-9dbf084c5b70",
+                "auto_copy_eligible":false
+            }"#,
+        )
+        .expect("agent offer");
+        assert!(!offer.auto_copy_eligible);
+        assert_eq!(
+            offer.in_reply_to.as_deref(),
+            Some("019b5786-0000-70ac-bfdc-9dbf084c5b70")
+        );
+
+        // Legacy server payloads omitting auto_copy_eligible fail safe for agents and replies.
+        let legacy_agent_actor = parse_inbox_item_json(
+            r#"{
+                "id":"019b5786-a300-70ac-bfdc-9dbf084c5b71",
+                "short_id":"019b5786-a30",
+                "kind":"text",
+                "preview_text":"agent draft",
+                "actor":{"kind":"agent","name":"codex"}
+            }"#,
+        )
+        .expect("legacy agent actor");
+        assert!(!legacy_agent_actor.auto_copy_eligible);
+
+        let legacy_agent_source = parse_inbox_item_json(
+            r#"{
+                "id":"019b5786-a300-70ac-bfdc-9dbf084c5b72",
+                "short_id":"019b5786-a30",
+                "kind":"text",
+                "preview_text":"agent draft",
+                "source_app":"Agent · codex"
+            }"#,
+        )
+        .expect("legacy agent display name");
+        assert!(!legacy_agent_source.auto_copy_eligible);
+
+        let legacy_agent_bundle = parse_inbox_item_json(
+            r#"{
+                "id":"019b5786-a300-70ac-bfdc-9dbf084c5b73",
+                "short_id":"019b5786-a30",
+                "kind":"text",
+                "preview_text":"agent draft",
+                "source_app":"agent.codex"
+            }"#,
+        )
+        .expect("legacy agent bundle");
+        assert!(!legacy_agent_bundle.auto_copy_eligible);
+
+        let legacy_reply = parse_inbox_item_json(
+            r#"{
+                "id":"019b5786-a300-70ac-bfdc-9dbf084c5b74",
+                "short_id":"019b5786-a30",
+                "kind":"text",
+                "preview_text":"reply",
+                "in_reply_to":"019b5786-0000-70ac-bfdc-9dbf084c5b70"
+            }"#,
+        )
+        .expect("legacy reply");
+        assert!(!legacy_reply.auto_copy_eligible);
     }
 }

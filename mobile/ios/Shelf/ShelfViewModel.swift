@@ -209,6 +209,7 @@ final class ShelfViewModel {
     var listenersRefreshing = false
     var listenersError: String?
     var pendingTriggerItemId: String?
+    var pendingTriggerRequestId: String?
     var triggerActiveListeners: [TriggerListenerInfo]?
 
     var selectedItem: InboxItem?
@@ -383,6 +384,7 @@ final class ShelfViewModel {
         listenersRefreshing = false
         listenersError = nil
         pendingTriggerItemId = nil
+        pendingTriggerRequestId = nil
         triggerActiveListeners = nil
 
         offlineBannerMessage = nil
@@ -1629,10 +1631,12 @@ final class ShelfViewModel {
 
     @discardableResult
     func askAgent(itemId: String, openRootSheetOnNoListener: Bool = true) async -> AskAgentOutcome {
+        let requestId = UUID().uuidString
         #if DEBUG
         if demoMode {
             if openRootSheetOnNoListener {
                 pendingTriggerItemId = itemId
+                pendingTriggerRequestId = requestId
                 triggerActiveListeners = []
                 activeRootSheet = .agentListeners
             }
@@ -1650,12 +1654,14 @@ final class ShelfViewModel {
                     itemId: itemId,
                     detail: nil,
                     requireListener: true,
+                    requestId: requestId,
                     cancelToken: cancelToken
                 )
             }
             guard pGen == pairingGeneration else { return .failed }
             // Keep trigger's action-scoped listeners separate from global /me listenerPresence.
             if resp.recorded {
+                pendingTriggerRequestId = nil
                 let message = formatTriggerSentMessage(
                     listeners: resp.activeListeners,
                     count: resp.activeListenerCount
@@ -1665,6 +1671,7 @@ final class ShelfViewModel {
             } else {
                 if openRootSheetOnNoListener {
                     pendingTriggerItemId = itemId
+                    pendingTriggerRequestId = requestId
                     triggerActiveListeners = resp.activeListeners
                     activeRootSheet = .agentListeners
                 }
@@ -1685,7 +1692,9 @@ final class ShelfViewModel {
     }
 
     func saveTriggerAnyway(itemId: String) async {
+        let retryRequestId = pendingTriggerRequestId ?? UUID().uuidString
         pendingTriggerItemId = nil
+        pendingTriggerRequestId = nil
         triggerActiveListeners = nil
         if case .agentListeners = activeRootSheet {
             activeRootSheet = nil
@@ -1707,6 +1716,7 @@ final class ShelfViewModel {
                     itemId: itemId,
                     detail: nil,
                     requireListener: false,
+                    requestId: retryRequestId,
                     cancelToken: cancelToken
                 )
             }
@@ -1790,6 +1800,8 @@ final class ShelfViewModel {
                 sourceUrl: nil,
                 fromDevice: nil,
                 actor: summary.isAgent ? InboxActor(kind: "agent", name: summary.sourceLabel ?? "Agent") : nil,
+                inReplyTo: nil,
+                autoCopyEligible: !summary.isAgent,
                 isSaved: summary.isSaved,
                 hasThumbnail: false,
                 presence: "here",

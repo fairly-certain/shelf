@@ -7,12 +7,13 @@
 
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use shelf_core::{AgentPolicy, Clock};
+use shelf_core::{AgentPolicy, Clock, hash_bytes};
 use shelf_protocol::ItemId;
+use subtle::ConstantTimeEq;
 
 use crate::StoreError;
 use crate::db::{ShelfStore, lossy_text, to_i64};
-use crate::events::{DurableEvent, record_trigger_event_in_tx};
+use crate::events::{DurableEvent, EVENT_KIND_TRIGGER, record_trigger_event_in_tx};
 use crate::inbox::{InboxCapability, verify_inbox_token_on_conn};
 use crate::read_projection::ItemReadStatus;
 
@@ -34,6 +35,12 @@ pub const MAX_LISTENER_ACTIONS: usize = 16;
 pub const MAX_LISTENER_ACTION_CHARS: usize = 48;
 /// Maximum number of active (non-expired) listeners retained in SQLite.
 pub const MAX_ACTIVE_LISTENERS: usize = 64;
+/// Maximum byte length of a caller-supplied trigger `request_id` / `Idempotency-Key`.
+pub const MAX_TRIGGER_REQUEST_ID_LEN: usize = 128;
+/// Maximum retention age in milliseconds for persisted trigger idempotency entries (7 days).
+const TRIGGER_IDEMPOTENCY_MAX_AGE_MS: u64 = 7 * 86_400_000;
+/// Maximum number of persisted trigger idempotency rows kept in SQLite.
+const TRIGGER_IDEMPOTENCY_MAX_ROWS: i64 = 1_024;
 
 /// Persisted trigger listener lease row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,16 +96,44 @@ pub enum UnregisterListenerOutcome {
     Ambiguous(Vec<TriggerListenerRecord>),
 }
 
-/// Outcome of [`ShelfStore::record_inbox_trigger`].
+/// Outcome of [`ShelfStore::record_inbox_trigger`] and
+/// [`ShelfStore::record_inbox_trigger_with_request_id`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AtomicInboxTriggerOutcome {
     TokenRevoked,
     ItemNotFound,
     NoListener,
+    RequestIdConflict,
+    Deduplicated {
+        event: Box<DurableEvent>,
+        active_listeners: Vec<PublicTriggerListener>,
+    },
     Recorded {
         event: Box<DurableEvent>,
         active_listeners: Vec<PublicTriggerListener>,
     },
+}
+
+/// Validates a caller-supplied trigger `request_id` / `Idempotency-Key`.
+/// Rejects empty, oversized (`> 128` bytes), control, whitespace, and non-token characters.
+pub fn validate_trigger_request_id(raw: &str) -> Result<String, String> {
+    if raw.is_empty() {
+        return Err("request_id must not be empty".to_owned());
+    }
+    if raw.len() > MAX_TRIGGER_REQUEST_ID_LEN {
+        return Err(format!(
+            "request_id must be at most {MAX_TRIGGER_REQUEST_ID_LEN} bytes"
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(
+            "request_id must contain only ASCII letters, digits, '-', '_', '.', or ':'".to_owned(),
+        );
+    }
+    Ok(raw.to_owned())
 }
 
 /// Validates and trims a listener's human-readable name.
@@ -592,6 +627,33 @@ impl ShelfStore {
         require_listener: bool,
         clock: &dyn Clock,
     ) -> Result<AtomicInboxTriggerOutcome, StoreError> {
+        self.record_inbox_trigger_with_request_id(
+            raw_bearer,
+            action,
+            item_id,
+            detail,
+            require_listener,
+            None,
+            clock,
+        )
+    }
+
+    /// Like [`Self::record_inbox_trigger`], with optional durable caller-supplied `request_id`
+    /// deduplication scoped to the authenticated token inside the same `BEGIN IMMEDIATE`
+    /// transaction. Retrying the same `(token_id, request_id)` with an identical payload returns
+    /// [`AtomicInboxTriggerOutcome::Deduplicated`] without inserting a second event row; a
+    /// different payload returns [`AtomicInboxTriggerOutcome::RequestIdConflict`].
+    #[expect(clippy::too_many_arguments)]
+    pub fn record_inbox_trigger_with_request_id(
+        &self,
+        raw_bearer: &str,
+        action: &str,
+        item_id: Option<ItemId>,
+        detail: Option<&str>,
+        require_listener: bool,
+        request_id: Option<&str>,
+        clock: &dyn Clock,
+    ) -> Result<AtomicInboxTriggerOutcome, StoreError> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         let now_ms = clock.now_unix_ms();
 
@@ -600,6 +662,42 @@ impl ShelfStore {
         };
         if !fresh_tok.has_capability(InboxCapability::Trigger) {
             return Ok(AtomicInboxTriggerOutcome::TokenRevoked);
+        }
+
+        let payload_digest =
+            request_id.map(|_| trigger_payload_digest_hex(action, item_id, detail));
+        if let (Some(req_id), Some(digest)) = (request_id, payload_digest.as_deref()) {
+            let cutoff_ms = now_ms.saturating_sub(TRIGGER_IDEMPOTENCY_MAX_AGE_MS);
+            match lookup_trigger_idempotency_in_tx(&tx, &fresh_tok.id, req_id, digest, cutoff_ms)? {
+                TriggerIdemLookup::Conflict => {
+                    return Ok(AtomicInboxTriggerOutcome::RequestIdConflict);
+                }
+                TriggerIdemLookup::Match(existing) => {
+                    let active = list_active_listeners_in_tx(&tx, Some(action), now_ms)?;
+                    let public_listeners: Vec<PublicTriggerListener> =
+                        active.iter().map(PublicTriggerListener::from).collect();
+                    let clean_detail = detail
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.chars().filter(|c| !c.is_control()).take(160).collect());
+                    let event = DurableEvent {
+                        seq: existing.event_seq,
+                        event_id: existing.event_id,
+                        at_ms: existing.at_ms,
+                        item_id: existing.item_id,
+                        kind: EVENT_KIND_TRIGGER.to_owned(),
+                        source: Some(existing.action),
+                        actor_name: Some(fresh_tok.name),
+                        detail: clean_detail,
+                        device_id: self.device_id.as_str().to_owned(),
+                    };
+                    return Ok(AtomicInboxTriggerOutcome::Deduplicated {
+                        event: Box::new(event),
+                        active_listeners: public_listeners,
+                    });
+                }
+                TriggerIdemLookup::Miss => {}
+            }
         }
 
         if let Some(id) = item_id {
@@ -638,12 +736,158 @@ impl ShelfStore {
             detail,
             now_ms,
         )?;
+        if let (Some(req_id), Some(digest)) = (request_id, payload_digest.as_deref()) {
+            record_trigger_idempotency_in_tx(
+                &tx,
+                &fresh_tok.id,
+                req_id,
+                digest,
+                event.seq,
+                &event.event_id,
+                action,
+                item_id,
+                event.at_ms,
+                now_ms,
+            )?;
+        }
         tx.commit()?;
         Ok(AtomicInboxTriggerOutcome::Recorded {
             event: Box::new(event),
             active_listeners: public_listeners,
         })
     }
+}
+
+struct StoredTriggerIdem {
+    event_seq: i64,
+    event_id: String,
+    action: String,
+    item_id: Option<ItemId>,
+    at_ms: u64,
+}
+
+enum TriggerIdemLookup {
+    Miss,
+    Conflict,
+    Match(StoredTriggerIdem),
+}
+
+fn push_len_prefixed_opt(buf: &mut Vec<u8>, opt: Option<&str>) {
+    match opt {
+        Some(s) => {
+            buf.push(1);
+            buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            buf.extend_from_slice(s.as_bytes());
+        }
+        None => buf.push(0),
+    }
+}
+
+fn trigger_payload_digest_hex(
+    action: &str,
+    item_id: Option<ItemId>,
+    detail: Option<&str>,
+) -> String {
+    let mut buf = Vec::with_capacity(64 + action.len() + detail.map_or(0, str::len));
+    buf.extend_from_slice(b"shelf-trigger-v1\0");
+    buf.extend_from_slice(&(action.len() as u64).to_le_bytes());
+    buf.extend_from_slice(action.as_bytes());
+    let id_str = item_id.map(|id| id.to_string());
+    push_len_prefixed_opt(&mut buf, id_str.as_deref());
+    push_len_prefixed_opt(&mut buf, detail);
+    hash_bytes(&buf).to_hex()
+}
+
+fn lookup_trigger_idempotency_in_tx(
+    conn: &Connection,
+    token_id: &str,
+    request_id: &str,
+    payload_digest_hex: &str,
+    cutoff_ms: u64,
+) -> Result<TriggerIdemLookup, StoreError> {
+    let row: Option<(String, i64, String, String, Option<String>, i64)> = conn
+        .prepare_cached(
+            "SELECT payload_digest_hex, event_seq, event_id, action, item_id, at_ms
+             FROM inbox_trigger_idempotency
+             WHERE token_id = ?1 AND request_id = ?2 AND created_at_ms >= ?3",
+        )?
+        .query_row(params![token_id, request_id, to_i64(cutoff_ms)], |r| {
+            Ok((
+                lossy_text(r, 0)?,
+                r.get(1)?,
+                lossy_text(r, 2)?,
+                lossy_text(r, 3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })
+        .optional()?;
+    let Some((stored_digest, event_seq, event_id, action, item_str, at_raw)) = row else {
+        return Ok(TriggerIdemLookup::Miss);
+    };
+    let matches = stored_digest.len() == payload_digest_hex.len()
+        && bool::from(
+            stored_digest
+                .as_bytes()
+                .ct_eq(payload_digest_hex.as_bytes()),
+        );
+    if !matches {
+        return Ok(TriggerIdemLookup::Conflict);
+    }
+    let item_id = item_str
+        .as_deref()
+        .and_then(|s| std::str::FromStr::from_str(s).ok());
+    Ok(TriggerIdemLookup::Match(StoredTriggerIdem {
+        event_seq,
+        event_id,
+        action,
+        item_id,
+        at_ms: u64::try_from(at_raw).unwrap_or(0),
+    }))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn record_trigger_idempotency_in_tx(
+    tx: &Transaction<'_>,
+    token_id: &str,
+    request_id: &str,
+    payload_digest_hex: &str,
+    event_seq: i64,
+    event_id: &str,
+    action: &str,
+    item_id: Option<ItemId>,
+    at_ms: u64,
+    now_ms: u64,
+) -> Result<(), StoreError> {
+    let item_str = item_id.map(|id| id.to_string());
+    let cutoff = now_ms.saturating_sub(TRIGGER_IDEMPOTENCY_MAX_AGE_MS);
+    tx.prepare_cached("DELETE FROM inbox_trigger_idempotency WHERE created_at_ms < ?1")?
+        .execute(params![to_i64(cutoff)])?;
+    tx.prepare_cached(
+        "INSERT OR REPLACE INTO inbox_trigger_idempotency (
+             token_id, request_id, payload_digest_hex,
+             event_seq, event_id, action, item_id, at_ms, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+    )?
+    .execute(params![
+        token_id,
+        request_id,
+        payload_digest_hex,
+        event_seq,
+        event_id,
+        action,
+        item_str.as_deref(),
+        to_i64(at_ms),
+        to_i64(now_ms),
+    ])?;
+    tx.prepare_cached(
+        "DELETE FROM inbox_trigger_idempotency
+         WHERE seq NOT IN (
+             SELECT seq FROM inbox_trigger_idempotency ORDER BY seq DESC LIMIT ?1
+         )",
+    )?
+    .execute(params![TRIGGER_IDEMPOTENCY_MAX_ROWS])?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1139,5 +1383,262 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn validate_trigger_request_id_enforces_charset_and_length() {
+        assert_eq!(
+            validate_trigger_request_id("req-1_2.3:ABC"),
+            Ok("req-1_2.3:ABC".to_owned())
+        );
+        let max_ok = "a".repeat(MAX_TRIGGER_REQUEST_ID_LEN);
+        assert_eq!(validate_trigger_request_id(&max_ok), Ok(max_ok));
+
+        assert!(validate_trigger_request_id("").is_err());
+        assert!(validate_trigger_request_id("   ").is_err());
+        assert!(validate_trigger_request_id("bad id").is_err());
+        assert!(validate_trigger_request_id("bad\nid").is_err());
+        assert!(validate_trigger_request_id("bad\x00id").is_err());
+        assert!(validate_trigger_request_id("bad/id").is_err());
+        assert!(validate_trigger_request_id(&"a".repeat(MAX_TRIGGER_REQUEST_ID_LEN + 1)).is_err());
+    }
+
+    #[test]
+    fn record_inbox_trigger_with_request_id_deduplicates_conflicts_and_scopes_by_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_800_000_000);
+        let mut store = open_store(dir.path(), "box");
+        let tok_a = store
+            .create_inbox_token("Phone A", crate::InboxTokenScope::ReadWrite, &clock)
+            .unwrap();
+        let tok_b = store
+            .create_inbox_token("Phone B", crate::InboxTokenScope::ReadWrite, &clock)
+            .unwrap();
+
+        let item_id = match crate::ingest_clipboard_items(
+            &mut store,
+            &[vec![crate::RawRepresentation {
+                uti: "public.utf8-plain-text".to_owned(),
+                bytes: b"trigger target clip".to_vec(),
+            }]],
+            None,
+            &shelf_core::PrivacyPolicy::default(),
+            &DeviceId::new("box"),
+            &clock,
+            &crate::IngestOptions::default(),
+        )
+        .unwrap()
+        {
+            crate::IngestOutcome::Stored { item, .. } => item.id,
+            other => panic!("expected Stored, got {other:?}"),
+        };
+
+        // require_listener=true with no listener must NOT consume request_id.
+        assert_eq!(
+            store
+                .record_inbox_trigger_with_request_id(
+                    &tok_a.token,
+                    "ask_agent",
+                    Some(item_id),
+                    Some("note"),
+                    true,
+                    Some("req-retry-1"),
+                    &clock,
+                )
+                .unwrap(),
+            AtomicInboxTriggerOutcome::NoListener
+        );
+
+        // First recorded call succeeds and creates exactly one event row.
+        let first_event = match store
+            .record_inbox_trigger_with_request_id(
+                &tok_a.token,
+                "ask_agent",
+                Some(item_id),
+                Some("note"),
+                false,
+                Some("req-retry-1"),
+                &clock,
+            )
+            .unwrap()
+        {
+            AtomicInboxTriggerOutcome::Recorded { event, .. } => *event,
+            other => panic!("expected Recorded, got {other:?}"),
+        };
+
+        // Retrying twice returns Deduplicated with the exact original seq & event_id.
+        clock.advance(5_000);
+        for _ in 0..2 {
+            match store
+                .record_inbox_trigger_with_request_id(
+                    &tok_a.token,
+                    "ask_agent",
+                    Some(item_id),
+                    Some("note"),
+                    false,
+                    Some("req-retry-1"),
+                    &clock,
+                )
+                .unwrap()
+            {
+                AtomicInboxTriggerOutcome::Deduplicated { event, .. } => {
+                    assert_eq!(event.seq, first_event.seq);
+                    assert_eq!(event.event_id, first_event.event_id);
+                    assert_eq!(event.at_ms, first_event.at_ms);
+                    assert_eq!(event.item_id, Some(item_id));
+                }
+                other => panic!("expected Deduplicated, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            store.events_after(0, 20).unwrap().len(),
+            1,
+            "3x identical request_id must produce exactly 1 event row"
+        );
+
+        // Same request_id with different action, item, or detail -> RequestIdConflict.
+        assert_eq!(
+            store
+                .record_inbox_trigger_with_request_id(
+                    &tok_a.token,
+                    "summarise",
+                    Some(item_id),
+                    Some("note"),
+                    false,
+                    Some("req-retry-1"),
+                    &clock,
+                )
+                .unwrap(),
+            AtomicInboxTriggerOutcome::RequestIdConflict
+        );
+        assert_eq!(
+            store
+                .record_inbox_trigger_with_request_id(
+                    &tok_a.token,
+                    "ask_agent",
+                    None,
+                    Some("note"),
+                    false,
+                    Some("req-retry-1"),
+                    &clock,
+                )
+                .unwrap(),
+            AtomicInboxTriggerOutcome::RequestIdConflict
+        );
+        assert_eq!(
+            store
+                .record_inbox_trigger_with_request_id(
+                    &tok_a.token,
+                    "ask_agent",
+                    Some(item_id),
+                    Some("different"),
+                    false,
+                    Some("req-retry-1"),
+                    &clock,
+                )
+                .unwrap(),
+            AtomicInboxTriggerOutcome::RequestIdConflict
+        );
+
+        // Different request_id on identical item/action records a second distinct event.
+        let second_event = match store
+            .record_inbox_trigger_with_request_id(
+                &tok_a.token,
+                "ask_agent",
+                Some(item_id),
+                Some("note"),
+                false,
+                Some("req-retry-2"),
+                &clock,
+            )
+            .unwrap()
+        {
+            AtomicInboxTriggerOutcome::Recorded { event, .. } => *event,
+            other => panic!("expected Recorded for distinct request_id, got {other:?}"),
+        };
+        assert_ne!(second_event.seq, first_event.seq);
+        assert_ne!(second_event.event_id, first_event.event_id);
+
+        // Same request_id under a DIFFERENT token is isolated and records a third event.
+        let third_event = match store
+            .record_inbox_trigger_with_request_id(
+                &tok_b.token,
+                "ask_agent",
+                Some(item_id),
+                Some("note"),
+                false,
+                Some("req-retry-1"),
+                &clock,
+            )
+            .unwrap()
+        {
+            AtomicInboxTriggerOutcome::Recorded { event, .. } => *event,
+            other => panic!("expected Recorded for distinct token, got {other:?}"),
+        };
+        assert_ne!(third_event.seq, first_event.seq);
+        assert_ne!(third_event.seq, second_event.seq);
+        assert_eq!(store.events_after(0, 20).unwrap().len(), 3);
+
+        // Erasing the target item deletes its inbox_trigger_idempotency rows.
+        assert_eq!(store.erase_item(item_id, &clock).unwrap().erased, 1);
+        let remaining: i64 = store
+            .conn
+            .query_row(
+                "SELECT count(*) FROM inbox_trigger_idempotency WHERE item_id = ?1",
+                params![item_id.to_string()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+    }
+
+    #[test]
+    fn trigger_request_id_expires_after_seven_days_without_unrelated_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = FakeClock::new(1_766_800_000_000);
+        let mut store = open_store(dir.path(), "box");
+        let tok = store
+            .create_inbox_token("Expiry Phone", crate::InboxTokenScope::ReadWrite, &clock)
+            .unwrap();
+
+        let first = match store
+            .record_inbox_trigger_with_request_id(
+                &tok.token,
+                "ask_agent",
+                None,
+                Some("v1"),
+                false,
+                Some("req-expire-1"),
+                &clock,
+            )
+            .unwrap()
+        {
+            AtomicInboxTriggerOutcome::Recorded { event, .. } => *event,
+            other => panic!("expected Recorded, got {other:?}"),
+        };
+
+        // Advance past the 7-day retention window with zero unrelated writes.
+        clock.advance(TRIGGER_IDEMPOTENCY_MAX_AGE_MS + 1);
+
+        // Same request_id (even with a different payload) must NOT conflict or deduplicate;
+        // it must expire cleanly and record a fresh trigger event.
+        let second = match store
+            .record_inbox_trigger_with_request_id(
+                &tok.token,
+                "summarise",
+                None,
+                Some("v2"),
+                false,
+                Some("req-expire-1"),
+                &clock,
+            )
+            .unwrap()
+        {
+            AtomicInboxTriggerOutcome::Recorded { event, .. } => *event,
+            other => panic!("expected fresh Recorded after 7d expiry, got {other:?}"),
+        };
+        assert_ne!(second.seq, first.seq);
+        assert_ne!(second.event_id, first.event_id);
+        assert_eq!(store.events_after(0, 10).unwrap().len(), 2);
     }
 }

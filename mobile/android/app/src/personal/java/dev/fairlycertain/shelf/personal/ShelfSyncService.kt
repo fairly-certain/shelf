@@ -409,11 +409,16 @@ class ShelfSyncService : Service() {
             FetchResult.Forbidden,
             -> return false
         }
+        // Never clobber the user's live clipboard with a staged agent offer or reply.
+        if (!item.autoCopyEligible || !item.inReplyTo.isNullOrBlank()) {
+            Log.i(TAG, "Skipping automatic clipboard write for staged agent offer ${item.id}")
+            return true
+        }
         val text = item.text ?: return true
         if (text.isEmpty()) return true
 
         val decision = withContext(Dispatchers.Main.immediate) {
-            shelfApp.clipboardBridge.applyFromShelf(item.id, text, force = false)
+            shelfApp.clipboardBridge.applyFromShelf(item, text)
         }
         val sourceDevice = item.fromDevice?.takeIf { it.isNotBlank() } ?: "Desktop"
         when (decision) {
@@ -440,7 +445,9 @@ class ShelfSyncService : Service() {
                     )
                 }
             }
-            ApplyDecision.SkipEcho -> Unit
+            ApplyDecision.SkipEcho,
+            ApplyDecision.SkipAgentOffer,
+            -> Unit
             is ApplyDecision.WriteFailed -> {
                 Log.w(TAG, "Automatic clipboard write failed for ${item.id}: ${decision.reason}")
                 if (config.notifyOnSyncedClips) {

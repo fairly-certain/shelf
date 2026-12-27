@@ -196,8 +196,9 @@ class ShelfApiClient(
         itemId: String? = null,
         detail: String? = null,
         requireListener: Boolean = false,
+        requestId: String? = null,
     ): Result<TriggerResponse> = executeCancellable { cancelToken ->
-        validateUnicode(config.baseUrl, config.token, action, itemId, detail)
+        validateUnicode(config.baseUrl, config.token, action, itemId, detail, requestId)
         ffiClient.postTrigger(
             baseUrl = config.baseUrl,
             token = config.token,
@@ -205,6 +206,7 @@ class ShelfApiClient(
             itemId = itemId,
             detail = detail,
             requireListener = requireListener,
+            requestId = requestId,
             cancelToken = cancelToken,
         ).toApp()
     }

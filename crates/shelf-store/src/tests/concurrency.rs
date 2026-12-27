@@ -755,3 +755,68 @@ fn mid_batch_failure_rolls_back_rows_and_on_disk_blobs() {
     assert_eq!(store.stats().unwrap().active_items, 1);
     assert_eq!(count_blob_files(data.path()), blobs_before);
 }
+
+#[test]
+fn two_handles_trigger_request_id_deduplicates_and_conflicts() {
+    use crate::{AtomicInboxTriggerOutcome, InboxTokenScope};
+
+    let data = tempfile::tempdir().unwrap();
+    let clock = FakeClock::new(1_766_800_000_000);
+    let mut handle_a = open(data.path(), "mac");
+    let handle_b = open(data.path(), "mac");
+    let tok = handle_a
+        .create_inbox_token("Phone", InboxTokenScope::ReadWrite, &clock)
+        .unwrap();
+
+    let first = match handle_a
+        .record_inbox_trigger_with_request_id(
+            &tok.token,
+            "ask_agent",
+            None,
+            Some("hello"),
+            false,
+            Some("req-cross-1"),
+            &clock,
+        )
+        .unwrap()
+    {
+        AtomicInboxTriggerOutcome::Recorded { event, .. } => *event,
+        other => panic!("expected Recorded on handle A, got {other:?}"),
+    };
+
+    clock.advance(2_000);
+    match handle_b
+        .record_inbox_trigger_with_request_id(
+            &tok.token,
+            "ask_agent",
+            None,
+            Some("hello"),
+            false,
+            Some("req-cross-1"),
+            &clock,
+        )
+        .unwrap()
+    {
+        AtomicInboxTriggerOutcome::Deduplicated { event, .. } => {
+            assert_eq!(event.seq, first.seq);
+            assert_eq!(event.event_id, first.event_id);
+        }
+        other => panic!("expected Deduplicated on handle B, got {other:?}"),
+    }
+
+    assert_eq!(
+        handle_b
+            .record_inbox_trigger_with_request_id(
+                &tok.token,
+                "summarise",
+                None,
+                Some("hello"),
+                false,
+                Some("req-cross-1"),
+                &clock,
+            )
+            .unwrap(),
+        AtomicInboxTriggerOutcome::RequestIdConflict
+    );
+    assert_eq!(handle_a.events_after(0, 20).unwrap().len(), 1);
+}

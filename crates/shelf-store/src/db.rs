@@ -772,6 +772,60 @@ impl ShelfStore {
         Ok(out)
     }
 
+    /// Batched read of the most recent `item_occurrences` row `(actor, provenance)` per item ID
+    /// (ordered by `at_ms DESC, seq DESC`). Used when projecting `auto_copy_eligible` and
+    /// `in_reply_to` so content deduplication reflects the latest occurrence rather than only
+    /// the original first-actor row.
+    #[allow(clippy::type_complexity)]
+    pub fn get_latest_item_occurrences(
+        &self,
+        ids: &[ItemId],
+    ) -> Result<HashMap<ItemId, (ActorMeta, Option<ClipProvenance>)>, StoreError> {
+        let mut out = HashMap::new();
+        for chunk in ids.chunks(500) {
+            let marks = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT item_id, actor_kind, actor_attestation, actor_name, actor_bundle_id, provenance_json
+                 FROM (
+                     SELECT item_id, actor_kind, actor_attestation, actor_name, actor_bundle_id, provenance_json,
+                            ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY at_ms DESC, seq DESC) AS rn
+                     FROM item_occurrences
+                     WHERE item_id IN ({marks})
+                 )
+                 WHERE rn = 1"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let params_vec: Vec<String> = chunk.iter().map(ToString::to_string).collect();
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec.iter()), |r| {
+                let id_str = lossy_text(r, 0)?;
+                let kind_s = lossy_text(r, 1)?;
+                let att_s = lossy_text(r, 2)?;
+                let name: Option<String> = r.get(3)?;
+                let bundle_id: Option<String> = r.get(4)?;
+                let prov_json: Option<String> = r.get(5)?;
+                Ok((id_str, kind_s, att_s, name, bundle_id, prov_json))
+            })?;
+            for row in rows {
+                let (id_str, kind_s, att_s, name, bundle_id, prov_json) = row?;
+                if let Ok(id) = ItemId::from_str(&id_str) {
+                    let actor = ActorMeta {
+                        kind: ActorKind::from_str(&kind_s).unwrap_or(ActorKind::Human),
+                        attestation: ActorAttestation::from_str(&att_s)
+                            .unwrap_or(ActorAttestation::Observed),
+                        name,
+                        bundle_id,
+                    };
+                    let provenance = prov_json
+                        .as_deref()
+                        .and_then(|j| serde_json::from_str::<ClipProvenance>(j).ok())
+                        .filter(|p| !p.is_empty());
+                    out.insert(id, (actor, provenance));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Reads versioned `primary_digest` and `rep_set_hash` stored for `id`.
     pub fn item_digests(&self, id: ItemId) -> Result<ItemDigests, StoreError> {
         let row: Option<(Option<String>, Option<String>)> = self
@@ -1958,6 +2012,34 @@ pub(crate) fn insert_prepared_capture_in_tx<T: StagedView>(
             item.updated_at_ms,
             &item.origin_device,
             actor,
+            provenance,
+        )?;
+    } else if deduplicated && let Some(seq) = seq_opt {
+        // Record an inferred occurrence on deduplicated captures without explicit ActorMeta
+        // (e.g. a desktop OS human copy reusing an earlier staged agent clip) so the latest
+        // occurrence accurately governs auto_copy_eligible and in_reply_to.
+        let inferred_kind = if item.source_app.as_ref().is_some_and(|a| {
+            a.bundle_id
+                .get(..6)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("agent."))
+        }) {
+            ActorKind::Agent
+        } else {
+            ActorKind::Human
+        };
+        let inferred_actor = ActorMeta {
+            kind: inferred_kind,
+            attestation: ActorAttestation::Observed,
+            name: item.source_app.as_ref().map(|a| a.name.clone()),
+            bundle_id: item.source_app.as_ref().map(|a| a.bundle_id.clone()),
+        };
+        record_occurrence_in_tx(
+            tx,
+            seq,
+            id,
+            item.updated_at_ms,
+            &item.origin_device,
+            &inferred_actor,
             provenance,
         )?;
     }

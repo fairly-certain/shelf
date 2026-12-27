@@ -47,10 +47,9 @@ class ClipboardNotificationReceiver : BroadcastReceiver() {
                             app.pendingClipCache.remove(itemId)
                             if (cached.pairingId == config.pairingId && cached.text.isNotEmpty()) {
                                 withContext(Dispatchers.Main) {
-                                    val decision = app.clipboardBridge.applyFromShelf(
+                                    val decision = app.clipboardBridge.applyFromShelfForced(
                                         itemId = itemId,
                                         text = cached.text,
-                                        force = true,
                                     )
                                     showApplyResultToast(app, decision)
                                 }
@@ -66,10 +65,9 @@ class ClipboardNotificationReceiver : BroadcastReceiver() {
                             return@launch
                         }
                         withContext(Dispatchers.Main) {
-                            val decision = app.clipboardBridge.applyFromShelf(
+                            val decision = app.clipboardBridge.applyFromShelfForced(
                                 itemId = itemId,
                                 text = text,
-                                force = true,
                             )
                             showApplyResultToast(app, decision)
                         }

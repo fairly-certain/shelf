@@ -24,6 +24,7 @@ sealed interface ApplyDecision {
     data object ApplySilently : ApplyDecision
     data class ConfirmNotification(val reason: String) : ApplyDecision
     data object SkipEcho : ApplyDecision
+    data object SkipAgentOffer : ApplyDecision
     data class WriteFailed(val reason: String) : ApplyDecision
 }
 
@@ -39,6 +40,7 @@ private fun FfiApplyDecision.toApp(): ApplyDecision = when (this) {
     FfiApplyDecision.ApplySilently -> ApplyDecision.ApplySilently
     is FfiApplyDecision.ConfirmNotification -> ApplyDecision.ConfirmNotification(reason)
     FfiApplyDecision.SkipEcho -> ApplyDecision.SkipEcho
+    FfiApplyDecision.SkipAgentOffer -> ApplyDecision.SkipAgentOffer
     is FfiApplyDecision.WriteFailed -> ApplyDecision.WriteFailed(reason)
 }
 
@@ -46,6 +48,20 @@ class ClipboardGuard(
     private val clockMs: () -> Long = { System.currentTimeMillis() },
 ) {
     private val handle = ClipboardGuardHandle()
+
+    @Synchronized
+    fun decideItemApply(
+        itemId: String,
+        text: String,
+        autoCopyEligible: Boolean,
+        inReplyTo: String?,
+        board: LocalBoardSnapshot,
+    ): ApplyDecision {
+        if (!autoCopyEligible || !inReplyTo.isNullOrBlank()) {
+            return ApplyDecision.SkipAgentOffer
+        }
+        return decideDesktopApply(itemId, text, board)
+    }
 
     @Synchronized
     fun decideDesktopApply(
@@ -192,13 +208,42 @@ class AndroidClipboardBridge(
         )
     }
 
-    fun applyFromShelf(itemId: String, text: String, force: Boolean = false): ApplyDecision {
+    /** Auto-copy entry point for incoming items; always enforces agent-offer protection. */
+    fun applyFromShelf(item: InboxItem, text: String): ApplyDecision =
+        applyFromShelf(
+            itemId = item.id,
+            text = text,
+            autoCopyEligible = item.autoCopyEligible,
+            inReplyTo = item.inReplyTo,
+            force = false,
+        )
+
+    /** Explicit user-initiated copy entry point (bypasses auto-copy eligibility guards). */
+    fun applyFromShelfForced(itemId: String, text: String): ApplyDecision =
+        applyFromShelf(
+            itemId = itemId,
+            text = text,
+            autoCopyEligible = true,
+            inReplyTo = null,
+            force = true,
+        )
+
+    fun applyFromShelf(
+        itemId: String,
+        text: String,
+        autoCopyEligible: Boolean,
+        inReplyTo: String?,
+        force: Boolean = false,
+    ): ApplyDecision {
+        if (!force && (!autoCopyEligible || !inReplyTo.isNullOrBlank())) {
+            return ApplyDecision.SkipAgentOffer
+        }
         if (text.toByteArray(Charsets.UTF_8).size > ClipboardGuard.MAX_CLIPBOARD_BYTES) {
             return ApplyDecision.WriteFailed("oversized")
         }
         val board = snapshotBoard(readCurrentText = true)
         if (!force) {
-            val decision = guard.decideDesktopApply(itemId, text, board)
+            val decision = guard.decideItemApply(itemId, text, autoCopyEligible, inReplyTo, board)
             if (decision !is ApplyDecision.ApplySilently) {
                 return decision
             }

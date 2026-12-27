@@ -17,6 +17,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.UUID
 
 class QuickCaptureActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,12 +71,14 @@ class QuickCaptureActivity : ComponentActivity() {
                 }
                 val itemId = upload?.getOrNull()?.id
                 if (itemId != null) {
+                    val requestId = UUID.randomUUID().toString()
                     val triggerResult = withTimeoutOrNull(QUICK_UPLOAD_TIMEOUT_MS) {
                         app.apiClient.postTrigger(
                             config = config,
                             action = "ask_agent",
                             itemId = itemId,
                             requireListener = true,
+                            requestId = requestId,
                         )
                     }
                     showToast(askAgentToastMessage(triggerResult?.getOrNull()))
@@ -466,12 +469,14 @@ class QuickCaptureActivity : ComponentActivity() {
             ToastMessage.Res(if (ok) R.string.toast_handed_off else R.string.toast_sent)
         }
         DirectShareShortcuts.ID_SEND_TO_AGENT -> {
+            val requestId = UUID.randomUUID().toString()
             val triggerResult = withTimeoutOrNull(QUICK_UPLOAD_TIMEOUT_MS) {
                 app.apiClient.postTrigger(
                     config = config,
                     action = "ask_agent",
                     itemId = itemId,
                     requireListener = true,
+                    requestId = requestId,
                 )
             }
             askAgentToastMessage(triggerResult?.getOrNull())

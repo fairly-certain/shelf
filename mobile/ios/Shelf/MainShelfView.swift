@@ -25,6 +25,7 @@ struct MainShelfView: View {
         .shelfToast(viewModel: viewModel)
         .sheet(item: $viewModel.activeRootSheet, onDismiss: {
             viewModel.pendingTriggerItemId = nil
+            viewModel.pendingTriggerRequestId = nil
             viewModel.triggerActiveListeners = nil
         }) { sheet in
             switch sheet {

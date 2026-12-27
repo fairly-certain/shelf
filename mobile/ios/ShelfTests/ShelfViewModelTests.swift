@@ -62,8 +62,8 @@ private final class FakeShelfClient: ShelfInboxClientProtocol, @unchecked Sendab
     var getItemHandler: @Sendable (String, String, String) throws -> InboxItem = { _, _, _ in
         throw MobileError.NotFound(errorCode: "not_found", detail: "missing")
     }
-    var triggerHandler: @Sendable (String, String, String, String?, String?, Bool) throws -> TriggerResponse = { _, _, _, _, _, _ in
-        TriggerResponse(recorded: false, listenerNotified: false, activeListeners: [], activeListenerCount: 0)
+    var triggerHandler: @Sendable (String, String, String, String?, String?, Bool, String?) throws -> TriggerResponse = { _, _, _, _, _, _, _ in
+        TriggerResponse(recorded: false, seq: nil, eventId: nil, requestId: nil, deduplicated: false, listenerNotified: false, activeListeners: [], activeListenerCount: 0)
     }
     var postTextHandler: @Sendable (String, String, String, String?, String?, Bool, String) throws -> PostClipResponse = { _, _, text, _, _, _, _ in
         PostClipResponse(
@@ -130,8 +130,8 @@ private final class FakeShelfClient: ShelfInboxClientProtocol, @unchecked Sendab
         try postTextHandler(baseUrl, token, text, title, urlField, save, idempotencyKey)
     }
 
-    func postTrigger(baseUrl: String, token: String, action: String, itemId: String?, detail: String?, requireListener: Bool, cancelToken: RequestCancelToken?) throws -> TriggerResponse {
-        try triggerHandler(baseUrl, token, action, itemId, detail, requireListener)
+    func postTrigger(baseUrl: String, token: String, action: String, itemId: String?, detail: String?, requireListener: Bool, requestId: String?, cancelToken: RequestCancelToken?) throws -> TriggerResponse {
+        try triggerHandler(baseUrl, token, action, itemId, detail, requireListener, requestId)
     }
 }
 
@@ -159,6 +159,8 @@ private func makeItem(
         sourceUrl: sourceUrl,
         fromDevice: "MacBook",
         actor: InboxActor(kind: "human", name: "MacBook"),
+        inReplyTo: nil,
+        autoCopyEligible: true,
         isSaved: false,
         hasThumbnail: false,
         presence: presence,
@@ -497,8 +499,8 @@ final class ShelfViewModelTests: XCTestCase {
 
     func testAskAgentDoesNotOverwriteGlobalListenerPresence() async {
         let client = FakeShelfClient()
-        client.triggerHandler = { _, _, _, _, _, _ in
-            TriggerResponse(recorded: false, listenerNotified: false, activeListeners: [], activeListenerCount: 0)
+        client.triggerHandler = { _, _, _, _, _, _, _ in
+            TriggerResponse(recorded: false, seq: nil, eventId: nil, requestId: nil, deduplicated: false, listenerNotified: false, activeListeners: [], activeListenerCount: 0)
         }
         let (vm, _, _) = makeViewModel(
             client: client,

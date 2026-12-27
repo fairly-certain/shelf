@@ -60,9 +60,10 @@ pub use ingest::{
 pub use listeners::{
     AUTO_WAIT_LISTENER_TTL_SECS, AtomicInboxTriggerOutcome, DEFAULT_LISTENER_TTL_SECS,
     MAX_ACTIVE_LISTENERS, MAX_LISTENER_ACTION_CHARS, MAX_LISTENER_ACTIONS, MAX_LISTENER_ID_CHARS,
-    MAX_LISTENER_NAME_CHARS, MAX_LISTENER_TTL_SECS, MIN_LISTENER_TTL_SECS, PublicTriggerListener,
-    RegisterListenerOutcome, TriggerListenerRecord, UnregisterListenerOutcome,
-    validate_listener_actions, validate_listener_id, validate_listener_name,
+    MAX_LISTENER_NAME_CHARS, MAX_LISTENER_TTL_SECS, MAX_TRIGGER_REQUEST_ID_LEN,
+    MIN_LISTENER_TTL_SECS, PublicTriggerListener, RegisterListenerOutcome, TriggerListenerRecord,
+    UnregisterListenerOutcome, validate_listener_actions, validate_listener_id,
+    validate_listener_name, validate_trigger_request_id,
 };
 pub use mem_index::{MemIndex, MemIndexStats, MemSearchResult, SearchOptions, highlight_ranges};
 pub use mirror::{SETTING_MIRROR_LATEST_DIR, validate_mirror_dir};

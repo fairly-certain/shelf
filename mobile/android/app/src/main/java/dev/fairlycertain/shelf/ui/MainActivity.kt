@@ -475,6 +475,7 @@ private fun ConnectedShelfScreen(
     val meRefreshGeneration = remember(config.pairingId) { AtomicLong(0L) }
     var showAgentListenersSheet by rememberSaveable(config.pairingId) { mutableStateOf(false) }
     var agentSheetPendingItemId by rememberSaveable(config.pairingId) { mutableStateOf<String?>(null) }
+    var agentSheetPendingRequestId by rememberSaveable(config.pairingId) { mutableStateOf<String?>(null) }
     var refreshingListenersCount by remember(config.pairingId) { mutableStateOf(0) }
     var listenerRefreshError by remember(config.pairingId) { mutableStateOf<String?>(null) }
     var showSettings by rememberSaveable(config.pairingId) { mutableStateOf(false) }
@@ -535,6 +536,7 @@ private fun ConnectedShelfScreen(
         }
         if (agentSheetPendingItemId == itemId) {
             agentSheetPendingItemId = null
+            agentSheetPendingRequestId = null
             showAgentListenersSheet = false
         }
     }
@@ -895,7 +897,7 @@ private fun ConnectedShelfScreen(
             return
         }
         val textToCopy = resolved.text
-        val decision = app.clipboardBridge.applyFromShelf(item.id, textToCopy, force = true)
+        val decision = app.clipboardBridge.applyFromShelfForced(item.id, textToCopy)
         canUndo = app.clipboardBridge.guard.canOfferUndo()
         if (decision is ApplyDecision.WriteFailed) {
             showSnackbarMessage(resources.getString(R.string.toast_clipboard_write_failed))
@@ -920,7 +922,7 @@ private fun ConnectedShelfScreen(
     }
 
     suspend fun copyLiteralText(itemId: String, value: String, label: String) {
-        val decision = app.clipboardBridge.applyFromShelf(itemId, value, force = true)
+        val decision = app.clipboardBridge.applyFromShelfForced(itemId, value)
         canUndo = app.clipboardBridge.guard.canOfferUndo()
         if (decision is ApplyDecision.WriteFailed) {
             showSnackbarMessage(resources.getString(R.string.toast_clipboard_write_failed))
@@ -1084,11 +1086,13 @@ private fun ConnectedShelfScreen(
                     )
                 }
                 ClipActionKind.ASK_AGENT -> {
+                    val requestId = UUID.randomUUID().toString()
                     val res = app.apiClient.postTrigger(
                         config = config,
                         action = "ask_agent",
                         itemId = item.id,
                         requireListener = true,
+                        requestId = requestId,
                     )
                     res.fold(
                         onSuccess = { response ->
@@ -1097,6 +1101,7 @@ private fun ConnectedShelfScreen(
                                     selectedItemId = null
                                     listenerRefreshError = null
                                     agentSheetPendingItemId = item.id
+                                    agentSheetPendingRequestId = requestId
                                     showAgentListenersSheet = true
                                 }
                                 response.activeListenerCount != null && response.activeListenerCount > 0 -> {
@@ -1154,9 +1159,11 @@ private fun ConnectedShelfScreen(
             }
             return
         }
+        // Never clobber the user's live clipboard with a staged agent offer or reply.
+        if (!item.autoCopyEligible || !item.inReplyTo.isNullOrBlank()) return
         val text = item.text ?: return
         if (text.isEmpty() || item.kind == "image") return
-        val decision = app.clipboardBridge.applyFromShelf(item.id, text, force = false)
+        val decision = app.clipboardBridge.applyFromShelf(item, text)
         canUndo = app.clipboardBridge.guard.canOfferUndo()
         when (decision) {
             ApplyDecision.ApplySilently -> {
@@ -1182,7 +1189,7 @@ private fun ConnectedShelfScreen(
                     durationMs = UNDO_SNACKBAR_TIMEOUT_MS,
                     onAction = {
                         scope.launch {
-                            val forced = app.clipboardBridge.applyFromShelf(item.id, text, force = true)
+                            val forced = app.clipboardBridge.applyFromShelfForced(item.id, text)
                             canUndo = app.clipboardBridge.guard.canOfferUndo()
                             showSnackbarMessage(
                                 if (forced is ApplyDecision.WriteFailed) {
@@ -1198,7 +1205,9 @@ private fun ConnectedShelfScreen(
             is ApplyDecision.WriteFailed -> {
                 showSnackbarMessage(resources.getString(R.string.toast_clipboard_write_failed))
             }
-            ApplyDecision.SkipEcho -> Unit
+            ApplyDecision.SkipEcho,
+            ApplyDecision.SkipAgentOffer,
+            -> Unit
         }
     }
 
@@ -1586,6 +1595,7 @@ private fun ConnectedShelfScreen(
                     },
                     onOpenAgentListeners = {
                         agentSheetPendingItemId = null
+                        agentSheetPendingRequestId = null
                         listenerRefreshError = null
                         showAgentListenersSheet = true
                         scope.launch { refreshMeStatus(surfaceError = true) }
@@ -1900,14 +1910,17 @@ private fun ConnectedShelfScreen(
                 clipboard?.setPrimaryClip(ClipData.newPlainText("Shelf command", cmd))
                 showAgentListenersSheet = false
                 agentSheetPendingItemId = null
+                agentSheetPendingRequestId = null
                 listenerRefreshError = null
                 if (clipboard != null) {
                     showSnackbarMessage("Command copied")
                 }
             },
             onSaveTriggerAnyway = { pendingId ->
+                val retryRequestId = agentSheetPendingRequestId ?: UUID.randomUUID().toString()
                 showAgentListenersSheet = false
                 agentSheetPendingItemId = null
+                agentSheetPendingRequestId = null
                 listenerRefreshError = null
                 scope.launch {
                     val res = app.apiClient.postTrigger(
@@ -1915,6 +1928,7 @@ private fun ConnectedShelfScreen(
                         action = "ask_agent",
                         itemId = pendingId,
                         requireListener = false,
+                        requestId = retryRequestId,
                     )
                     res.fold(
                         onSuccess = { response ->
@@ -1948,6 +1962,7 @@ private fun ConnectedShelfScreen(
             onDismiss = {
                 showAgentListenersSheet = false
                 agentSheetPendingItemId = null
+                agentSheetPendingRequestId = null
                 listenerRefreshError = null
             },
         )

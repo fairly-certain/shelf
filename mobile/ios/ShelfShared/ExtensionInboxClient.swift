@@ -793,7 +793,8 @@ public struct ExtensionInboxClient: Sendable {
         action: String,
         itemId: String? = nil,
         detail: String? = nil,
-        requireListener: Bool = true
+        requireListener: Bool = true,
+        requestId: String? = nil
     ) async throws -> ExtensionTriggerResult {
         let endpoint = try endpointURL(baseUrl: config.baseUrl, pathSegments: ["trigger"])
         let cleanToken = try Self.validateToken(token)
@@ -808,12 +809,24 @@ public struct ExtensionInboxClient: Sendable {
         if requireListener {
             payload["require_listener"] = true
         }
+        let cleanRequestId: String? = {
+            guard let trimmed = requestId?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty
+            else { return nil }
+            return trimmed
+        }()
+        if let cleanRequestId {
+            payload["request_id"] = cleanRequestId
+        }
         let body = try JSONSerialization.data(withJSONObject: payload, options: [])
 
         var request = URLRequest(url: endpoint, timeoutInterval: Self.requestTimeoutSeconds)
         request.httpMethod = "POST"
         request.setValue("Bearer \(cleanToken)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json; charset=utf-8", forHTTPHeaderField: "Content-Type")
+        if let cleanRequestId {
+            request.setValue(cleanRequestId, forHTTPHeaderField: "Idempotency-Key")
+        }
         request.httpBody = body
 
         let data = try await executeJSON(request: request)

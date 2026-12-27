@@ -20,7 +20,7 @@ use crate::erase::is_referenced;
 use crate::ingest::capture_id;
 
 /// Schema revision this build writes.
-pub(crate) const SCHEMA_VERSION: i64 = 13;
+pub(crate) const SCHEMA_VERSION: i64 = 14;
 /// How long a write waits for another process before giving up.
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(5);
 /// The same while the upgrade, or the one rewrite of the file that follows it, may be running. On
@@ -108,6 +108,9 @@ pub(crate) fn upgrade(conn: &mut Connection, blobs: &BlobStore) -> Result<(), St
         }
         if found < 13 {
             apply_step_13(&tx)?;
+        }
+        if found < 14 {
+            apply_step_14(&tx)?;
         }
         tx.commit()?;
     } else if is_any_left_behind(conn)?
@@ -502,6 +505,33 @@ pub(crate) fn apply_step_13(tx: &Transaction<'_>) -> Result<(), StoreError> {
          );
          CREATE INDEX IF NOT EXISTS idx_trigger_listeners_expires
              ON trigger_listeners (expires_at_ms);",
+    )?;
+    tx.pragma_update(None, "user_version", 13)?;
+    Ok(())
+}
+
+/// Applies schema step 14 idempotently inside `tx`: creates the standard rowid
+/// `inbox_trigger_idempotency` table so caller-supplied `request_id` values on `POST /trigger`
+/// deduplicate durably across restarts and conflicts return `409 Conflict`.
+pub(crate) fn apply_step_14(tx: &Transaction<'_>) -> Result<(), StoreError> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS inbox_trigger_idempotency (
+             seq                INTEGER PRIMARY KEY AUTOINCREMENT,
+             token_id           TEXT NOT NULL,
+             request_id         TEXT NOT NULL,
+             payload_digest_hex TEXT NOT NULL,
+             event_seq          INTEGER NOT NULL,
+             event_id           TEXT NOT NULL,
+             action             TEXT NOT NULL,
+             item_id            TEXT,
+             at_ms              INTEGER NOT NULL,
+             created_at_ms      INTEGER NOT NULL,
+             UNIQUE(token_id, request_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_inbox_trigger_idempotency_created
+             ON inbox_trigger_idempotency (created_at_ms);
+         CREATE INDEX IF NOT EXISTS idx_inbox_trigger_idempotency_item_id
+             ON inbox_trigger_idempotency (item_id);",
     )?;
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     Ok(())
@@ -2323,6 +2353,64 @@ mod tests {
         let mut conn = raw(dir.path());
         let tx = conn.transaction().unwrap();
         apply_step_13(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 13);
+        check_index(&store.conn);
+    }
+
+    #[test]
+    fn upgrades_v13_to_v14_with_rowid_inbox_trigger_idempotency_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let blobs = BlobStore::open(dir.path()).unwrap();
+        build_v4(dir.path(), 13);
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        migrate_schema(&tx).unwrap();
+        apply_step_6(&tx, &blobs).unwrap();
+        apply_step_7(&tx).unwrap();
+        apply_step_8(&tx).unwrap();
+        apply_step_9(&tx).unwrap();
+        apply_step_10(&tx).unwrap();
+        apply_step_11(&tx).unwrap();
+        apply_step_12(&tx).unwrap();
+        apply_step_13(&tx).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(user_version(&conn).unwrap(), 13);
+        drop(conn);
+
+        let store = open(dir.path());
+        assert_eq!(user_version(&store.conn).unwrap(), SCHEMA_VERSION);
+        let ddl: String = store
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = 'inbox_trigger_idempotency'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            !ddl.to_ascii_uppercase().contains("WITHOUT ROWID"),
+            "inbox_trigger_idempotency must remain a standard rowid table: {ddl}"
+        );
+        for index in [
+            "idx_inbox_trigger_idempotency_created",
+            "idx_inbox_trigger_idempotency_item_id",
+        ] {
+            let has_idx: bool = store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index' AND name = ?1)",
+                    params![index],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(has_idx, "missing index {index}");
+        }
+
+        // Re-running step 14 directly is idempotent.
+        let mut conn = raw(dir.path());
+        let tx = conn.transaction().unwrap();
+        apply_step_14(&tx).unwrap();
         tx.commit().unwrap();
         assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
         check_index(&store.conn);

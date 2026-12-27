@@ -545,6 +545,7 @@ impl ShelfInboxClient {
         item_id: Option<String>,
         detail: Option<String>,
         require_listener: bool,
+        request_id: Option<String>,
         cancel_token: Option<Arc<RequestCancelToken>>,
     ) -> Result<TriggerResponse, MobileError> {
         let endpoint = self.endpoint_url(base_url, &["trigger"])?;
@@ -560,18 +561,26 @@ impl ShelfInboxClient {
         if require_listener {
             payload.insert("require_listener".to_string(), Value::Bool(true));
         }
+        let idem_header = match request_id {
+            Some(ref raw) => {
+                validate_trigger_request_id(raw)?;
+                payload.insert("request_id".to_string(), Value::String(raw.clone()));
+                Some(header_value(raw, "request_id")?)
+            }
+            None => None,
+        };
         let body = serde_json::to_vec(&Value::Object(payload))
             .map_err(|err| MobileError::parse(err.to_string()))?;
         let client = self.rpc_client.clone();
         self.run_cancellable(cancel_token, async move {
-            let resp = client
+            let mut req = client
                 .post(endpoint)
                 .header(AUTHORIZATION, auth)
-                .header(CONTENT_TYPE, "application/json; charset=utf-8")
-                .body(body)
-                .send()
-                .await
-                .map_err(map_reqwest_error)?;
+                .header(CONTENT_TYPE, "application/json; charset=utf-8");
+            if let Some(hdr) = idem_header {
+                req = req.header("Idempotency-Key", hdr);
+            }
+            let resp = req.body(body).send().await.map_err(map_reqwest_error)?;
             let text = read_json_response(resp).await?;
             parse_trigger_response_json(&text)
         })
@@ -793,6 +802,26 @@ fn bearer_header(token: &str) -> Result<HeaderValue, MobileError> {
         .map_err(|_| MobileError::invalid_input("Invalid bearer token header"))?;
     value.set_sensitive(true);
     Ok(value)
+}
+
+fn validate_trigger_request_id(raw: &str) -> Result<(), MobileError> {
+    if raw.is_empty() {
+        return Err(MobileError::invalid_input("request_id must not be empty"));
+    }
+    if raw.len() > 128 {
+        return Err(MobileError::invalid_input(
+            "request_id must be at most 128 bytes",
+        ));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+    {
+        return Err(MobileError::invalid_input(
+            "request_id must contain only ASCII letters, digits, '-', '_', '.', or ':'",
+        ));
+    }
+    Ok(())
 }
 
 fn sanitize_filename(raw: &str) -> String {
@@ -2551,6 +2580,88 @@ mod tests {
             "expected cancellation in < 200ms, took {cancel_elapsed:?} (total {:?})",
             started.elapsed()
         );
+        srv.abort();
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn post_trigger_sends_request_id_header_and_body_and_rejects_invalid_id() {
+        let rt = test_runtime();
+        let listener_std = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener_std.set_nonblocking(true).expect("nb");
+        let addr = listener_std.local_addr().expect("addr");
+        let (req_tx, req_rx) = mpsc::channel::<(String, Vec<u8>)>();
+
+        let srv = rt.spawn(async move {
+            let listener = TcpListener::from_std(listener_std).expect("tokio");
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let raw = read_http_request(&mut socket).await;
+            let sep = raw
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .expect("http header separator");
+            let head = String::from_utf8_lossy(&raw[..sep]).into_owned();
+            let body = raw[sep + 4..].to_vec();
+            req_tx.send((head, body)).expect("send captured");
+            let resp_body = r#"{"recorded":true,"deduplicated":true,"seq":77,"event_id":"ev-77","request_id":"req-ffi-1","listener_notified":false,"active_listeners":[],"active_listener_count":0}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            socket
+                .write_all(resp.as_bytes())
+                .await
+                .expect("write response");
+            drop(socket.shutdown().await);
+        });
+
+        let client = ShelfInboxClient::new(true).expect("client");
+        let base_url = format!("http://{addr}");
+
+        // Invalid request_id fails locally before sending any HTTP request.
+        assert!(
+            client
+                .post_trigger(
+                    &base_url,
+                    "shf_tok",
+                    "ask_agent",
+                    None,
+                    None,
+                    false,
+                    Some("bad id with spaces".to_string()),
+                    None,
+                )
+                .is_err()
+        );
+
+        let resp = client
+            .post_trigger(
+                &base_url,
+                "shf_tok",
+                "ask_agent",
+                Some("019b5786-a300-70ac-bfdc-9dbf084c5b70".to_string()),
+                None,
+                false,
+                Some("req-ffi-1".to_string()),
+                None,
+            )
+            .expect("trigger succeeds");
+        assert!(resp.recorded);
+        assert!(resp.deduplicated);
+        assert_eq!(resp.seq, Some(77));
+        assert_eq!(resp.event_id.as_deref(), Some("ev-77"));
+        assert_eq!(resp.request_id.as_deref(), Some("req-ffi-1"));
+
+        let (head, body) = req_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("captured");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("idempotency-key: req-ffi-1"),
+            "missing Idempotency-Key header:\n{head}"
+        );
+        let parsed: Value = serde_json::from_slice(&body).expect("json body");
+        assert_eq!(parsed["request_id"], "req-ffi-1");
         srv.abort();
     }
 }

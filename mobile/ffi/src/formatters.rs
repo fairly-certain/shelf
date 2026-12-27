@@ -1116,6 +1116,8 @@ mod tests {
                 kind: "human".to_string(),
                 name: "Alice".to_string(),
             }),
+            in_reply_to: None,
+            auto_copy_eligible: true,
             is_saved: false,
             has_thumbnail: false,
             presence: "here".to_string(),
