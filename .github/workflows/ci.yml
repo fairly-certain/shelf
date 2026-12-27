@@ -196,8 +196,6 @@ jobs:
     if: needs.guards.outputs.macos == 'true'
     runs-on: groundbox-macos-6vcpu
     timeout-minutes: 30
-    env:
-      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -206,16 +204,32 @@ jobs:
       - name: Ensure rust-toolchain.toml toolchain is installed
         run: rustc -vV
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          cache-generation: v1-macos
+          save-on-workflow-dispatch: true
 
-      - name: Run fmt, clippy, and tests
-        run: make fmt clippy test
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace, all targets)
+        run: mbx clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run tests (nextest)
+        run: mbx nextest run --workspace --locked --no-fail-fast
+
+      - name: Run doc tests
+        run: mbx test --workspace --doc --locked
 
       - name: Check optional shelf-sense (embed-onnx + Apple Vision helper)
         env:
           ORT_SKIP_DOWNLOAD: "1"
         run: |
-          cargo clippy -p shelf-sense --features embed-onnx --all-targets -- -D warnings
+          mbx clippy -p shelf-sense --features embed-onnx --all-targets --locked -- -D warnings
           swiftc -O -target "$(uname -m)-apple-macos26.0" crates/shelf-sense/macos/shelf-vision-ocr.swift -o /tmp/shelf-vision-ocr-ci
           rm -f /tmp/shelf-vision-ocr-ci
 
@@ -300,16 +314,17 @@ jobs:
         with:
           log-accepted-android-sdk-licenses: false
 
-      - name: Cache Android SDK platform 37, build-tools 37.0.0, and NDK 27.1.12297006
+      - name: Cache Android SDK platform 37, build-tools 36/37, and NDK 27.1.12297006
         uses: actions/cache@v4
         with:
           path: |
             ${{ env.ANDROID_HOME }}/platforms/android-37.0
+            ${{ env.ANDROID_HOME }}/build-tools/36.0.0
             ${{ env.ANDROID_HOME }}/build-tools/37.0.0
             ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
             ${{ env.ANDROID_HOME }}/licenses
             ${{ env.ANDROID_HOME }}/cmdline-tools/latest
-          key: shelf-android-sdk-37-ndk-27.1.12297006-${{ runner.os }}-${{ runner.arch }}
+          key: shelf-android-sdk-37-bt36-ndk-27.1.12297006-v2-${{ runner.os }}-${{ runner.arch }}
 
       - name: Ensure Android SDK platform 37, build-tools 37.0.0, and NDK
         run: |
@@ -381,6 +396,7 @@ jobs:
 
           PACKAGES=()
           [ -d "$SDK_ROOT/platforms/android-37.0" ] || PACKAGES+=("platforms;android-37.0")
+          [ -d "$SDK_ROOT/build-tools/36.0.0" ] || PACKAGES+=("build-tools;36.0.0")
           [ -d "$SDK_ROOT/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
             PACKAGES+=("ndk;27.1.12297006")
