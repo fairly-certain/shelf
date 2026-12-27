@@ -17,6 +17,12 @@ for s in check-rune-pins.py check-path-deps.py check-perf-guards.py check-androi
   python3 "$tmp/scripts/$s"
 done
 
+if [ ! -f "$tmp/mobile/scripts/check-mobile-shells.py" ]; then
+  echo "pre-commit: required check script missing from staged index: mobile/scripts/check-mobile-shells.py" >&2
+  exit 1
+fi
+python3 "$tmp/mobile/scripts/check-mobile-shells.py"
+
 failed=0
 while IFS= read -r -d '' f; do
   if ! rustfmt --edition 2024 --check "$tmp/$f"; then

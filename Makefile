@@ -69,6 +69,8 @@ scripts-test:
 	python3 scripts/check-design-tokens.py --self-test
 	python3 scripts/check-android-guards.py --self-test
 	python3 scripts/check-android-guards.py
+	python3 mobile/scripts/check-mobile-shells.py --self-test
+	python3 mobile/scripts/check-mobile-shells.py
 	python3 scripts/check-public-hygiene.py --self-test
 	python3 scripts/check-public-hygiene.py
 

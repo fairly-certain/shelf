@@ -84,6 +84,55 @@ jobs:
           swiftc -O -target "$(uname -m)-apple-macos14.0" crates/shelf-sense/macos/shelf-vision-ocr.swift -o /tmp/shelf-vision-ocr-ci
           rm -f /tmp/shelf-vision-ocr-ci
 
+  check-ios:
+    name: check (ios & mobile-ffi)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/mobile-ffi
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run mobile shell & public hygiene guards
+        run: |
+          python3 mobile/scripts/check-mobile-shells.py --self-test
+          python3 mobile/scripts/check-mobile-shells.py
+          python3 scripts/check-public-hygiene.py --self-test
+          python3 scripts/check-public-hygiene.py
+
+      - name: Ensure rust-toolchain.toml toolchain and iOS Simulator target
+        run: |
+          rustc -vV
+          rustup target add aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "mobile/ffi -> target/mobile-ffi"
+          key: mobile-ffi-ios
+
+      - name: Check mobile/ffi fmt, clippy, and unit/contract tests
+        run: |
+          cargo fmt --manifest-path mobile/ffi/Cargo.toml --all -- --check
+          cargo clippy --manifest-path mobile/ffi/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path mobile/ffi/Cargo.toml --locked
+
+      - name: Install XcodeGen
+        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+
+      - name: Build ShelfMobileFFI XCFramework (iOS Simulator) and Swift bindings
+        run: ./mobile/scripts/build-mobile-deps.sh --ios-sim-only
+
+      - name: Build all 4 iOS targets (Simulator) and run ShelfTests
+        run: |
+          ./mobile/ios/scripts/build-ios.sh --simulator
+          ./mobile/ios/scripts/build-ios.sh --test
+
   check-android:
     name: check (android)
     runs-on: ubuntu-latest
