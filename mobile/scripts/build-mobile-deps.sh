@@ -7,7 +7,7 @@
 #
 # Environment:
 #   CARGO_TARGET_DIR             Rust target dir (default: shelf/target/mobile-ffi)
-#   IPHONEOS_DEPLOYMENT_TARGET   iOS minimum version (default: 18.0)
+#   IPHONEOS_DEPLOYMENT_TARGET   iOS minimum version (default: 26.0)
 #   ANDROID_API_LEVEL            Android API level (default: 30)
 #   ANDROID_SDK_ROOT             Android SDK (default: ~/Library/Android/sdk)
 #   ANDROID_NDK_HOME             Android NDK (default: newest of 27.1 / 29.0 / 27.0 under the SDK)
@@ -65,7 +65,7 @@ BINDGEN="$CARGO_TARGET_DIR/release/uniffi-bindgen"
 
 if [[ "$DO_IOS" -eq 1 ]]; then
   [[ "$(uname -s)" == "Darwin" ]] || { echo "--ios needs macOS" >&2; exit 1; }
-  export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-18.0}"
+  export IPHONEOS_DEPLOYMENT_TARGET="${IPHONEOS_DEPLOYMENT_TARGET:-26.0}"
 
   IOS_TARGETS=()
   if [[ "$IOS_SIM_ONLY" -eq 1 ]]; then
@@ -124,7 +124,7 @@ import PackageDescription
 
 let package = Package(
     name: "ShelfMobileFFI",
-    platforms: [.iOS("18.0")],
+    platforms: [.iOS("26.0")],
     products: [
         .library(name: "ShelfMobileFFI", targets: ["ShelfMobileFFI"]),
     ],

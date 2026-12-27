@@ -244,7 +244,7 @@ cp "$CLI_BIN_PATH" "$STAGE_APP/Contents/MacOS/shelf"
 chmod 755 "$STAGE_APP/Contents/MacOS/shelf"
 cp "$SENSE_BIN_PATH" "$STAGE_APP/Contents/MacOS/shelf-sense"
 chmod 755 "$STAGE_APP/Contents/MacOS/shelf-sense"
-swiftc -O -target "$(uname -m)-apple-macos14.0" "$REPO_DIR/crates/shelf-sense/macos/shelf-vision-ocr.swift" -o "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
+swiftc -O -target "$(uname -m)-apple-macos26.0" "$REPO_DIR/crates/shelf-sense/macos/shelf-vision-ocr.swift" -o "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
 chmod 755 "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
 
 cat >"$STAGE_APP/Contents/Info.plist" <<EOF
@@ -273,7 +273,7 @@ cat >"$STAGE_APP/Contents/Info.plist" <<EOF
 	<key>ShelfBuildSHA</key>
 	<string>${GIT_SHA}</string>
 	<key>LSMinimumSystemVersion</key>
-	<string>14.0</string>
+	<string>26.0</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSHighResolutionCapable</key>

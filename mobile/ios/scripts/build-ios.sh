@@ -144,7 +144,7 @@ for runtime, devs in data.get("devices", {}).items():
     major = int(m.group(1))
     minor = int(m.group(2))
     patch = int(m.group(3) or 0)
-    if major < 18:
+    if major < 26:
         continue
     version_key = (major, minor, patch)
     for d in devs:
@@ -290,7 +290,7 @@ case "$MODE" in
     ;;
   test)
     SIM_ID="$(find_simulator_id || true)"
-    [[ -n "$SIM_ID" ]] || { echo "No available iOS Simulator (>= iOS 18.0) found." >&2; exit 1; }
+    [[ -n "$SIM_ID" ]] || { echo "No available iOS Simulator (>= iOS 26.0) found." >&2; exit 1; }
     echo "Running ShelfTests on simulator $SIM_ID"
     SHELF_CONTRACTS_DIR="$(cd "$IOS_DIR/../../contracts/inbox-v2" && pwd)" \
       xcodebuild "${COMMON_ARGS[@]}" \

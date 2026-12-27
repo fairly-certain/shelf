@@ -164,7 +164,7 @@ else
 	mkdir -p "$(HOME)/.local/bin"
 	install -m 755 "$${CARGO_TARGET_DIR:-target}/release/shelf-sense" "$(HOME)/.local/bin/.shelf-sense.new"
 	mv -f "$(HOME)/.local/bin/.shelf-sense.new" "$(HOME)/.local/bin/shelf-sense"
-	swiftc -O -target "$$(uname -m)-apple-macos14.0" crates/shelf-sense/macos/shelf-vision-ocr.swift -o "$(HOME)/.local/bin/.shelf-vision-ocr.new"
+	swiftc -O -target "$$(uname -m)-apple-macos26.0" crates/shelf-sense/macos/shelf-vision-ocr.swift -o "$(HOME)/.local/bin/.shelf-vision-ocr.new"
 	chmod 755 "$(HOME)/.local/bin/.shelf-vision-ocr.new"
 	mv -f "$(HOME)/.local/bin/.shelf-vision-ocr.new" "$(HOME)/.local/bin/shelf-vision-ocr"
 endif
