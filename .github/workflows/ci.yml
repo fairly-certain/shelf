@@ -40,7 +40,9 @@ jobs:
             libssl-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libx11-dev
+            libx11-dev \
+            fonts-dejavu-core \
+            fonts-noto-core
 
       - name: Ensure rust-toolchain.toml toolchain is installed
         run: rustc -vV
