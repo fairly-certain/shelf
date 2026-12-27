@@ -277,6 +277,41 @@ class ClipFormattersTest {
 
         assertTrue(hasCompleteInlineText(sampleItem(text = "full", truncated = false)))
         assertFalse(hasCompleteInlineText(sampleItem(text = "part", truncated = true)))
+
+        assertTrue(isCompleteFetchedText(sampleItem(kind = "text", text = "full", truncated = false)))
+        assertTrue(isCompleteFetchedText(sampleItem(kind = "code", text = "val x = 1", truncated = false)))
+        assertFalse(isCompleteFetchedText(sampleItem(kind = "text", text = "part", truncated = true)))
+        assertFalse(isCompleteFetchedText(sampleItem(kind = "text", text = "", truncated = false)))
+        assertFalse(isCompleteFetchedText(sampleItem(kind = "text", text = null, truncated = false)))
+        assertFalse(isCompleteFetchedText(sampleItem(kind = "text", text = "full", truncated = false, presence = "remote")))
+    }
+
+    @Test
+    fun handfulDetectionAndActionsWorkForTextKindHandfuls() {
+        val summaryText = "Handful: Incident (2 items)\n1. [query] 01234567 (ok)\n2. [patch] 89abcdef (ok)"
+        val textKindBySummary = sampleItem(kind = "text", previewText = summaryText)
+        assertTrue(isHandfulItem(textKindBySummary))
+
+        val textKindByMembers = sampleItem(
+            kind = "text",
+            previewText = "bundle preview",
+            handfulMembers = listOf(
+                HandfulMember("a", "1111", "query", "ok", null),
+            ),
+        )
+        assertTrue(isHandfulItem(textKindByMembers))
+        assertTrue(isHandfulItem(sampleItem(kind = "handful", previewText = "plain")))
+        assertFalse(isHandfulItem(sampleItem(kind = "text", previewText = "Just a regular note")))
+
+        val noCapsActions = clipActions(textKindBySummary, configWith())
+        assertEquals(ClipActionKind.COPY_LIST, noCapsActions.primary)
+        assertNull(noCapsActions.secondary)
+        assertTrue(noCapsActions.rows.isEmpty())
+
+        val fullCapsActions = clipActions(textKindByMembers, configWith("handoff:offer", "trigger"))
+        assertEquals(ClipActionKind.HANDOFF, fullCapsActions.primary)
+        assertEquals(ClipActionKind.ASK_AGENT, fullCapsActions.secondary)
+        assertEquals(listOf(ClipActionKind.COPY_LIST), fullCapsActions.rows)
     }
 
     @Test
@@ -331,6 +366,30 @@ class ClipFormattersTest {
         assertNull(awayNoCaps.primary)
         assertNull(awayNoCaps.secondary)
         assertTrue(awayNoCaps.rows.isEmpty())
+    }
+
+    @Test
+    fun friendlyHostDisplayFormatsLoopbackLiteralsAndDnsNames() {
+        assertEquals(
+            FriendlyHost(displayName = "Your computer", rawAddress = "127.0.0.1"),
+            friendlyHostDisplay("http://127.0.0.1:8787"),
+        )
+        assertEquals(
+            FriendlyHost(displayName = "Your computer", rawAddress = "localhost"),
+            friendlyHostDisplay("http://localhost:8787/inbox"),
+        )
+        assertEquals(
+            FriendlyHost(displayName = "Your computer", rawAddress = "[::1]"),
+            friendlyHostDisplay("http://[::1]:8787"),
+        )
+        assertEquals(
+            FriendlyHost(displayName = "workstation", rawAddress = "workstation.example.ts.net"),
+            friendlyHostDisplay("https://workstation.example.ts.net"),
+        )
+        assertEquals(
+            FriendlyHost(displayName = "macbook", rawAddress = "macbook"),
+            friendlyHostDisplay("https://macbook"),
+        )
     }
 
     @Test

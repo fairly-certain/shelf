@@ -6,20 +6,31 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Surface
@@ -28,15 +39,20 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalResources
 import androidx.core.content.ContextCompat
@@ -54,6 +70,7 @@ import dev.fairlycertain.shelf.data.ShelfApiException
 import dev.fairlycertain.shelf.data.ShelfConfig
 import dev.fairlycertain.shelf.data.SseEvent
 import dev.fairlycertain.shelf.personal.PersonalFlavourEntry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -63,10 +80,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.sse.EventSource
 import java.net.URI
+import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : ComponentActivity() {
     private var pendingConfirmationUri by mutableStateOf<String?>(null)
+    private var pendingOpenItemId by mutableStateOf<String?>(null)
     private var launchIntentConsumed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -74,6 +95,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         if (savedInstanceState != null) {
             pendingConfirmationUri = savedInstanceState.getString(KEY_PENDING_URI)
+            pendingOpenItemId = savedInstanceState.getString(KEY_PENDING_OPEN_ITEM_ID)
             launchIntentConsumed = savedInstanceState.getBoolean(KEY_LAUNCH_CONSUMED, false)
         }
         if (savedInstanceState == null || !launchIntentConsumed) {
@@ -91,6 +113,8 @@ class MainActivity : ComponentActivity() {
                         app = app,
                         pendingConfirmationUri = pendingConfirmationUri,
                         onPendingConfirmationCleared = { pendingConfirmationUri = null },
+                        pendingOpenItemId = pendingOpenItemId,
+                        onPendingOpenItemIdConsumed = { pendingOpenItemId = null },
                         onOpenQrScanner = { launcher ->
                             launcher.launch(Intent(this, QrScannerActivity::class.java))
                         },
@@ -106,6 +130,7 @@ class MainActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         outState.putString(KEY_PENDING_URI, pendingConfirmationUri)
+        outState.putString(KEY_PENDING_OPEN_ITEM_ID, pendingOpenItemId)
         outState.putBoolean(KEY_LAUNCH_CONSUMED, launchIntentConsumed)
     }
 
@@ -116,6 +141,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun captureDeepLink(intent: Intent?) {
+        val openItemId = intent?.getStringExtra(EXTRA_OPEN_ITEM_ID)?.takeIf { it.isNotBlank() }
+        if (openItemId != null) {
+            launchIntentConsumed = true
+            pendingOpenItemId = openItemId
+            intent.removeExtra(EXTRA_OPEN_ITEM_ID)
+        }
         val data = intent?.dataString ?: return
         if (data.isNotBlank()) {
             launchIntentConsumed = true
@@ -124,7 +155,9 @@ class MainActivity : ComponentActivity() {
     }
 
     companion object {
+        const val EXTRA_OPEN_ITEM_ID = "dev.fairlycertain.shelf.extra.OPEN_ITEM_ID"
         private const val KEY_PENDING_URI = "pending_confirmation_uri"
+        private const val KEY_PENDING_OPEN_ITEM_ID = "pending_open_item_id"
         private const val KEY_LAUNCH_CONSUMED = "launch_intent_consumed"
     }
 }
@@ -139,19 +172,23 @@ private fun ShelfRoot(
     app: ShelfApp,
     pendingConfirmationUri: String?,
     onPendingConfirmationCleared: () -> Unit,
+    pendingOpenItemId: String?,
+    onPendingOpenItemIdConsumed: () -> Unit,
     onOpenQrScanner: (androidx.activity.result.ActivityResultLauncher<Intent>) -> Unit,
     onOpenSnapCamera: () -> Unit,
 ) {
     val context = LocalContext.current
-    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
     val configState by remember(app) {
         app.credentialsStore.configFlow.map<ShelfConfig?, ConfigLoadState> { ConfigLoadState.Loaded(it) }
     }.collectAsState(initial = ConfigLoadState.Loading)
 
-    var pairingInput by remember { mutableStateOf("") }
-    var pairingError by remember { mutableStateOf<String?>(null) }
+    var pairingInput by rememberSaveable { mutableStateOf("") }
+    var pairingError by rememberSaveable { mutableStateOf<String?>(null) }
+    var showManualPairingInput by rememberSaveable { mutableStateOf(false) }
+    var showReconnectManualDialog by rememberSaveable { mutableStateOf(false) }
     var pairingBusy by remember { mutableStateOf(false) }
+    val latestConfigState by rememberUpdatedState(configState)
 
     suspend fun connectWithRawInput(raw: String, showToastOnErrorWhenPaired: Boolean = false) {
         pairingError = null
@@ -159,14 +196,16 @@ private fun ShelfRoot(
             raw = raw,
             allowLoopbackHttp = BuildConfig.ALLOW_LOOPBACK_HTTP,
         ).getOrElse { err ->
-            val msg = err.message ?: "Invalid pairing URL"
+            val msg = err.message ?: "That doesn't look like a valid Shelf pairing link."
             pairingError = msg
+            showManualPairingInput = true
             if (showToastOnErrorWhenPaired) {
                 Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
             return
         }
 
+        val hostLabel = runCatching { URI(parsed.baseUrl).host }.getOrNull() ?: parsed.baseUrl
         pairingBusy = true
         val meResult = try {
             app.apiClient.getMe(parsed.baseUrl, parsed.token)
@@ -179,6 +218,7 @@ private fun ShelfRoot(
                 val previousConfig = app.credentialsStore.current()
                 if (previousConfig != null) {
                     ClipUploadWorker.cancelAllUploads(context)
+                    app.pendingClipCache.evictAll()
                 }
                 val saved = ShelfConfig(
                     baseUrl = parsed.baseUrl,
@@ -186,9 +226,9 @@ private fun ShelfRoot(
                     deviceName = me.device,
                     capabilities = me.capabilities,
                     maxAgeSecs = me.maxAgeSecs,
-                    autoApplyDesktopCopies = true,
-                    watchScreenshots = false,
-                    autoUploadScreenshots = false,
+                    autoApplyDesktopCopies = previousConfig?.autoApplyDesktopCopies ?: true,
+                    watchScreenshots = previousConfig?.watchScreenshots ?: false,
+                    autoUploadScreenshots = previousConfig?.autoUploadScreenshots ?: false,
                     handoffTargetDevice = previousConfig?.handoffTargetDevice?.ifBlank { "MacBook" } ?: "MacBook",
                     backgroundSyncEnabled = previousConfig?.backgroundSyncEnabled ?: true,
                     notifyOnSyncedClips = previousConfig?.notifyOnSyncedClips ?: false,
@@ -199,14 +239,17 @@ private fun ShelfRoot(
                 app.credentialsStore.save(saved)
                 pairingInput = ""
                 pairingError = null
-                DirectShareShortcuts.publish(context)
+                showManualPairingInput = false
+                showReconnectManualDialog = false
+                DirectShareShortcuts.publish(context, saved.handoffTargetDevice)
                 if (BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild && saved.backgroundSyncEnabled) {
                     PersonalFlavourEntry.startSyncService(context)
                 }
             },
             onFailure = { err ->
-                val msg = err.message ?: "Could not connect to Shelf"
+                val msg = friendlyNetworkError(err, hostLabel)
                 pairingError = msg
+                showManualPairingInput = true
                 if (showToastOnErrorWhenPaired) {
                     Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
@@ -217,11 +260,22 @@ private fun ShelfRoot(
     val qrLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
+        val pasteRequested = result.data?.getBooleanExtra(QrScannerActivity.EXTRA_PASTE_REQUESTED, false) == true
+        if (pasteRequested) {
+            val hasExisting = (latestConfigState as? ConfigLoadState.Loaded)?.config != null
+            if (hasExisting) {
+                pairingError = null
+                showReconnectManualDialog = true
+            } else {
+                showManualPairingInput = true
+            }
+            return@rememberLauncherForActivityResult
+        }
         if (result.resultCode == Activity.RESULT_OK) {
             val scanned = result.data?.getStringExtra(QrScannerActivity.EXTRA_SCANNED_URI)
             if (!scanned.isNullOrBlank()) {
                 pairingInput = scanned
-                scope.launch { connectWithRawInput(scanned) }
+                scope.launch { connectWithRawInput(scanned, showToastOnErrorWhenPaired = true) }
             }
         }
     }
@@ -241,20 +295,23 @@ private fun ShelfRoot(
             if (config == null) {
                 OnboardingScreen(
                     pairingInput = pairingInput,
-                    onPairingInputChange = {
-                        pairingInput = it
-                        pairingError = null
-                    },
+                    onPairingInputChange = { pairingInput = it },
                     errorMessage = pairingError,
                     isConnecting = pairingBusy,
+                    showManualInput = showManualPairingInput,
+                    onShowManualInputChange = { showManualPairingInput = it },
+                    onSetError = { pairingError = it },
                     onScanQr = { onOpenQrScanner(qrLauncher) },
-                    onConnect = { scope.launch { connectWithRawInput(pairingInput) } },
+                    onConnect = { raw -> scope.launch { connectWithRawInput(raw) } },
                 )
             } else {
                 ConnectedShelfScreen(
                     app = app,
                     config = config,
+                    pendingOpenItemId = pendingOpenItemId,
+                    onPendingOpenItemIdConsumed = onPendingOpenItemIdConsumed,
                     onOpenSnapCamera = onOpenSnapCamera,
+                    onPairAgain = { onOpenQrScanner(qrLauncher) },
                     onDisconnect = {
                         scope.launch {
                             if (BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild) {
@@ -262,8 +319,35 @@ private fun ShelfRoot(
                                 PersonalFlavourEntry.syncScreenshotWatcher(context, false)
                             }
                             ClipUploadWorker.cancelAllUploads(context)
+                            app.pendingClipCache.evictAll()
+                            ClipboardFileShare.clearClipboardImageCache(context)
                             DirectShareShortcuts.clear(context)
                             app.credentialsStore.clear()
+                        }
+                    },
+                )
+            }
+
+            if (config != null && showReconnectManualDialog) {
+                ManualPairingDialog(
+                    pairingInput = pairingInput,
+                    onPairingInputChange = {
+                        pairingInput = it
+                        pairingError = null
+                    },
+                    errorMessage = pairingError,
+                    isConnecting = pairingBusy,
+                    onConnect = {
+                        if (pairingInput.isBlank()) {
+                            pairingError = "Paste or type a pairing link first."
+                        } else {
+                            scope.launch { connectWithRawInput(pairingInput) }
+                        }
+                    },
+                    onDismiss = {
+                        if (!pairingBusy) {
+                            pairingError = null
+                            showReconnectManualDialog = false
                         }
                     },
                 )
@@ -301,7 +385,7 @@ private fun ShelfRoot(
                     },
                     onFailure = { err ->
                         PairingInvalidLinkDialog(
-                            message = err.message ?: "Invalid pairing URL",
+                            message = err.message ?: "That doesn't look like a valid Shelf pairing link.",
                             onDismiss = onPendingConfirmationCleared,
                         )
                     },
@@ -315,7 +399,10 @@ private fun ShelfRoot(
 private fun ConnectedShelfScreen(
     app: ShelfApp,
     config: ShelfConfig,
+    pendingOpenItemId: String?,
+    onPendingOpenItemIdConsumed: () -> Unit,
     onOpenSnapCamera: () -> Unit,
+    onPairAgain: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -324,25 +411,42 @@ private fun ConnectedShelfScreen(
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
     val isPersonal = BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild
+    val latestAutoApply by rememberUpdatedState(config.autoApplyDesktopCopies)
+    val hostLabel = remember(config.baseUrl) {
+        val display = friendlyHostDisplay(config.baseUrl).displayName
+        if (display == "Your computer") "your computer" else display
+    }
 
-    // Memory-bounded thumbnail cache capped at 16 MiB (entries sized in KiB).
+    // Memory-bounded decoded ImageBitmap thumbnail cache capped at 16 MiB (entries sized in KiB).
     val thumbCache = remember(config.pairingId) {
-        object : LruCache<String, ByteArray>(THUMB_CACHE_MAX_KIB) {
-            override fun sizeOf(key: String, value: ByteArray): Int =
-                maxOf(1, value.size / 1024)
+        object : LruCache<String, ImageBitmap>(THUMB_CACHE_MAX_KIB) {
+            override fun sizeOf(key: String, value: ImageBitmap): Int =
+                maxOf(1, (value.width * value.height * 4) / 1024)
         }
     }
     var nowItem by remember(config.pairingId) { mutableStateOf<InboxItem?>(null) }
     var nowLoading by remember(config.pairingId) { mutableStateOf(false) }
 
-    var searchQuery by remember(config.pairingId) { mutableStateOf("") }
-    var searchMode by remember(config.pairingId) { mutableStateOf("hybrid") }
-    var selectedKind by remember(config.pairingId) { mutableStateOf<String?>(null) }
+    var searchQuery by rememberSaveable(config.pairingId) { mutableStateOf("") }
+    var exactWordsOnly by rememberSaveable(config.pairingId) { mutableStateOf(false) }
+    var selectedFilterName by rememberSaveable(config.pairingId) { mutableStateOf(FeedFilter.ALL.name) }
+    val selectedFilter = remember(selectedFilterName) {
+        FeedFilter.entries.firstOrNull { it.name == selectedFilterName } ?: FeedFilter.ALL
+    }
     var searchItems by remember(config.pairingId) { mutableStateOf<List<InboxItem>>(emptyList()) }
+    var loadedQuery by remember(config.pairingId) { mutableStateOf("") }
     var searchHasMore by remember(config.pairingId) { mutableStateOf(false) }
     var searchCursor by remember(config.pairingId) { mutableStateOf<String?>(null) }
     var searchLoading by remember(config.pairingId) { mutableStateOf(false) }
+    var isRefreshing by remember(config.pairingId) { mutableStateOf(false) }
     var searchError by remember(config.pairingId) { mutableStateOf<String?>(null) }
+    var paginationError by remember(config.pairingId) { mutableStateOf<String?>(null) }
+    var meaningNote by remember(config.pairingId) { mutableStateOf<String?>(null) }
+    val searchGeneration = remember(config.pairingId) { AtomicLong(0L) }
+    val erasedIds = remember(config.pairingId) { LinkedHashSet<String>() }
+    val stoppedSinceLastStart = remember(config.pairingId) { AtomicBoolean(false) }
+    var lastRefreshSuccessMs by remember(config.pairingId) { mutableLongStateOf(0L) }
+    var refreshFailed by remember(config.pairingId) { mutableStateOf(false) }
 
     var syncStatus by remember(config.pairingId) { mutableStateOf("Connecting…") }
     var tokenRevoked by remember(config.pairingId) { mutableStateOf(false) }
@@ -355,14 +459,99 @@ private fun ConnectedShelfScreen(
 
     var mediaAccessStatus by remember { mutableStateOf(readMediaAccessStatus(context)) }
     var notificationsGranted by remember { mutableStateOf(areNotificationsGranted(context)) }
-    var pendingScreenshotEnableMode by remember { mutableStateOf<String?>(null) }
+    var imeEnabled by remember {
+        mutableStateOf(if (isPersonal) PersonalFlavourEntry.isImeEnabled(context) else false)
+    }
+    var pendingScreenshotEnableMode by rememberSaveable { mutableStateOf<String?>(null) }
 
-    var selectedItem by remember(config.pairingId) { mutableStateOf<InboxItem?>(null) }
+    var selectedItemId by rememberSaveable(config.pairingId) { mutableStateOf<String?>(null) }
     var detailItem by remember(config.pairingId) { mutableStateOf<InboxItem?>(null) }
     var detailLoading by remember(config.pairingId) { mutableStateOf(false) }
-    var showSettings by remember { mutableStateOf(false) }
-    var showTypeSend by remember { mutableStateOf(false) }
-    var typedText by remember { mutableStateOf("") }
+    var showSettings by rememberSaveable(config.pairingId) { mutableStateOf(false) }
+    var showTypeSheet by rememberSaveable(config.pairingId) { mutableStateOf(false) }
+    var typedText by rememberSaveable(config.pairingId) { mutableStateOf("") }
+    var isSendingTyped by remember { mutableStateOf(false) }
+    var snackbarJob by remember { mutableStateOf<Job?>(null) }
+    var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
+
+    val knownDevices = remember(nowItem, searchItems, config.deviceName) {
+        buildList {
+            nowItem?.fromDevice?.let(::add)
+            searchItems.forEach { item -> item.fromDevice?.let(::add) }
+        }
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.equals(config.deviceName, ignoreCase = true) }
+            .distinct()
+    }
+    val multiDevice = remember(nowItem, searchItems) {
+        buildSet {
+            nowItem?.fromDevice?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            searchItems.forEach { item ->
+                item.fromDevice?.trim()?.takeIf { it.isNotEmpty() }?.let(::add)
+            }
+        }.size > 1
+    }
+    val connectionNotice = if (refreshFailed && searchItems.isNotEmpty() && lastRefreshSuccessMs > 0L) {
+        val age = formatAge(lastRefreshSuccessMs)
+        val suffix = if (age == "now" || age.isEmpty()) {
+            "Showing clips from just now."
+        } else {
+            "Showing clips from $age ago."
+        }
+        "Can't reach $hostLabel. $suffix"
+    } else {
+        null
+    }
+    val canUndoLead = canUndo && nowItem != null && app.clipboardBridge.guard.lastItemId() == nowItem?.id
+
+    fun markErased(itemId: String) {
+        if (itemId.isBlank()) return
+        erasedIds.remove(itemId)
+        erasedIds.add(itemId)
+        while (erasedIds.size > MAX_ERASED_IDS) {
+            val iterator = erasedIds.iterator()
+            if (iterator.hasNext()) {
+                iterator.next()
+                iterator.remove()
+            }
+        }
+        if (nowItem?.id == itemId) nowItem = null
+        searchItems = searchItems.filterNot { it.id == itemId }
+        if (selectedItemId == itemId) {
+            selectedItemId = null
+            detailItem = null
+        } else if (detailItem?.id == itemId) {
+            detailItem = null
+        }
+    }
+
+    fun showSnackbarMessage(
+        message: String,
+        actionLabel: String? = null,
+        durationMs: Long = SNACKBAR_SHORT_TIMEOUT_MS,
+        onAction: (() -> Unit)? = null,
+    ) {
+        snackbarJob?.cancel()
+        snackbarHostState.currentSnackbarData?.dismiss()
+        snackbarJob = scope.launch {
+            val timeout = launch {
+                delay(durationMs)
+                snackbarHostState.currentSnackbarData?.dismiss()
+            }
+            val result = try {
+                snackbarHostState.showSnackbar(
+                    message = message,
+                    actionLabel = actionLabel,
+                    duration = if (actionLabel != null) SnackbarDuration.Indefinite else SnackbarDuration.Short,
+                )
+            } finally {
+                timeout.cancel()
+            }
+            if (result == SnackbarResult.ActionPerformed) {
+                onAction?.invoke()
+            }
+        }
+    }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission(),
@@ -376,9 +565,9 @@ private fun ConnectedShelfScreen(
         }
     }
 
-    suspend fun applyScreenshotToggle(mode: String, status: MediaAccessStatus) {
+    suspend fun applyScreenshotMode(mode: String, status: MediaAccessStatus) {
         if (status == MediaAccessStatus.DENIED) {
-            snackbarHostState.showSnackbar(resources.getString(R.string.toast_media_permission_needed))
+            showSnackbarMessage(resources.getString(R.string.toast_media_permission_needed))
             return
         }
         val enableAuto = mode == SCREENSHOT_MODE_AUTO
@@ -386,7 +575,7 @@ private fun ConnectedShelfScreen(
             it.copy(
                 backgroundSyncEnabled = true,
                 watchScreenshots = true,
-                autoUploadScreenshots = if (enableAuto) true else it.autoUploadScreenshots,
+                autoUploadScreenshots = enableAuto,
             )
         }
         if (isPersonal) {
@@ -399,11 +588,19 @@ private fun ConnectedShelfScreen(
         }
         maybeRequestNotificationsPermission()
         if (status == MediaAccessStatus.PARTIAL) {
-            snackbarHostState.showSnackbar(resources.getString(R.string.toast_media_permission_partial))
+            showSnackbarMessage(resources.getString(R.string.toast_media_permission_partial))
         }
     }
 
-    // Ensure the personal foreground sync service restarts after app updates, process restarts, or reboots.
+    // Consume notification deep link opening a specific clip directly.
+    LaunchedEffect(pendingOpenItemId, config.pairingId) {
+        if (!pendingOpenItemId.isNullOrBlank()) {
+            selectedItemId = pendingOpenItemId
+            onPendingOpenItemIdConsumed()
+        }
+    }
+
+    // Ensure personal foreground sync service restarts after app updates, process restarts, or reboots.
     LaunchedEffect(
         config.pairingId,
         config.backgroundSyncEnabled,
@@ -414,7 +611,6 @@ private fun ConnectedShelfScreen(
         val shouldRun = config.backgroundSyncEnabled || config.watchScreenshots || config.autoUploadScreenshots
         if (shouldRun && !PersonalFlavourEntry.isSyncServiceRunning(context)) {
             PersonalFlavourEntry.startSyncService(context)
-            // Wait briefly for onStartCommand to enter foreground so foreground SSE yields to the service.
             repeat(10) {
                 if (PersonalFlavourEntry.isSyncServiceRunning(context)) return@repeat
                 delay(100L)
@@ -431,7 +627,7 @@ private fun ConnectedShelfScreen(
         val mode = pendingScreenshotEnableMode
         pendingScreenshotEnableMode = null
         if (mode != null) {
-            scope.launch { applyScreenshotToggle(mode, status) }
+            scope.launch { applyScreenshotMode(mode, status) }
         }
     }
 
@@ -439,14 +635,14 @@ private fun ConnectedShelfScreen(
         val status = readMediaAccessStatus(context)
         mediaAccessStatus = status
         if (status == MediaAccessStatus.FULL) {
-            scope.launch { applyScreenshotToggle(mode, status) }
+            scope.launch { applyScreenshotMode(mode, status) }
         } else {
             pendingScreenshotEnableMode = mode
             mediaPermissionLauncher.launch(mediaPermissionForApi())
         }
     }
 
-    // Refresh runtime permission status when returning from system Settings.
+    // Refresh runtime permission and IME status when returning from system Settings.
     DisposableEffect(lifecycleOwner, context) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
@@ -454,11 +650,29 @@ private fun ConnectedShelfScreen(
                 notificationsGranted = areNotificationsGranted(context)
                 if (isPersonal) {
                     personalSyncRunning = PersonalFlavourEntry.isSyncServiceRunning(context)
+                    imeEnabled = PersonalFlavourEntry.isImeEnabled(context)
                 }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun effectiveQueryFor(rawQuery: String, filter: FeedFilter): String {
+        val trimmed = rawQuery.trim()
+        return if (filter == FeedFilter.SAVED) {
+            listOf("is:saved", trimmed).filter { it.isNotEmpty() }.joinToString(" ")
+        } else {
+            trimmed
+        }
+    }
+
+    fun kindFor(filter: FeedFilter): String? = when (filter) {
+        FeedFilter.ALL, FeedFilter.SAVED -> null
+        FeedFilter.CODE -> "code"
+        FeedFilter.LINKS -> "link"
+        FeedFilter.IMAGES -> "image"
+        FeedFilter.FILES -> "file"
     }
 
     suspend fun loadNow() {
@@ -468,140 +682,422 @@ private fun ConnectedShelfScreen(
         nowLoading = false
         res.fold(
             onSuccess = {
-                nowItem = it.item
+                val incoming = it.item
+                nowItem = if (incoming != null && incoming.id in erasedIds) null else incoming
                 tokenRevoked = false
+                lastRefreshSuccessMs = System.currentTimeMillis()
+                refreshFailed = false
             },
             onFailure = { err ->
                 if (err is ShelfApiException && err.isUnauthorized) {
                     tokenRevoked = true
+                } else {
+                    refreshFailed = true
                 }
             },
         )
     }
 
-    suspend fun loadSearch(append: Boolean = false) {
+    suspend fun loadSearch(append: Boolean = false, mergeHeadOnly: Boolean = false) {
         if (!config.hasCapability("search:read")) return
+        if (append && searchLoading) return
+        val gen = if (!append && !mergeHeadOnly) {
+            paginationError = null
+            searchError = null
+            searchGeneration.incrementAndGet()
+        } else {
+            if (append) paginationError = null
+            searchGeneration.get()
+        }
+        val querySnapshot = effectiveQueryFor(searchQuery, selectedFilter)
+        val kindSnapshot = kindFor(selectedFilter)
+        val modeSnapshot = if (searchQuery.isNotBlank() && exactWordsOnly) "exact" else "hybrid"
+        val cursorSnapshot = if (append) searchCursor else null
+
         searchLoading = true
-        if (!append) searchError = null
         val res = app.apiClient.search(
             config = config,
-            query = searchQuery.trim(),
-            kind = selectedKind,
-            mode = searchMode,
-            limit = 25,
-            cursor = if (append) searchCursor else null,
+            query = querySnapshot,
+            kind = kindSnapshot,
+            mode = modeSnapshot,
+            limit = SEARCH_PAGE_SIZE,
+            cursor = cursorSnapshot,
         )
+        if (gen != searchGeneration.get()) return
         searchLoading = false
         res.fold(
             onSuccess = { resp ->
-                searchItems = if (append) {
-                    (searchItems + resp.items).distinctBy { it.id }
-                } else {
-                    resp.items
-                }
-                searchHasMore = resp.hasMore
-                searchCursor = resp.nextCursor
                 tokenRevoked = false
+                refreshFailed = false
+                lastRefreshSuccessMs = System.currentTimeMillis()
+                meaningNote = resp.meaningStatus
+                    ?.trim()
+                    ?.lowercase(Locale.ROOT)
+                    ?.takeIf { status ->
+                        status.isNotEmpty() &&
+                            status != "ok" &&
+                            status != "ready" &&
+                            status != "available" &&
+                            status != "no_vectors" &&
+                            status != "no_vectors_indexed" &&
+                            status != "empty" &&
+                            !status.contains("no_vector")
+                    }
+                    ?.let { "Showing exact matches only." }
+                val filtered = resp.items.filterNot { it.id in erasedIds }
+                searchItems = when {
+                    append -> (searchItems + filtered).distinctBy { it.id }.filterNot { it.id in erasedIds }
+                    mergeHeadOnly && searchItems.size > SEARCH_PAGE_SIZE -> {
+                        val headIds = filtered.mapTo(HashSet()) { it.id }
+                        (filtered + searchItems.filterNot { it.id in headIds }).filterNot { it.id in erasedIds }
+                    }
+                    else -> filtered
+                }
+                if (!mergeHeadOnly || searchItems.size <= SEARCH_PAGE_SIZE) {
+                    searchHasMore = resp.hasMore
+                    searchCursor = resp.nextCursor
+                }
+                loadedQuery = searchQuery.trim()
+                searchError = null
+                if (append) paginationError = null
             },
             onFailure = { err ->
                 if (err is ShelfApiException && err.isUnauthorized) {
                     tokenRevoked = true
-                } else if (err is ShelfApiException && err.isForbidden && !append) {
-                    searchError = "Search isn't enabled for this token."
-                } else if (!append) {
-                    searchError = err.message ?: "Failed to load history"
+                } else if (append) {
+                    paginationError = "Couldn't load more clips"
+                } else if (err is ShelfApiException && err.isForbidden) {
+                    searchItems = emptyList()
+                    searchCursor = null
+                    searchHasMore = false
+                    searchError = "Search isn't enabled for this pairing."
+                } else {
+                    refreshFailed = true
+                    if (!mergeHeadOnly && searchQuery.trim() != loadedQuery) {
+                        searchItems = emptyList()
+                        searchCursor = null
+                        searchHasMore = false
+                    }
+                    if (searchItems.isEmpty()) {
+                        searchError = friendlyNetworkError(err, hostLabel)
+                    } else {
+                        searchError = null
+                    }
                 }
             },
         )
     }
 
-    suspend fun copyItem(item: InboxItem) {
-        val textToCopy = if (item.truncated || (item.text.isNullOrBlank() && item.kind != "image")) {
-            val fetched = app.apiClient.getItem(config, item.id).getOrNull()
-            fetched?.text ?: fetched?.previewText ?: item.text ?: item.previewText
-        } else {
-            item.text ?: item.previewText
-        }
-        if (textToCopy.isBlank()) {
-            snackbarHostState.showSnackbar("No text content to copy")
+    suspend fun resolveFullText(item: InboxItem): ResolvedText {
+        if (item.id in erasedIds) return ResolvedText.Unavailable
+        if (hasCompleteInlineText(item)) return ResolvedText.Ok(item.text!!)
+        val result = app.apiClient.getItem(config, item.id)
+        return result.fold(
+            onSuccess = { fetched ->
+                when {
+                    isCompleteFetchedText(fetched) -> ResolvedText.Ok(fetched.text!!)
+                    fetched.truncated -> ResolvedText.TooLarge
+                    else -> ResolvedText.Unavailable
+                }
+            },
+            onFailure = { err ->
+                if (err is ShelfApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                    markErased(item.id)
+                    ResolvedText.Unavailable
+                } else if (isSafeTextPreviewFallback(item)) {
+                    ResolvedText.Ok(item.previewText)
+                } else {
+                    ResolvedText.Failed
+                }
+            },
+        )
+    }
+
+    fun resolvedTextErrorMessage(result: ResolvedText): String = when (result) {
+        ResolvedText.TooLarge -> "Clip is too large to copy in full"
+        ResolvedText.Unavailable -> "This clip is no longer available"
+        ResolvedText.Failed -> "Couldn't load the whole clip. Try again."
+        is ResolvedText.Ok -> ""
+    }
+
+    suspend fun copyTextStrict(item: InboxItem, label: String = resources.getString(R.string.toast_copied)) {
+        val resolved = resolveFullText(item)
+        if (resolved !is ResolvedText.Ok) {
+            showSnackbarMessage(resolvedTextErrorMessage(resolved))
             return
         }
+        val textToCopy = resolved.text
         val decision = app.clipboardBridge.applyFromShelf(item.id, textToCopy, force = true)
         canUndo = app.clipboardBridge.guard.canOfferUndo()
         if (decision is ApplyDecision.WriteFailed) {
-            snackbarHostState.showSnackbar(resources.getString(R.string.toast_clipboard_write_failed))
+            showSnackbarMessage(resources.getString(R.string.toast_clipboard_write_failed))
             return
         }
-        val result = snackbarHostState.showSnackbar(
-            message = resources.getString(R.string.toast_copied),
-            actionLabel = if (canUndo) "Undo" else null,
-            withDismissAction = true,
-        )
-        if (result == SnackbarResult.ActionPerformed) {
-            val restored = app.clipboardBridge.undoLastApply()
-            canUndo = app.clipboardBridge.guard.canOfferUndo()
-            snackbarHostState.showSnackbar(
-                if (restored) "Restored previous clipboard" else "Clipboard already changed",
+        if (canUndo || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            showSnackbarMessage(
+                message = label,
+                actionLabel = if (canUndo) "Undo" else null,
+                durationMs = UNDO_SNACKBAR_TIMEOUT_MS,
+                onAction = {
+                    scope.launch {
+                        val restored = app.clipboardBridge.undoLastApply()
+                        canUndo = app.clipboardBridge.guard.canOfferUndo()
+                        showSnackbarMessage(
+                            if (restored) "Restored previous clipboard" else "Clipboard already changed",
+                        )
+                    }
+                },
             )
         }
     }
 
-    suspend fun loadThumb(itemId: String): ImageBitmap? {
-        thumbCache.get(itemId)?.let { cachedBytes ->
-            val decoded = withContext(Dispatchers.Default) {
-                BitmapFactory.decodeByteArray(cachedBytes, 0, cachedBytes.size)?.asImageBitmap()
-            }
-            if (decoded != null) return decoded
-            thumbCache.remove(itemId)
+    suspend fun copyLiteralText(itemId: String, value: String, label: String) {
+        val decision = app.clipboardBridge.applyFromShelf(itemId, value, force = true)
+        canUndo = app.clipboardBridge.guard.canOfferUndo()
+        if (decision is ApplyDecision.WriteFailed) {
+            showSnackbarMessage(resources.getString(R.string.toast_clipboard_write_failed))
+            return
         }
+        if (canUndo || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            showSnackbarMessage(
+                message = label,
+                actionLabel = if (canUndo) "Undo" else null,
+                durationMs = UNDO_SNACKBAR_TIMEOUT_MS,
+                onAction = {
+                    scope.launch {
+                        val restored = app.clipboardBridge.undoLastApply()
+                        canUndo = app.clipboardBridge.guard.canOfferUndo()
+                        showSnackbarMessage(
+                            if (restored) "Restored previous clipboard" else "Clipboard already changed",
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    suspend fun copyImageStrict(item: InboxItem) {
+        val (mime, bytes) = app.apiClient.getRawBytes(config, item.id).getOrElse { err ->
+            if (err is ShelfApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                markErased(item.id)
+                showSnackbarMessage("This clip is no longer available")
+            } else {
+                showSnackbarMessage("Couldn't load image. Try again.")
+            }
+            return
+        }
+        val (uri, _) = runCatching {
+            withContext(Dispatchers.IO) {
+                ClipboardFileShare.writeClipboardImage(context, item.id, mime, bytes)
+            }
+        }.getOrElse {
+            showSnackbarMessage("Couldn't load image. Try again.")
+            return
+        }
+        val decision = app.clipboardBridge.applyImageFromShelf(item.id, uri)
+        canUndo = app.clipboardBridge.guard.canOfferUndo()
+        if (decision is ApplyDecision.WriteFailed) {
+            showSnackbarMessage("Couldn't copy image. Try again.")
+        } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            showSnackbarMessage("Image copied to clipboard")
+        }
+    }
+
+    suspend fun shareTextStrict(item: InboxItem) {
+        val resolved = resolveFullText(item)
+        if (resolved !is ResolvedText.Ok) {
+            showSnackbarMessage(resolvedTextErrorMessage(resolved))
+            return
+        }
+        val intent = ClipboardFileShare.buildTextShareIntent(resolved.text, item.title)
+        runCatching { context.startActivity(intent) }.onFailure {
+            showSnackbarMessage("Couldn't open share menu.")
+        }
+    }
+
+    suspend fun shareImageStrict(item: InboxItem) {
+        val (mime, bytes) = app.apiClient.getRawBytes(config, item.id).getOrElse { err ->
+            if (err is ShelfApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                markErased(item.id)
+                showSnackbarMessage("This clip is no longer available")
+            } else {
+                showSnackbarMessage("Couldn't load image. Try again.")
+            }
+            return
+        }
+        val (uri, resolvedMime) = runCatching {
+            withContext(Dispatchers.IO) {
+                ClipboardFileShare.writeShareImage(context, item.id, mime, bytes)
+            }
+        }.getOrElse {
+            showSnackbarMessage("Couldn't load image. Try again.")
+            return
+        }
+        val intent = ClipboardFileShare.buildImageShareIntent(context, uri, resolvedMime, item.title)
+        runCatching { context.startActivity(intent) }.onFailure {
+            showSnackbarMessage("Couldn't open share menu.")
+        }
+    }
+
+    suspend fun openLink(item: InboxItem) {
+        val resolved = resolveFullText(item)
+        val raw = when (resolved) {
+            is ResolvedText.Ok -> resolved.text.trim().ifEmpty { item.sourceUrl?.trim().orEmpty() }
+            ResolvedText.TooLarge -> {
+                showSnackbarMessage(resolvedTextErrorMessage(resolved))
+                return
+            }
+            ResolvedText.Unavailable -> {
+                if (item.id !in erasedIds && !item.sourceUrl.isNullOrBlank()) {
+                    item.sourceUrl.trim()
+                } else {
+                    showSnackbarMessage(resolvedTextErrorMessage(resolved))
+                    return
+                }
+            }
+            ResolvedText.Failed -> {
+                showSnackbarMessage(resolvedTextErrorMessage(resolved))
+                return
+            }
+        }
+        val schemeBeforeSlash = raw.substringBefore('/').substringBefore('?').substringBefore('#')
+        val hasScheme = schemeBeforeSlash.contains(':')
+        val parsedScheme = if (hasScheme) runCatching { Uri.parse(raw).scheme?.lowercase(Locale.ROOT) }.getOrNull() else null
+        val normalized = when {
+            parsedScheme == "https" || parsedScheme == "http" -> raw
+            !hasScheme && raw.isNotEmpty() && !raw.any { it.isWhitespace() } -> "https://$raw"
+            else -> ""
+        }
+        if (normalized.isEmpty()) {
+            showSnackbarMessage("No link to open.")
+            return
+        }
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(normalized))
+        runCatching { context.startActivity(intent) }.onFailure {
+            showSnackbarMessage("Couldn't open link.")
+        }
+    }
+
+    fun performAction(item: InboxItem, action: ClipActionKind) {
+        val target = config.handoffTargetDevice.ifBlank { "MacBook" }
+        scope.launch {
+            when (action) {
+                ClipActionKind.COPY_TEXT -> copyTextStrict(item)
+                ClipActionKind.COPY_LINK -> copyTextStrict(item, label = "Link copied")
+                ClipActionKind.COPY_LIST -> copyTextStrict(item, label = "List copied")
+                ClipActionKind.COPY_HEX -> {
+                    val parsed = parseColourClip(item.text ?: item.previewText)
+                    if (parsed != null) {
+                        copyLiteralText(item.id, parsed.hexLabel, "Copied ${parsed.hexLabel}")
+                    } else {
+                        copyTextStrict(item)
+                    }
+                }
+                ClipActionKind.COPY_RGB -> {
+                    val parsed = parseColourClip(item.text ?: item.previewText)
+                    if (parsed != null) {
+                        copyLiteralText(item.id, parsed.rgbLabel, "Copied ${parsed.rgbLabel}")
+                    } else {
+                        copyTextStrict(item)
+                    }
+                }
+                ClipActionKind.COPY_IMAGE -> copyImageStrict(item)
+                ClipActionKind.SHARE_TEXT -> shareTextStrict(item)
+                ClipActionKind.SHARE_IMAGE -> shareImageStrict(item)
+                ClipActionKind.OPEN_LINK -> openLink(item)
+                ClipActionKind.HANDOFF -> {
+                    val res = app.apiClient.postHandoff(config, item.id, target)
+                    showSnackbarMessage(
+                        if (res.isSuccess) {
+                            "Offered to $target for 5 minutes"
+                        } else {
+                            friendlyNetworkError(res.exceptionOrNull(), hostLabel)
+                        },
+                    )
+                }
+                ClipActionKind.ASK_AGENT -> {
+                    val res = app.apiClient.postTrigger(config, action = "ask_agent", itemId = item.id)
+                    showSnackbarMessage(
+                        res.fold(
+                            onSuccess = { response ->
+                                if (response.listenerNotified) "Sent to agent" else "Saved for agent"
+                            },
+                            onFailure = { err -> friendlyNetworkError(err, hostLabel) },
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun loadThumb(itemId: String): ImageBitmap? {
+        thumbCache.get(itemId)?.let { return it }
         val bytes = app.apiClient.getThumbBytes(config, itemId).getOrNull() ?: return null
         val bitmap = withContext(Dispatchers.Default) {
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            decodeBoundedImageBitmap(bytes, maxDim = THUMB_MAX_DIMENSION)
         } ?: return null
-        thumbCache.put(itemId, bytes)
+        thumbCache.put(itemId, bitmap)
         return bitmap
     }
 
+    suspend fun loadRawImage(itemId: String): ImageBitmap? {
+        val (_, bytes) = app.apiClient.getRawBytes(config, itemId).getOrNull() ?: return null
+        return withContext(Dispatchers.Default) {
+            decodeBoundedImageBitmap(bytes, maxDim = RAW_IMAGE_MAX_DIMENSION)
+        }
+    }
+
     suspend fun handleIncomingStoredEvent(itemId: String) {
-        if (!config.autoApplyDesktopCopies) return
-        val item = app.apiClient.getItem(config, itemId).getOrNull() ?: return
+        if (!latestAutoApply || itemId in erasedIds) return
+        val item = app.apiClient.getItem(config, itemId).getOrElse { err ->
+            if (err is ShelfApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                markErased(itemId)
+            }
+            return
+        }
         val text = item.text ?: return
         if (text.isEmpty() || item.kind == "image") return
         val decision = app.clipboardBridge.applyFromShelf(item.id, text, force = false)
         canUndo = app.clipboardBridge.guard.canOfferUndo()
         when (decision) {
             ApplyDecision.ApplySilently -> {
-                val res = snackbarHostState.showSnackbar(
+                showSnackbarMessage(
                     message = "Copied from ${item.fromDevice ?: "Shelf"}",
                     actionLabel = if (canUndo) "Undo" else null,
+                    durationMs = UNDO_SNACKBAR_TIMEOUT_MS,
+                    onAction = {
+                        scope.launch {
+                            val restored = app.clipboardBridge.undoLastApply()
+                            canUndo = app.clipboardBridge.guard.canOfferUndo()
+                            showSnackbarMessage(
+                                if (restored) "Restored previous clipboard" else "Clipboard already changed",
+                            )
+                        }
+                    },
                 )
-                if (res == SnackbarResult.ActionPerformed) {
-                    val restored = app.clipboardBridge.undoLastApply()
-                    canUndo = app.clipboardBridge.guard.canOfferUndo()
-                    snackbarHostState.showSnackbar(
-                        if (restored) "Restored previous clipboard" else "Clipboard already changed",
-                    )
-                }
             }
             is ApplyDecision.ConfirmNotification -> {
-                val res = snackbarHostState.showSnackbar(
+                showSnackbarMessage(
                     message = "New clip from ${item.fromDevice ?: "Shelf"}",
                     actionLabel = "Copy",
+                    durationMs = UNDO_SNACKBAR_TIMEOUT_MS,
+                    onAction = {
+                        scope.launch {
+                            val forced = app.clipboardBridge.applyFromShelf(item.id, text, force = true)
+                            canUndo = app.clipboardBridge.guard.canOfferUndo()
+                            showSnackbarMessage(
+                                if (forced is ApplyDecision.WriteFailed) {
+                                    resources.getString(R.string.toast_clipboard_write_failed)
+                                } else {
+                                    resources.getString(R.string.toast_copied)
+                                },
+                            )
+                        }
+                    },
                 )
-                if (res == SnackbarResult.ActionPerformed) {
-                    val forced = app.clipboardBridge.applyFromShelf(item.id, text, force = true)
-                    canUndo = app.clipboardBridge.guard.canOfferUndo()
-                    snackbarHostState.showSnackbar(
-                        if (forced is ApplyDecision.WriteFailed) {
-                            resources.getString(R.string.toast_clipboard_write_failed)
-                        } else {
-                            resources.getString(R.string.toast_copied)
-                        },
-                    )
-                }
             }
             is ApplyDecision.WriteFailed -> {
-                snackbarHostState.showSnackbar(resources.getString(R.string.toast_clipboard_write_failed))
+                showSnackbarMessage(resources.getString(R.string.toast_clipboard_write_failed))
             }
             ApplyDecision.SkipEcho -> Unit
         }
@@ -610,15 +1106,16 @@ private fun ConnectedShelfScreen(
     suspend fun handleLiveEvent(
         event: SseEvent,
         sourceIsService: Boolean,
-        scheduleRefresh: () -> Unit,
+        scheduleRefresh: (mergeHeadOnly: Boolean) -> Unit,
     ) {
+        canUndo = app.clipboardBridge.guard.canOfferUndo()
         when (event.eventType) {
             "reset" -> {
                 if (!sourceIsService) {
                     val resetSeq = event.currentSeq ?: 0L
                     app.credentialsStore.update { it.copy(lastEventSeq = resetSeq) }
                 }
-                scheduleRefresh()
+                scheduleRefresh(false)
             }
             "erased" -> {
                 if (!sourceIsService && event.seq != null) {
@@ -628,12 +1125,9 @@ private fun ConnectedShelfScreen(
                 }
                 val erasedId = event.itemId
                 if (!erasedId.isNullOrBlank()) {
-                    if (nowItem?.id == erasedId) {
-                        nowItem = null
-                    }
-                    searchItems = searchItems.filterNot { it.id == erasedId }
+                    markErased(erasedId)
                 }
-                scheduleRefresh()
+                scheduleRefresh(true)
             }
             "used" -> {
                 if (!sourceIsService && event.seq != null) {
@@ -641,7 +1135,7 @@ private fun ConnectedShelfScreen(
                         if (event.seq > cur.lastEventSeq) cur.copy(lastEventSeq = event.seq) else cur
                     }
                 }
-                scheduleRefresh()
+                scheduleRefresh(true)
             }
             "stored", "handoff_offered" -> {
                 if (!sourceIsService && event.seq != null) {
@@ -649,7 +1143,7 @@ private fun ConnectedShelfScreen(
                         if (event.seq > cur.lastEventSeq) cur.copy(lastEventSeq = event.seq) else cur
                     }
                 }
-                scheduleRefresh()
+                scheduleRefresh(true)
                 if (!sourceIsService && event.eventType == "stored" && !event.itemId.isNullOrBlank()) {
                     val fromOtherDevice = event.deviceId != config.deviceName &&
                         event.source != config.deviceName &&
@@ -675,27 +1169,59 @@ private fun ConnectedShelfScreen(
     }
 
     // Load search on start, manual refresh, filter changes, and debounced query edits
-    LaunchedEffect(config.baseUrl, config.token, config.pairingId, refreshTrigger, searchQuery, searchMode, selectedKind) {
+    LaunchedEffect(
+        config.baseUrl,
+        config.token,
+        config.pairingId,
+        refreshTrigger,
+        searchQuery,
+        exactWordsOnly,
+        selectedFilter,
+    ) {
+        searchGeneration.incrementAndGet()
+        paginationError = null
         if (searchQuery.isNotBlank()) {
             delay(220L)
         }
-        loadSearch(append = false)
+        loadSearch(append = false, mergeHeadOnly = false)
+        isRefreshing = false
     }
 
-    // Load full clip when detail sheet opens for a truncated item
-    LaunchedEffect(selectedItem?.id) {
-        val current = selectedItem
-        if (current == null) {
+    // Resolve and load full detail clip by ID (survives rotation / theme change)
+    LaunchedEffect(selectedItemId, config.pairingId) {
+        val targetId = selectedItemId
+        if (targetId == null) {
             detailItem = null
             detailLoading = false
             return@LaunchedEffect
         }
-        detailItem = current
-        if (current.truncated || (current.text == null && current.kind != "image")) {
+        val cached = nowItem?.takeIf { it.id == targetId }
+            ?: searchItems.firstOrNull { it.id == targetId }
+        detailItem = cached
+        val needsFetch = cached == null ||
+            cached.truncated ||
+            (cached.text == null && cached.kind != "image") ||
+            (isHandfulItem(cached) && cached.handfulMembers.isEmpty())
+        if (needsFetch) {
             detailLoading = true
-            app.apiClient.getItem(config, current.id).onSuccess { full ->
-                detailItem = full
-            }
+            app.apiClient.getItem(config, targetId).fold(
+                onSuccess = { full ->
+                    if (selectedItemId == targetId && targetId !in erasedIds) {
+                        detailItem = full
+                    }
+                },
+                onFailure = { err ->
+                    if (err is ShelfApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                        markErased(targetId)
+                        showSnackbarMessage("This clip was deleted")
+                    } else if (cached == null && selectedItemId == targetId) {
+                        selectedItemId = null
+                        showSnackbarMessage("Couldn't load that clip.")
+                    }
+                },
+            )
+            detailLoading = false
+        } else {
             detailLoading = false
         }
     }
@@ -706,15 +1232,16 @@ private fun ConnectedShelfScreen(
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             app.liveEvents.collect { event ->
                 syncStatus = "Live"
+                canUndo = app.clipboardBridge.guard.canOfferUndo()
                 handleLiveEvent(
                     event = event,
                     sourceIsService = true,
-                    scheduleRefresh = {
+                    scheduleRefresh = { mergeHead ->
                         serviceRefreshJob?.cancel()
                         serviceRefreshJob = scope.launch {
                             delay(120L)
                             loadNow()
-                            loadSearch(append = false)
+                            loadSearch(append = false, mergeHeadOnly = mergeHead && searchItems.size > SEARCH_PAGE_SIZE)
                         }
                     },
                 )
@@ -722,12 +1249,11 @@ private fun ConnectedShelfScreen(
         }
     }
 
-    // Lifecycle-aware foreground SSE connection (only when permitted and ShelfSyncService is not owning it).
+    // Lifecycle-aware foreground SSE connection (autoApplyDesktopCopies intentionally excluded from keys).
     DisposableEffect(
         config.baseUrl,
         config.token,
         config.pairingId,
-        config.autoApplyDesktopCopies,
         config.capabilities,
         personalSyncRunning,
         lifecycleOwner,
@@ -751,12 +1277,12 @@ private fun ConnectedShelfScreen(
             activeSource = null
         }
 
-        fun scheduleForegroundRefresh() {
+        fun scheduleForegroundRefresh(mergeHead: Boolean) {
             eventRefreshJob?.cancel()
             eventRefreshJob = scope.launch {
                 delay(120L)
                 loadNow()
-                loadSearch(append = false)
+                loadSearch(append = false, mergeHeadOnly = mergeHead && searchItems.size > SEARCH_PAGE_SIZE)
             }
         }
 
@@ -795,7 +1321,7 @@ private fun ConnectedShelfScreen(
                     onRevoked = {
                         scope.launch {
                             tokenRevoked = true
-                            syncStatus = "Token revoked"
+                            syncStatus = "Pairing revoked"
                         }
                     },
                     onFailure = {
@@ -813,7 +1339,7 @@ private fun ConnectedShelfScreen(
                     onForbidden = {
                         scope.launch {
                             liveEventsForbidden = true
-                            syncStatus = "Live updates disabled for this token"
+                            syncStatus = "Live updates disabled for this pairing"
                         }
                     },
                 )
@@ -830,9 +1356,32 @@ private fun ConnectedShelfScreen(
                 Lifecycle.Event.ON_START -> {
                     started = true
                     canUndo = app.clipboardBridge.guard.canOfferUndo()
+                    if (stoppedSinceLastStart.getAndSet(false)) {
+                        scope.launch {
+                            loadNow()
+                            loadSearch(append = false, mergeHeadOnly = searchItems.size > SEARCH_PAGE_SIZE)
+                            val openId = selectedItemId
+                            if (openId != null) {
+                                app.apiClient.getItem(config, openId).fold(
+                                    onSuccess = { full ->
+                                        if (selectedItemId == openId && openId !in erasedIds) {
+                                            detailItem = full
+                                        }
+                                    },
+                                    onFailure = { err ->
+                                        if (err is ShelfApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                                            markErased(openId)
+                                            showSnackbarMessage("This clip was deleted")
+                                        }
+                                    },
+                                )
+                            }
+                        }
+                    }
                     startStream()
                 }
                 Lifecycle.Event.ON_STOP -> {
+                    stoppedSinceLastStart.set(true)
                     started = false
                     stopStream()
                     syncStatus = if (isPersonal && PersonalFlavourEntry.isSyncServiceRunning(context)) {
@@ -857,103 +1406,320 @@ private fun ConnectedShelfScreen(
         }
     }
 
-    ShelfMainScaffold(
-        config = config,
-        snackbarHostState = snackbarHostState,
-        tokenRevoked = tokenRevoked,
-        liveEventsForbidden = liveEventsForbidden,
-        nowItem = nowItem,
-        nowLoading = nowLoading,
-        canUndo = canUndo,
-        showTypeSend = showTypeSend,
-        typedText = typedText,
-        searchQuery = searchQuery,
-        searchMode = searchMode,
-        selectedKind = selectedKind,
-        searchItems = searchItems,
-        searchLoading = searchLoading,
-        searchError = searchError,
-        searchHasMore = searchHasMore,
-        onLoadThumb = ::loadThumb,
-        onOpenSnap = onOpenSnapCamera,
-        onOpenSettings = { showSettings = true },
-        onRefresh = { refreshTrigger += 1 },
-        onReconnect = onDisconnect,
-        onCopyItem = { item -> scope.launch { copyItem(item) } },
-        onUndo = {
-            scope.launch {
-                val restored = app.clipboardBridge.undoLastApply()
-                canUndo = app.clipboardBridge.guard.canOfferUndo()
-                snackbarHostState.showSnackbar(
-                    if (restored) "Restored previous clipboard" else "Clipboard already changed",
-                )
+    // Predictive back gesture for full-screen Settings destination.
+    PredictiveBackHandler(enabled = showSettings) { progressFlow ->
+        try {
+            progressFlow.collect { backEvent ->
+                predictiveBackProgress = backEvent.progress
+            }
+            predictiveBackProgress = 0f
+            showSettings = false
+        } catch (_: CancellationException) {
+            predictiveBackProgress = 0f
+        }
+    }
+
+    // Reset active search/filter on Back before exiting app.
+    BackHandler(enabled = !showSettings && (searchQuery.isNotEmpty() || selectedFilter != FeedFilter.ALL)) {
+        searchQuery = ""
+        exactWordsOnly = false
+        selectedFilterName = FeedFilter.ALL.name
+    }
+
+    AnimatedContent(
+        targetState = showSettings,
+        transitionSpec = {
+            if (targetState) {
+                (slideInHorizontally(animationSpec = tween(220)) { it / 4 } + fadeIn(tween(180))) togetherWith
+                    (slideOutHorizontally(animationSpec = tween(220)) { -it / 8 } + fadeOut(tween(160)))
+            } else {
+                (slideInHorizontally(animationSpec = tween(220)) { -it / 8 } + fadeIn(tween(180))) togetherWith
+                    (slideOutHorizontally(animationSpec = tween(220)) { it / 4 } + fadeOut(tween(160)))
             }
         },
-        onAskAgent = { item ->
-            scope.launch {
-                val res = app.apiClient.postTrigger(config, action = "ask_agent", itemId = item.id)
-                snackbarHostState.showSnackbar(
-                    if (res.isSuccess) "Sent to agent" else (res.exceptionOrNull()?.message ?: "Trigger failed"),
-                )
-            }
-        },
-        onSendClipboard = {
-            scope.launch {
-                val board = app.clipboardBridge.snapshotBoard(readCurrentText = true)
-                when {
-                    board.isSensitive -> snackbarHostState.showSnackbar("Sensitive clipboard skipped")
-                    board.isFromShelf -> snackbarHostState.showSnackbar("Already on Shelf")
-                    board.currentText.isNullOrBlank() -> snackbarHostState.showSnackbar("Clipboard is empty")
-                    !ClipMediaHelper.isTextWithinLimit(board.currentText) -> {
-                        snackbarHostState.showSnackbar(resources.getString(R.string.toast_text_too_large))
-                    }
-                    app.clipboardGuard.shouldSuppressOutgoingCapture(
-                        board.currentText,
-                        isSensitive = false,
-                        isFromShelf = false,
-                    ) -> snackbarHostState.showSnackbar("Already on Shelf")
-                    else -> {
-                        val text = board.currentText
-                        app.clipboardGuard.recordOutgoingCopy(text)
-                        val key = ClipMediaHelper.deterministicTextKey("app_clip", text)
-                        val sent = app.apiClient.postTextClip(config, text = text, idempotencyKey = key)
-                        if (sent.isSuccess) {
-                            snackbarHostState.showSnackbar("Sent to Shelf")
-                            refreshTrigger += 1
+        label = "shelf_root_destination",
+    ) { inSettings ->
+        if (inSettings) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val p = predictiveBackProgress
+                        scaleX = 1f - (p * 0.04f)
+                        scaleY = 1f - (p * 0.04f)
+                        translationX = p * size.width * 0.12f
+                    },
+            ) {
+                SettingsScreen(
+                    config = config,
+                    snackbarHostState = snackbarHostState,
+                    syncStatus = syncStatus,
+                    knownDevices = knownDevices,
+                    mediaAccessStatus = mediaAccessStatus,
+                    notificationsGranted = notificationsGranted,
+                    imeEnabled = imeEnabled,
+                    onBack = {
+                        predictiveBackProgress = 0f
+                        showSettings = false
+                    },
+                    onToggleAutoApply = { enabled ->
+                        scope.launch {
+                            app.credentialsStore.update { it.copy(autoApplyDesktopCopies = enabled) }
+                        }
+                    },
+                    onTogglePersonalSync = { enabled ->
+                        if (isPersonal) {
+                            scope.launch {
+                                if (enabled) {
+                                    app.credentialsStore.update { it.copy(backgroundSyncEnabled = true) }
+                                    maybeRequestNotificationsPermission()
+                                    PersonalFlavourEntry.startSyncService(context)
+                                } else {
+                                    app.credentialsStore.update {
+                                        it.copy(
+                                            backgroundSyncEnabled = false,
+                                            watchScreenshots = false,
+                                            autoUploadScreenshots = false,
+                                        )
+                                    }
+                                    ClipUploadWorker.cancelAutoScreenshotUploads(context)
+                                    PersonalFlavourEntry.syncScreenshotWatcher(context, enabled = false)
+                                    PersonalFlavourEntry.stopSyncService(context)
+                                }
+                                personalSyncRunning = enabled
+                            }
+                        }
+                    },
+                    onToggleNotifySyncedClips = { enabled ->
+                        scope.launch {
+                            app.credentialsStore.update { it.copy(notifyOnSyncedClips = enabled) }
+                        }
+                        if (enabled) maybeRequestNotificationsPermission()
+                    },
+                    onToggleNotifyHandoffs = { enabled ->
+                        scope.launch {
+                            app.credentialsStore.update { it.copy(notifyOnHandoffs = enabled) }
+                        }
+                        if (enabled) maybeRequestNotificationsPermission()
+                    },
+                    onSelectScreenshotMode = { watch, autoUpload ->
+                        if (autoUpload) {
+                            requestScreenshotEnable(SCREENSHOT_MODE_AUTO)
+                        } else if (watch) {
+                            requestScreenshotEnable(SCREENSHOT_MODE_WATCH)
                         } else {
-                            try {
-                                ClipUploadWorker.enqueueText(
-                                    context = app,
-                                    text = text,
+                            scope.launch {
+                                app.credentialsStore.update {
+                                    it.copy(
+                                        watchScreenshots = false,
+                                        autoUploadScreenshots = false,
+                                    )
+                                }
+                                ClipUploadWorker.cancelAutoScreenshotUploads(context)
+                                if (isPersonal) {
+                                    PersonalFlavourEntry.syncScreenshotWatcher(context, enabled = false)
+                                }
+                            }
+                        }
+                    },
+                    onHandoffTargetChange = { target ->
+                        val clean = target.trim().ifBlank { "MacBook" }
+                        scope.launch {
+                            app.credentialsStore.update { it.copy(handoffTargetDevice = clean) }
+                            DirectShareShortcuts.publish(context, clean)
+                        }
+                    },
+                    onOpenImeSettings = {
+                        if (isPersonal) {
+                            PersonalFlavourEntry.openImeSettings(context)
+                        }
+                    },
+                    onRequestNotifications = {
+                        maybeRequestNotificationsPermission()
+                    },
+                    onOpenNotificationSettings = {
+                        openAppNotificationSettings(context)
+                    },
+                    onDisconnect = {
+                        showSettings = false
+                        onDisconnect()
+                    },
+                )
+            }
+        } else {
+            ShelfMainScreen(
+                config = config,
+                snackbarHostState = snackbarHostState,
+                tokenRevoked = tokenRevoked,
+                liveEventsForbidden = liveEventsForbidden,
+                connectionNotice = connectionNotice,
+                nowItem = nowItem,
+                nowLoading = nowLoading,
+                canUndoLead = canUndoLead,
+                searchQuery = searchQuery,
+                exactWordsOnly = exactWordsOnly,
+                selectedFilter = selectedFilter,
+                searchItems = searchItems,
+                searchLoading = searchLoading,
+                isRefreshing = isRefreshing,
+                searchError = searchError,
+                paginationError = paginationError,
+                meaningNote = meaningNote,
+                searchHasMore = searchHasMore,
+                multiDevice = multiDevice,
+                onLoadThumb = ::loadThumb,
+                onOpenSettings = { showSettings = true },
+                onRefresh = {
+                    isRefreshing = true
+                    paginationError = null
+                    searchGeneration.incrementAndGet()
+                    refreshTrigger += 1
+                },
+                onPairAgain = onPairAgain,
+                onAction = ::performAction,
+                onUndo = {
+                    scope.launch {
+                        val restored = app.clipboardBridge.undoLastApply()
+                        canUndo = app.clipboardBridge.guard.canOfferUndo()
+                        showSnackbarMessage(
+                            if (restored) "Restored previous clipboard" else "Clipboard already changed",
+                        )
+                    }
+                },
+                onSendClipboard = {
+                    scope.launch {
+                        val board = app.clipboardBridge.snapshotBoard(readCurrentText = true)
+                        when {
+                            board.isSensitive -> showSnackbarMessage("Sensitive clipboard skipped")
+                            board.isFromShelf -> showSnackbarMessage("Already on Shelf")
+                            board.currentImageUri != null -> {
+                                val prepared = withContext(Dispatchers.IO) {
+                                    ClipMediaHelper.copyContentUriToTempFile(
+                                        context = app,
+                                        uri = board.currentImageUri,
+                                        prefix = "app_clip_",
+                                    )
+                                }.getOrElse {
+                                    showSnackbarMessage("Couldn't read image from clipboard.")
+                                    return@launch
+                                }
+                                val key = withContext(Dispatchers.IO) {
+                                    ClipMediaHelper.deterministicFileKey("app_clip", prepared.file)
+                                }
+                                val bytes = withContext(Dispatchers.IO) {
+                                    runCatching { prepared.file.readBytes() }.getOrNull()
+                                }
+                                if (bytes == null) {
+                                    runCatching { prepared.file.delete() }
+                                    showSnackbarMessage("Couldn't read image from clipboard.")
+                                    return@launch
+                                }
+                                val sent = app.apiClient.postImageClip(
+                                    config = config,
+                                    bytes = bytes,
+                                    mime = prepared.mime,
+                                    filename = prepared.filename,
                                     idempotencyKey = key,
-                                    pairingId = config.pairingId,
                                 )
-                                snackbarHostState.showSnackbar("Queued for Shelf")
-                            } catch (_: IllegalArgumentException) {
-                                snackbarHostState.showSnackbar(resources.getString(R.string.toast_text_too_large))
+                                if (sent.isSuccess) {
+                                    runCatching { prepared.file.delete() }
+                                    showSnackbarMessage(resources.getString(R.string.toast_photo_sent))
+                                    refreshTrigger += 1
+                                } else {
+                                    ClipUploadWorker.enqueueImage(
+                                        context = app,
+                                        filePath = prepared.file.absolutePath,
+                                        mime = prepared.mime,
+                                        filename = prepared.filename,
+                                        idempotencyKey = key,
+                                        pairingId = config.pairingId,
+                                    )
+                                    showSnackbarMessage(resources.getString(R.string.toast_photo_queued))
+                                }
+                            }
+                            board.currentText.isNullOrBlank() -> showSnackbarMessage("Clipboard is empty")
+                            !ClipMediaHelper.isTextWithinLimit(board.currentText) -> {
+                                showSnackbarMessage(resources.getString(R.string.toast_text_too_large))
+                            }
+                            app.clipboardGuard.shouldSuppressOutgoingCapture(
+                                board.currentText,
+                                isSensitive = false,
+                                isFromShelf = false,
+                            ) -> showSnackbarMessage("Already on Shelf")
+                            else -> {
+                                val text = board.currentText
+                                app.clipboardGuard.recordOutgoingCopy(text)
+                                val key = ClipMediaHelper.deterministicTextKey("app_clip", text)
+                                val sent = app.apiClient.postTextClip(config, text = text, idempotencyKey = key)
+                                if (sent.isSuccess) {
+                                    showSnackbarMessage("Sent to Shelf")
+                                    refreshTrigger += 1
+                                } else {
+                                    try {
+                                        ClipUploadWorker.enqueueText(
+                                            context = app,
+                                            text = text,
+                                            idempotencyKey = key,
+                                            pairingId = config.pairingId,
+                                        )
+                                        showSnackbarMessage("Queued for Shelf")
+                                    } catch (_: IllegalArgumentException) {
+                                        showSnackbarMessage(resources.getString(R.string.toast_text_too_large))
+                                    }
+                                }
                             }
                         }
                     }
-                }
-            }
-        },
-        onToggleTypeSend = { showTypeSend = !showTypeSend },
-        onTypedTextChange = { typedText = it },
-        onSendTypedText = {
-            val text = typedText.trim()
-            if (text.isNotEmpty()) {
+                },
+                onOpenTypeSheet = { showTypeSheet = true },
+                onOpenSnap = onOpenSnapCamera,
+                onSearchQueryChange = {
+                    searchGeneration.incrementAndGet()
+                    paginationError = null
+                    searchQuery = it
+                },
+                onToggleExactWords = {
+                    searchGeneration.incrementAndGet()
+                    paginationError = null
+                    exactWordsOnly = !exactWordsOnly
+                },
+                onFilterChange = { filter ->
+                    searchGeneration.incrementAndGet()
+                    paginationError = null
+                    searchError = null
+                    searchCursor = null
+                    searchHasMore = false
+                    selectedFilterName = filter.name
+                    searchItems = searchItems.filter { itemMatchesFilter(it, filter) }
+                },
+                onSelectItem = { item -> selectedItemId = item.id },
+                onLoadMore = { scope.launch { loadSearch(append = true) } },
+            )
+        }
+    }
+
+    if (showTypeSheet) {
+        TypeSendSheet(
+            text = typedText,
+            isSending = isSendingTyped,
+            onTextChange = { typedText = it },
+            onSend = {
+                val text = typedText.trim()
+                if (text.isEmpty() || isSendingTyped) return@TypeSendSheet
                 scope.launch {
                     if (!ClipMediaHelper.isTextWithinLimit(text)) {
-                        snackbarHostState.showSnackbar(resources.getString(R.string.toast_text_too_large))
+                        showSnackbarMessage(resources.getString(R.string.toast_text_too_large))
                         return@launch
                     }
+                    isSendingTyped = true
                     app.clipboardGuard.recordOutgoingCopy(text)
                     val key = ClipMediaHelper.deterministicTextKey("app_typed", text)
-                    typedText = ""
-                    showTypeSend = false
                     val sent = app.apiClient.postTextClip(config, text = text, idempotencyKey = key)
+                    isSendingTyped = false
+                    typedText = ""
+                    showTypeSheet = false
                     if (sent.isSuccess) {
-                        snackbarHostState.showSnackbar("Sent to Shelf")
+                        showSnackbarMessage("Sent to Shelf")
                         refreshTrigger += 1
                     } else {
                         try {
@@ -963,178 +1729,76 @@ private fun ConnectedShelfScreen(
                                 idempotencyKey = key,
                                 pairingId = config.pairingId,
                             )
-                            snackbarHostState.showSnackbar("Queued for Shelf")
+                            showSnackbarMessage("Queued for Shelf")
                         } catch (_: IllegalArgumentException) {
-                            snackbarHostState.showSnackbar(resources.getString(R.string.toast_text_too_large))
+                            showSnackbarMessage(resources.getString(R.string.toast_text_too_large))
                         }
                     }
                 }
-            }
-        },
-        onSearchQueryChange = { searchQuery = it },
-        onSearchModeChange = { searchMode = it },
-        onKindChange = { selectedKind = it },
-        onSelectItem = { selectedItem = it },
-        onLoadMore = { scope.launch { loadSearch(append = true) } },
-    )
-
-    if (selectedItem != null) {
-        val currentDetail = detailItem ?: selectedItem!!
-        val handoffTarget = config.handoffTargetDevice.ifBlank { "MacBook" }
-        ClipDetailSheet(
-            item = currentDetail,
-            isLoadingFull = detailLoading,
-            canTrigger = config.hasCapability("trigger"),
-            canHandoff = config.hasCapability("handoff:offer"),
-            handoffTarget = handoffTarget,
-            onLoadThumb = ::loadThumb,
-            onDismiss = { selectedItem = null },
-            onCopy = {
-                scope.launch {
-                    copyItem(currentDetail)
-                    selectedItem = null
-                }
             },
-            onHandToMac = {
-                scope.launch {
-                    val res = app.apiClient.postHandoff(
-                        config = config,
-                        itemId = currentDetail.id,
-                        toDevice = handoffTarget,
-                    )
-                    snackbarHostState.showSnackbar(
-                        if (res.isSuccess) "Handed off to $handoffTarget" else (res.exceptionOrNull()?.message ?: "Handoff failed"),
-                    )
-                    selectedItem = null
-                }
-            },
-            onAskAgent = {
-                scope.launch {
-                    val res = app.apiClient.postTrigger(config, action = "ask_agent", itemId = currentDetail.id)
-                    snackbarHostState.showSnackbar(
-                        if (res.isSuccess) "Sent to agent" else (res.exceptionOrNull()?.message ?: "Trigger failed"),
-                    )
-                    selectedItem = null
-                }
-            },
+            onDismiss = { showTypeSheet = false },
         )
     }
 
-    if (showSettings) {
-        SettingsSheet(
+    val openItem = detailItem
+    if (selectedItemId != null && openItem != null) {
+        ClipDetailSheet(
+            item = openItem,
             config = config,
-            syncStatus = syncStatus,
-            mediaAccessStatus = mediaAccessStatus,
-            notificationsGranted = notificationsGranted,
-            onDismiss = { showSettings = false },
-            onToggleAutoApply = { enabled ->
-                scope.launch {
-                    app.credentialsStore.update { it.copy(autoApplyDesktopCopies = enabled) }
-                }
+            isLoadingFull = detailLoading,
+            multiDevice = multiDevice,
+            onLoadThumb = ::loadThumb,
+            onLoadRawImage = ::loadRawImage,
+            onDismiss = { selectedItemId = null },
+            onAction = { actionItem, action ->
+                selectedItemId = null
+                performAction(actionItem, action)
             },
-            onTogglePersonalSync = { enabled ->
-                if (isPersonal) {
-                    scope.launch {
-                        if (enabled) {
-                            app.credentialsStore.update { it.copy(backgroundSyncEnabled = true) }
-                            maybeRequestNotificationsPermission()
-                            PersonalFlavourEntry.startSyncService(context)
-                        } else {
-                            app.credentialsStore.update {
-                                it.copy(
-                                    backgroundSyncEnabled = false,
-                                    watchScreenshots = false,
-                                    autoUploadScreenshots = false,
-                                )
-                            }
-                            ClipUploadWorker.cancelAutoScreenshotUploads(context)
-                            PersonalFlavourEntry.syncScreenshotWatcher(context, enabled = false)
-                            PersonalFlavourEntry.stopSyncService(context)
-                        }
-                        personalSyncRunning = enabled
-                    }
-                }
-            },
-            onToggleNotifySyncedClips = { enabled ->
-                scope.launch {
-                    app.credentialsStore.update { it.copy(notifyOnSyncedClips = enabled) }
-                }
-                if (enabled) {
-                    maybeRequestNotificationsPermission()
-                }
-            },
-            onToggleNotifyHandoffs = { enabled ->
-                scope.launch {
-                    app.credentialsStore.update { it.copy(notifyOnHandoffs = enabled) }
-                }
-                if (enabled) {
-                    maybeRequestNotificationsPermission()
-                }
-            },
-            onToggleWatchScreenshots = { enabled ->
-                if (enabled) {
-                    requestScreenshotEnable(SCREENSHOT_MODE_WATCH)
-                } else {
-                    scope.launch {
-                        app.credentialsStore.update {
-                            it.copy(
-                                watchScreenshots = false,
-                                autoUploadScreenshots = false,
-                            )
-                        }
-                        ClipUploadWorker.cancelAutoScreenshotUploads(context)
-                        if (isPersonal) {
-                            PersonalFlavourEntry.syncScreenshotWatcher(context, enabled = false)
-                        }
-                    }
-                }
-            },
-            onToggleAutoScreenshots = { enabled ->
-                if (enabled) {
-                    requestScreenshotEnable(SCREENSHOT_MODE_AUTO)
-                } else {
-                    scope.launch {
-                        var keepWatching = false
-                        app.credentialsStore.update {
-                            keepWatching = it.watchScreenshots
-                            it.copy(autoUploadScreenshots = false)
-                        }
-                        ClipUploadWorker.cancelAutoScreenshotUploads(context)
-                        if (isPersonal) {
-                            PersonalFlavourEntry.syncScreenshotWatcher(
-                                context = context,
-                                enabled = keepWatching,
-                            )
-                        }
-                    }
-                }
-            },
-            onHandoffTargetChange = { target ->
-                scope.launch {
-                    app.credentialsStore.update {
-                        it.copy(handoffTargetDevice = target.ifBlank { "MacBook" })
-                    }
-                }
-            },
-            onOpenImeSettings = {
-                if (isPersonal) {
-                    PersonalFlavourEntry.openImeSettings(context)
-                }
-            },
-            onOpenNotificationSettings = {
-                openAppNotificationSettings(context)
-            },
-            onDisconnect = {
-                showSettings = false
-                onDisconnect()
+            onOpenMember = { member ->
+                selectedItemId = member.id
             },
         )
     }
 }
 
+private sealed interface ResolvedText {
+    data class Ok(val text: String) : ResolvedText
+    data object TooLarge : ResolvedText
+    data object Unavailable : ResolvedText
+    data object Failed : ResolvedText
+}
+
+private const val MAX_ERASED_IDS = 256
 private const val THUMB_CACHE_MAX_KIB = 16 * 1024
+private const val THUMB_MAX_DIMENSION = 640
+private const val RAW_IMAGE_MAX_DIMENSION = 2048
+private const val SEARCH_PAGE_SIZE = 25
+private const val SNACKBAR_SHORT_TIMEOUT_MS = 3_000L
+private const val UNDO_SNACKBAR_TIMEOUT_MS = 5_000L
 private const val SCREENSHOT_MODE_WATCH = "watch"
 private const val SCREENSHOT_MODE_AUTO = "auto"
+
+private fun decodeBoundedImageBitmap(bytes: ByteArray, maxDim: Int): ImageBitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    val longest = maxOf(bounds.outWidth, bounds.outHeight)
+    while ((longest / sample) > maxDim * 2) {
+        sample *= 2
+    }
+    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)?.asImageBitmap()
+}
+
+private fun itemMatchesFilter(item: InboxItem, filter: FeedFilter): Boolean = when (filter) {
+    FeedFilter.ALL -> true
+    FeedFilter.SAVED -> item.isSaved
+    FeedFilter.CODE -> item.kind.equals("code", ignoreCase = true)
+    FeedFilter.LINKS -> item.kind.equals("link", ignoreCase = true)
+    FeedFilter.IMAGES -> item.kind.equals("image", ignoreCase = true)
+    FeedFilter.FILES -> item.kind.equals("file", ignoreCase = true)
+}
 
 private fun areNotificationsGranted(context: Context): Boolean =
     Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||

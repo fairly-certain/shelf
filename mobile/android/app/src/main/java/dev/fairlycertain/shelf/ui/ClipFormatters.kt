@@ -5,6 +5,7 @@ import dev.fairlycertain.shelf.data.ShelfApiException
 import dev.fairlycertain.shelf.data.ShelfConfig
 import java.net.ConnectException
 import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.UnknownHostException
 import java.util.Locale
 import javax.net.ssl.SSLException
@@ -14,6 +15,7 @@ import kotlin.math.roundToLong
 
 private const val AGENT_SOURCE_PREFIX = "Agent · "
 
+private val IPV4_LITERAL_RE = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
 private val HEX_COLOR_RE = Regex("^#([0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 private val RGB_COLOR_RE = Regex(
     "^rgba?\\(\\s*(\\d{1,3})\\s*,\\s*(\\d{1,3})\\s*,\\s*(\\d{1,3})(?:\\s*,\\s*([0-9]*\\.?[0-9]+%?))?\\s*\\)$",
@@ -373,12 +375,20 @@ fun isSafeTextPreviewFallback(item: InboxItem): Boolean =
         item.byteSize > 0L &&
         item.previewText.toByteArray(Charsets.UTF_8).size.toLong() == item.byteSize
 
+fun isHandfulItem(item: InboxItem): Boolean =
+    item.kind.equals("handful", ignoreCase = true) ||
+        item.handfulMembers.isNotEmpty() ||
+        parseHandfulSummary(item.previewText) != null
+
 fun hasCompleteInlineText(item: InboxItem): Boolean =
     item.kind != "image" &&
         item.kind != "file" &&
         item.presence == "here" &&
         !item.truncated &&
         !item.text.isNullOrEmpty()
+
+fun isCompleteFetchedText(item: InboxItem): Boolean =
+    item.presence == "here" && !item.truncated && !item.text.isNullOrEmpty()
 
 enum class ClipActionKind {
     COPY_TEXT,
@@ -409,6 +419,8 @@ fun clipActions(item: InboxItem, config: ShelfConfig): ClipActionPlan {
     }
     val pool = if (item.presence != "here") {
         remoteActions
+    } else if (isHandfulItem(item)) {
+        remoteActions + ClipActionKind.COPY_LIST
     } else {
         when (item.kind.lowercase(Locale.ROOT)) {
             "link" -> listOf(
@@ -435,7 +447,6 @@ fun clipActions(item: InboxItem, config: ShelfConfig): ClipActionPlan {
                     ) + remoteActions
                 }
             }
-            "handful" -> remoteActions + ClipActionKind.COPY_LIST
             "file" -> remoteActions
             else -> listOf(
                 ClipActionKind.COPY_TEXT,
@@ -447,6 +458,28 @@ fun clipActions(item: InboxItem, config: ShelfConfig): ClipActionPlan {
         primary = pool.getOrNull(0),
         secondary = pool.getOrNull(1),
         rows = if (pool.size > 2) pool.drop(2) else emptyList(),
+    )
+}
+
+data class FriendlyHost(
+    val displayName: String,
+    val rawAddress: String,
+)
+
+fun friendlyHostDisplay(baseUrl: String): FriendlyHost {
+    val host = runCatching { URI(baseUrl).host }.getOrNull()?.takeIf { it.isNotBlank() }
+        ?: baseUrl.trim()
+    val isLiteralOrLocalhost = IPV4_LITERAL_RE.matches(host) ||
+        host.contains(':') ||
+        host.equals("localhost", ignoreCase = true)
+    val displayName = if (isLiteralOrLocalhost) {
+        "Your computer"
+    } else {
+        host.substringBefore('.').ifBlank { host }
+    }
+    return FriendlyHost(
+        displayName = displayName,
+        rawAddress = host,
     )
 }
 
