@@ -293,6 +293,9 @@ impl Rig {
     fn announce_change(&self) {
         let ev = shelf_cli::ipc::ShelfNotifyEvent::SyncUpdated;
         assert!(shelf_cli::ipc::notify_listener(self.other.dir.path(), &ev));
+        // `notify_listener` ACKs on the socket thread before the IPC callback thread forwards the
+        // event into `worker.tx`; yield briefly so a subsequent `settle()` observes it.
+        std::thread::park_timeout(Duration::from_millis(12));
     }
 }
 
@@ -1019,6 +1022,12 @@ impl OnLinux {
         };
         let dir = self.rig.other.dir.path();
         assert!(shelf_cli::ipc::notify_listener(dir, &event));
+        // Wait for the IPC callback thread to forward the socket event into `worker.tx`.
+        for _ in 0..3 {
+            std::thread::park_timeout(Duration::from_millis(8));
+            self.rig.await_worker();
+            self.rig.step();
+        }
         self.rig.settle();
     }
 
