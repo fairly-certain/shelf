@@ -11,25 +11,142 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_INCREMENTAL: "0"
 
 jobs:
-  check-linux:
-    name: check (linux)
-    runs-on: coreload-fast-4core-4thread-16gb
-    timeout-minutes: 30
+  guards:
+    name: guards
+    runs-on: coreload-lite-4vcpu-8gb
+    timeout-minutes: 10
+    outputs:
+      rust: ${{ steps.paths.outputs.rust }}
+      macos: ${{ steps.paths.outputs.macos }}
+      ios: ${{ steps.paths.outputs.ios }}
+      android: ${{ steps.paths.outputs.android }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+
+      - name: Run static, security, hygiene, and script guards
+        run: make pins path-deps perf-guards scripts-test
+
+      - name: Compute changed-path outputs
+        id: paths
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import subprocess
+          import sys
+
+          FORCE_ALL_EXACT = {
+              ".github/workflows/ci.yml",
+              "Makefile",
+              "Cargo.toml",
+              "Cargo.lock",
+              "rust-toolchain.toml",
+          }
+          FORCE_ALL_PREFIXES = (
+              ".cargo/",
+              "scripts/",
+          )
+
+          def write_outputs(rust: bool, macos: bool, ios: bool, android: bool, reason: str) -> None:
+              print(f"path-gate: rust={rust} macos={macos} ios={ios} android={android} ({reason})")
+              out = os.environ["GITHUB_OUTPUT"]
+              with open(out, "a", encoding="utf-8") as fh:
+                  fh.write(f"rust={'true' if rust else 'false'}\n")
+                  fh.write(f"macos={'true' if macos else 'false'}\n")
+                  fh.write(f"ios={'true' if ios else 'false'}\n")
+                  fh.write(f"android={'true' if android else 'false'}\n")
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          if event_name == "workflow_dispatch":
+              write_outputs(True, True, True, True, "workflow_dispatch")
+              sys.exit(0)
+
+          base = (
+              os.environ.get("PR_BASE", "")
+              if event_name == "pull_request"
+              else os.environ.get("EVENT_BEFORE", "")
+          ).strip()
+          head = os.environ.get("HEAD_SHA", "HEAD").strip() or "HEAD"
+
+          if not base or set(base) == {"0"}:
+              write_outputs(True, True, True, True, "initial push or missing base commit")
+              sys.exit(0)
+
+          proc = subprocess.run(
+              ["git", "diff", "--name-only", f"{base}...{head}"],
+              capture_output=True,
+              text=True,
+          )
+          if proc.returncode != 0:
+              print(f"warning: git diff failed ({proc.stderr.strip()}); running all jobs", file=sys.stderr)
+              write_outputs(True, True, True, True, "git diff failed")
+              sys.exit(0)
+
+          files = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+          print(f"changed files ({len(files)}):")
+          for path in files[:50]:
+              print(f"  {path}")
+          if len(files) > 50:
+              print(f"  ... ({len(files) - 50} more)")
+
+          for path in files:
+              if path in FORCE_ALL_EXACT or path.startswith(FORCE_ALL_PREFIXES):
+                  write_outputs(True, True, True, True, f"global trigger: {path}")
+                  sys.exit(0)
+
+          rust = macos = ios = android = False
+          for path in files:
+              if path.endswith(".md") or path.startswith("docs/"):
+                  continue
+              if path.startswith("mobile/android/"):
+                  android = True
+              elif path.startswith("mobile/ios/"):
+                  ios = True
+              elif path.startswith("mobile/ffi/") or path.startswith("mobile/scripts/"):
+                  ios = True
+                  android = True
+              elif path.startswith("contracts/") or path.startswith("crates/shelf-protocol/"):
+                  rust = True
+                  macos = True
+                  ios = True
+                  android = True
+              else:
+                  rust = True
+                  macos = True
+
+          write_outputs(rust, macos, ios, android, "diff")
+          PY
+
+  check-linux:
+    name: check (linux)
+    needs: guards
+    if: needs.guards.outputs.rust == 'true'
+    runs-on: coreload-fast-4core-4thread-16gb
+    timeout-minutes: 30
+    env:
+      RUST_MIN_STACK: "8388608"
+      LD_LIBRARY_PATH: /usr/lib/x86_64-linux-gnu
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Install Linux build dependencies
         run: |
@@ -47,36 +164,55 @@ jobs:
       - name: Ensure rust-toolchain.toml toolchain is installed
         run: rustc -vV
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
+        with:
+          cache-generation: v1-linux
+          save-on-workflow-dispatch: true
 
-      - name: Run make check
-        run: make check
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (workspace, all targets)
+        run: mbx clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build test targets
+        run: mbx test --workspace --no-run --locked
+
+      - name: Run tests (nextest)
+        run: cargo nextest run --workspace --locked --no-fail-fast
+
+      - name: Run doc tests
+        run: mbx test --workspace --doc --locked
 
       - name: Check optional shelf-sense (oar-ocr, embed-onnx)
         env:
           ORT_SKIP_DOWNLOAD: "1"
-        run: cargo clippy -p shelf-sense --features oar-ocr,embed-onnx --all-targets -- -D warnings
+        run: mbx clippy -p shelf-sense --features oar-ocr,embed-onnx --all-targets --locked -- -D warnings
 
   check-macos:
     name: check (macos)
-    runs-on: groundbox-macos
+    needs: guards
+    if: needs.guards.outputs.macos == 'true'
+    runs-on: groundbox-macos-6vcpu
     timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: "0"
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
 
       - name: Ensure rust-toolchain.toml toolchain is installed
         run: rustc -vV
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Run make check
-        run: make check
+      - name: Run fmt, clippy, and tests
+        run: make fmt clippy test
 
       - name: Check optional shelf-sense (embed-onnx + Apple Vision helper)
         env:
@@ -88,10 +224,13 @@ jobs:
 
   check-ios:
     name: check (ios & mobile-ffi)
+    needs: guards
+    if: needs.guards.outputs.ios == 'true'
     runs-on: groundbox-macos
     timeout-minutes: 30
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/mobile-ffi
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/mobile/ffi/target
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -101,13 +240,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Run mobile shell & public hygiene guards
-        run: |
-          python3 mobile/scripts/check-mobile-shells.py --self-test
-          python3 mobile/scripts/check-mobile-shells.py
-          python3 scripts/check-public-hygiene.py --self-test
-          python3 scripts/check-public-hygiene.py
-
       - name: Ensure rust-toolchain.toml toolchain and iOS Simulator target
         run: |
           rustc -vV
@@ -115,8 +247,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "mobile/ffi -> target/mobile-ffi"
-          key: mobile-ffi-ios
+          workspaces: mobile/ffi
+          key: mobile-ffi-ios-v2
 
       - name: Check mobile/ffi fmt, clippy, and unit/contract tests
         run: |
@@ -125,7 +257,7 @@ jobs:
           cargo test --manifest-path mobile/ffi/Cargo.toml --locked
 
       - name: Install XcodeGen
-        run: command -v xcodegen >/dev/null 2>&1 || brew install xcodegen
+        run: command -v xcodegen >/dev/null 2>&1 || HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
 
       - name: Build ShelfMobileFFI XCFramework (iOS Simulator) and Swift bindings
         run: ./mobile/scripts/build-mobile-deps.sh --ios-sim-only
@@ -137,23 +269,17 @@ jobs:
 
   check-android:
     name: check (android)
+    needs: guards
+    if: needs.guards.outputs.android == 'true'
     runs-on: coreload-fast-4core-4thread-16gb
     timeout-minutes: 25
     env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/mobile-ffi
+      CARGO_INCREMENTAL: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/mobile/ffi/target
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Run Android static security & mobile shell guards
-        run: |
-          python3 scripts/check-android-guards.py --self-test && python3 scripts/check-android-guards.py
-          python3 mobile/scripts/check-mobile-shells.py --self-test && python3 mobile/scripts/check-mobile-shells.py
 
       - name: Ensure rust-toolchain.toml toolchain and Android target
         run: |
@@ -162,8 +288,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "mobile/ffi -> target/mobile-ffi"
-          key: mobile-ffi-android
+          workspaces: mobile/ffi
+          key: mobile-ffi-android-v2
 
       - uses: actions/setup-java@v4
         with:
@@ -176,6 +302,17 @@ jobs:
         uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4.0.4
         with:
           log-accepted-android-sdk-licenses: false
+
+      - name: Cache Android SDK platform 37, build-tools 37.0.0, and NDK 27.1.12297006
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.ANDROID_HOME }}/platforms/android-37.0
+            ${{ env.ANDROID_HOME }}/build-tools/37.0.0
+            ${{ env.ANDROID_HOME }}/ndk/27.1.12297006
+            ${{ env.ANDROID_HOME }}/licenses
+            ${{ env.ANDROID_HOME }}/cmdline-tools/latest
+          key: shelf-android-sdk-37-ndk-27.1.12297006-${{ runner.os }}-${{ runner.arch }}
 
       - name: Ensure Android SDK platform 37, build-tools 37.0.0, and NDK
         run: |
@@ -229,15 +366,14 @@ jobs:
             exit 1
           fi
 
-          run_sdkmanager_yes "cmdline-tools;latest"
-
-          SDKMANAGER="$(resolve_sdkmanager || true)"
-          if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
-            echo "sdkmanager not found after installing cmdline-tools;latest under $SDK_ROOT/cmdline-tools" >&2
-            exit 1
+          if [ ! -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            run_sdkmanager_yes "cmdline-tools;latest"
+            SDKMANAGER="$(resolve_sdkmanager || true)"
+            if [ -z "$SDKMANAGER" ] || [ ! -x "$SDKMANAGER" ]; then
+              echo "sdkmanager not found after installing cmdline-tools;latest under $SDK_ROOT/cmdline-tools" >&2
+              exit 1
+            fi
           fi
-
-          run_sdkmanager_yes --quiet --licenses
 
           NDK_DIR="${ANDROID_NDK_HOME:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_ROOT:-}}}"
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
@@ -252,6 +388,9 @@ jobs:
           if [ -z "$NDK_DIR" ] || [ ! -d "$NDK_DIR" ]; then
             PACKAGES+=("ndk;27.1.12297006")
             NDK_DIR="$SDK_ROOT/ndk/27.1.12297006"
+          fi
+          if [ "${#PACKAGES[@]}" -gt 0 ] || [ ! -d "$SDK_ROOT/licenses" ]; then
+            run_sdkmanager_yes --quiet --licenses
           fi
           if [ "${#PACKAGES[@]}" -gt 0 ]; then
             run_sdkmanager_yes "${PACKAGES[@]}"
@@ -268,4 +407,4 @@ jobs:
 
       - name: Run Android JVM unit tests, lint, and R8 release build
         working-directory: mobile/android
-        run: ./gradlew :app:testPlayDebugUnitTest :app:testPersonalDebugUnitTest :app:lintPlayDebug :app:lintPersonalDebug :app:assemblePlayRelease :app:assemblePersonalRelease --console=plain
+        run: ./gradlew :app:testPlayDebugUnitTest :app:testPersonalDebugUnitTest :app:lintPlayDebug :app:lintPersonalDebug :app:assemblePlayRelease :app:assemblePersonalRelease --parallel --build-cache --console=plain
