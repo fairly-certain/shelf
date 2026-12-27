@@ -2,6 +2,8 @@ package dev.fairlycertain.shelf.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -467,6 +469,14 @@ private fun ConnectedShelfScreen(
     var selectedItemId by rememberSaveable(config.pairingId) { mutableStateOf<String?>(null) }
     var detailItem by remember(config.pairingId) { mutableStateOf<InboxItem?>(null) }
     var detailLoading by remember(config.pairingId) { mutableStateOf(false) }
+    var listenerPresence by remember(config.pairingId) {
+        mutableStateOf<ListenerPresenceState>(ListenerPresenceState.Unknown)
+    }
+    val meRefreshGeneration = remember(config.pairingId) { AtomicLong(0L) }
+    var showAgentListenersSheet by rememberSaveable(config.pairingId) { mutableStateOf(false) }
+    var agentSheetPendingItemId by rememberSaveable(config.pairingId) { mutableStateOf<String?>(null) }
+    var refreshingListenersCount by remember(config.pairingId) { mutableStateOf(0) }
+    var listenerRefreshError by remember(config.pairingId) { mutableStateOf<String?>(null) }
     var showSettings by rememberSaveable(config.pairingId) { mutableStateOf(false) }
     var showTypeSheet by rememberSaveable(config.pairingId) { mutableStateOf(false) }
     var typedText by rememberSaveable(config.pairingId) { mutableStateOf("") }
@@ -522,6 +532,10 @@ private fun ConnectedShelfScreen(
             detailItem = null
         } else if (detailItem?.id == itemId) {
             detailItem = null
+        }
+        if (agentSheetPendingItemId == itemId) {
+            agentSheetPendingItemId = null
+            showAgentListenersSheet = false
         }
     }
 
@@ -673,6 +687,60 @@ private fun ConnectedShelfScreen(
         FeedFilter.LINKS -> "link"
         FeedFilter.IMAGES -> "image"
         FeedFilter.FILES -> "file"
+    }
+
+    suspend fun refreshMeStatus(surfaceError: Boolean = false) {
+        val myGen = meRefreshGeneration.incrementAndGet()
+        refreshingListenersCount += 1
+        if (surfaceError) {
+            listenerRefreshError = null
+        }
+        val res = try {
+            app.apiClient.getMe(config.baseUrl, config.token)
+        } finally {
+            refreshingListenersCount = (refreshingListenersCount - 1).coerceAtLeast(0)
+        }
+        if (myGen != meRefreshGeneration.get()) {
+            return
+        }
+        res.fold(
+            onSuccess = { me ->
+                val listeners = me.triggerListeners
+                listenerPresence = if (listeners != null) {
+                    ListenerPresenceState.Loaded(listeners, stale = false)
+                } else {
+                    ListenerPresenceState.Unavailable(
+                        "Update Shelf on $hostLabel to see active listeners.",
+                    )
+                }
+                listenerRefreshError = null
+                tokenRevoked = false
+                if (config.capabilities != me.capabilities || config.maxAgeSecs != me.maxAgeSecs) {
+                    app.credentialsStore.update { cur ->
+                        if (cur.capabilities != me.capabilities || cur.maxAgeSecs != me.maxAgeSecs) {
+                            cur.copy(capabilities = me.capabilities, maxAgeSecs = me.maxAgeSecs)
+                        } else {
+                            cur
+                        }
+                    }
+                }
+            },
+            onFailure = { err ->
+                if (err is CancellationException) throw err
+                val current = listenerPresence
+                listenerPresence = if (current is ListenerPresenceState.Loaded) {
+                    ListenerPresenceState.Loaded(current.listeners, stale = true)
+                } else {
+                    ListenerPresenceState.Unavailable(friendlyNetworkError(err, hostLabel))
+                }
+                if (err is ShelfApiException && err.isUnauthorized) {
+                    tokenRevoked = true
+                }
+                if (surfaceError) {
+                    listenerRefreshError = friendlyNetworkError(err, hostLabel)
+                }
+            },
+        )
     }
 
     suspend fun loadNow() {
@@ -1016,14 +1084,45 @@ private fun ConnectedShelfScreen(
                     )
                 }
                 ClipActionKind.ASK_AGENT -> {
-                    val res = app.apiClient.postTrigger(config, action = "ask_agent", itemId = item.id)
-                    showSnackbarMessage(
-                        res.fold(
-                            onSuccess = { response ->
-                                if (response.listenerNotified) "Sent to agent" else "Saved for agent"
-                            },
-                            onFailure = { err -> friendlyNetworkError(err, hostLabel) },
-                        ),
+                    val res = app.apiClient.postTrigger(
+                        config = config,
+                        action = "ask_agent",
+                        itemId = item.id,
+                        requireListener = true,
+                    )
+                    res.fold(
+                        onSuccess = { response ->
+                            when {
+                                !response.recorded && response.activeListenerCount == 0 -> {
+                                    selectedItemId = null
+                                    listenerRefreshError = null
+                                    agentSheetPendingItemId = item.id
+                                    showAgentListenersSheet = true
+                                }
+                                response.activeListenerCount != null && response.activeListenerCount > 0 -> {
+                                    showSnackbarMessage(
+                                        formatTriggerSentMessage(
+                                            response.activeListeners,
+                                            response.activeListenerCount,
+                                        ),
+                                    )
+                                }
+                                response.activeListenerCount == 0 -> {
+                                    showSnackbarMessage("Trigger saved. No agent is listening.")
+                                }
+                                else -> {
+                                    showSnackbarMessage("Trigger saved. Listener status unavailable.")
+                                }
+                            }
+                        },
+                        onFailure = { err ->
+                            if (err is ShelfApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                                markErased(item.id)
+                                showSnackbarMessage("This clip is no longer available")
+                            } else {
+                                showSnackbarMessage(friendlyNetworkError(err, hostLabel))
+                            }
+                        },
                     )
                 }
             }
@@ -1163,9 +1262,17 @@ private fun ConnectedShelfScreen(
         }
     }
 
-    // Refresh Now on start and manual refresh
+    // Refresh Now and /me status on start and manual refresh
     LaunchedEffect(config.baseUrl, config.token, config.pairingId, refreshTrigger) {
+        launch { refreshMeStatus() }
         loadNow()
+    }
+
+    // Refresh /me listener status when opening Settings
+    LaunchedEffect(showSettings) {
+        if (showSettings) {
+            refreshMeStatus()
+        }
     }
 
     // Load search on start, manual refresh, filter changes, and debounced query edits
@@ -1455,12 +1562,19 @@ private fun ConnectedShelfScreen(
                     snackbarHostState = snackbarHostState,
                     syncStatus = syncStatus,
                     knownDevices = knownDevices,
+                    listenerPresence = listenerPresence,
                     mediaAccessStatus = mediaAccessStatus,
                     notificationsGranted = notificationsGranted,
                     imeEnabled = imeEnabled,
                     onBack = {
                         predictiveBackProgress = 0f
                         showSettings = false
+                    },
+                    onOpenAgentListeners = {
+                        agentSheetPendingItemId = null
+                        listenerRefreshError = null
+                        showAgentListenersSheet = true
+                        scope.launch { refreshMeStatus(surfaceError = true) }
                     },
                     onToggleAutoApply = { enabled ->
                         scope.launch {
@@ -1756,6 +1870,71 @@ private fun ConnectedShelfScreen(
             },
             onOpenMember = { member ->
                 selectedItemId = member.id
+            },
+        )
+    }
+
+    if (showAgentListenersSheet) {
+        AgentListenersSheet(
+            hostLabel = hostLabel,
+            presenceState = listenerPresence,
+            pendingItemId = agentSheetPendingItemId,
+            isRefreshing = refreshingListenersCount > 0,
+            refreshError = listenerRefreshError,
+            onCopyCommand = { cmd ->
+                val clipboard = context.getSystemService(ClipboardManager::class.java)
+                clipboard?.setPrimaryClip(ClipData.newPlainText("Shelf command", cmd))
+                showAgentListenersSheet = false
+                agentSheetPendingItemId = null
+                listenerRefreshError = null
+                if (clipboard != null) {
+                    showSnackbarMessage("Command copied")
+                }
+            },
+            onSaveTriggerAnyway = { pendingId ->
+                showAgentListenersSheet = false
+                agentSheetPendingItemId = null
+                listenerRefreshError = null
+                scope.launch {
+                    val res = app.apiClient.postTrigger(
+                        config = config,
+                        action = "ask_agent",
+                        itemId = pendingId,
+                        requireListener = false,
+                    )
+                    res.fold(
+                        onSuccess = { response ->
+                            val msg = if (
+                                response.activeListenerCount != null &&
+                                response.activeListenerCount > 0
+                            ) {
+                                formatTriggerSentMessage(
+                                    response.activeListeners,
+                                    response.activeListenerCount,
+                                )
+                            } else {
+                                "Trigger saved for later"
+                            }
+                            showSnackbarMessage(msg)
+                        },
+                        onFailure = { err ->
+                            if (err is ShelfApiException && (err.statusCode == 404 || err.statusCode == 410)) {
+                                markErased(pendingId)
+                                showSnackbarMessage("This clip is no longer available")
+                            } else {
+                                showSnackbarMessage(friendlyNetworkError(err, hostLabel))
+                            }
+                        },
+                    )
+                }
+            },
+            onRefreshListeners = {
+                scope.launch { refreshMeStatus(surfaceError = true) }
+            },
+            onDismiss = {
+                showAgentListenersSheet = false
+                agentSheetPendingItemId = null
+                listenerRefreshError = null
             },
         )
     }

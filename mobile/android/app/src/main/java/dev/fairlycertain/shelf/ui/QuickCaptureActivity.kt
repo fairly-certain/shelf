@@ -12,6 +12,7 @@ import dev.fairlycertain.shelf.R
 import dev.fairlycertain.shelf.ShelfApp
 import dev.fairlycertain.shelf.data.ClipUploadWorker
 import dev.fairlycertain.shelf.data.ShelfConfig
+import dev.fairlycertain.shelf.data.TriggerResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -69,10 +70,15 @@ class QuickCaptureActivity : ComponentActivity() {
                 }
                 val itemId = upload?.getOrNull()?.id
                 if (itemId != null) {
-                    val triggered = withTimeoutOrNull(QUICK_UPLOAD_TIMEOUT_MS) {
-                        app.apiClient.postTrigger(config, action = "ask_agent", itemId = itemId).isSuccess
-                    } ?: false
-                    showToast(if (triggered) R.string.toast_asked_agent else R.string.toast_sent)
+                    val triggerResult = withTimeoutOrNull(QUICK_UPLOAD_TIMEOUT_MS) {
+                        app.apiClient.postTrigger(
+                            config = config,
+                            action = "ask_agent",
+                            itemId = itemId,
+                            requireListener = true,
+                        )
+                    }
+                    showToast(askAgentToastMessage(triggerResult?.getOrNull()))
                 } else {
                     showToast(safeEnqueueText(app, config, text, key))
                 }
@@ -348,12 +354,14 @@ class QuickCaptureActivity : ComponentActivity() {
         key: String,
         title: String?,
         shortcutId: String,
-    ): Int {
+    ): ToastMessage {
         if (!ClipMediaHelper.isTextWithinLimit(text)) {
-            return R.string.toast_text_too_large
+            return ToastMessage.Res(R.string.toast_text_too_large)
         }
         if (shortcutId == DirectShareShortcuts.ID_SHELF) {
-            return safeEnqueueText(app, config, text, key, title = title, successRes = R.string.toast_sent)
+            return ToastMessage.Res(
+                safeEnqueueText(app, config, text, key, title = title, successRes = R.string.toast_sent),
+            )
         }
         val uploadedId = withTimeoutOrNull(QUICK_UPLOAD_TIMEOUT_MS) {
             app.apiClient.postTextClip(
@@ -366,7 +374,9 @@ class QuickCaptureActivity : ComponentActivity() {
         return if (uploadedId != null) {
             performFollowUpAction(app, config, uploadedId, shortcutId)
         } else {
-            safeEnqueueText(app, config, text, key, title = title, successRes = R.string.toast_queued)
+            ToastMessage.Res(
+                safeEnqueueText(app, config, text, key, title = title, successRes = R.string.toast_queued),
+            )
         }
     }
 
@@ -397,7 +407,7 @@ class QuickCaptureActivity : ComponentActivity() {
         key: String,
         title: String?,
         shortcutId: String,
-    ): Int {
+    ): ToastMessage {
         if (shortcutId == DirectShareShortcuts.ID_SHELF) {
             ClipUploadWorker.enqueueImage(
                 context = app,
@@ -408,7 +418,7 @@ class QuickCaptureActivity : ComponentActivity() {
                 pairingId = config.pairingId,
                 title = title,
             )
-            return R.string.toast_sent
+            return ToastMessage.Res(R.string.toast_sent)
         }
         val bytes = withContext(Dispatchers.IO) { runCatching { media.file.readBytes() }.getOrNull() }
         val uploadedId = if (bytes != null) {
@@ -438,7 +448,7 @@ class QuickCaptureActivity : ComponentActivity() {
                 pairingId = config.pairingId,
                 title = title,
             )
-            R.string.toast_queued
+            ToastMessage.Res(R.string.toast_queued)
         }
     }
 
@@ -447,21 +457,42 @@ class QuickCaptureActivity : ComponentActivity() {
         config: ShelfConfig,
         itemId: String,
         shortcutId: String,
-    ): Int = when (shortcutId) {
+    ): ToastMessage = when (shortcutId) {
         DirectShareShortcuts.ID_HAND_TO_MAC -> {
             val target = config.handoffTargetDevice.ifBlank { DEFAULT_HANDOFF_TARGET }
             val ok = withTimeoutOrNull(QUICK_UPLOAD_TIMEOUT_MS) {
                 app.apiClient.postHandoff(config, itemId = itemId, toDevice = target).isSuccess
             } ?: false
-            if (ok) R.string.toast_handed_off else R.string.toast_sent
+            ToastMessage.Res(if (ok) R.string.toast_handed_off else R.string.toast_sent)
         }
         DirectShareShortcuts.ID_SEND_TO_AGENT -> {
-            val ok = withTimeoutOrNull(QUICK_UPLOAD_TIMEOUT_MS) {
-                app.apiClient.postTrigger(config, action = "ask_agent", itemId = itemId).isSuccess
-            } ?: false
-            if (ok) R.string.toast_asked_agent else R.string.toast_sent
+            val triggerResult = withTimeoutOrNull(QUICK_UPLOAD_TIMEOUT_MS) {
+                app.apiClient.postTrigger(
+                    config = config,
+                    action = "ask_agent",
+                    itemId = itemId,
+                    requireListener = true,
+                )
+            }
+            askAgentToastMessage(triggerResult?.getOrNull())
         }
-        else -> R.string.toast_sent
+        else -> ToastMessage.Res(R.string.toast_sent)
+    }
+
+    private fun askAgentToastMessage(response: TriggerResponse?): ToastMessage {
+        if (response == null) return ToastMessage.Res(R.string.toast_sent)
+        return when {
+            !response.recorded && response.activeListenerCount == 0 ->
+                ToastMessage.Res(R.string.toast_saved_no_agent_listening)
+            response.activeListenerCount != null && response.activeListenerCount > 0 ->
+                ToastMessage.Text(
+                    formatTriggerSentMessage(response.activeListeners, response.activeListenerCount),
+                )
+            response.activeListenerCount == 0 ->
+                ToastMessage.Res(R.string.toast_saved_no_agent_listening)
+            else ->
+                ToastMessage.Res(R.string.toast_trigger_saved_status_unknown)
+        }
     }
 
     private fun isAskAgentAlias(intent: Intent): Boolean {
@@ -483,6 +514,18 @@ class QuickCaptureActivity : ComponentActivity() {
 
     private fun showToast(resId: Int) {
         Toast.makeText(applicationContext, resId, Toast.LENGTH_SHORT).show()
+    }
+
+    private fun showToast(message: ToastMessage) {
+        when (message) {
+            is ToastMessage.Res -> showToast(message.id)
+            is ToastMessage.Text -> Toast.makeText(applicationContext, message.value, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private sealed interface ToastMessage {
+        data class Res(val id: Int) : ToastMessage
+        data class Text(val value: String) : ToastMessage
     }
 
     private inline fun <reified T : android.os.Parcelable> Intent.parcelableExtraCompat(key: String): T? =

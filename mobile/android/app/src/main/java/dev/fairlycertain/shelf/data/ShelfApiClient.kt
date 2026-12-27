@@ -249,6 +249,7 @@ class ShelfApiClient(
         action: String,
         itemId: String? = null,
         detail: String? = null,
+        requireListener: Boolean = false,
     ): Result<TriggerResponse> = withContext(Dispatchers.IO) {
         runCatching {
             val endpoint = validatedBaseUrl(config.baseUrl).newBuilder()
@@ -257,6 +258,7 @@ class ShelfApiClient(
             val body = JSONObject().put("action", action)
             if (!itemId.isNullOrBlank()) body.put("item_id", itemId)
             if (!detail.isNullOrBlank()) body.put("detail", detail)
+            if (requireListener) body.put("require_listener", true)
             val req = authorizedBuilder(endpoint.toString(), config.token)
                 .post(body.toString().toRequestBody(JSON_MEDIA_TYPE))
                 .build()

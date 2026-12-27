@@ -57,7 +57,8 @@
     <string name="toast_clipboard_empty">Clipboard is empty</string>
     <string name="toast_not_connected">Connect Shelf first</string>
     <string name="toast_handed_off">Handed off to Mac</string>
-    <string name="toast_asked_agent">Sent to agent</string>
+    <string name="toast_saved_no_agent_listening">Saved to Shelf. No agent is listening.</string>
+    <string name="toast_trigger_saved_status_unknown">Trigger saved. Listener status unavailable.</string>
     <string name="toast_share_too_large">Item exceeds 16 MiB limit</string>
     <string name="toast_text_too_large">Text exceeds 1 MiB limit</string>
     <string name="toast_clipboard_write_failed">Clip too large for Android clipboard (max 256 KB)</string>

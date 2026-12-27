@@ -273,6 +273,88 @@ class ShelfApiClientTest {
         }
     }
 
+    @Test
+    fun postTriggerRespectsRequireListenerFlag() = runTest {
+        val capturedBodies = mutableListOf<String>()
+
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            val serverThread = thread(isDaemon = true) {
+                repeat(2) { idx ->
+                    server.accept().use { socket ->
+                        val input = socket.getInputStream()
+                        val headerText = readHttpHeaderBytes(input).toString(Charsets.ISO_8859_1)
+                        var contentLength = 0
+                        for (line in headerText.split("\r\n").drop(1)) {
+                            val colon = line.indexOf(':')
+                            if (colon > 0 && line.substring(0, colon).trim().equals("content-length", true)) {
+                                contentLength = line.substring(colon + 1).trim().toIntOrNull() ?: 0
+                            }
+                        }
+                        val bodyBytes = ByteArray(contentLength)
+                        var offset = 0
+                        while (offset < contentLength) {
+                            val read = input.read(bodyBytes, offset, contentLength - offset)
+                            if (read == -1) break
+                            offset += read
+                        }
+                        capturedBodies.add(bodyBytes.toString(Charsets.UTF_8))
+
+                        val respBody = if (idx == 0) {
+                            """{"recorded":false,"action":"ask_agent","item_id":"item-1","listener_notified":false,"active_listeners":[],"active_listener_count":0}"""
+                        } else {
+                            """{"recorded":true,"action":"ask_agent","item_id":"item-1","listener_notified":false,"active_listeners":[],"active_listener_count":0}"""
+                        }
+                        val response = "HTTP/1.1 200 OK\r\n" +
+                            "Content-Type: application/json\r\n" +
+                            "Content-Length: ${respBody.toByteArray(Charsets.UTF_8).size}\r\n" +
+                            "Connection: close\r\n\r\n" +
+                            respBody
+                        socket.getOutputStream().write(response.toByteArray(Charsets.UTF_8))
+                        socket.getOutputStream().flush()
+                    }
+                }
+            }
+
+            val client = ShelfApiClient(allowLoopbackHttp = true)
+            val cfg = testConfig(server.localPort)
+            val strictRes = client.postTrigger(
+                config = cfg,
+                action = "ask_agent",
+                itemId = "item-1",
+                requireListener = true,
+            )
+            val fallbackRes = client.postTrigger(
+                config = cfg,
+                action = "ask_agent",
+                itemId = "item-1",
+                requireListener = false,
+            )
+            serverThread.join(2_000)
+
+            assertTrue("Expected strict trigger success", strictRes.isSuccess)
+            val strictBody = strictRes.getOrThrow()
+            assertFalse(strictBody.recorded)
+            assertFalse(strictBody.listenerNotified)
+            assertTrue(strictBody.activeListeners.isEmpty())
+            assertEquals(0, strictBody.activeListenerCount)
+
+            assertTrue("Expected fallback trigger success", fallbackRes.isSuccess)
+            val fallbackBody = fallbackRes.getOrThrow()
+            assertTrue(fallbackBody.recorded)
+            assertEquals(0, fallbackBody.activeListenerCount)
+
+            val strictReq = JSONObject(capturedBodies[0])
+            assertTrue(strictReq.getBoolean("require_listener"))
+            assertEquals("ask_agent", strictReq.getString("action"))
+            assertEquals("item-1", strictReq.getString("item_id"))
+
+            val fallbackReq = JSONObject(capturedBodies[1])
+            assertFalse("require_listener must be omitted when false", fallbackReq.has("require_listener"))
+            assertEquals("ask_agent", fallbackReq.getString("action"))
+            assertEquals("item-1", fallbackReq.getString("item_id"))
+        }
+    }
+
     private fun drainHeaders(reader: BufferedReader) {
         while (true) {
             val line = reader.readLine() ?: break

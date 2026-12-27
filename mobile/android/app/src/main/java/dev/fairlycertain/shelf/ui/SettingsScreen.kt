@@ -108,10 +108,12 @@ internal fun SettingsScreen(
     snackbarHostState: SnackbarHostState,
     syncStatus: String,
     knownDevices: List<String>,
+    listenerPresence: ListenerPresenceState,
     mediaAccessStatus: MediaAccessStatus,
     notificationsGranted: Boolean,
     imeEnabled: Boolean,
     onBack: () -> Unit,
+    onOpenAgentListeners: () -> Unit,
     onToggleAutoApply: (Boolean) -> Unit,
     onTogglePersonalSync: (Boolean) -> Unit,
     onToggleNotifySyncedClips: (Boolean) -> Unit,
@@ -258,6 +260,15 @@ internal fun SettingsScreen(
                             headline = "History",
                             supporting = historyLabel,
                         )
+                        if (config.hasCapability("trigger")) {
+                            SettingsDivider()
+                            SettingsNavRow(
+                                title = "Agent listeners",
+                                subtitle = null,
+                                value = formatAgentListenersSummary(listenerPresence),
+                                onClick = onOpenAgentListeners,
+                            )
+                        }
                         missingCapabilityMessages.forEach { warning ->
                             SettingsDivider()
                             Text(
@@ -635,6 +646,8 @@ private fun SettingsNavRow(
                 text = title,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
             if (stackValue) {
                 Text(
@@ -660,8 +673,10 @@ private fun SettingsNavRow(
                 text = value,
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.End,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 148.dp),
             )
         }
         Icon(

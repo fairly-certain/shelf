@@ -45,6 +45,30 @@ class WireContractGoldenTest {
             "capabilities must include handoff:offer",
             me.capabilities.contains("handoff:offer"),
         )
+        assertNotNull("me.json must include trigger_listeners", me.triggerListeners)
+        assertTrue(
+            "trigger_listeners must parse cleanly without blank names",
+            me.triggerListeners!!.all { it.name.isNotBlank() },
+        )
+    }
+
+    @Test
+    fun goldenTriggerDeliveredResponse() {
+        val resp = ShelfJsonParser.parseTriggerResponse(loadFixture("trigger_delivered.json"))
+        assertTrue("delivered trigger must have recorded=true", resp.recorded)
+        assertNotNull("delivered trigger must include active_listener_count", resp.activeListenerCount)
+        assertTrue("delivered trigger must have active_listener_count > 0", resp.activeListenerCount!! > 0)
+        assertTrue("delivered trigger must include active_listeners", resp.activeListeners.isNotEmpty())
+    }
+
+    @Test
+    fun goldenTriggerNoListenerResponse() {
+        val resp = ShelfJsonParser.parseTriggerResponse(loadFixture("trigger_no_listener.json"))
+        assertFalse("no-listener trigger must have recorded=false", resp.recorded)
+        assertFalse("no-listener trigger must have listener_notified=false", resp.listenerNotified)
+        assertNotNull("no-listener trigger must include active_listener_count", resp.activeListenerCount)
+        assertTrue("no-listener trigger must have active_listener_count == 0", resp.activeListenerCount == 0)
+        assertTrue("no-listener trigger must have empty active_listeners", resp.activeListeners.isEmpty())
     }
 
     @Test

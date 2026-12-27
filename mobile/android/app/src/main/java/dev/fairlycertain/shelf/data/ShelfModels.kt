@@ -61,8 +61,16 @@ data class InboxItem(
     val handfulMembers: List<HandfulMember> = emptyList(),
 )
 
+data class TriggerListenerInfo(
+    val name: String,
+    val actions: List<String> = emptyList(),
+)
+
 data class TriggerResponse(
+    val recorded: Boolean = true,
     val listenerNotified: Boolean,
+    val activeListeners: List<TriggerListenerInfo> = emptyList(),
+    val activeListenerCount: Int? = null,
 )
 
 data class MeResponse(
@@ -70,6 +78,7 @@ data class MeResponse(
     val scope: String,
     val capabilities: Set<String>,
     val maxAgeSecs: Long?,
+    val triggerListeners: List<TriggerListenerInfo>? = null,
 )
 
 data class NowResponse(
@@ -203,11 +212,17 @@ object ShelfJsonParser {
 
     fun parseMeResponse(json: String): MeResponse {
         val obj = JSONObject(json)
+        val triggerListeners = if (obj.has("trigger_listeners") && !obj.isNull("trigger_listeners")) {
+            obj.optTriggerListeners("trigger_listeners")
+        } else {
+            null
+        }
         return MeResponse(
             device = obj.getString("device"),
             scope = obj.optString("scope", ""),
             capabilities = obj.optStringSet("capabilities"),
             maxAgeSecs = obj.optNullableLong("max_age_secs"),
+            triggerListeners = triggerListeners,
         )
     }
 
@@ -302,7 +317,14 @@ object ShelfJsonParser {
     fun parseTriggerResponse(json: String): TriggerResponse {
         val obj = JSONObject(json)
         return TriggerResponse(
+            recorded = if (obj.has("recorded") && !obj.isNull("recorded")) {
+                obj.optBoolean("recorded", true)
+            } else {
+                true
+            },
             listenerNotified = obj.optBoolean("listener_notified", false),
+            activeListeners = obj.optTriggerListeners("active_listeners"),
+            activeListenerCount = obj.optNullableInt("active_listener_count"),
         )
     }
 
@@ -379,8 +401,38 @@ object ShelfJsonParser {
     private fun JSONObject.optNullableLong(key: String): Long? =
         if (!has(key) || isNull(key)) null else getLong(key)
 
+    private fun JSONObject.optNullableInt(key: String): Int? =
+        if (!has(key) || isNull(key)) null else getInt(key)
+
     private fun JSONObject.optNullableDouble(key: String): Double? =
         if (!has(key) || isNull(key)) null else getDouble(key)
+
+    private fun JSONObject.optTriggerListeners(key: String): List<TriggerListenerInfo> {
+        if (!has(key) || isNull(key)) return emptyList()
+        val arr = optJSONArray(key) ?: return emptyList()
+        val out = ArrayList<TriggerListenerInfo>(arr.length())
+        for (i in 0 until arr.length()) {
+            val entry = arr.optJSONObject(i) ?: continue
+            val name = entry.optNullableString("name")?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+            val actionsArr = if (entry.has("actions") && !entry.isNull("actions")) {
+                entry.optJSONArray("actions")
+            } else {
+                null
+            }
+            val actions = if (actionsArr != null) {
+                buildList(actionsArr.length()) {
+                    for (j in 0 until actionsArr.length()) {
+                        val action = actionsArr.optString(j, "").trim()
+                        if (action.isNotEmpty()) add(action)
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            out.add(TriggerListenerInfo(name = name, actions = actions))
+        }
+        return out
+    }
 
     private fun JSONObject.optStringSet(key: String): Set<String> {
         if (!has(key) || isNull(key)) return emptySet()

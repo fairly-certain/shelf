@@ -1,6 +1,11 @@
 package dev.fairlycertain.shelf.data
 
+import dev.fairlycertain.shelf.ui.ListenerPresenceState
+import dev.fairlycertain.shelf.ui.acceptsAction
+import dev.fairlycertain.shelf.ui.formatAgentListenersSummary
+import dev.fairlycertain.shelf.ui.formatTriggerSentMessage
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -23,6 +28,43 @@ class ShelfJsonParserTest {
         assertEquals("read-write", me.scope)
         assertTrue(me.capabilities.contains("events:subscribe"))
         assertEquals(86_400L, me.maxAgeSecs)
+        assertNull(me.triggerListeners)
+
+        val emptyJson = """
+            {
+              "device": "OnePlus 13",
+              "scope": "read-write",
+              "capabilities": ["now:read", "trigger"],
+              "max_age_secs": 86400,
+              "trigger_listeners": []
+            }
+        """.trimIndent()
+        val meEmpty = ShelfJsonParser.parseMeResponse(emptyJson)
+        assertNotNull(meEmpty.triggerListeners)
+        assertTrue(meEmpty.triggerListeners!!.isEmpty())
+    }
+
+    @Test
+    fun parsesMeResponseWithTriggerListenersAndSkipsBlankNames() {
+        val json = """
+            {
+              "device": "OnePlus 13",
+              "scope": "read-write",
+              "capabilities": ["now:read", "trigger"],
+              "max_age_secs": 86400,
+              "trigger_listeners": [
+                { "name": "Claude", "actions": [] },
+                { "name": "   ", "actions": ["ask_agent"] },
+                { "name": "Codex", "actions": ["ask_agent", " "] }
+              ]
+            }
+        """.trimIndent()
+        val me = ShelfJsonParser.parseMeResponse(json)
+        val listeners = me.triggerListeners
+        assertNotNull(listeners)
+        assertEquals(2, listeners!!.size)
+        assertEquals(TriggerListenerInfo(name = "Claude", actions = emptyList()), listeners[0])
+        assertEquals(TriggerListenerInfo(name = "Codex", actions = listOf("ask_agent")), listeners[1])
     }
 
     @Test
@@ -286,8 +328,154 @@ class ShelfJsonParserTest {
 
     @Test
     fun parsesTriggerResponse() {
-        assertTrue(ShelfJsonParser.parseTriggerResponse("""{"listener_notified":true}""").listenerNotified)
-        assertTrue(!ShelfJsonParser.parseTriggerResponse("""{"listener_notified":false}""").listenerNotified)
-        assertTrue(!ShelfJsonParser.parseTriggerResponse("""{"action":"ask_agent"}""").listenerNotified)
+        val legacyNotified = ShelfJsonParser.parseTriggerResponse("""{"listener_notified":true}""")
+        assertTrue(legacyNotified.recorded)
+        assertTrue(legacyNotified.listenerNotified)
+        assertTrue(legacyNotified.activeListeners.isEmpty())
+        assertNull(legacyNotified.activeListenerCount)
+
+        val legacyQuiet = ShelfJsonParser.parseTriggerResponse("""{"listener_notified":false}""")
+        assertTrue(legacyQuiet.recorded)
+        assertTrue(!legacyQuiet.listenerNotified)
+        assertNull(legacyQuiet.activeListenerCount)
+
+        val legacyMinimal = ShelfJsonParser.parseTriggerResponse("""{"action":"ask_agent"}""")
+        assertTrue(legacyMinimal.recorded)
+        assertTrue(!legacyMinimal.listenerNotified)
+        assertNull(legacyMinimal.activeListenerCount)
+
+        val delivered = ShelfJsonParser.parseTriggerResponse(
+            """
+            {
+              "recorded": true,
+              "seq": 2,
+              "event_id": "ev-1",
+              "action": "ask_agent",
+              "item_id": "01950000-0000-7000-8000-000000000001",
+              "at_ms": 1700000000000,
+              "listener_notified": true,
+              "desktop_notified": false,
+              "active_listeners": [
+                { "name": "Claude", "actions": [] },
+                { "name": "", "actions": ["ask_agent"] }
+              ],
+              "active_listener_count": 1
+            }
+            """.trimIndent(),
+        )
+        assertTrue(delivered.recorded)
+        assertTrue(delivered.listenerNotified)
+        assertEquals(1, delivered.activeListenerCount)
+        assertEquals(listOf(TriggerListenerInfo(name = "Claude", actions = emptyList())), delivered.activeListeners)
+
+        val noListener = ShelfJsonParser.parseTriggerResponse(
+            """
+            {
+              "recorded": false,
+              "action": "ask_agent",
+              "item_id": "01950000-0000-7000-8000-000000000001",
+              "listener_notified": false,
+              "active_listeners": [],
+              "active_listener_count": 0
+            }
+            """.trimIndent(),
+        )
+        assertTrue(!noListener.recorded)
+        assertTrue(!noListener.listenerNotified)
+        assertTrue(noListener.activeListeners.isEmpty())
+        assertEquals(0, noListener.activeListenerCount)
+    }
+
+    @Test
+    fun formatsTriggerSentMessagesAndListenerSummaries() {
+        val claude = TriggerListenerInfo(name = "Claude")
+        val claudeDup = TriggerListenerInfo(name = " Claude ")
+        val codex = TriggerListenerInfo(name = "Codex")
+        val aider = TriggerListenerInfo(name = "Aider")
+        val blank = TriggerListenerInfo(name = "  ")
+        val translateOnly = TriggerListenerInfo(name = "Translator", actions = listOf("translate"))
+        val askOnly = TriggerListenerInfo(name = "AskBot", actions = listOf("ASK_AGENT"))
+
+        assertTrue(claude.acceptsAction("ask_agent"))
+        assertTrue(claude.acceptsAction("translate"))
+        assertTrue(askOnly.acceptsAction("ask_agent"))
+        assertFalse(askOnly.acceptsAction("translate"))
+        assertFalse(translateOnly.acceptsAction("ask_agent"))
+        assertTrue(translateOnly.acceptsAction("translate"))
+
+        assertEquals(
+            "Trigger saved. Claude is listening",
+            formatTriggerSentMessage(listOf(claude), 1),
+        )
+        assertEquals(
+            "Trigger saved. Claude is listening",
+            formatTriggerSentMessage(listOf(claude, claudeDup, blank), 2),
+        )
+        assertEquals(
+            "Trigger saved. Claude and Codex are listening",
+            formatTriggerSentMessage(listOf(claude, codex), 2),
+        )
+        assertEquals(
+            "Trigger saved. Claude and 2 others are listening",
+            formatTriggerSentMessage(listOf(claude, codex, aider), 3),
+        )
+        assertEquals(
+            "Trigger saved. 1 agent is listening",
+            formatTriggerSentMessage(emptyList(), 1),
+        )
+        assertEquals(
+            "Trigger saved. 3 agents are listening",
+            formatTriggerSentMessage(listOf(blank), 3),
+        )
+        assertEquals(
+            "Trigger saved. Listener status unavailable.",
+            formatTriggerSentMessage(emptyList(), 0),
+        )
+        assertEquals(
+            "Trigger saved. Listener status unavailable.",
+            formatTriggerSentMessage(emptyList(), null),
+        )
+
+        assertEquals("Not checked", formatAgentListenersSummary(ListenerPresenceState.Unknown))
+        assertEquals(
+            "Unavailable",
+            formatAgentListenersSummary(ListenerPresenceState.Unavailable("offline")),
+        )
+        assertEquals("None", formatAgentListenersSummary(ListenerPresenceState.Loaded(emptyList())))
+        assertEquals(
+            "None (offline)",
+            formatAgentListenersSummary(ListenerPresenceState.Loaded(emptyList(), stale = true)),
+        )
+        assertEquals("None", formatAgentListenersSummary(ListenerPresenceState.Loaded(listOf(blank))))
+        assertEquals(
+            "Other actions only",
+            formatAgentListenersSummary(ListenerPresenceState.Loaded(listOf(translateOnly))),
+        )
+        assertEquals(
+            "Other actions only (offline)",
+            formatAgentListenersSummary(
+                ListenerPresenceState.Loaded(listOf(translateOnly), stale = true),
+            ),
+        )
+        assertEquals(
+            "AskBot",
+            formatAgentListenersSummary(
+                ListenerPresenceState.Loaded(listOf(translateOnly, askOnly)),
+            ),
+        )
+        assertEquals(
+            "Claude",
+            formatAgentListenersSummary(ListenerPresenceState.Loaded(listOf(claude, claudeDup))),
+        )
+        assertEquals(
+            "Claude +1",
+            formatAgentListenersSummary(ListenerPresenceState.Loaded(listOf(claude, codex))),
+        )
+        assertEquals(
+            "Claude +2 (offline)",
+            formatAgentListenersSummary(
+                ListenerPresenceState.Loaded(listOf(claude, codex, aider), stale = true),
+            ),
+        )
     }
 }
