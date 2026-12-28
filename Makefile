@@ -75,7 +75,7 @@ scripts-test:
 	python3 scripts/check-public-hygiene.py
 
 # Work budgets (`perf/budget.json`) are ordinary tests in crates/shelf-climb, so `test` holds them.
-check: pins path-deps perf-guards scripts-test fmt clippy test
+check: pins path-deps perf-guards scripts-test tokens fmt clippy test
 
 # Speed, one area at a time. The rules are at the top of scripts/climb.py.
 #   make climb AREA=search                    this build against the baseline

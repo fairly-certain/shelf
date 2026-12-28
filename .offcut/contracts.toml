@@ -1,0 +1,47 @@
+# Verified repo invariants for `shelf`, consumed locally by Offcut.
+
+[[artifacts]]
+ecosystem = "repo"
+name = "shelf"
+version = "local"
+knowledge_class = "private-org"
+
+[[notes]]
+target = "repo:shelf@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "All crates except shelf-platform stay #![forbid(unsafe_code)]; shelf-platform isolates OS FFI under macos/ and linux/ with undocumented_unsafe_blocks = \"deny\"."
+fix = "Keep unsafe code solely inside crates/shelf-platform/src/{macos,linux}/ with // SAFETY: comments."
+path_globs = ["Cargo.toml", "crates/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:shelf@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "Erasable clip tables (inline_blobs, items, item_context, clip_events) must remain standard rowid tables (never WITHOUT ROWID), and item_context/clip_events stay local-only and excluded from sync and AgentPolicy."
+fix = "Keep rowid tables in crates/shelf-store and enforce via scripts/check-perf-guards.py."
+path_globs = ["crates/shelf-store/**", "crates/shelf-sync/**", "crates/shelf-cli/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:shelf@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "FilterState fields (kind, time, sources, app, day, text) are strictly orthogonal; never append filter tokens into search_edit.text."
+fix = "Update the typed FilterState field directly in crates/shelf-desktop/src/filters.rs."
+path_globs = ["crates/shelf-desktop/src/filters.rs", "crates/shelf-desktop/src/ui/**"]
+trust = "human-authored"
+
+[[notes]]
+target = "repo:shelf@local"
+kind = "repo_override"
+severity = 2
+knowledge_class = "private-org"
+fact = "Keep all fairly-certain/rune git pins at one exact 40-char SHA matching somewhere-desktop and keep perf/budget.json tight via make climb-budget."
+fix = "Update Rune pins together across Cargo.toml and verify with make pins; re-run make climb-budget when improving hot-path work counts."
+path_globs = ["Cargo.toml", "Cargo.lock", "perf/budget.json", "crates/shelf-climb/**"]
+trust = "human-authored"

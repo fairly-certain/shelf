@@ -37,7 +37,7 @@ jobs:
           python-version: "3.12"
 
       - name: Run static, security, hygiene, and script guards
-        run: make pins path-deps perf-guards scripts-test
+        run: make pins path-deps perf-guards scripts-test tokens
 
       - name: Compute changed-path outputs
         id: paths
@@ -171,7 +171,7 @@ jobs:
 
       - uses: taiki-e/install-action@v2
         with:
-          tool: nextest
+          tool: nextest@0.9.154
 
       - name: Check formatting
         run: cargo fmt --all -- --check
