@@ -8,6 +8,9 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
@@ -19,13 +22,19 @@ import dev.fairlycertain.shelf.PendingClipEntry
 import dev.fairlycertain.shelf.R
 import dev.fairlycertain.shelf.ShelfApp
 import dev.fairlycertain.shelf.data.ApplyDecision
+import dev.fairlycertain.shelf.data.HostHealthTracker
 import dev.fairlycertain.shelf.data.InboxItem
 import dev.fairlycertain.shelf.data.ShelfApiException
 import dev.fairlycertain.shelf.data.ShelfConfig
 import dev.fairlycertain.shelf.data.ShelfEventStream
+import dev.fairlycertain.shelf.data.ShelfHostEndpoint
 import dev.fairlycertain.shelf.data.SseEvent
+import dev.fairlycertain.shelf.data.SyncConnectionPhase
+import dev.fairlycertain.shelf.data.SyncServiceStatus
 import dev.fairlycertain.shelf.ui.ClipboardNotificationReceiver
 import dev.fairlycertain.shelf.ui.ShelfPalette
+import dev.fairlycertain.shelf.ui.friendlyHostDisplay
+import dev.fairlycertain.shelf.ui.friendlyNetworkError
 import dev.fairlycertain.shelf.ui.kindNotificationLabel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -51,6 +60,8 @@ class ShelfSyncService : Service() {
     private var configWatchJob: Job? = null
     private var screenshotWatcher: ScreenshotWatcher? = null
     private var lastStreamKey: StreamKey? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private val reconnectWakeup = Channel<Unit>(capacity = Channel.CONFLATED)
 
     @Volatile
     private var parkedForForbiddenKey: StreamKey? = null
@@ -74,6 +85,7 @@ class ShelfSyncService : Service() {
     override fun onCreate() {
         super.onCreate()
         screenshotWatcher = ScreenshotWatcher(this, serviceScope)
+        registerNetworkCallback()
         startConfigWatcher()
     }
 
@@ -99,6 +111,10 @@ class ShelfSyncService : Service() {
                 syncScreenshotWatcherFromConfig()
                 ensureSseLoopStarted()
             }
+            ACTION_RECONNECT_NOW -> {
+                reconnectWakeup.trySend(Unit)
+                ensureSseLoopStarted()
+            }
             else -> {
                 syncScreenshotWatcherFromConfig()
                 ensureSseLoopStarted()
@@ -111,12 +127,44 @@ class ShelfSyncService : Service() {
         isStopping = true
         isRunning = false
         isForeground = false
+        unregisterNetworkCallback()
         runCatching { activeEventSource?.cancel() }
         activeEventSource = null
         screenshotWatcher?.stop()
         screenshotWatcher = null
+        shelfApp.hostHealthTracker.updateSyncStatus { SyncServiceStatus(phase = SyncConnectionPhase.IDLE) }
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                reconnectWakeup.trySend(Unit)
+            }
+
+            override fun onCapabilitiesChanged(network: Network, networkCapabilities: NetworkCapabilities) {
+                if (networkCapabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                    networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                ) {
+                    reconnectWakeup.trySend(Unit)
+                }
+            }
+        }
+        runCatching {
+            cm.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to register network callback: ${err.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val callback = networkCallback ?: return
+        networkCallback = null
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        runCatching { cm.unregisterNetworkCallback(callback) }
     }
 
     private fun enterForeground(statusText: String): Boolean {
@@ -217,12 +265,27 @@ class ShelfSyncService : Service() {
 
                 if (!streamKey.hasEventsCap) {
                     Log.i(TAG, "Token lacks $CAP_EVENTS_SUBSCRIBE capability; parking SSE loop")
+                    shelfApp.hostHealthTracker.updateSyncStatus {
+                        it.copy(
+                            phase = SyncConnectionPhase.NO_EVENTS_CAP,
+                            activeBaseUrl = config.baseUrl,
+                            lastErrorSummary = "Live updates aren't enabled for this pairing.",
+                        )
+                    }
                     updateSyncNotification(getString(R.string.personal_sync_no_events_cap))
                     return@launch
                 }
 
                 if (parkedForForbiddenKey == streamKey) {
                     Log.i(TAG, "SSE previously denied (403) for current token; staying parked")
+                    shelfApp.hostHealthTracker.updateSyncStatus {
+                        it.copy(
+                            phase = SyncConnectionPhase.FORBIDDEN,
+                            activeBaseUrl = config.baseUrl,
+                            lastHttpStatus = 403,
+                            lastErrorSummary = "Live updates are disabled for this pairing.",
+                        )
+                    }
                     updateSyncNotification(getString(R.string.personal_sync_forbidden))
                     return@launch
                 }
@@ -239,6 +302,15 @@ class ShelfSyncService : Service() {
                     }
                 }
 
+                if (backoffIdx == 0) {
+                    shelfApp.hostHealthTracker.updateSyncStatus {
+                        it.copy(
+                            phase = SyncConnectionPhase.CONNECTING,
+                            activeBaseUrl = config.baseUrl,
+                            retryAtMs = null,
+                        )
+                    }
+                }
                 val statusLabel = if (backoffIdx == 0) {
                     getString(R.string.personal_sync_connecting)
                 } else {
@@ -252,6 +324,19 @@ class ShelfSyncService : Service() {
                         lastEventId = config.lastEventSeq.takeIf { it > 0L },
                         onEvent = { event ->
                             if (sawEvent.compareAndSet(false, true)) {
+                                shelfApp.hostHealthTracker.recordSuccess(config.baseUrl)
+                                shelfApp.hostHealthTracker.updateSyncStatus {
+                                    it.copy(
+                                        phase = SyncConnectionPhase.CONNECTED,
+                                        activeBaseUrl = config.baseUrl,
+                                        connectedSinceMs = System.currentTimeMillis(),
+                                        lastErrorSummary = null,
+                                        lastHttpStatus = 200,
+                                        lastErrorDetail = null,
+                                        retryAtMs = null,
+                                        consecutiveFailures = 0,
+                                    )
+                                }
                                 updateSyncNotification(connectedStatusText(config))
                             }
                             shelfApp.liveEvents.tryEmit(event)
@@ -306,6 +391,19 @@ class ShelfSyncService : Service() {
                             if (aliveMs >= HEALTHY_CONNECTION_MS) {
                                 markedHealthy = true
                                 backoffIdx = 0
+                                shelfApp.hostHealthTracker.recordSuccess(config.baseUrl)
+                                shelfApp.hostHealthTracker.updateSyncStatus {
+                                    it.copy(
+                                        phase = SyncConnectionPhase.CONNECTED,
+                                        activeBaseUrl = config.baseUrl,
+                                        connectedSinceMs = System.currentTimeMillis(),
+                                        lastErrorSummary = null,
+                                        lastHttpStatus = 200,
+                                        lastErrorDetail = null,
+                                        retryAtMs = null,
+                                        consecutiveFailures = 0,
+                                    )
+                                }
                                 updateSyncNotification(connectedStatusText(config))
                             }
                         }
@@ -322,14 +420,48 @@ class ShelfSyncService : Service() {
 
                 when (outcome) {
                     StreamOutcome.Revoked -> {
+                        val revokedErr = ShelfApiException(401, "unauthorized", "Pairing token revoked")
+                        shelfApp.hostHealthTracker.recordFailure(config.baseUrl, revokedErr)
+                        val backup = findHealthyBackupHost(config)
+                        if (backup != null) {
+                            Log.w(TAG, "Active host token revoked (401); failing over to ${backup.baseUrl}")
+                            shelfApp.handleHostFailover(config.baseUrl, backup)
+                            backoffIdx = 0
+                            continue
+                        }
                         Log.w(TAG, "Shelf token revoked (401); stopping sync service")
+                        shelfApp.hostHealthTracker.updateSyncStatus {
+                            it.copy(
+                                phase = SyncConnectionPhase.REVOKED,
+                                activeBaseUrl = config.baseUrl,
+                                lastHttpStatus = 401,
+                                lastErrorSummary = "This phone's pairing is no longer valid. Pair again to reconnect.",
+                                lastErrorDetail = "HTTP 401",
+                            )
+                        }
                         postRevokedNotification()
                         stopCleanly()
                         return@launch
                     }
                     is StreamOutcome.Forbidden -> {
+                        val backup = findHealthyBackupHost(config)
+                        if (backup != null) {
+                            Log.w(TAG, "Active host SSE forbidden (403); failing over to ${backup.baseUrl}")
+                            shelfApp.handleHostFailover(config.baseUrl, backup)
+                            backoffIdx = 0
+                            continue
+                        }
                         Log.w(TAG, "Shelf SSE forbidden (403); parking without revoking token")
                         parkedForForbiddenKey = outcome.key
+                        shelfApp.hostHealthTracker.updateSyncStatus {
+                            it.copy(
+                                phase = SyncConnectionPhase.FORBIDDEN,
+                                activeBaseUrl = config.baseUrl,
+                                lastHttpStatus = 403,
+                                lastErrorSummary = "Live updates aren't enabled for this pairing.",
+                                lastErrorDetail = "HTTP 403",
+                            )
+                        }
                         updateSyncNotification(getString(R.string.personal_sync_forbidden))
                         return@launch
                     }
@@ -337,18 +469,51 @@ class ShelfSyncService : Service() {
                         return@launch
                     }
                     is StreamOutcome.Failed -> {
+                        val hostLabel = friendlyHostDisplay(config.baseUrl).displayName
+                        shelfApp.hostHealthTracker.recordFailure(config.baseUrl, outcome.cause, hostLabel)
                         val aliveMs = System.currentTimeMillis() - attemptStartMs
                         if (sawEvent.get() || aliveMs >= HEALTHY_CONNECTION_MS) {
                             backoffIdx = 0
                         }
+
+                        val backup = findHealthyBackupHost(config)
+                        if (backup != null) {
+                            Log.i(TAG, "Failing over live sync from ${config.baseUrl} to ${backup.baseUrl}")
+                            shelfApp.handleHostFailover(config.baseUrl, backup)
+                            backoffIdx = 0
+                            continue
+                        }
+
                         val delayMs = BACKOFF_STEPS_MS[backoffIdx]
                         backoffIdx = (backoffIdx + 1).coerceAtMost(BACKOFF_STEPS_MS.lastIndex)
+                        val httpStatus = HostHealthTracker.extractHttpStatus(outcome.cause)
+                        val detail = HostHealthTracker.formatTechnicalDetail(outcome.cause, httpStatus)
+                        val friendly = friendlyNetworkError(outcome.cause, hostLabel)
+                        val retryAtMs = System.currentTimeMillis() + delayMs
+
+                        shelfApp.hostHealthTracker.updateSyncStatus { cur ->
+                            cur.copy(
+                                phase = SyncConnectionPhase.RECONNECTING,
+                                activeBaseUrl = config.baseUrl,
+                                lastErrorSummary = friendly,
+                                lastHttpStatus = httpStatus,
+                                lastErrorDetail = detail,
+                                retryAtMs = retryAtMs,
+                                consecutiveFailures = cur.consecutiveFailures + 1,
+                            )
+                        }
                         Log.w(
                             TAG,
-                            "SSE disconnected (${outcome.cause?.message ?: "unknown"}); retrying in ${delayMs}ms",
+                            "SSE disconnected ($detail); retrying in ${delayMs}ms",
                         )
-                        updateSyncNotification(getString(R.string.personal_sync_reconnecting))
-                        delay(delayMs)
+                        val notifTitle = if (httpStatus != null) {
+                            "Shelf reconnecting (HTTP $httpStatus)…"
+                        } else {
+                            getString(R.string.personal_sync_reconnecting)
+                        }
+                        val notifSubtitle = "$hostLabel · $detail"
+                        updateSyncNotification(notifTitle, notifSubtitle)
+                        waitForRetryOrWakeup(delayMs)
                     }
                 }
             }
@@ -630,7 +795,33 @@ class ShelfSyncService : Service() {
         }
     }
 
-    private fun buildSyncNotification(statusText: String): Notification {
+    private suspend fun findHealthyBackupHost(config: ShelfConfig): ShelfHostEndpoint? {
+        if (config.backupHosts.isEmpty()) return null
+        for (backup in config.backupHosts) {
+            if (!backup.hasCapability(CAP_EVENTS_SUBSCRIBE)) continue
+            val probe = shelfApp.apiClient.getMe(backup.baseUrl, backup.token)
+            val me = probe.getOrNull() ?: continue
+            if (me.capabilities.contains(CAP_EVENTS_SUBSCRIBE)) {
+                return backup.copy(
+                    deviceName = me.device.ifBlank { backup.deviceName },
+                    capabilities = me.capabilities,
+                    maxAgeSecs = me.maxAgeSecs,
+                )
+            }
+        }
+        return null
+    }
+
+    private suspend fun waitForRetryOrWakeup(delayMs: Long) {
+        while (reconnectWakeup.tryReceive().isSuccess) {
+            // Drain stale wakeups before waiting.
+        }
+        withTimeoutOrNull(delayMs) {
+            reconnectWakeup.receive()
+        }
+    }
+
+    private fun buildSyncNotification(statusText: String, subText: String? = null): Notification {
         val publicNotification = NotificationCompat.Builder(this, ShelfApp.CHANNEL_SYNC)
             .setSmallIcon(R.drawable.ic_notification_shelf)
             .setColor(ShelfPalette.light.primary)
@@ -652,16 +843,19 @@ class ShelfSyncService : Service() {
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(publicNotification)
+        if (!subText.isNullOrBlank()) {
+            builder.setContentText(subText)
+        }
 
         launchAppPendingIntent()?.let { builder.setContentIntent(it) }
         return builder.build()
     }
 
-    private fun updateSyncNotification(statusText: String) {
+    private fun updateSyncNotification(statusText: String, subText: String? = null) {
         if (!isForeground || !isRunning || isStopping) return
         val manager = getSystemService(NotificationManager::class.java) ?: return
         try {
-            manager.notify(NOTIFICATION_ID_SYNC, buildSyncNotification(statusText))
+            manager.notify(NOTIFICATION_ID_SYNC, buildSyncNotification(statusText, subText))
         } catch (e: SecurityException) {
             Log.w(TAG, "Unable to update sync notification: ${e.message}")
         }
@@ -961,6 +1155,8 @@ class ShelfSyncService : Service() {
         const val ACTION_STOP = "dev.fairlycertain.shelf.personal.action.STOP_SYNC"
         const val ACTION_SYNC_SCREENSHOT_WATCHER =
             "dev.fairlycertain.shelf.personal.action.SYNC_SCREENSHOT_WATCHER"
+        const val ACTION_RECONNECT_NOW =
+            "dev.fairlycertain.shelf.personal.action.RECONNECT_NOW"
         const val EXTRA_ENABLED = "enabled"
         const val EXTRA_OPEN_ITEM_ID = "dev.fairlycertain.shelf.extra.OPEN_ITEM_ID"
 

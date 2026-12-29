@@ -25,6 +25,18 @@ import uniffi.shelf_mobile_ffi.SseEvent as FfiSseEvent
 import uniffi.shelf_mobile_ffi.TriggerListenerInfo as FfiTriggerListenerInfo
 import uniffi.shelf_mobile_ffi.TriggerResponse as FfiTriggerResponse
 
+data class ShelfHostEndpoint(
+    val baseUrl: String,
+    val token: String,
+    val deviceName: String = "",
+    val capabilities: Set<String> = emptySet(),
+    val maxAgeSecs: Long? = 86_400L,
+    val lastEventSeq: Long = 0L,
+    val pairingId: String = UUID.randomUUID().toString(),
+) {
+    fun hasCapability(capability: String): Boolean = capabilities.contains(capability)
+}
+
 data class ShelfConfig(
     val baseUrl: String,
     val token: String,
@@ -40,8 +52,151 @@ data class ShelfConfig(
     val backgroundSyncEnabled: Boolean = true,
     val notifyOnSyncedClips: Boolean = false,
     val notifyOnHandoffs: Boolean = true,
+    val backupHosts: List<ShelfHostEndpoint> = emptyList(),
 ) {
     fun hasCapability(capability: String): Boolean = capabilities.contains(capability)
+
+    fun activeHost(): ShelfHostEndpoint = ShelfHostEndpoint(
+        baseUrl = baseUrl,
+        token = token,
+        deviceName = deviceName,
+        capabilities = capabilities,
+        maxAgeSecs = maxAgeSecs,
+        lastEventSeq = lastEventSeq,
+        pairingId = pairingId,
+    )
+
+    fun allHosts(): List<ShelfHostEndpoint> {
+        val seen = LinkedHashSet<String>()
+        val result = ArrayList<ShelfHostEndpoint>(1 + backupHosts.size)
+        val active = activeHost()
+        seen.add(HostHealthTracker.normalizeHostUrl(active.baseUrl))
+        result.add(active)
+        for (backup in backupHosts) {
+            val key = HostHealthTracker.normalizeHostUrl(backup.baseUrl)
+            if (key.isNotEmpty() && seen.add(key)) {
+                result.add(backup)
+            }
+        }
+        return result
+    }
+
+    fun hasPairingId(id: String): Boolean =
+        id.isNotBlank() && allHosts().any { it.pairingId == id }
+
+    fun forHost(endpoint: ShelfHostEndpoint): ShelfConfig = copy(
+        baseUrl = endpoint.baseUrl,
+        token = endpoint.token,
+        deviceName = endpoint.deviceName,
+        capabilities = endpoint.capabilities,
+        maxAgeSecs = endpoint.maxAgeSecs,
+        lastEventSeq = endpoint.lastEventSeq,
+        pairingId = endpoint.pairingId,
+    )
+
+    fun withEndpoint(endpoint: ShelfHostEndpoint, makeActive: Boolean = false): ShelfConfig {
+        val targetKey = HostHealthTracker.normalizeHostUrl(endpoint.baseUrl)
+        val activeKey = HostHealthTracker.normalizeHostUrl(baseUrl)
+        if (targetKey == activeKey) {
+            return copy(
+                baseUrl = endpoint.baseUrl,
+                token = endpoint.token,
+                deviceName = endpoint.deviceName,
+                capabilities = endpoint.capabilities,
+                maxAgeSecs = endpoint.maxAgeSecs,
+                lastEventSeq = endpoint.lastEventSeq,
+                pairingId = endpoint.pairingId,
+            )
+        }
+        val remainingBackups = backupHosts.filterNot {
+            HostHealthTracker.normalizeHostUrl(it.baseUrl) == targetKey
+        }
+        return if (makeActive) {
+            copy(
+                baseUrl = endpoint.baseUrl,
+                token = endpoint.token,
+                deviceName = endpoint.deviceName,
+                capabilities = endpoint.capabilities,
+                maxAgeSecs = endpoint.maxAgeSecs,
+                lastEventSeq = endpoint.lastEventSeq,
+                pairingId = endpoint.pairingId,
+                backupHosts = listOf(activeHost()) + remainingBackups,
+            )
+        } else {
+            copy(backupHosts = remainingBackups + endpoint)
+        }
+    }
+
+    fun withActiveHost(targetBaseUrl: String): ShelfConfig {
+        val targetKey = HostHealthTracker.normalizeHostUrl(targetBaseUrl)
+        if (targetKey == HostHealthTracker.normalizeHostUrl(baseUrl)) return this
+        val target = backupHosts.firstOrNull {
+            HostHealthTracker.normalizeHostUrl(it.baseUrl) == targetKey
+        } ?: return this
+        val remaining = backupHosts.filterNot {
+            HostHealthTracker.normalizeHostUrl(it.baseUrl) == targetKey
+        }
+        return copy(
+            baseUrl = target.baseUrl,
+            token = target.token,
+            deviceName = target.deviceName,
+            capabilities = target.capabilities,
+            maxAgeSecs = target.maxAgeSecs,
+            lastEventSeq = target.lastEventSeq,
+            pairingId = target.pairingId,
+            backupHosts = listOf(activeHost()) + remaining,
+        )
+    }
+
+    fun withoutHost(targetBaseUrl: String): ShelfConfig? {
+        val targetKey = HostHealthTracker.normalizeHostUrl(targetBaseUrl)
+        if (targetKey == HostHealthTracker.normalizeHostUrl(baseUrl)) {
+            val next = backupHosts.firstOrNull() ?: return null
+            return copy(
+                baseUrl = next.baseUrl,
+                token = next.token,
+                deviceName = next.deviceName,
+                capabilities = next.capabilities,
+                maxAgeSecs = next.maxAgeSecs,
+                lastEventSeq = next.lastEventSeq,
+                pairingId = next.pairingId,
+                backupHosts = backupHosts.drop(1),
+            )
+        }
+        return copy(
+            backupHosts = backupHosts.filterNot {
+                HostHealthTracker.normalizeHostUrl(it.baseUrl) == targetKey
+            },
+        )
+    }
+
+    fun withUpdatedHost(
+        targetBaseUrl: String,
+        transform: (ShelfHostEndpoint) -> ShelfHostEndpoint,
+    ): ShelfConfig {
+        val targetKey = HostHealthTracker.normalizeHostUrl(targetBaseUrl)
+        if (targetKey == HostHealthTracker.normalizeHostUrl(baseUrl)) {
+            val updated = transform(activeHost())
+            return copy(
+                baseUrl = updated.baseUrl,
+                token = updated.token,
+                deviceName = updated.deviceName,
+                capabilities = updated.capabilities,
+                maxAgeSecs = updated.maxAgeSecs,
+                lastEventSeq = updated.lastEventSeq,
+                pairingId = updated.pairingId,
+            )
+        }
+        return copy(
+            backupHosts = backupHosts.map { backup ->
+                if (HostHealthTracker.normalizeHostUrl(backup.baseUrl) == targetKey) {
+                    transform(backup)
+                } else {
+                    backup
+                }
+            },
+        )
+    }
 }
 
 data class InboxActor(
@@ -410,6 +565,25 @@ object ShelfJsonParser {
         obj.put("background_sync_enabled", config.backgroundSyncEnabled)
         obj.put("notify_on_synced_clips", config.notifyOnSyncedClips)
         obj.put("notify_on_handoffs", config.notifyOnHandoffs)
+        if (config.backupHosts.isNotEmpty()) {
+            val backups = JSONArray()
+            for (backup in config.backupHosts) {
+                val entry = JSONObject()
+                entry.put("base_url", backup.baseUrl)
+                entry.put("token", backup.token)
+                entry.put("device_name", backup.deviceName)
+                entry.put("capabilities", JSONArray(backup.capabilities.sorted()))
+                if (backup.maxAgeSecs != null) {
+                    entry.put("max_age_secs", backup.maxAgeSecs)
+                } else {
+                    entry.put("max_age_secs", JSONObject.NULL)
+                }
+                entry.put("last_event_seq", backup.lastEventSeq)
+                entry.put("pairing_id", backup.pairingId)
+                backups.put(entry)
+            }
+            obj.put("backup_hosts", backups)
+        }
         return obj.toString()
     }
 
@@ -430,8 +604,36 @@ object ShelfJsonParser {
         val backgroundSyncEnabled = obj.optBoolean("background_sync_enabled", true)
         val notifyOnSyncedClips = obj.optBoolean("notify_on_synced_clips", false)
         val notifyOnHandoffs = obj.optBoolean("notify_on_handoffs", true)
+        val baseUrl = obj.getString("base_url")
+        val primaryKey = HostHealthTracker.normalizeHostUrl(baseUrl)
+        val seenKeys = LinkedHashSet<String>().apply { add(primaryKey) }
+        val backupHosts = buildList {
+            val arr = obj.optJSONArray("backup_hosts")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val entry = arr.optJSONObject(i) ?: continue
+                    val backupUrl = entry.optNullableString("base_url")?.takeIf { it.isNotBlank() } ?: continue
+                    val backupToken = entry.optNullableString("token")?.takeIf { it.isNotBlank() } ?: continue
+                    val key = HostHealthTracker.normalizeHostUrl(backupUrl)
+                    if (!seenKeys.add(key)) continue
+                    add(
+                        ShelfHostEndpoint(
+                            baseUrl = backupUrl,
+                            token = backupToken,
+                            deviceName = entry.optString("device_name", ""),
+                            capabilities = entry.optStringSet("capabilities"),
+                            maxAgeSecs = entry.optNullableLong("max_age_secs"),
+                            lastEventSeq = entry.optLong("last_event_seq", 0L),
+                            pairingId = entry.optNullableString("pairing_id")
+                                ?.takeIf { it.isNotBlank() }
+                                ?: UUID.randomUUID().toString(),
+                        ),
+                    )
+                }
+            }
+        }
         return ShelfConfig(
-            baseUrl = obj.getString("base_url"),
+            baseUrl = baseUrl,
             token = obj.getString("token"),
             deviceName = obj.optString("device_name", ""),
             capabilities = obj.optStringSet("capabilities"),
@@ -445,6 +647,7 @@ object ShelfJsonParser {
             backgroundSyncEnabled = backgroundSyncEnabled,
             notifyOnSyncedClips = notifyOnSyncedClips,
             notifyOnHandoffs = notifyOnHandoffs,
+            backupHosts = backupHosts,
         )
     }
 

@@ -115,6 +115,7 @@ internal fun ShelfMainScreen(
     tokenRevoked: Boolean,
     liveEventsForbidden: Boolean,
     connectionNotice: String?,
+    connectionDetail: String?,
     nowItem: InboxItem?,
     nowLoading: Boolean,
     canUndoLead: Boolean,
@@ -129,9 +130,11 @@ internal fun ShelfMainScreen(
     meaningNote: String?,
     searchHasMore: Boolean,
     multiDevice: Boolean,
+    fallbackHostName: String?,
     onLoadThumb: suspend (String) -> ImageBitmap?,
     onOpenSettings: () -> Unit,
     onRefresh: () -> Unit,
+    onSwitchToFallbackHost: (() -> Unit)?,
     onPairAgain: () -> Unit,
     onAction: (InboxItem, ClipActionKind) -> Unit,
     onUndo: () -> Unit,
@@ -523,21 +526,41 @@ internal fun ShelfMainScreen(
                                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Text(
                                         text = connectionNotice,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.weight(1f),
                                     )
-                                    TextButton(onClick = onRefresh) {
-                                        Text("Try again", maxLines = 1)
+                                    if (!connectionDetail.isNullOrBlank()) {
+                                        Text(
+                                            text = connectionDetail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (fallbackHostName != null && onSwitchToFallbackHost != null) {
+                                            TextButton(onClick = onSwitchToFallbackHost) {
+                                                Text("Use $fallbackHostName", maxLines = 1)
+                                            }
+                                        } else {
+                                            TextButton(onClick = onOpenSettings) {
+                                                Text("Settings", maxLines = 1)
+                                            }
+                                        }
+                                        TextButton(onClick = onRefresh) {
+                                            Text("Try again", maxLines = 1)
+                                        }
                                     }
                                 }
                             }
@@ -573,6 +596,11 @@ internal fun ShelfMainScreen(
                     if (searchError != null && (!hasVisibleClips || connectionNotice == null)) {
                         val listEmpty = displayedItems.isEmpty() && !showLeadClip
                         item(key = "banner-search-error") {
+                            val bannerContentColor = if (listEmpty) {
+                                MaterialTheme.colorScheme.onErrorContainer
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
                             Surface(
                                 shape = RoundedCornerShape(12.dp),
                                 color = if (listEmpty) {
@@ -582,33 +610,53 @@ internal fun ShelfMainScreen(
                                 },
                                 modifier = Modifier.fillMaxWidth(),
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(start = 16.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        .padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Text(
                                         text = searchError,
                                         style = MaterialTheme.typography.bodyMedium,
-                                        color = if (listEmpty) {
-                                            MaterialTheme.colorScheme.onErrorContainer
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        },
-                                        modifier = Modifier.weight(1f),
+                                        color = bannerContentColor,
                                     )
-                                    TextButton(onClick = onRefresh) {
+                                    if (!connectionDetail.isNullOrBlank()) {
                                         Text(
-                                            text = "Try again",
-                                            color = if (listEmpty) {
-                                                MaterialTheme.colorScheme.onErrorContainer
-                                            } else {
-                                                MaterialTheme.colorScheme.primary
-                                            },
-                                            maxLines = 1,
+                                            text = connectionDetail,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = bannerContentColor.copy(alpha = 0.85f),
                                         )
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.End,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        if (fallbackHostName != null && onSwitchToFallbackHost != null) {
+                                            TextButton(onClick = onSwitchToFallbackHost) {
+                                                Text(
+                                                    text = "Use $fallbackHostName",
+                                                    color = if (listEmpty) bannerContentColor else MaterialTheme.colorScheme.primary,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        } else {
+                                            TextButton(onClick = onOpenSettings) {
+                                                Text(
+                                                    text = "Settings",
+                                                    color = if (listEmpty) bannerContentColor else MaterialTheme.colorScheme.primary,
+                                                    maxLines = 1,
+                                                )
+                                            }
+                                        }
+                                        TextButton(onClick = onRefresh) {
+                                            Text(
+                                                text = "Try again",
+                                                color = if (listEmpty) bannerContentColor else MaterialTheme.colorScheme.primary,
+                                                maxLines = 1,
+                                            )
+                                        }
                                     }
                                 }
                             }

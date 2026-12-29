@@ -35,6 +35,18 @@ object PersonalFlavourEntry {
 
     fun isSyncServiceRunning(context: Context): Boolean = ShelfSyncService.isRunning
 
+    fun requestReconnectNow(context: Context) {
+        if (!ShelfSyncService.isRunning) return
+        val intent = Intent(context.applicationContext, ShelfSyncService::class.java).apply {
+            action = ShelfSyncService.ACTION_RECONNECT_NOW
+        }
+        try {
+            context.applicationContext.startService(intent)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Unable to nudge ShelfSyncService reconnect: ${e.message}")
+        }
+    }
+
     fun syncScreenshotWatcher(context: Context, enabled: Boolean) {
         if (!ShelfSyncService.isRunning) return
         val intent = Intent(context.applicationContext, ShelfSyncService::class.java).apply {

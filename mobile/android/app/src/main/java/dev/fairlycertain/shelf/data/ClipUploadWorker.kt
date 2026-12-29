@@ -46,7 +46,7 @@ class ClipUploadWorker(
         }
 
         val expectedPairingId = inputData.getString(KEY_PAIRING_ID)
-        if (expectedPairingId.isNullOrBlank() || config.pairingId != expectedPairingId) {
+        if (expectedPairingId.isNullOrBlank() || !config.hasPairingId(expectedPairingId)) {
             deleteQuietly(tempFile)
             return Result.failure()
         }

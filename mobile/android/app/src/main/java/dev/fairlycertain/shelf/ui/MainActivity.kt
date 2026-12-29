@@ -63,15 +63,20 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
 import dev.fairlycertain.shelf.BuildConfig
+import dev.fairlycertain.shelf.CachedFeedSnapshot
 import dev.fairlycertain.shelf.R
 import dev.fairlycertain.shelf.ShelfApp
 import dev.fairlycertain.shelf.data.ApplyDecision
 import dev.fairlycertain.shelf.data.ClipUploadWorker
+import dev.fairlycertain.shelf.data.HostHealthTracker
+import dev.fairlycertain.shelf.data.HostStatus
 import dev.fairlycertain.shelf.data.InboxItem
 import dev.fairlycertain.shelf.data.ShelfApiException
 import dev.fairlycertain.shelf.data.ShelfConfig
 import dev.fairlycertain.shelf.data.ShelfEventStream
+import dev.fairlycertain.shelf.data.ShelfHostEndpoint
 import dev.fairlycertain.shelf.data.SseEvent
+import dev.fairlycertain.shelf.data.SyncConnectionPhase
 import dev.fairlycertain.shelf.personal.PersonalFlavourEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -189,10 +194,15 @@ private fun ShelfRoot(
     var pairingError by rememberSaveable { mutableStateOf<String?>(null) }
     var showManualPairingInput by rememberSaveable { mutableStateOf(false) }
     var showReconnectManualDialog by rememberSaveable { mutableStateOf(false) }
+    var pairingAddAsBackup by rememberSaveable { mutableStateOf(false) }
     var pairingBusy by remember { mutableStateOf(false) }
     val latestConfigState by rememberUpdatedState(configState)
 
-    suspend fun connectWithRawInput(raw: String, showToastOnErrorWhenPaired: Boolean = false) {
+    suspend fun connectWithRawInput(
+        raw: String,
+        showToastOnErrorWhenPaired: Boolean = false,
+        addAsBackup: Boolean = pairingAddAsBackup,
+    ) {
         pairingError = null
         val parsed = PairingDeepLink.resolvePairingInput(
             raw = raw,
@@ -218,34 +228,57 @@ private fun ShelfRoot(
         meResult.fold(
             onSuccess = { me ->
                 val previousConfig = app.credentialsStore.current()
-                if (previousConfig != null) {
-                    ClipUploadWorker.cancelAllUploads(context)
-                    app.pendingClipCache.evictAll()
-                }
-                val saved = ShelfConfig(
+                val newEndpoint = ShelfHostEndpoint(
                     baseUrl = parsed.baseUrl,
                     token = parsed.token,
                     deviceName = me.device,
                     capabilities = me.capabilities,
                     maxAgeSecs = me.maxAgeSecs,
-                    autoApplyDesktopCopies = previousConfig?.autoApplyDesktopCopies ?: true,
-                    watchScreenshots = previousConfig?.watchScreenshots ?: false,
-                    autoUploadScreenshots = previousConfig?.autoUploadScreenshots ?: false,
-                    handoffTargetDevice = previousConfig?.handoffTargetDevice?.ifBlank { "MacBook" } ?: "MacBook",
-                    backgroundSyncEnabled = previousConfig?.backgroundSyncEnabled ?: true,
-                    notifyOnSyncedClips = previousConfig?.notifyOnSyncedClips ?: false,
-                    notifyOnHandoffs = previousConfig?.notifyOnHandoffs ?: true,
                     lastEventSeq = 0L,
                     pairingId = UUID.randomUUID().toString(),
                 )
+                val saved = if (previousConfig != null) {
+                    val alreadyHasHost = previousConfig.allHosts().any {
+                        HostHealthTracker.normalizeHostUrl(it.baseUrl) ==
+                            HostHealthTracker.normalizeHostUrl(parsed.baseUrl)
+                    }
+                    if (addAsBackup && !alreadyHasHost) {
+                        previousConfig.withEndpoint(newEndpoint, makeActive = false)
+                    } else {
+                        previousConfig.withEndpoint(newEndpoint, makeActive = true)
+                    }
+                } else {
+                    ShelfConfig(
+                        baseUrl = newEndpoint.baseUrl,
+                        token = newEndpoint.token,
+                        deviceName = newEndpoint.deviceName,
+                        capabilities = newEndpoint.capabilities,
+                        maxAgeSecs = newEndpoint.maxAgeSecs,
+                        autoApplyDesktopCopies = true,
+                        watchScreenshots = false,
+                        autoUploadScreenshots = false,
+                        handoffTargetDevice = "MacBook",
+                        backgroundSyncEnabled = true,
+                        notifyOnSyncedClips = false,
+                        notifyOnHandoffs = true,
+                        lastEventSeq = 0L,
+                        pairingId = newEndpoint.pairingId,
+                    )
+                }
                 app.credentialsStore.save(saved)
                 pairingInput = ""
                 pairingError = null
+                pairingAddAsBackup = false
                 showManualPairingInput = false
                 showReconnectManualDialog = false
                 DirectShareShortcuts.publish(context, saved.handoffTargetDevice)
                 if (BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild && saved.backgroundSyncEnabled) {
                     PersonalFlavourEntry.startSyncService(context)
+                }
+                if (previousConfig != null) {
+                    val label = friendlyHostDisplay(parsed.baseUrl).displayName
+                    val notice = if (addAsBackup) "Added backup computer: $label" else "Connected to $label"
+                    Toast.makeText(context, notice, Toast.LENGTH_SHORT).show()
                 }
             },
             onFailure = { err ->
@@ -313,7 +346,14 @@ private fun ShelfRoot(
                     pendingOpenItemId = pendingOpenItemId,
                     onPendingOpenItemIdConsumed = onPendingOpenItemIdConsumed,
                     onOpenSnapCamera = onOpenSnapCamera,
-                    onPairAgain = { onOpenQrScanner(qrLauncher) },
+                    onPairAgain = {
+                        pairingAddAsBackup = false
+                        onOpenQrScanner(qrLauncher)
+                    },
+                    onAddBackupHost = {
+                        pairingAddAsBackup = true
+                        onOpenQrScanner(qrLauncher)
+                    },
                     onDisconnect = {
                         scope.launch {
                             if (BuildConfig.IS_PERSONAL_FLAVOUR && PersonalFlavourEntry.isPersonalBuild) {
@@ -322,6 +362,8 @@ private fun ShelfRoot(
                             }
                             ClipUploadWorker.cancelAllUploads(context)
                             app.pendingClipCache.evictAll()
+                            app.cachedFeed.value = CachedFeedSnapshot()
+                            app.hostHealthTracker.clearAll()
                             ClipboardFileShare.clearClipboardImageCache(context)
                             DirectShareShortcuts.clear(context)
                             app.credentialsStore.clear()
@@ -349,6 +391,7 @@ private fun ShelfRoot(
                     onDismiss = {
                         if (!pairingBusy) {
                             pairingError = null
+                            pairingAddAsBackup = false
                             showReconnectManualDialog = false
                         }
                     },
@@ -405,6 +448,7 @@ private fun ConnectedShelfScreen(
     onPendingOpenItemIdConsumed: () -> Unit,
     onOpenSnapCamera: () -> Unit,
     onPairAgain: () -> Unit,
+    onAddBackupHost: () -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -418,42 +462,48 @@ private fun ConnectedShelfScreen(
         val display = friendlyHostDisplay(config.baseUrl).displayName
         if (display == "Your computer") "your computer" else display
     }
+    val hostHealth by app.hostHealthTracker.hostHealth.collectAsState()
+    val serviceSyncStatus by app.hostHealthTracker.syncStatus.collectAsState()
+    val initialCached = remember { app.cachedFeed.value }
 
     // Memory-bounded decoded ImageBitmap thumbnail cache capped at 16 MiB (entries sized in KiB).
-    val thumbCache = remember(config.pairingId) {
+    val thumbCache = remember {
         object : LruCache<String, ImageBitmap>(THUMB_CACHE_MAX_KIB) {
             override fun sizeOf(key: String, value: ImageBitmap): Int =
                 maxOf(1, (value.width * value.height * 4) / 1024)
         }
     }
-    var nowItem by remember(config.pairingId) { mutableStateOf<InboxItem?>(null) }
-    var nowLoading by remember(config.pairingId) { mutableStateOf(false) }
+    var nowItem by remember { mutableStateOf(initialCached.nowItem) }
+    var nowLoading by remember { mutableStateOf(false) }
 
-    var searchQuery by rememberSaveable(config.pairingId) { mutableStateOf("") }
-    var exactWordsOnly by rememberSaveable(config.pairingId) { mutableStateOf(false) }
-    var selectedFilterName by rememberSaveable(config.pairingId) { mutableStateOf(FeedFilter.ALL.name) }
+    var searchQuery by rememberSaveable { mutableStateOf("") }
+    var exactWordsOnly by rememberSaveable { mutableStateOf(false) }
+    var selectedFilterName by rememberSaveable { mutableStateOf(FeedFilter.ALL.name) }
     val selectedFilter = remember(selectedFilterName) {
         FeedFilter.entries.firstOrNull { it.name == selectedFilterName } ?: FeedFilter.ALL
     }
-    var searchItems by remember(config.pairingId) { mutableStateOf<List<InboxItem>>(emptyList()) }
-    var loadedQuery by remember(config.pairingId) { mutableStateOf("") }
-    var searchHasMore by remember(config.pairingId) { mutableStateOf(false) }
-    var searchCursor by remember(config.pairingId) { mutableStateOf<String?>(null) }
-    var searchLoading by remember(config.pairingId) { mutableStateOf(false) }
-    var isRefreshing by remember(config.pairingId) { mutableStateOf(false) }
-    var searchError by remember(config.pairingId) { mutableStateOf<String?>(null) }
-    var paginationError by remember(config.pairingId) { mutableStateOf<String?>(null) }
-    var meaningNote by remember(config.pairingId) { mutableStateOf<String?>(null) }
-    val searchGeneration = remember(config.pairingId) { AtomicLong(0L) }
-    val erasedIds = remember(config.pairingId) { LinkedHashSet<String>() }
-    val stoppedSinceLastStart = remember(config.pairingId) { AtomicBoolean(false) }
-    var lastRefreshSuccessMs by remember(config.pairingId) { mutableLongStateOf(0L) }
-    var refreshFailed by remember(config.pairingId) { mutableStateOf(false) }
+    var searchItems by remember { mutableStateOf(initialCached.searchItems) }
+    var loadedQuery by remember { mutableStateOf("") }
+    var searchHasMore by remember { mutableStateOf(false) }
+    var searchCursor by remember { mutableStateOf<String?>(null) }
+    var searchLoading by remember { mutableStateOf(false) }
+    var isRefreshing by remember { mutableStateOf(false) }
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var paginationError by remember { mutableStateOf<String?>(null) }
+    var meaningNote by remember { mutableStateOf<String?>(null) }
+    val searchGeneration = remember { AtomicLong(0L) }
+    val erasedIds = remember { LinkedHashSet<String>() }
+    val stoppedSinceLastStart = remember { AtomicBoolean(false) }
+    var lastRefreshSuccessMs by remember { mutableLongStateOf(initialCached.updatedAtMs) }
+    var refreshFailed by remember { mutableStateOf(false) }
+    var lastRefreshError by remember { mutableStateOf<String?>(null) }
+    var lastRefreshDetail by remember { mutableStateOf<String?>(null) }
+    var isTestingConnection by remember { mutableStateOf(false) }
 
-    var syncStatus by remember(config.pairingId) { mutableStateOf("Connecting…") }
-    var tokenRevoked by remember(config.pairingId) { mutableStateOf(false) }
-    var liveEventsForbidden by remember(config.pairingId) { mutableStateOf(false) }
-    var personalSyncRunning by remember(config.pairingId) {
+    var syncStatus by remember { mutableStateOf("Connecting…") }
+    var tokenRevoked by remember { mutableStateOf(false) }
+    var liveEventsForbidden by remember { mutableStateOf(false) }
+    var personalSyncRunning by remember {
         mutableStateOf(if (isPersonal) PersonalFlavourEntry.isSyncServiceRunning(context) else false)
     }
     var canUndo by remember { mutableStateOf(app.clipboardBridge.guard.canOfferUndo()) }
@@ -466,21 +516,21 @@ private fun ConnectedShelfScreen(
     }
     var pendingScreenshotEnableMode by rememberSaveable { mutableStateOf<String?>(null) }
 
-    var selectedItemId by rememberSaveable(config.pairingId) { mutableStateOf<String?>(null) }
-    var detailItem by remember(config.pairingId) { mutableStateOf<InboxItem?>(null) }
-    var detailLoading by remember(config.pairingId) { mutableStateOf(false) }
-    var listenerPresence by remember(config.pairingId) {
+    var selectedItemId by rememberSaveable { mutableStateOf<String?>(null) }
+    var detailItem by remember { mutableStateOf<InboxItem?>(null) }
+    var detailLoading by remember { mutableStateOf(false) }
+    var listenerPresence by remember {
         mutableStateOf<ListenerPresenceState>(ListenerPresenceState.Unknown)
     }
-    val meRefreshGeneration = remember(config.pairingId) { AtomicLong(0L) }
-    var showAgentListenersSheet by rememberSaveable(config.pairingId) { mutableStateOf(false) }
-    var agentSheetPendingItemId by rememberSaveable(config.pairingId) { mutableStateOf<String?>(null) }
-    var agentSheetPendingRequestId by rememberSaveable(config.pairingId) { mutableStateOf<String?>(null) }
-    var refreshingListenersCount by remember(config.pairingId) { mutableStateOf(0) }
-    var listenerRefreshError by remember(config.pairingId) { mutableStateOf<String?>(null) }
-    var showSettings by rememberSaveable(config.pairingId) { mutableStateOf(false) }
-    var showTypeSheet by rememberSaveable(config.pairingId) { mutableStateOf(false) }
-    var typedText by rememberSaveable(config.pairingId) { mutableStateOf("") }
+    val meRefreshGeneration = remember { AtomicLong(0L) }
+    var showAgentListenersSheet by rememberSaveable { mutableStateOf(false) }
+    var agentSheetPendingItemId by rememberSaveable { mutableStateOf<String?>(null) }
+    var agentSheetPendingRequestId by rememberSaveable { mutableStateOf<String?>(null) }
+    var refreshingListenersCount by remember { mutableStateOf(0) }
+    var listenerRefreshError by remember { mutableStateOf<String?>(null) }
+    var showSettings by rememberSaveable { mutableStateOf(false) }
+    var showTypeSheet by rememberSaveable { mutableStateOf(false) }
+    var typedText by rememberSaveable { mutableStateOf("") }
     var isSendingTyped by remember { mutableStateOf(false) }
     var snackbarJob by remember { mutableStateOf<Job?>(null) }
     var predictiveBackProgress by remember { mutableFloatStateOf(0f) }
@@ -502,16 +552,54 @@ private fun ConnectedShelfScreen(
             }
         }.size > 1
     }
-    val connectionNotice = if (refreshFailed && searchItems.isNotEmpty() && lastRefreshSuccessMs > 0L) {
+    val effectiveSyncStatus = remember(isPersonal, personalSyncRunning, serviceSyncStatus, syncStatus) {
+        if (isPersonal && personalSyncRunning) {
+            when (serviceSyncStatus.phase) {
+                SyncConnectionPhase.CONNECTED -> "Connected"
+                SyncConnectionPhase.CONNECTING -> "Connecting…"
+                SyncConnectionPhase.RECONNECTING -> {
+                    val code = serviceSyncStatus.lastHttpStatus
+                    if (code != null) "Reconnecting (HTTP $code)…" else "Reconnecting…"
+                }
+                SyncConnectionPhase.FORBIDDEN -> "Live updates disabled for this pairing"
+                SyncConnectionPhase.REVOKED -> "Pairing revoked"
+                SyncConnectionPhase.NO_EVENTS_CAP -> "Live updates not enabled"
+                SyncConnectionPhase.IDLE -> syncStatus
+            }
+        } else {
+            syncStatus
+        }
+    }
+    val activeHostSnap = hostHealth[HostHealthTracker.normalizeHostUrl(config.baseUrl)]
+    val fallbackHost = remember(config.backupHosts, hostHealth) {
+        config.backupHosts.firstOrNull { backup ->
+            val snap = hostHealth[HostHealthTracker.normalizeHostUrl(backup.baseUrl)]
+            snap?.status != HostStatus.UNAUTHORIZED
+        } ?: config.backupHosts.firstOrNull()
+    }
+    val fallbackHostName = remember(fallbackHost?.baseUrl) {
+        fallbackHost?.let { friendlyHostDisplay(it.baseUrl).displayName }
+    }
+    val connectionNotice = if (refreshFailed && (searchItems.isNotEmpty() || nowItem != null) && lastRefreshSuccessMs > 0L) {
         val age = formatAge(lastRefreshSuccessMs)
         val suffix = if (age == "now" || age.isEmpty()) {
             "Showing clips from just now."
         } else {
             "Showing clips from $age ago."
         }
-        "Can't reach $hostLabel. $suffix"
+        val reason = lastRefreshError ?: "Can't reach $hostLabel."
+        "$reason $suffix"
     } else {
         null
+    }
+    val connectionDetail = remember(lastRefreshDetail, activeHostSnap, serviceSyncStatus, config.baseUrl) {
+        val rawAddr = friendlyHostDisplay(config.baseUrl).rawAddress
+        val detail = lastRefreshDetail
+            ?: activeHostSnap?.takeIf {
+                it.status == HostStatus.UNREACHABLE || it.status == HostStatus.UNAUTHORIZED
+            }?.lastErrorDetail
+            ?: serviceSyncStatus.takeIf { it.phase == SyncConnectionPhase.RECONNECTING }?.lastErrorDetail
+        detail?.let { "$it · $rawAddr" }
     }
     val canUndoLead = canUndo && nowItem != null && app.clipboardBridge.guard.lastItemId() == nowItem?.id
 
@@ -528,6 +616,12 @@ private fun ConnectedShelfScreen(
         }
         if (nowItem?.id == itemId) nowItem = null
         searchItems = searchItems.filterNot { it.id == itemId }
+        app.cachedFeed.value = app.cachedFeed.value.let { snap ->
+            snap.copy(
+                nowItem = snap.nowItem?.takeUnless { it.id == itemId },
+                searchItems = snap.searchItems.filterNot { it.id == itemId },
+            )
+        }
         if (selectedItemId == itemId) {
             selectedItemId = null
             detailItem = null
@@ -753,16 +847,26 @@ private fun ConnectedShelfScreen(
         res.fold(
             onSuccess = {
                 val incoming = it.item
-                nowItem = if (incoming != null && incoming.id in erasedIds) null else incoming
+                val nextNow = if (incoming != null && incoming.id in erasedIds) null else incoming
+                nowItem = nextNow
                 tokenRevoked = false
-                lastRefreshSuccessMs = System.currentTimeMillis()
+                val nowMs = System.currentTimeMillis()
+                lastRefreshSuccessMs = nowMs
                 refreshFailed = false
+                lastRefreshError = null
+                lastRefreshDetail = null
+                app.cachedFeed.value = app.cachedFeed.value.copy(
+                    nowItem = nextNow,
+                    updatedAtMs = nowMs,
+                )
             },
             onFailure = { err ->
                 if (err is ShelfApiException && err.isUnauthorized) {
                     tokenRevoked = true
                 } else {
                     refreshFailed = true
+                    lastRefreshError = friendlyNetworkError(err, hostLabel)
+                    lastRefreshDetail = HostHealthTracker.formatTechnicalDetail(err)
                 }
             },
         )
@@ -799,7 +903,10 @@ private fun ConnectedShelfScreen(
             onSuccess = { resp ->
                 tokenRevoked = false
                 refreshFailed = false
-                lastRefreshSuccessMs = System.currentTimeMillis()
+                lastRefreshError = null
+                lastRefreshDetail = null
+                val nowMs = System.currentTimeMillis()
+                lastRefreshSuccessMs = nowMs
                 meaningNote = resp.meaningStatus
                     ?.trim()
                     ?.lowercase(Locale.ROOT)
@@ -815,13 +922,20 @@ private fun ConnectedShelfScreen(
                     }
                     ?.let { "Showing exact matches only." }
                 val filtered = resp.items.filterNot { it.id in erasedIds }
-                searchItems = when {
+                val updatedItems = when {
                     append -> (searchItems + filtered).distinctBy { it.id }.filterNot { it.id in erasedIds }
                     mergeHeadOnly && searchItems.size > SEARCH_PAGE_SIZE -> {
                         val headIds = filtered.mapTo(HashSet()) { it.id }
                         (filtered + searchItems.filterNot { it.id in headIds }).filterNot { it.id in erasedIds }
                     }
                     else -> filtered
+                }
+                searchItems = updatedItems
+                if (searchQuery.isBlank() && selectedFilter == FeedFilter.ALL) {
+                    app.cachedFeed.value = app.cachedFeed.value.copy(
+                        searchItems = updatedItems.take(SEARCH_PAGE_SIZE),
+                        updatedAtMs = nowMs,
+                    )
                 }
                 if (!mergeHeadOnly || searchItems.size <= SEARCH_PAGE_SIZE) {
                     searchHasMore = resp.hasMore
@@ -843,13 +957,16 @@ private fun ConnectedShelfScreen(
                     searchError = "Search isn't enabled for this pairing."
                 } else {
                     refreshFailed = true
+                    val friendly = friendlyNetworkError(err, hostLabel)
+                    lastRefreshError = friendly
+                    lastRefreshDetail = HostHealthTracker.formatTechnicalDetail(err)
                     if (!mergeHeadOnly && searchQuery.trim() != loadedQuery) {
                         searchItems = emptyList()
                         searchCursor = null
                         searchHasMore = false
                     }
                     if (searchItems.isEmpty()) {
-                        searchError = friendlyNetworkError(err, hostLabel)
+                        searchError = friendly
                     } else {
                         searchError = null
                     }
@@ -1342,6 +1459,17 @@ private fun ConnectedShelfScreen(
         }
     }
 
+    // Surface automatic host failover notifications to the user.
+    LaunchedEffect(app, lifecycleOwner) {
+        lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+            app.failoverEvents.collect { event ->
+                showSnackbarMessage(
+                    "Switched to ${event.toHostLabel} (${event.fromHostLabel} unavailable)",
+                )
+            }
+        }
+    }
+
     // Always collect app.liveEvents while active so background ShelfSyncService events refresh UI immediately.
     LaunchedEffect(app, config.pairingId, lifecycleOwner) {
         var serviceRefreshJob: Job? = null
@@ -1441,10 +1569,20 @@ private fun ConnectedShelfScreen(
                                 syncStatus = "Pairing revoked"
                             }
                         },
-                        onFailure = {
+                        onFailure = { err ->
                             scope.launch {
                                 if (!started) return@launch
-                                syncStatus = "Reconnecting…"
+                                app.hostHealthTracker.recordFailure(config.baseUrl, err, hostLabel)
+                                val backup = config.backupHosts.firstOrNull { b ->
+                                    b.hasCapability("events:subscribe") &&
+                                        app.apiClient.getMe(b.baseUrl, b.token).isSuccess
+                                }
+                                if (backup != null) {
+                                    app.handleHostFailover(config.baseUrl, backup)
+                                    return@launch
+                                }
+                                val code = HostHealthTracker.extractHttpStatus(err)
+                                syncStatus = if (code != null) "Reconnecting (HTTP $code)…" else "Reconnecting…"
                                 val waitMs = backoffMs
                                 backoffMs = (backoffMs * 2L).coerceAtMost(15_000L)
                                 retryJob = scope.launch {
@@ -1583,7 +1721,10 @@ private fun ConnectedShelfScreen(
                 SettingsScreen(
                     config = config,
                     snackbarHostState = snackbarHostState,
-                    syncStatus = syncStatus,
+                    syncStatus = effectiveSyncStatus,
+                    hostHealth = hostHealth,
+                    serviceSyncStatus = serviceSyncStatus,
+                    isTestingConnection = isTestingConnection,
                     knownDevices = knownDevices,
                     listenerPresence = listenerPresence,
                     mediaAccessStatus = mediaAccessStatus,
@@ -1599,6 +1740,85 @@ private fun ConnectedShelfScreen(
                         listenerRefreshError = null
                         showAgentListenersSheet = true
                         scope.launch { refreshMeStatus(surfaceError = true) }
+                    },
+                    onAddBackupHost = onAddBackupHost,
+                    onSwitchHost = { targetBaseUrl ->
+                        scope.launch {
+                            app.credentialsStore.update { it.withActiveHost(targetBaseUrl) }
+                            val name = friendlyHostDisplay(targetBaseUrl).displayName
+                            showSnackbarMessage("Switched to $name")
+                            if (isPersonal) {
+                                PersonalFlavourEntry.requestReconnectNow(context)
+                            }
+                            refreshTrigger += 1
+                        }
+                    },
+                    onRemoveHost = { targetBaseUrl ->
+                        scope.launch {
+                            val name = friendlyHostDisplay(targetBaseUrl).displayName
+                            val updated = app.credentialsStore.current()?.withoutHost(targetBaseUrl)
+                            app.hostHealthTracker.clearHost(targetBaseUrl)
+                            if (updated == null) {
+                                showSettings = false
+                                onDisconnect()
+                            } else {
+                                app.credentialsStore.save(updated)
+                                showSnackbarMessage("Removed $name")
+                                refreshTrigger += 1
+                            }
+                        }
+                    },
+                    onTestConnections = {
+                        if (isTestingConnection) return@SettingsScreen
+                        scope.launch {
+                            isTestingConnection = true
+                            try {
+                                val hosts = config.allHosts()
+                                var okCount = 0
+                                for (endpoint in hosts) {
+                                    val res = app.apiClient.getMe(endpoint.baseUrl, endpoint.token)
+                                    res.onSuccess { me ->
+                                        okCount += 1
+                                        app.credentialsStore.update { cur ->
+                                            cur.withUpdatedHost(endpoint.baseUrl) { existing ->
+                                                existing.copy(
+                                                    deviceName = me.device.ifBlank { existing.deviceName },
+                                                    capabilities = me.capabilities,
+                                                    maxAgeSecs = me.maxAgeSecs,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                if (isPersonal) {
+                                    PersonalFlavourEntry.requestReconnectNow(context)
+                                }
+                                val summary = when {
+                                    okCount == hosts.size && hosts.size == 1 ->
+                                        "${friendlyHostDisplay(hosts[0].baseUrl).displayName} is reachable"
+                                    okCount == hosts.size ->
+                                        "All ${hosts.size} computers are reachable"
+                                    okCount > 0 ->
+                                        "$okCount of ${hosts.size} computers reachable"
+                                    else ->
+                                        "No paired computers responded"
+                                }
+                                showSnackbarMessage(summary)
+                            } finally {
+                                isTestingConnection = false
+                            }
+                        }
+                    },
+                    onCopyDiagnostics = {
+                        val report = app.hostHealthTracker.formatDiagnosticsReport(
+                            config = config,
+                            appVersion = BuildConfig.VERSION_NAME,
+                        )
+                        val clipboard = context.getSystemService(ClipboardManager::class.java)
+                        clipboard?.setPrimaryClip(ClipData.newPlainText("Shelf diagnostics", report))
+                        if (clipboard != null) {
+                            showSnackbarMessage("Diagnostics copied")
+                        }
                     },
                     onToggleAutoApply = { enabled ->
                         scope.launch {
@@ -1691,6 +1911,7 @@ private fun ConnectedShelfScreen(
                 tokenRevoked = tokenRevoked,
                 liveEventsForbidden = liveEventsForbidden,
                 connectionNotice = connectionNotice,
+                connectionDetail = connectionDetail,
                 nowItem = nowItem,
                 nowLoading = nowLoading,
                 canUndoLead = canUndoLead,
@@ -1705,13 +1926,30 @@ private fun ConnectedShelfScreen(
                 meaningNote = meaningNote,
                 searchHasMore = searchHasMore,
                 multiDevice = multiDevice,
+                fallbackHostName = fallbackHostName,
                 onLoadThumb = ::loadThumb,
                 onOpenSettings = { showSettings = true },
                 onRefresh = {
                     isRefreshing = true
                     paginationError = null
                     searchGeneration.incrementAndGet()
+                    if (isPersonal) {
+                        PersonalFlavourEntry.requestReconnectNow(context)
+                    }
                     refreshTrigger += 1
+                },
+                onSwitchToFallbackHost = fallbackHost?.let { backup ->
+                    {
+                        scope.launch {
+                            app.credentialsStore.update { it.withActiveHost(backup.baseUrl) }
+                            val name = friendlyHostDisplay(backup.baseUrl).displayName
+                            showSnackbarMessage("Switched to $name")
+                            if (isPersonal) {
+                                PersonalFlavourEntry.requestReconnectNow(context)
+                            }
+                            refreshTrigger += 1
+                        }
+                    }
                 },
                 onPairAgain = onPairAgain,
                 onAction = ::performAction,

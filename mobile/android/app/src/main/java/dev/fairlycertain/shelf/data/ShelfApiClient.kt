@@ -53,19 +53,25 @@ private object SharedFfiClients {
 
 class ShelfApiClient(
     private val allowLoopbackHttp: Boolean = BuildConfig.ALLOW_LOOPBACK_HTTP,
+    private val healthTracker: HostHealthTracker? = null,
+    private val onHostFailover: (suspend (fromBaseUrl: String, toHost: ShelfHostEndpoint) -> Unit)? = null,
 ) {
     private val ffiClient: ShelfInboxClient by lazy { SharedFfiClients.get(allowLoopbackHttp) }
 
     suspend fun getMe(baseUrl: String, token: String): Result<MeResponse> =
-        executeCancellable { cancelToken ->
-            validateUnicode(baseUrl, token)
-            ffiClient.getMe(baseUrl, token, cancelToken).toApp()
+        executeTracked(baseUrl) {
+            executeCancellable { cancelToken ->
+                validateUnicode(baseUrl, token)
+                ffiClient.getMe(baseUrl, token, cancelToken).toApp()
+            }
         }
 
     suspend fun getNow(config: ShelfConfig): Result<NowResponse> =
-        executeCancellable { cancelToken ->
-            validateUnicode(config.baseUrl, config.token)
-            ffiClient.getNow(config.baseUrl, config.token, cancelToken).toApp()
+        executeWithFailover(config, requiredCapability = "now:read") { host ->
+            executeCancellable { cancelToken ->
+                validateUnicode(host.baseUrl, host.token)
+                ffiClient.getNow(host.baseUrl, host.token, cancelToken).toApp()
+            }
         }
 
     suspend fun search(
@@ -75,37 +81,50 @@ class ShelfApiClient(
         mode: String = "hybrid",
         limit: Int = 25,
         cursor: String? = null,
-    ): Result<SearchResponse> = executeCancellable { cancelToken ->
-        validateUnicode(config.baseUrl, config.token, query, kind, mode, cursor)
-        ffiClient.search(
-            baseUrl = config.baseUrl,
-            token = config.token,
-            query = query,
-            kind = kind,
-            mode = mode,
-            limit = limit,
-            cursor = cursor,
-            cancelToken = cancelToken,
-        ).toApp()
+    ): Result<SearchResponse> = executeWithFailover(
+        config = config,
+        requiredCapability = "search:read",
+        // Cursors are host-specific; only fail over on first page.
+        allowFailover = cursor == null,
+    ) { host ->
+        executeCancellable { cancelToken ->
+            validateUnicode(host.baseUrl, host.token, query, kind, mode, cursor)
+            ffiClient.search(
+                baseUrl = host.baseUrl,
+                token = host.token,
+                query = query,
+                kind = kind,
+                mode = mode,
+                limit = limit,
+                cursor = cursor,
+                cancelToken = cancelToken,
+            ).toApp()
+        }
     }
 
     suspend fun getItem(config: ShelfConfig, itemId: String): Result<InboxItem> =
-        executeCancellable { cancelToken ->
-            validateUnicode(config.baseUrl, config.token, itemId)
-            ffiClient.getItem(config.baseUrl, config.token, itemId, cancelToken).toApp()
+        executeWithFailover(config) { host ->
+            executeCancellable { cancelToken ->
+                validateUnicode(host.baseUrl, host.token, itemId)
+                ffiClient.getItem(host.baseUrl, host.token, itemId, cancelToken).toApp()
+            }
         }
 
     suspend fun getThumbBytes(config: ShelfConfig, itemId: String): Result<ByteArray> =
-        executeCancellable { cancelToken ->
-            validateUnicode(config.baseUrl, config.token, itemId)
-            ffiClient.getThumbBytes(config.baseUrl, config.token, itemId, cancelToken)
+        executeWithFailover(config) { host ->
+            executeCancellable { cancelToken ->
+                validateUnicode(host.baseUrl, host.token, itemId)
+                ffiClient.getThumbBytes(host.baseUrl, host.token, itemId, cancelToken)
+            }
         }
 
     suspend fun getRawBytes(config: ShelfConfig, itemId: String): Result<Pair<String, ByteArray>> =
-        executeCancellable { cancelToken ->
-            validateUnicode(config.baseUrl, config.token, itemId)
-            val raw = ffiClient.getRawBytes(config.baseUrl, config.token, itemId, cancelToken)
-            raw.mime to raw.bytes
+        executeWithFailover(config) { host ->
+            executeCancellable { cancelToken ->
+                validateUnicode(host.baseUrl, host.token, itemId)
+                val raw = ffiClient.getRawBytes(host.baseUrl, host.token, itemId, cancelToken)
+                raw.mime to raw.bytes
+            }
         }
 
     suspend fun postTextClip(
@@ -115,18 +134,20 @@ class ShelfApiClient(
         url: String? = null,
         save: Boolean = false,
         idempotencyKey: String,
-    ): Result<PostClipResponse> = executeCancellable { cancelToken ->
-        validateUnicode(config.baseUrl, config.token, text, title, url, idempotencyKey)
-        ffiClient.postTextClip(
-            baseUrl = config.baseUrl,
-            token = config.token,
-            text = text,
-            title = title,
-            urlField = url,
-            save = save,
-            idempotencyKey = idempotencyKey,
-            cancelToken = cancelToken,
-        ).toApp()
+    ): Result<PostClipResponse> = executeWithFailover(config, requiredCapability = "clip:write") { host ->
+        executeCancellable { cancelToken ->
+            validateUnicode(host.baseUrl, host.token, text, title, url, idempotencyKey)
+            ffiClient.postTextClip(
+                baseUrl = host.baseUrl,
+                token = host.token,
+                text = text,
+                title = title,
+                urlField = url,
+                save = save,
+                idempotencyKey = idempotencyKey,
+                cancelToken = cancelToken,
+            ).toApp()
+        }
     }
 
     suspend fun postImageClip(
@@ -137,57 +158,61 @@ class ShelfApiClient(
         title: String? = null,
         url: String? = null,
         idempotencyKey: String,
-    ): Result<PostClipResponse> = executeCancellable { cancelToken ->
-        validateUnicode(config.baseUrl, config.token, mime, filename, title, url, idempotencyKey)
-        ffiClient.postImageClip(
-            baseUrl = config.baseUrl,
-            token = config.token,
-            bytes = bytes,
-            mime = mime,
-            filename = filename,
-            title = title,
-            urlField = url,
-            idempotencyKey = idempotencyKey,
-            cancelToken = cancelToken,
-        ).toApp()
+    ): Result<PostClipResponse> = executeWithFailover(config, requiredCapability = "clip:write") { host ->
+        executeCancellable { cancelToken ->
+            validateUnicode(host.baseUrl, host.token, mime, filename, title, url, idempotencyKey)
+            ffiClient.postImageClip(
+                baseUrl = host.baseUrl,
+                token = host.token,
+                bytes = bytes,
+                mime = mime,
+                filename = filename,
+                title = title,
+                urlField = url,
+                idempotencyKey = idempotencyKey,
+                cancelToken = cancelToken,
+            ).toApp()
+        }
     }
 
     suspend fun postBatchClips(
         config: ShelfConfig,
         items: List<BatchClipEntry>,
         idempotencyKey: String,
-    ): Result<List<String>> = executeCancellable { cancelToken ->
-        validateUnicode(config.baseUrl, config.token, idempotencyKey)
-        val ffiItems = items.map { entry ->
-            when (entry) {
-                is BatchClipEntry.Text -> {
-                    validateUnicode(entry.text, entry.title, entry.url)
-                    FfiBatchClipEntry.Text(
-                        text = entry.text,
-                        title = entry.title,
-                        url = entry.url,
-                        save = entry.save,
-                    )
-                }
-                is BatchClipEntry.Image -> {
-                    validateUnicode(entry.mime, entry.title, entry.url)
-                    FfiBatchClipEntry.Image(
-                        bytes = entry.bytes,
-                        mime = entry.mime,
-                        title = entry.title,
-                        url = entry.url,
-                        save = entry.save,
-                    )
+    ): Result<List<String>> = executeWithFailover(config, requiredCapability = "clip:write") { host ->
+        executeCancellable { cancelToken ->
+            validateUnicode(host.baseUrl, host.token, idempotencyKey)
+            val ffiItems = items.map { entry ->
+                when (entry) {
+                    is BatchClipEntry.Text -> {
+                        validateUnicode(entry.text, entry.title, entry.url)
+                        FfiBatchClipEntry.Text(
+                            text = entry.text,
+                            title = entry.title,
+                            url = entry.url,
+                            save = entry.save,
+                        )
+                    }
+                    is BatchClipEntry.Image -> {
+                        validateUnicode(entry.mime, entry.title, entry.url)
+                        FfiBatchClipEntry.Image(
+                            bytes = entry.bytes,
+                            mime = entry.mime,
+                            title = entry.title,
+                            url = entry.url,
+                            save = entry.save,
+                        )
+                    }
                 }
             }
+            ffiClient.postBatchClips(
+                baseUrl = host.baseUrl,
+                token = host.token,
+                items = ffiItems,
+                idempotencyKey = idempotencyKey,
+                cancelToken = cancelToken,
+            )
         }
-        ffiClient.postBatchClips(
-            baseUrl = config.baseUrl,
-            token = config.token,
-            items = ffiItems,
-            idempotencyKey = idempotencyKey,
-            cancelToken = cancelToken,
-        )
     }
 
     suspend fun postTrigger(
@@ -197,18 +222,20 @@ class ShelfApiClient(
         detail: String? = null,
         requireListener: Boolean = false,
         requestId: String? = null,
-    ): Result<TriggerResponse> = executeCancellable { cancelToken ->
-        validateUnicode(config.baseUrl, config.token, action, itemId, detail, requestId)
-        ffiClient.postTrigger(
-            baseUrl = config.baseUrl,
-            token = config.token,
-            action = action,
-            itemId = itemId,
-            detail = detail,
-            requireListener = requireListener,
-            requestId = requestId,
-            cancelToken = cancelToken,
-        ).toApp()
+    ): Result<TriggerResponse> = executeWithFailover(config, requiredCapability = "trigger") { host ->
+        executeCancellable { cancelToken ->
+            validateUnicode(host.baseUrl, host.token, action, itemId, detail, requestId)
+            ffiClient.postTrigger(
+                baseUrl = host.baseUrl,
+                token = host.token,
+                action = action,
+                itemId = itemId,
+                detail = detail,
+                requireListener = requireListener,
+                requestId = requestId,
+                cancelToken = cancelToken,
+            ).toApp()
+        }
     }
 
     suspend fun postHandoff(
@@ -216,16 +243,18 @@ class ShelfApiClient(
         itemId: String,
         toDevice: String,
         ttlSecs: Int = 300,
-    ): Result<HandoffOffer> = executeCancellable { cancelToken ->
-        validateUnicode(config.baseUrl, config.token, itemId, toDevice)
-        ffiClient.postHandoff(
-            baseUrl = config.baseUrl,
-            token = config.token,
-            itemId = itemId,
-            toDevice = toDevice,
-            ttlSecs = ttlSecs,
-            cancelToken = cancelToken,
-        ).toApp()
+    ): Result<HandoffOffer> = executeWithFailover(config, requiredCapability = "handoff:offer") { host ->
+        executeCancellable { cancelToken ->
+            validateUnicode(host.baseUrl, host.token, itemId, toDevice)
+            ffiClient.postHandoff(
+                baseUrl = host.baseUrl,
+                token = host.token,
+                itemId = itemId,
+                toDevice = toDevice,
+                ttlSecs = ttlSecs,
+                cancelToken = cancelToken,
+            ).toApp()
+        }
     }
 
     fun openEventsStream(
@@ -283,6 +312,65 @@ class ShelfApiClient(
                 runCatching { handle.close() }
             }
         }
+    }
+
+    private suspend fun <T> executeTracked(
+        baseUrl: String,
+        block: suspend () -> Result<T>,
+    ): Result<T> {
+        val startMs = System.currentTimeMillis()
+        val result = block()
+        val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+        result.fold(
+            onSuccess = { healthTracker?.recordSuccess(baseUrl, elapsedMs) },
+            onFailure = { err -> healthTracker?.recordFailure(baseUrl, err) },
+        )
+        return result
+    }
+
+    private suspend fun <T> executeWithFailover(
+        config: ShelfConfig,
+        requiredCapability: String? = null,
+        allowFailover: Boolean = true,
+        block: suspend (ShelfHostEndpoint) -> Result<T>,
+    ): Result<T> {
+        val candidates = if (allowFailover) {
+            healthTracker?.orderedHostsForRequest(config, requiredCapability)
+                ?: config.allHosts()
+        } else {
+            listOf(config.activeHost())
+        }
+        val activeKey = HostHealthTracker.normalizeHostUrl(config.baseUrl)
+        var primaryFailure: Throwable? = null
+        var lastFailure: Throwable? = null
+
+        for ((index, host) in candidates.withIndex()) {
+            val startMs = System.currentTimeMillis()
+            val result = block(host)
+            val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            if (result.isSuccess) {
+                healthTracker?.recordSuccess(host.baseUrl, elapsedMs)
+                if (HostHealthTracker.normalizeHostUrl(host.baseUrl) != activeKey) {
+                    runCatching { onHostFailover?.invoke(config.baseUrl, host) }
+                }
+                return result
+            }
+            val err = result.exceptionOrNull()
+            if (err is CancellationException) throw err
+            healthTracker?.recordFailure(host.baseUrl, err)
+            if (HostHealthTracker.normalizeHostUrl(host.baseUrl) == activeKey && primaryFailure == null) {
+                primaryFailure = err
+            }
+            lastFailure = err
+            val hasMore = index + 1 < candidates.size
+            if (!hasMore || !HostHealthTracker.isFailoverEligible(err)) {
+                return result
+            }
+        }
+
+        return Result.failure(
+            primaryFailure ?: lastFailure ?: IOException("No paired Shelf computers are reachable"),
+        )
     }
 
     private suspend fun <T> executeCancellable(block: (RequestCancelToken) -> T): Result<T> =

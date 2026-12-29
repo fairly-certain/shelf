@@ -71,7 +71,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import dev.fairlycertain.shelf.BuildConfig
+import dev.fairlycertain.shelf.data.HostHealthSnapshot
+import dev.fairlycertain.shelf.data.HostHealthTracker
+import dev.fairlycertain.shelf.data.HostStatus
 import dev.fairlycertain.shelf.data.ShelfConfig
+import dev.fairlycertain.shelf.data.ShelfHostEndpoint
+import dev.fairlycertain.shelf.data.SyncServiceStatus
 import dev.fairlycertain.shelf.personal.PersonalFlavourEntry
 
 internal enum class MediaAccessStatus {
@@ -107,6 +112,9 @@ internal fun SettingsScreen(
     config: ShelfConfig,
     snackbarHostState: SnackbarHostState,
     syncStatus: String,
+    hostHealth: Map<String, HostHealthSnapshot>,
+    serviceSyncStatus: SyncServiceStatus,
+    isTestingConnection: Boolean,
     knownDevices: List<String>,
     listenerPresence: ListenerPresenceState,
     mediaAccessStatus: MediaAccessStatus,
@@ -114,6 +122,11 @@ internal fun SettingsScreen(
     imeEnabled: Boolean,
     onBack: () -> Unit,
     onOpenAgentListeners: () -> Unit,
+    onAddBackupHost: () -> Unit,
+    onSwitchHost: (String) -> Unit,
+    onRemoveHost: (String) -> Unit,
+    onTestConnections: () -> Unit,
+    onCopyDiagnostics: () -> Unit,
     onToggleAutoApply: (Boolean) -> Unit,
     onTogglePersonalSync: (Boolean) -> Unit,
     onToggleNotifySyncedClips: (Boolean) -> Unit,
@@ -140,6 +153,7 @@ internal fun SettingsScreen(
     var showHandoffDialog by rememberSaveable { mutableStateOf(false) }
     var showScreenshotDialog by rememberSaveable { mutableStateOf(false) }
     var showDisconnectDialog by rememberSaveable { mutableStateOf(false) }
+    var hostPendingRemove by rememberSaveable { mutableStateOf<String?>(null) }
     var askedNotificationsOnce by remember {
         mutableStateOf(uiPrefs.getBoolean(KEY_ASKED_NOTIFICATIONS_ONCE, false))
     }
@@ -147,6 +161,9 @@ internal fun SettingsScreen(
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior()
     val friendlyHost = remember(config.baseUrl) {
         friendlyHostDisplay(config.baseUrl)
+    }
+    val allHosts = remember(config.baseUrl, config.backupHosts) {
+        config.allHosts()
     }
     val historyLabel = remember(config.maxAgeSecs) {
         when (val secs = config.maxAgeSecs) {
@@ -158,7 +175,7 @@ internal fun SettingsScreen(
     val connectionSummary = remember(syncStatus) {
         when {
             syncStatus.isBlank() ||
-                syncStatus.startsWith("Live", ignoreCase = true) ||
+                syncStatus.equals("Live", ignoreCase = true) ||
                 syncStatus.equals("Connected", ignoreCase = true) -> "Connected"
             else -> syncStatus
         }
@@ -246,9 +263,68 @@ internal fun SettingsScreen(
                         title = "Connection",
                         border = groupBorder,
                     ) {
-                        SettingsInfoRow(
-                            headline = friendlyHost.displayName,
-                            supporting = "$connectionSummary · ${friendlyHost.rawAddress}",
+                        allHosts.forEachIndexed { index, endpoint ->
+                            if (index > 0) {
+                                SettingsDivider()
+                            }
+                            val isActive = index == 0
+                            val hostDisplay = remember(endpoint.baseUrl) {
+                                friendlyHostDisplay(endpoint.baseUrl)
+                            }
+                            val snap = hostHealth[HostHealthTracker.normalizeHostUrl(endpoint.baseUrl)]
+                            val hostStatusText = formatHostStatusLine(
+                                isActive = isActive,
+                                activeSummary = connectionSummary,
+                                snap = snap,
+                                syncStatus = if (isActive) serviceSyncStatus else null,
+                            )
+                            val errorLine = snap?.takeIf {
+                                it.status == HostStatus.UNREACHABLE ||
+                                    it.status == HostStatus.UNAUTHORIZED ||
+                                    it.status == HostStatus.DEGRADED
+                            }?.let { failed ->
+                                failed.lastErrorSummary ?: failed.lastErrorDetail
+                            } ?: if (isActive) serviceSyncStatus.lastErrorSummary else null
+
+                            HostConnectionRow(
+                                displayName = hostDisplay.displayName,
+                                rawAddress = hostDisplay.rawAddress,
+                                statusLine = hostStatusText,
+                                errorDetail = errorLine,
+                                isActive = isActive,
+                                canRemove = allHosts.size > 1,
+                                onUse = { onSwitchHost(endpoint.baseUrl) },
+                                onRemove = { hostPendingRemove = endpoint.baseUrl },
+                            )
+                        }
+                        SettingsDivider()
+                        SettingsNavRow(
+                            title = "Add backup computer",
+                            subtitle = if (allHosts.size == 1) {
+                                "Pair a second computer so Shelf switches over automatically if this one is offline"
+                            } else {
+                                "Add another computer for automatic failover"
+                            },
+                            value = null,
+                            onClick = onAddBackupHost,
+                        )
+                        SettingsDivider()
+                        SettingsNavRow(
+                            title = if (isTestingConnection) "Testing connection…" else "Test connection",
+                            subtitle = if (allHosts.size > 1) {
+                                "Check all ${allHosts.size} paired computers now"
+                            } else {
+                                "Check ${friendlyHost.displayName} now"
+                            },
+                            value = null,
+                            onClick = { if (!isTestingConnection) onTestConnections() },
+                        )
+                        SettingsDivider()
+                        SettingsNavRow(
+                            title = "Copy diagnostics",
+                            subtitle = "Copies redacted connection status and recent errors",
+                            value = null,
+                            onClick = onCopyDiagnostics,
                         )
                         SettingsDivider()
                         SettingsInfoRow(
@@ -522,6 +598,43 @@ internal fun SettingsScreen(
                 }
             },
             onDismiss = { showScreenshotDialog = false },
+        )
+    }
+
+    val pendingRemoveUrl = hostPendingRemove
+    if (pendingRemoveUrl != null) {
+        val pendingDisplay = remember(pendingRemoveUrl) {
+            friendlyHostDisplay(pendingRemoveUrl)
+        }
+        AlertDialog(
+            onDismissRequest = { hostPendingRemove = null },
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Remove ${pendingDisplay.displayName}?") },
+            text = {
+                Text(
+                    text = "This phone will stop using ${pendingDisplay.rawAddress}. Your other paired computer stays connected.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        hostPendingRemove = null
+                        onRemoveHost(pendingRemoveUrl)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError,
+                    ),
+                ) {
+                    Text("Remove")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { hostPendingRemove = null }) {
+                    Text("Cancel")
+                }
+            },
         )
     }
 
@@ -919,4 +1032,109 @@ private fun ScreenshotModeDialog(
             }
         },
     )
+}
+
+private fun formatHostStatusLine(
+    isActive: Boolean,
+    activeSummary: String,
+    snap: HostHealthSnapshot?,
+    syncStatus: SyncServiceStatus?,
+): String {
+    val latencySuffix = snap?.lastLatencyMs?.let { " · ${it}ms" }.orEmpty()
+    if (isActive) {
+        val base = when {
+            snap?.status == HostStatus.UNAUTHORIZED -> "Pairing revoked (HTTP 401)"
+            snap?.status == HostStatus.UNREACHABLE && snap.lastHttpStatus != null ->
+                "Unreachable (HTTP ${snap.lastHttpStatus})"
+            snap?.status == HostStatus.UNREACHABLE -> "Unreachable"
+            activeSummary.isNotBlank() -> activeSummary
+            else -> "Connected"
+        }
+        val failoverNote = syncStatus?.switchedFromHost
+            ?.takeIf { it.isNotBlank() && snap?.status == HostStatus.HEALTHY }
+            ?.let { " · failover from $it" }
+            .orEmpty()
+        return "$base$latencySuffix$failoverNote"
+    }
+    return when (snap?.status) {
+        HostStatus.HEALTHY -> "Backup · Ready$latencySuffix"
+        HostStatus.UNAUTHORIZED -> "Backup · Pairing revoked (HTTP 401)"
+        HostStatus.UNREACHABLE -> if (snap.lastHttpStatus != null) {
+            "Backup · Unreachable (HTTP ${snap.lastHttpStatus})"
+        } else {
+            "Backup · Unreachable"
+        }
+        HostStatus.DEGRADED -> if (snap.lastHttpStatus != null) {
+            "Backup · Error (HTTP ${snap.lastHttpStatus})"
+        } else {
+            "Backup · Degraded"
+        }
+        HostStatus.UNKNOWN, null -> "Backup · Standby"
+    }
+}
+
+@Composable
+private fun HostConnectionRow(
+    displayName: String,
+    rawAddress: String,
+    statusLine: String,
+    errorDetail: String?,
+    isActive: Boolean,
+    canRemove: Boolean,
+    onUse: () -> Unit,
+    onRemove: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    text = "$statusLine · $rawAddress",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (errorDetail != null) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+            if (!isActive) {
+                TextButton(onClick = onUse) {
+                    Text("Use", maxLines = 1)
+                }
+            }
+            if (canRemove) {
+                TextButton(onClick = onRemove) {
+                    Text(
+                        text = "Remove",
+                        color = MaterialTheme.colorScheme.error,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        if (!errorDetail.isNullOrBlank()) {
+            Text(
+                text = errorDetail,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+    }
 }

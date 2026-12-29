@@ -11,6 +11,8 @@ object PersonalFlavourEntry {
 
     fun isSyncServiceRunning(context: Context): Boolean = false
 
+    fun requestReconnectNow(context: Context) = Unit
+
     fun syncScreenshotWatcher(context: Context, enabled: Boolean) = Unit
 
     fun isImeEnabled(context: Context): Boolean = false

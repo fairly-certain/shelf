@@ -401,6 +401,18 @@ class ClipFormattersTest {
         assertTrue(
             friendlyNetworkError(ShelfApiException(401, "unauthorized", "revoked"), "MacBook").contains("Pair again"),
         )
+        val err502 = friendlyNetworkError(ShelfApiException(502, null, "HTTP 502"), "actuallymaybe-linux")
+        assertTrue("Expected HTTP 502 status in message: $err502", err502.contains("HTTP 502"))
+        assertTrue("Expected shelf inbox hint in message: $err502", err502.contains("shelf inbox"))
+        assertTrue(
+            friendlyNetworkError(ShelfApiException(503, null, "HTTP 503"), "MacBook").contains("HTTP 503"),
+        )
+        assertTrue(
+            friendlyNetworkError(ShelfApiException(504, null, "HTTP 504"), "MacBook").contains("HTTP 504"),
+        )
+        assertTrue(
+            friendlyNetworkError(ShelfApiException(500, null, "HTTP 500"), "MacBook").contains("HTTP 500"),
+        )
         assertEquals("Bundle", kindNotificationLabel("handful"))
         assertEquals("Colour", kindNotificationLabel("color"))
         assertEquals("Clip", kindNotificationLabel("text"))

@@ -935,13 +935,24 @@ pub fn friendly_error_message(error: &MobileError, host_label: &str) -> String {
         MobileError::RateLimited { .. } => {
             format!("{target} is busy right now. Try again in a moment.")
         }
-        MobileError::ServerError { .. } => {
-            format!("{target} had an error. Try again in a moment.")
-        }
-        MobileError::HttpError { detail, .. } => {
+        MobileError::ServerError { status, .. } => match status {
+            502 => format!(
+                "{target} isn't responding behind its proxy (HTTP 502). Check that shelf inbox is running on {target}."
+            ),
+            503 => {
+                format!("{target} is temporarily unavailable (HTTP 503). Try again in a moment.")
+            }
+            504 => {
+                format!("{target} timed out behind its proxy (HTTP 504). Try again in a moment.")
+            }
+            _ => {
+                format!("{target} returned a server error (HTTP {status}). Try again in a moment.")
+            }
+        },
+        MobileError::HttpError { status, detail, .. } => {
             let trimmed = detail.trim();
             if trimmed.is_empty() {
-                format!("Can't reach {target}. Try again.")
+                format!("Can't reach {target} (HTTP {status}). Try again.")
             } else {
                 trimmed.to_string()
             }
@@ -1320,5 +1331,50 @@ mod tests {
         let remote_plan = clip_actions(&remote_only, vec!["handoff:offer".to_string()]);
         assert_eq!(remote_plan.primary, Some(ClipActionKind::Handoff));
         assert_eq!(remote_plan.secondary, None);
+    }
+
+    #[test]
+    fn formats_specific_server_errors_with_status_and_hints() {
+        let msg_502 = friendly_error_message(
+            &MobileError::ServerError {
+                status: 502,
+                error_code: None,
+                detail: "HTTP 502".to_string(),
+            },
+            "actuallymaybe-linux",
+        );
+        assert!(msg_502.contains("HTTP 502"));
+        assert!(msg_502.contains("shelf inbox"));
+        assert!(msg_502.contains("actuallymaybe-linux"));
+
+        let msg_503 = friendly_error_message(
+            &MobileError::ServerError {
+                status: 503,
+                error_code: None,
+                detail: String::new(),
+            },
+            "MacBook",
+        );
+        assert!(msg_503.contains("HTTP 503"));
+
+        let msg_504 = friendly_error_message(
+            &MobileError::ServerError {
+                status: 504,
+                error_code: None,
+                detail: String::new(),
+            },
+            "MacBook",
+        );
+        assert!(msg_504.contains("HTTP 504"));
+
+        let msg_500 = friendly_error_message(
+            &MobileError::ServerError {
+                status: 500,
+                error_code: None,
+                detail: String::new(),
+            },
+            "MacBook",
+        );
+        assert!(msg_500.contains("HTTP 500"));
     }
 }
