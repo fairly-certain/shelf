@@ -22,6 +22,7 @@ PROFILE="${PROFILE:-release}"
 APP_ID="dev.fairlycertain.shelf"
 # The desktop reads the app's name out of the unit's.
 UNIT="app-$APP_ID.service"
+INBOX_UNIT="shelf-inbox.service"
 BIN_DIR="${HOME}/.local/bin"
 DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -240,11 +241,14 @@ gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/
 systemctl --user enable "$UNIT"
 
 # `shelf mcp serve`, `shelf watch` and `shelf sync serve`: an old one left running would go on using
-# a history that the new version has changed, and would find nothing in it.
+# a history that the new version has changed, and would find nothing in it. Skip any process owned
+# by `shelf-inbox.service` because we restart that unit cleanly via systemd below.
 stop_old_commands() {
-  local entry pid words stopped=""
+  local entry pid words stopped="" inbox_pid=""
+  inbox_pid="$(systemctl --user show --property=MainPID --value "$INBOX_UNIT" 2>/dev/null || true)"
   for entry in /proc/[0-9]*; do
     pid="${entry#/proc/}"
+    [[ -n "$inbox_pid" && "$inbox_pid" != "0" && "$pid" == "$inbox_pid" ]] && continue
     [[ -O "$entry" && "$(basename "$(readlink "$entry/exe" 2>/dev/null)")" =~ ^shelf(-sense)?( \(deleted\))?$ ]] ||
       continue
     [[ -n "$(find "$entry/fd" -lname "$LIB_DIR/history.sqlite" -print -quit 2>/dev/null)" ]] || continue
@@ -261,6 +265,12 @@ stop_old_commands() {
 stop_old_commands
 # Any other copy still running is stopped by the one this starts.
 systemctl --user restart "$UNIT"
+# Restart the phone inbox service if installed and enabled/active so it picks up the new CLI binary
+# instead of being left stopped behind Tailscale Serve (which would surface HTTP 502 on phones).
+if systemctl --user is-active --quiet "$INBOX_UNIT" 2>/dev/null ||
+  systemctl --user is-enabled --quiet "$INBOX_UNIT" 2>/dev/null; then
+  systemctl --user restart "$INBOX_UNIT"
+fi
 
 # Say it worked only if it did.
 in_order() {

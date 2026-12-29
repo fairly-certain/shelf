@@ -24,6 +24,9 @@ HISTORY="${SHELF_DATA_DIR:-$HOME/Library/Application Support/dev.fairlycertain.s
 APP_NAME="Shelf.app"
 BIN_NAME="shelf-desktop"
 BUNDLE_ID="${BUNDLE_ID:-dev.fairlycertain.shelf}"
+INBOX_AGENT_LABEL="${BUNDLE_ID}.inbox"
+INBOX_AGENT_PLIST="${HOME}/Library/LaunchAgents/${INBOX_AGENT_LABEL}.plist"
+INBOX_AGENT_WAS_LOADED=0
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 OPEN_AFTER=0
 
@@ -303,6 +306,12 @@ codesign --verify --deep --strict "$STAGE_APP"
 
 touch "$STAGE_APP"
 
+if [[ -f "$INBOX_AGENT_PLIST" ]] &&
+  launchctl print "gui/$(id -u)/$INBOX_AGENT_LABEL" >/dev/null 2>&1; then
+  INBOX_AGENT_WAS_LOADED=1
+  launchctl bootout "gui/$(id -u)/$INBOX_AGENT_LABEL" >/dev/null 2>&1 || true
+fi
+
 stop_shelf "Nothing was replaced."
 
 # The command is the one inside the app, so both change in the same step.
@@ -318,6 +327,10 @@ fi
 
 # Something may have started the old version again just before it was replaced.
 stop_shelf "The new version is installed."
+
+if [[ "$INBOX_AGENT_WAS_LOADED" == 1 && -f "$INBOX_AGENT_PLIST" ]]; then
+  launchctl bootstrap "gui/$(id -u)" "$INBOX_AGENT_PLIST" >/dev/null 2>&1 || true
+fi
 
 # Warm Apple Vision / CoreML graph compilation detached in the background so first real OCR is fast.
 nohup "$DEST_APP/Contents/MacOS/shelf-sense" warm >/dev/null 2>&1 </dev/null &
