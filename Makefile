@@ -1,6 +1,6 @@
 # Shelf — Native clipboard shelf & cross-device pasteboard engine (Fairly Certain).
 
-.PHONY: run build check fmt fmt-fix clippy test pins path-deps perf-guards scripts-test hooks climb climb-build climb-log climb-keep climb-budget polish tokens snap qa-linux qa-remote migrate install-cli install-sense install install-dev open clean
+.PHONY: run build check fmt fmt-fix clippy test pins path-deps perf-guards scripts-test hooks climb climb-build climb-log climb-keep climb-budget polish tokens snap qa-linux qa-remote migrate install-cli install-sense install install-app install-release install-dev install-dev-app open clean
 
 UNAME_S := $(shell uname -s)
 CARGO ?= cargo
@@ -9,7 +9,7 @@ DIST_CARGO_ENV := env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR
 # Auto-wire Ohm's shared build directory and bundled wild linker on Linux x86_64 ONLY for pure
 # local development goals. Stock Rust, release/install, hooks, open, clean, and mixed invocations
 # stay isolated from Ohm env vars.
-OHM_DEV_GOALS := run build check fmt fmt-fix clippy test pins path-deps perf-guards scripts-test climb-budget tokens snap qa-linux migrate
+OHM_DEV_GOALS := run build check fmt fmt-fix clippy test pins path-deps perf-guards scripts-test climb-budget tokens snap qa-linux migrate install-dev install-dev-app
 ifeq ($(RUSTUP_TOOLCHAIN),ohm)
 ifneq ($(strip $(MAKECMDGOALS)),)
 ifeq ($(filter-out $(OHM_DEV_GOALS),$(MAKECMDGOALS)),)
@@ -171,6 +171,20 @@ endif
 
 install:
 ifeq ($(UNAME_S),Linux)
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile fast-release --no-deps
+else
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile fast-release --dir "$(INSTALL_DIR)" --open
+endif
+
+install-app:
+ifeq ($(UNAME_S),Linux)
+	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile fast-release --no-deps --app-only
+else
+	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile fast-release --app-only --dir "$(INSTALL_DIR)" --open
+endif
+
+install-release:
+ifeq ($(UNAME_S),Linux)
 	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile release --no-deps
 else
 	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile release --dir "$(INSTALL_DIR)" --open
@@ -178,9 +192,16 @@ endif
 
 install-dev:
 ifeq ($(UNAME_S),Linux)
-	$(DIST_CARGO_ENV) bash scripts/install-linux.sh --profile dev --no-deps
+	bash scripts/install-linux.sh --profile dev --no-deps
 else
-	$(DIST_CARGO_ENV) bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)" --open
+	bash scripts/install-macos.sh --profile dev --dir "$(INSTALL_DIR)" --open
+endif
+
+install-dev-app:
+ifeq ($(UNAME_S),Linux)
+	bash scripts/install-linux.sh --profile dev --no-deps --app-only
+else
+	bash scripts/install-macos.sh --profile dev --app-only --dir "$(INSTALL_DIR)" --open
 endif
 
 open:

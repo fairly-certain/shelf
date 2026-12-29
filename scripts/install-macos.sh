@@ -5,7 +5,7 @@
 # replaced in one step and started again. If something will not stop, nothing is replaced.
 #
 # Usage:
-#   scripts/install-macos.sh [--profile release|dev] [--dir /Applications] [--open]
+#   scripts/install-macos.sh [--profile fast-release|release|dev] [--dir /Applications] [--app-only] [--open]
 
 set -euo pipefail
 
@@ -17,7 +17,7 @@ fi
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-PROFILE="${PROFILE:-release}"
+PROFILE="${PROFILE:-fast-release}"
 INSTALL_DIR="${INSTALL_DIR:-/Applications}"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 HISTORY="${SHELF_DATA_DIR:-$HOME/Library/Application Support/dev.fairlycertain.shelf}/history.sqlite"
@@ -29,6 +29,7 @@ INBOX_AGENT_PLIST="${HOME}/Library/LaunchAgents/${INBOX_AGENT_LABEL}.plist"
 INBOX_AGENT_WAS_LOADED=0
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 OPEN_AFTER=0
+APP_ONLY=0
 
 detect_codesign_identity() {
   local identities pattern found
@@ -50,19 +51,31 @@ fi
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile)
-      PROFILE="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for --profile" >&2
+        exit 2
+      fi
+      PROFILE="$2"
       shift 2
       ;;
     --dir)
-      INSTALL_DIR="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for --dir" >&2
+        exit 2
+      fi
+      INSTALL_DIR="$2"
       shift 2
+      ;;
+    --app-only)
+      APP_ONLY=1
+      shift
       ;;
     --open)
       OPEN_AFTER=1
       shift
       ;;
     -h|--help)
-      sed -n '2,9p' "$0"
+      sed -n '2,8p' "$0"
       exit 0
       ;;
     *)
@@ -73,6 +86,10 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$PROFILE" in
+  fast-release)
+    CARGO_PROFILE="fast-release"
+    TARGET_SUBDIR="fast-release"
+    ;;
   release)
     CARGO_PROFILE="release"
     TARGET_SUBDIR="release"
@@ -82,41 +99,66 @@ case "$PROFILE" in
     TARGET_SUBDIR="debug"
     ;;
   *)
-    echo "Unsupported profile: $PROFILE (use release or dev)" >&2
+    echo "Unsupported profile: $PROFILE (use fast-release, release, or dev)" >&2
     exit 2
     ;;
 esac
 
-echo "Building $BIN_NAME, shelf CLI, and shelf-sense ($PROFILE)..."
-# Build separately so `shelf` CLI and `shelf-sense` do not unify `rune-objc` features.
-# Cargo looks for its config from the current folder, not from --manifest-path, so name it.
-if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
-  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-cli --profile "$CARGO_PROFILE"
-  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features embed-onnx --profile "$CARGO_PROFILE"
+mkdir -p "$INSTALL_DIR" "$HOME/.local/bin"
+INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
+DEST_APP="$INSTALL_DIR/$APP_NAME"
+
+if [[ "$APP_ONLY" -eq 1 ]]; then
+  if [[ ! -x "$DEST_APP/Contents/MacOS/shelf" || ! -x "$DEST_APP/Contents/MacOS/shelf-sense" ]]; then
+    echo "--app-only requires an existing installed $DEST_APP with shelf and shelf-sense companions; run without --app-only first." >&2
+    exit 1
+  fi
+fi
+
+# Cargo looks for its config from the current folder, not from --manifest-path, so pass it.
+# Keep Ohm active for `dev` installs; strip Ohm env vars for `fast-release` and `release`.
+run_cargo_build() {
+  if [[ "$CARGO_PROFILE" == "dev" ]]; then
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" "$@" --profile "$CARGO_PROFILE"
+  else
+    env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+      cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" "$@" --profile "$CARGO_PROFILE"
+  fi
+}
+
+# Build separately so `shelf` CLI and `shelf-sense` do not unify `rune-objc` GUI features
+# (`av-foundation`, `core-media`, `core-text`, `core-video`, `io-surface`, `metal`, `quartz-core`)
+# or ONNX dependencies.
+if [[ "$APP_ONLY" -eq 1 ]]; then
+  echo "Building $BIN_NAME ($PROFILE, --app-only)..."
+  run_cargo_build -p "$BIN_NAME"
 else
-  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p "$BIN_NAME" --profile "$CARGO_PROFILE"
-  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-cli --profile "$CARGO_PROFILE"
-  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features embed-onnx --profile "$CARGO_PROFILE"
+  echo "Building $BIN_NAME, shelf CLI, and shelf-sense ($PROFILE)..."
+  run_cargo_build -p "$BIN_NAME"
+  run_cargo_build -p shelf-cli
+  run_cargo_build -p shelf-sense --features embed-onnx
 fi
 
 BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/$BIN_NAME"
-CLI_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/shelf"
-SENSE_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/shelf-sense"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "Expected binary at $BIN_PATH" >&2
   exit 1
 fi
-if [[ ! -x "$CLI_BIN_PATH" ]]; then
-  echo "Expected CLI binary at $CLI_BIN_PATH" >&2
-  exit 1
-fi
-if [[ ! -x "$SENSE_BIN_PATH" ]]; then
-  echo "Expected shelf-sense binary at $SENSE_BIN_PATH" >&2
-  exit 1
+
+if [[ "$APP_ONLY" -eq 1 ]]; then
+  CLI_BIN_PATH="$DEST_APP/Contents/MacOS/shelf"
+  SENSE_BIN_PATH="$DEST_APP/Contents/MacOS/shelf-sense"
+else
+  CLI_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/shelf"
+  SENSE_BIN_PATH="$TARGET_DIR/$TARGET_SUBDIR/shelf-sense"
+  if [[ ! -x "$CLI_BIN_PATH" ]]; then
+    echo "Expected CLI binary at $CLI_BIN_PATH" >&2
+    exit 1
+  fi
+  if [[ ! -x "$SENSE_BIN_PATH" ]]; then
+    echo "Expected shelf-sense binary at $SENSE_BIN_PATH" >&2
+    exit 1
+  fi
 fi
 
 PKG_VERSION="$(awk -F'"' '/^version = /{print $2; exit}' "$REPO_DIR/Cargo.toml")"
@@ -130,9 +172,6 @@ if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || [[ "$BUILD_NUMBER" -lt 1 ]]; then
   BUILD_NUMBER=1
 fi
 
-mkdir -p "$INSTALL_DIR" "$HOME/.local/bin"
-INSTALL_DIR="$(cd "$INSTALL_DIR" && pwd -P)"
-DEST_APP="$INSTALL_DIR/$APP_NAME"
 CLI_LINK="$HOME/.local/bin/shelf"
 SENSE_LINK="$HOME/.local/bin/shelf-sense"
 STAGE_DIR="$(mktemp -d "${INSTALL_DIR}/.shelf-stage.XXXXXX")"
@@ -247,7 +286,11 @@ cp "$CLI_BIN_PATH" "$STAGE_APP/Contents/MacOS/shelf"
 chmod 755 "$STAGE_APP/Contents/MacOS/shelf"
 cp "$SENSE_BIN_PATH" "$STAGE_APP/Contents/MacOS/shelf-sense"
 chmod 755 "$STAGE_APP/Contents/MacOS/shelf-sense"
-swiftc -O -target "$(uname -m)-apple-macos26.0" "$REPO_DIR/crates/shelf-sense/macos/shelf-vision-ocr.swift" -o "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
+if [[ "$APP_ONLY" -eq 1 && -x "$DEST_APP/Contents/MacOS/shelf-vision-ocr" ]]; then
+  cp "$DEST_APP/Contents/MacOS/shelf-vision-ocr" "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
+else
+  swiftc -O -target "$(uname -m)-apple-macos26.0" "$REPO_DIR/crates/shelf-sense/macos/shelf-vision-ocr.swift" -o "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
+fi
 chmod 755 "$STAGE_APP/Contents/MacOS/shelf-vision-ocr"
 
 cat >"$STAGE_APP/Contents/Info.plist" <<EOF

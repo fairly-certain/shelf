@@ -43,6 +43,8 @@ opt-level = 2
 # Cargo warns when a name leaves the lockfile. The four Rune and Plugged-In repos keep the shared
 # names at the same level so Ohm's shared build directory can still reuse them.
 [profile.dev.package]
+asn1-rs-derive.opt-level = 0
+asn1-rs-impl.opt-level = 0
 cc.opt-level = 0
 curve25519-dalek-derive.opt-level = 0
 data-encoding-macro-internal.opt-level = 0
@@ -52,18 +54,21 @@ enum-assoc.opt-level = 0
 futures-macro.opt-level = 0
 iroh-metrics-derive.opt-level = 0
 manyhow.opt-level = 0
+manyhow-macros.opt-level = 0
 n0-error-macros.opt-level = 0
 num_enum_derive.opt-level = 0
 pin-project-internal.opt-level = 0
 postcard-derive.opt-level = 0
 proc-macro2.opt-level = 0
 quote.opt-level = 0
+rustversion.opt-level = 0
 serde_derive.opt-level = 0
 spez.opt-level = 0
 strum_macros.opt-level = 0
 syn.opt-level = 0
 synstructure.opt-level = 0
 thiserror-impl.opt-level = 0
+time-macros.opt-level = 0
 tokio-macros.opt-level = 0
 toml_edit.opt-level = 0
 tracing-attributes.opt-level = 0
@@ -78,6 +83,15 @@ strip = true
 lto = "thin"
 codegen-units = 16
 
+# Fast local release profile: full optimisation without cross-crate ThinLTO,
+# with incremental compilation enabled for rapid `Shelf.app` iteration.
+[profile.fast-release]
+inherits = "release"
+lto = false
+incremental = true
+strip = "debuginfo"
+codegen-units = 256
+
 [workspace.dependencies]
 shelf-protocol = { path = "crates/shelf-protocol" }
 shelf-core = { path = "crates/shelf-core" }
@@ -88,7 +102,9 @@ shelf-cli = { path = "crates/shelf-cli" }
 
 # Exact Rune rev shared with `somewhere-desktop` and `plugged-in-desktop` so Ohm's shared build
 # cache (`~/.cache/ohm-build-dir`) reuses compiled Rune artefacts directly.
-rune = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752", features = ["tooling"] }
+# Disable unused default Rune modules (media-av, spellcheck/hunspell, cpu-boot, render-fx,
+# pdf-preview, web-browser, etc.) to cut cold build, link, and LTO time.
+rune = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752", default-features = false, features = ["accessibility", "animated", "dbus", "embedded-fonts", "gif", "jpeg", "kde-blur", "macos-standard-menus", "metal-backend", "partial-damage", "png", "retained-paint", "svg", "text-edit", "tooling", "virtual-list", "wayland-csd-title", "webp", "x11"] }
 rune-dbus = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752" }
 rune-highlights = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752" }
 rune-objc = { git = "https://github.com/fairly-certain/rune.git", rev = "d9c629c66866426ab648b6879f629832bda90752", features = ["app-kit", "core-graphics", "foundation"] }

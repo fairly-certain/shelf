@@ -2,7 +2,7 @@
 # Build and install Shelf (`shelf-desktop` and `shelf` CLI) on Linux, and start it.
 #
 # Usage:
-#   scripts/install-linux.sh [--profile release|dev] [--no-deps] [--no-sense]
+#   scripts/install-linux.sh [--profile fast-release|release|dev] [--no-deps] [--no-sense] [--app-only]
 #
 # One systemd user service runs Shelf. Login, the app grid and every shortcut go through it, so
 # there is never a second copy. The service stops any older copy that is still running.
@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_DIR/target}"
 
-PROFILE="${PROFILE:-release}"
+PROFILE="${PROFILE:-fast-release}"
 APP_ID="dev.fairlycertain.shelf"
 # The desktop reads the app's name out of the unit's.
 UNIT="app-$APP_ID.service"
@@ -32,11 +32,16 @@ export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
 INSTALL_DEPS=1
 INSTALL_SENSE=1
+APP_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --profile)
-      PROFILE="${2:-}"
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo "Missing value for --profile" >&2
+        exit 2
+      fi
+      PROFILE="$2"
       shift 2
       ;;
     --no-deps)
@@ -45,6 +50,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-sense)
       INSTALL_SENSE=0
+      shift
+      ;;
+    --app-only)
+      APP_ONLY=1
       shift
       ;;
     -h|--help)
@@ -114,52 +123,68 @@ ensure_linux_build_deps() {
   esac
 }
 
+if [[ "$APP_ONLY" == 1 && ! -x "$BIN_DIR/shelf" ]]; then
+  echo "--app-only requires an existing installed $BIN_DIR/shelf; run without --app-only first." >&2
+  exit 1
+fi
+
 if [[ "$INSTALL_DEPS" == 1 ]]; then
   ensure_linux_build_deps
 fi
 
 case "$PROFILE" in
+  fast-release)
+    CARGO_PROFILE="fast-release"
+    TARGET_SUBDIR="fast-release"
+    ;;
   release)
-    CARGO_FLAGS=(--release)
+    CARGO_PROFILE="release"
     TARGET_SUBDIR="release"
     ;;
   dev|debug)
-    CARGO_FLAGS=()
+    CARGO_PROFILE="dev"
     TARGET_SUBDIR="debug"
     ;;
   *)
-    echo "Unsupported profile: $PROFILE (use release or dev)" >&2
+    echo "Unsupported profile: $PROFILE (use fast-release, release, or dev)" >&2
     exit 2
     ;;
 esac
 
-echo "Building shelf-desktop and shelf CLI ($PROFILE)..."
-# Cargo looks for its config from the current folder, not from --manifest-path, so name it.
-if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-  cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-desktop -p shelf-cli "${CARGO_FLAGS[@]}"
+# Cargo looks for its config from the current folder, not from --manifest-path, so pass it.
+# Keep Ohm active for `dev` installs; strip Ohm env vars for `fast-release` and `release`.
+run_cargo_build() {
+  if [[ "$CARGO_PROFILE" == "dev" ]]; then
+    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" "$@" --profile "$CARGO_PROFILE"
+  else
+    env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
+      cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" "$@" --profile "$CARGO_PROFILE"
+  fi
+}
+
+if [[ "$APP_ONLY" == 1 ]]; then
+  echo "Building shelf-desktop ($PROFILE, --app-only)..."
+  run_cargo_build -p shelf-desktop
 else
-  env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-desktop -p shelf-cli "${CARGO_FLAGS[@]}"
+  echo "Building shelf-desktop and shelf CLI ($PROFILE)..."
+  run_cargo_build -p shelf-desktop -p shelf-cli
 fi
 
 DESKTOP_BIN="$TARGET_DIR/$TARGET_SUBDIR/shelf-desktop"
-CLI_BIN="$TARGET_DIR/$TARGET_SUBDIR/shelf"
 if [[ ! -x "$DESKTOP_BIN" ]]; then
   echo "Expected binary at $DESKTOP_BIN" >&2
   exit 1
 fi
-if [[ ! -x "$CLI_BIN" ]]; then
-  echo "Expected binary at $CLI_BIN" >&2
-  exit 1
-fi
-if [[ "$INSTALL_SENSE" == 1 ]]; then
-  echo "Building shelf-sense with oar-ocr,embed-onnx ($PROFILE)..."
-  if [[ "$PROFILE" == "dev" || "$PROFILE" == "debug" ]]; then
-    cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features oar-ocr,embed-onnx "${CARGO_FLAGS[@]}"
-  else
-    env -u RUSTUP_TOOLCHAIN -u RUSTFLAGS -u CARGO_BUILD_BUILD_DIR \
-      cargo build --config "$REPO_DIR/.cargo/config.toml" --manifest-path "$REPO_DIR/Cargo.toml" -p shelf-sense --features oar-ocr,embed-onnx "${CARGO_FLAGS[@]}"
+if [[ "$APP_ONLY" == 0 ]]; then
+  CLI_BIN="$TARGET_DIR/$TARGET_SUBDIR/shelf"
+  if [[ ! -x "$CLI_BIN" ]]; then
+    echo "Expected binary at $CLI_BIN" >&2
+    exit 1
   fi
+fi
+if [[ "$APP_ONLY" == 0 && "$INSTALL_SENSE" == 1 ]]; then
+  echo "Building shelf-sense with oar-ocr,embed-onnx ($PROFILE)..."
+  run_cargo_build -p shelf-sense --features oar-ocr,embed-onnx
   SENSE_BIN="$TARGET_DIR/$TARGET_SUBDIR/shelf-sense"
   if [[ ! -x "$SENSE_BIN" ]]; then
     echo "Expected shelf-sense binary at $SENSE_BIN" >&2
@@ -177,9 +202,11 @@ place() {
   mv -f -- "$tmp" "$target"
 }
 
-place 0755 "$BIN_DIR/shelf" "$CLI_BIN"
-if [[ "$INSTALL_SENSE" == 1 ]]; then
-  place 0755 "$BIN_DIR/shelf-sense" "$SENSE_BIN"
+if [[ "$APP_ONLY" == 0 ]]; then
+  place 0755 "$BIN_DIR/shelf" "$CLI_BIN"
+  if [[ "$INSTALL_SENSE" == 1 ]]; then
+    place 0755 "$BIN_DIR/shelf-sense" "$SENSE_BIN"
+  fi
 fi
 place 0755 "$LIB_DIR/shelf-desktop" "$DESKTOP_BIN"
 
@@ -267,20 +294,24 @@ stop_old_commands
 systemctl --user restart "$UNIT"
 # Restart the phone inbox service if installed and enabled/active so it picks up the new CLI binary
 # instead of being left stopped behind Tailscale Serve (which would surface HTTP 502 on phones).
-if systemctl --user is-active --quiet "$INBOX_UNIT" 2>/dev/null ||
-  systemctl --user is-enabled --quiet "$INBOX_UNIT" 2>/dev/null; then
-  systemctl --user restart "$INBOX_UNIT"
+if [[ "$APP_ONLY" == 0 ]]; then
+  if systemctl --user is-active --quiet "$INBOX_UNIT" 2>/dev/null ||
+    systemctl --user is-enabled --quiet "$INBOX_UNIT" 2>/dev/null; then
+    systemctl --user restart "$INBOX_UNIT"
+  fi
 fi
 
 # Say it worked only if it did.
 in_order() {
   local status
+  [[ -x "$BIN_DIR/shelf" ]] || return 1
   status="$("$BIN_DIR/shelf" status --json 2>&1)" &&
     [[ "$status" == *"\"program\": \"$LIB_DIR/shelf-desktop\""* ]] &&
     [[ "$status" == *'"outdated": false'* && "$status" == *'"other_copies": []'* ]] &&
     [[ -z "${1:-}" || "$status" != *'"shortcuts": []'* ]]
 }
 soon_in_order() {
+  [[ -x "$BIN_DIR/shelf" ]] || return 1
   for _ in $(seq 50); do
     if in_order "$@"; then
       return 0
