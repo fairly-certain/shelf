@@ -48,3 +48,14 @@ fix = "Update Rune pins together across Cargo.toml and verify with make pins; re
 error_needle = "check-rune-pins:"
 path_globs = ["Cargo.toml", "Cargo.lock", "perf/budget.json", "crates/shelf-climb/**"]
 trust = "human-authored"
+
+[[notes]]
+target = "repo:shelf@local"
+kind = "repo_override"
+severity = 3
+knowledge_class = "private-org"
+fact = "clippy.toml enforces boundary bans (time, files/fsync, sqlite, process, spawn, tokio::Runtime::new, image::load_from_memory) with allow-unwrap/expect-in-tests = true; bash lint/planted/check.sh proves every entry fires."
+fix = "Use canonical owners (shelf-store::durable, shelf-core::clock, shelf-platform, image_header) and annotate approved homes with #[expect(clippy::disallowed_methods, reason = \"home(<class>): ...\")]."
+error_regex = "clippy::disallowed[_-]methods"
+path_globs = ["clippy.toml", "lint/planted/**", "crates/**"]
+trust = "human-authored"

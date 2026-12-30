@@ -1,8 +1,9 @@
-# Workspace clippy configuration. Tests may unwrap (a panic is the failure report); library and
-# binary crates may not.
+# Workspace clippy configuration. Tests may unwrap or expect (a panic is the failure report);
+# library and binary crates may not.
 #
 # This is the single workspace clippy.toml: a member's own file would replace this one, not merge.
 allow-unwrap-in-tests = true
+allow-expect-in-tests = true
 
 # Static defect guards matching the Fairly Certain workspace conventions.
 # Owning modules carry `#[expect(clippy::disallowed_methods, reason = "home(<class>): <why>")]`.
